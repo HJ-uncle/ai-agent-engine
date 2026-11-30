@@ -12,6 +12,11 @@ import { captureCreatedDirectories, missingParentDirectories } from '../../stora
 
 // ── list_files ───────────────────────────────────────────────────────────
 
+function missingListedDirectory(error: unknown): error is NodeJS.ErrnoException & { path: string } {
+  const cause = error as NodeJS.ErrnoException | null
+  return cause?.code === 'ENOENT' && cause.syscall === 'opendir' && typeof cause.path === 'string'
+}
+
 export const listFilesTool: Tool = {
   name: 'list_files',
   displayName: '列出文件',
@@ -30,25 +35,40 @@ export const listFilesTool: Tool = {
     const { path: dirPath = '.', recursive = false, maxResults = 500, includeSizes = false } = rawArgs as { path?: string; recursive?: boolean; maxResults?: number; includeSizes?: boolean }
     try {
       const budget = createListingBudget(maxResults)
-      const allPaths = workspaceManager.getPaths(ctx)
-      const isListingRoot = dirPath === '.' || dirPath === ''
-      const roots = isListingRoot && allPaths.length > 1 ? allPaths : [workspaceManager.resolveSafePath(ctx, dirPath)]
+      const binding = workspaceManager.bindingReadGuard(ctx)
+      const roots = dirPath === '.' || dirPath === '' ? workspaceManager.getPaths(ctx) : [dirPath]
       const sections: string[] = []
       for (const root of roots) {
         throwIfAborted(ctx.signal)
         if (budget.truncated) break
         // Recheck the workspace boundary before starting each filesystem walk.
-        const safePath = workspaceManager.resolveSafePath(ctx, root)
-        const entries = await listDirectoryEntries(safePath, recursive, budget, ctx.signal, includeSizes)
+        const safePath = workspaceManager.resolveSafePathForSnapshot(ctx, binding.snapshot, root)
+        let entries: string[]
+        try {
+          entries = await listDirectoryEntries(safePath, recursive, budget, ctx.signal, includeSizes)
+        } catch (error) {
+          // Only the session's private root is lazy. Never turn a missing project,
+          // a vanished descendant during recursion, or a permissions error into an empty list.
+          if (!missingListedDirectory(error) || path.relative(safePath, error.path) !== '' ||
+            path.relative(safePath, workspaceManager.getScratchDirectory(ctx)) !== '' ||
+            path.relative(safePath, workspaceManager.getPath(ctx)) !== '') throw error
+          const selected = workspaceManager.getBoundDirectory(ctx)
+          if (selected && path.relative(safePath, selected) === '') throw error
+          entries = []
+        }
+        if (budget.truncated && !entries.length) break // Not inspected completely; the truncation notice explains why.
         const output = entries.length ? entries.join('\n') : 'Directory is empty'
         sections.push(roots.length > 1 ? safePath + ':\n' + output : output)
       }
+      throwIfAborted(ctx.signal)
+      binding.assertCurrent()
       if (budget.truncated) sections.push('[Listing truncated: ' + budget.reason + '; returned ' + budget.count + ' entries. Specify a narrower directory.]')
       return { success: true, output: sections.join('\n\n') || 'No workspace directories found',
         metadata: { count: budget.count, truncated: budget.truncated, truncationReason: budget.reason } }
 
     } catch (err) {
-      return { success: false, output: err instanceof Error ? err.message : 'Unknown error' }
+      return { success: false, output: err instanceof Error ? err.message : 'Unknown error',
+        ...(missingListedDirectory(err) ? { metadata: { code: 'DIRECTORY_NOT_FOUND' } } : {}) }
     }
   },
 }
