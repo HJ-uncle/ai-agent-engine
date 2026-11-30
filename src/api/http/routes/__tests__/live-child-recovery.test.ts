@@ -55,13 +55,16 @@ afterEach(async () => {
   if (!root.startsWith(path.resolve('.e2e-tmp') + path.sep)) throw new Error('Unsafe P5a fixture cleanup')
   fs.rmSync(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 30 })
 })
-async function start(modern = true, registration?: { newStreamPublication?: boolean; liveChildRecovery?: boolean }) {
+async function start(modern = true, registration?: Parameters<typeof chatRoutes>[1]) {
   await app.register(chatRoutes, registration ?? { newStreamPublication: modern, liveChildRecovery: modern })
   base = await app.listen({ host: '127.0.0.1', port: 0 })
   const response = await fetch(base + '/chat', { method: 'POST', headers: { 'content-type': 'application/json', 'x-aether-run-lifetime': 'durable', 'x-aether-subagent-protocol': '2' },
     body: JSON.stringify({ sessionId, agentId: mainId, model: 'p5a-main', message: 'Synthetic live snapshot contract', memoryScope: 'off', workspacePaths: [root] }) })
   body = response.text(); await vi.waitFor(() => expect(activeStreams.has(tenantId + ':' + sessionId)).toBe(true))
   bus = activeStreams.get(tenantId + ':' + sessionId)!
+  await vi.waitFor(() => expect(bus.snapshot().projection).toEqual(expect.arrayContaining([expect.objectContaining({
+    run: expect.objectContaining({ status: 'running', startedAt: expect.any(Number) }),
+  })])))
 }
 async function child(id: string, tokens: number, publish = true, turn?: string, name?: string) {
   const run = (await rootRunStore.latest(tenantId, sessionId))!
@@ -270,7 +273,7 @@ describe('P5a live fixed child recovery HTTP', () => {
   }, 25_000)
 
   it.each(['toolEnd', 'toolResult'] as const)('admits meta-only %s from exact SQL publication without a legacy watermark', async field => {
-    await start(); const header = await child('meta-only-child', 9, false)
+    await start(true, { newStreamPublication: true, liveChildRecovery: true, durableChildRecovery: true }); const header = await child('meta-only-child', 9, false)
     const view = await new SubagentStore(peer).getRunView(tenantId, header.runId, { atSeq: header.lastSeq })
     expect(view).not.toBeNull()
     await bus.publish((field === 'toolEnd' ? '\x00__tool_end__' : '\x00__tool_result__') + JSON.stringify({ toolCallId: 'meta-only-tool', name: 'subagent',

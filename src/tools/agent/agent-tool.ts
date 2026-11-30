@@ -8,6 +8,7 @@ import {
   AgentManagementService, AgentManagementError, agentIdSchema, agentManagementFailure,
   type AgentMutation, type PreparedAgentMutation,
 } from '../../core/agent-management.js'
+import { loadProjectAgents } from '../../core/subagent/project-agents.js'
 
 /** Request-scoped, read-only client records. Local tenant records take precedence by ID. */
 export interface InlineAgent {
@@ -92,10 +93,12 @@ function mutationTool(action: AgentMutation, manager: AgentManagementService): T
 }
 
 export function createAgentTools(inlineAgents: InlineAgent[] = [], manager: AgentManagementService = service): Tool[] {
-  const all = async (tenantId: string) => {
-    const local = await manager.list(tenantId)
+  const all = async (ctx: AgentContext) => {
+    const local = await manager.list(ctx.tenantId)
+    const project = loadProjectAgents({ workspaceRoot: workspaceManager.getWorkingDirectory(ctx) }).agents
     const localIds = new Set(local.map(agent => agent.id))
-    return { localIds, agents: [...local, ...inlineAgents.filter(agent => !localIds.has(agent.id))] }
+    const projectIds = new Set(project.map(agent => agent.id))
+    return { localIds, agents: [...local, ...project.filter(agent => !localIds.has(agent.id)), ...inlineAgents.filter(agent => !localIds.has(agent.id) && !projectIds.has(agent.id))] }
   }
   return [
     {
@@ -104,7 +107,7 @@ export function createAgentTools(inlineAgents: InlineAgent[] = [], manager: Agen
       async execute(raw, ctx) {
         try {
           const { search } = z.object({ search: z.string().optional() }).strict().parse(raw)
-          const { agents, localIds } = await all(ctx.tenantId)
+          const { agents, localIds } = await all(ctx)
           const filtered = search ? agents.filter(agent => agent.name.toLowerCase().includes(search.toLowerCase())) : agents
           return { success: true, output: filtered.length ? JSON.stringify(filtered.map(agent => ({ id: agent.id, name: agent.name,
             description: agent.description, readonly: !localIds.has(agent.id) }))) : '暂无 Agent' }
@@ -117,7 +120,7 @@ export function createAgentTools(inlineAgents: InlineAgent[] = [], manager: Agen
       async execute(raw, ctx) {
         try {
           const { id } = z.object({ id: agentIdSchema }).strict().parse(raw)
-          const { agents, localIds } = await all(ctx.tenantId)
+          const { agents, localIds } = await all(ctx)
           const agent = agents.find(candidate => candidate.id === id)
           if (!agent) return failure(new AgentManagementError(40400, `Agent "${id}" 不存在；请使用 agent_list 返回的完整 ID`))
           return { success: true, output: JSON.stringify({ ...agent, readonly: !localIds.has(id),

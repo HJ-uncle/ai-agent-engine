@@ -4,16 +4,26 @@ import { success } from '../response.js'
 import * as fs from 'fs'
 import * as path from 'path'
 import { getRuntimeIdentity } from '../../../runtime/identity.js'
+import { resolveRuntimeLaunchConfig, runtimeFeatures, runtimeLaunchSummary } from '../../../core/runtime-profile.js'
 
 export async function metricsRoutes(fastify: FastifyInstance) {
   fastify.get('/health', async (_request, reply) => {
-    return reply.code(200).send(success({ status: 'ok', timestamp: new Date().toISOString() }))
+    return reply.code(200).send(success({ status: 'ok', timestamp: new Date().toISOString(), runtime: runtimeFeatures() }))
   })
 
   // 引擎元信息：版本等只读描述。与 /health 同级（root 前缀 + 白名单），
   // 供远端客户端在连接后展示引擎版本
   fastify.get('/meta', async (_request, reply) => {
-    return reply.code(200).send(success(getRuntimeIdentity()))
+    // Keep this summary deliberately free of secrets and provider credentials.
+    // It is the handshake used by CLI/Desktop to verify that every launcher is
+    // running the same profile, storage split, and workspace binding contract.
+    const launch = resolveRuntimeLaunchConfig()
+    return reply.code(200).send(success({
+      ...getRuntimeIdentity(),
+      // /meta is whitelisted for health checks and remote discovery; never
+      // disclose local workspace/config/storage paths on that endpoint.
+      launchContract: runtimeLaunchSummary(launch, { redactPaths: true }),
+    }))
   })
 
   fastify.get('/metrics', async (request, reply) => {

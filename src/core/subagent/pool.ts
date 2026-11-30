@@ -18,14 +18,14 @@ export class SubagentPool {
   private capacity: number
 
   constructor(limit = DEFAULT_SUBAGENT_CONCURRENCY) {
-    if (!Number.isInteger(limit) || limit < 1) throw new Error('Subagent concurrency limit must be a positive integer')
+    if (!Number.isSafeInteger(limit) || limit < 1) throw new Error('Subagent concurrency limit must be a positive safe integer')
     this.capacity = limit
   }
 
   get limit(): number { return this.capacity }
 
   setLimit(limit: number): void {
-    if (!Number.isInteger(limit) || limit < 1) throw new Error('Subagent concurrency limit must be a positive integer')
+    if (!Number.isSafeInteger(limit) || limit < 1) throw new Error('Subagent concurrency limit must be a positive safe integer')
     this.capacity = limit
     // Shrinking never interrupts existing work. Growing wakes queued callers
     // now rather than waiting for an unrelated running child to finish.

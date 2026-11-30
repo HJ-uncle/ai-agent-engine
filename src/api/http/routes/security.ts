@@ -7,6 +7,7 @@ import {
 } from '../../../security/network-policy.js'
 import { requireRoles } from '../../../auth/guards.js'
 import { canUseDesktopSessionFullAccess } from '../middleware.js'
+import { workspaceManager } from '../../../workspace/index.js'
 
 // ── Helpers ──────────────────────────────────────────────────────────────────
 const getTenantId = (req: FastifyRequest) => (req as any).authContext?.tenantId ?? 'default'
@@ -52,6 +53,34 @@ export async function securityRoutes(fastify: FastifyInstance) {
   fastify.post('/security/policies/reset', { preHandler: requireRoles('admin') }, async (_request, reply) => {
     await policyEngine.resetDefaults()
     return reply.code(200).send(success({ reset: true }))
+  })
+
+  // Explain a command against the exact execution policy without appending an audit event.
+  // A session binding is authoritative; callers cannot use this endpoint to inspect
+  // an arbitrary directory by supplying workspaceRoot directly.
+  fastify.post<{ Body: { command: string; args?: string[]; sessionId?: string; securityMode?: SecurityMode; projectConfigMode?: 'trusted' | 'instructions-only' | 'disabled' } }>('/security/policy/check', async (request, reply) => {
+    const body = request.body ?? {} as any
+    if (typeof body.command !== 'string' || !body.command.trim()) return reply.code(200).send(fail(40001, 'command is required'))
+    if (body.args !== undefined && (!Array.isArray(body.args) || body.args.some((value: unknown) => typeof value !== 'string'))) {
+      return reply.code(200).send(fail(40001, 'args must be an array of strings'))
+    }
+    if (body.securityMode !== undefined && !(['safe', 'standard', 'full-access'] as const).includes(body.securityMode)) {
+      return reply.code(200).send(fail(40001, 'securityMode is invalid'))
+    }
+    const tenantId = getTenantId(request)
+    const sessionId = typeof body.sessionId === 'string' && body.sessionId.trim() ? body.sessionId.trim() : undefined
+    const binding = sessionId ? workspaceManager.bindingReadGuard({ tenantId, sessionId }) : undefined
+    const result = await policyEngine.check({
+      command: body.command,
+      args: body.args ?? [],
+      tenantId,
+      ...(sessionId ? { sessionId } : {}),
+      ...(binding ? { workspaceRoot: binding.snapshot.root } : {}),
+      ...(body.securityMode ? { securityMode: body.securityMode } : {}),
+      ...(body.projectConfigMode ? { projectConfigMode: body.projectConfigMode } : {}),
+    })
+    binding?.assertCurrent()
+    return reply.code(200).send(success(result))
   })
 
   // ── Audit log ───────────────────────────────────────────────────────

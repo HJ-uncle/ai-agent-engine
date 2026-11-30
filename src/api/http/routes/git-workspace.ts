@@ -11,6 +11,7 @@ export interface GitWorkspace {
   assertBinding?: () => void
   processScope?: RepositoryProcessScope
   bindingResource?: RepositoryLeaseOwner['bindingLease']
+  unavailable?: 'missing' | 'not-directory'
 }
 
 function inside(base: string, target: string): boolean {
@@ -74,6 +75,12 @@ export async function resolveGitWorkspace(basePath: string, cwdPath: string): Pr
   const base = await canonical(path.resolve(basePath))
   const cwd = await bounded(base, cwdPath)
   const workspace: GitWorkspace = { base, cwd }
+  try {
+    if (!(await fs.stat(cwd)).isDirectory()) return { ...workspace, unavailable: 'not-directory' }
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return { ...workspace, unavailable: 'missing' }
+    throw error
+  }
   // Do not ask Git to discover a repository: a private session commonly lives
   // below the engine checkout, whose .git is outside this session's authority.
   let candidate = cwd

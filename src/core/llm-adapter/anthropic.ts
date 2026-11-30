@@ -378,7 +378,7 @@ export class AnthropicAdapter implements LLMAdapter {
 
     // Debug: log what we're sending to Anthropic
     if (process.env.DEBUG_ANTHROPIC === '1') {
-      console.log('[anthropic] messages sent:', JSON.stringify(anthropicMessages, null, 2))
+      console.log('[anthropic] message count:', anthropicMessages.length)
     }
 
     const requestedMaxTokens = options?.maxTokens

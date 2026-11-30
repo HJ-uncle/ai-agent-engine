@@ -163,7 +163,8 @@ describe('account runtime skill catalogue', () => {
       expect(manageRead.json().code).toBe(variant.skills ? 200 : 41015)
       const settings = await app.inject({ method: 'GET', url: '/api/v1/settings', headers: variant.headers })
       expect(settings.json().data.permissions).toEqual({ canManage: variant.settings })
-      expect(settings.json().data.SUBAGENT_CONCURRENCY_LIMIT).toEqual(expect.any(Number))
+      expect(settings.json().data).not.toHaveProperty('SUBAGENT_CONCURRENCY_LIMIT')
+       expect(settings.json().data.subagentConcurrency).toMatchObject({ defaultLimit: 5, effectiveLimit: 5 })
       const write = await app.inject({ method: 'PUT', url: '/api/v1/settings', headers: variant.headers, payload: { SUBAGENT_CONCURRENCY_LIMIT: 'invalid' } })
       expect(write.json().code).toBe(variant.settings ? 400 : 41015)
     }

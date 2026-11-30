@@ -43,27 +43,11 @@ function modelWriteFailure(error: unknown, request: FastifyRequest, reply: Fasti
   return reply.code(500).send(fail(50000, '模型配置保存失败，请稍后重试。'))
 }
 
-// Simple check for internal IP to prevent SSRF
-function isPrivateIP(ip: string): boolean {
-  const host = ip.replace(/^\[|\]$/g, '').toLowerCase()
-  if (host === 'localhost' || host.endsWith('.localhost') || host.endsWith('.local')) return true
-  if (/^(0\.|10\.|127\.|169\.254\.|172\.(1[6-9]|2[0-9]|3[0-1])\.|192\.168\.|100\.(6[4-9]|[7-9]\d|1[01]\d|12[0-7])\.)/.test(host)) return true
-  if (/^(22[4-9]|23\d|24\d|25[0-5])\./.test(host)) return true
-  if (host === '::' || host === '::1' || /^(fc|fd|fe[89ab]|ff)/.test(host) && host.includes(':')) return true
-  const mapped = host.match(/^::ffff:([a-f0-9]{1,4}):([a-f0-9]{1,4})$/)
-  if (mapped) {
-    const high = parseInt(mapped[1], 16), low = parseInt(mapped[2], 16)
-    return isPrivateIP([high >>> 8, high & 255, low >>> 8, low & 255].join('.'))
-  }
-  return false
-}
-
 function isValidEndpoint(url: string): boolean {
   try {
     const parsedUrl = new URL(url)
     if (parsedUrl.protocol !== 'https:' && parsedUrl.protocol !== 'http:') return false
     if (parsedUrl.username || parsedUrl.password || parsedUrl.hash) return false
-    if (isPrivateIP(parsedUrl.hostname)) return false
     return true
   } catch {
     return false
@@ -122,7 +106,7 @@ export async function modelsRoutes(fastify: FastifyInstance) {
 
       // Validation
       if (!isValidChatCompletionsEndpoint(baseUrl)) {
-        return reply.code(400).send(fail(40001, 'Invalid base URL. Private IP or invalid format.'))
+        return reply.code(400).send(fail(40001, 'Invalid base URL. Use an http(s) URL without credentials or a fragment.'))
       }
       if (!apiKey || apiKey.length < 16) {
         return reply.code(400).send(fail(40001, 'API key must be at least 16 characters long.'))
@@ -230,7 +214,7 @@ export async function modelsRoutes(fastify: FastifyInstance) {
 
     // Temporary test overrides must satisfy the same trust boundary as persisted endpoints.
     if (!isValidChatCompletionsEndpoint(baseUrl)) {
-      return reply.code(400).send(fail(40001, 'Invalid base URL. Private IP or invalid format.'))
+      return reply.code(400).send(fail(40001, 'Invalid base URL. Use an http(s) URL without credentials or a fragment.'))
     }
 
     // Use a short timeout for test

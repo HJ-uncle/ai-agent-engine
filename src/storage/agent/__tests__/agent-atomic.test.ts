@@ -143,6 +143,30 @@ afterEach(async () => {
 })
 
 describe('atomic Agent configuration', () => {
+  it('persists developer instructions, reasoning effort and read-only state atomically', async () => {
+    const { a } = await setup()
+    const created = await run(a, () => store.create('tenant', {
+      ...input('runtime-fields'),
+      developerInstructions: 'Prefer evidence over guesses.',
+      reasoningEffort: 'high',
+      readOnly: true,
+    }))
+    expect(created).toMatchObject({
+      developerInstructions: 'Prefer evidence over guesses.',
+      reasoningEffort: 'high',
+      readOnly: true,
+    })
+    const updated = await run(a, () => store.update(created.id, 'tenant', {
+      developerInstructions: 'Keep the answer concise.',
+      reasoningEffort: 'low',
+      readOnly: false,
+    }))
+    expect(updated).toMatchObject({
+      developerInstructions: 'Keep the answer concise.', reasoningEffort: 'low', readOnly: false,
+    })
+    expect(agentConfigurationRevision(updated!)).not.toBe(agentConfigurationRevision(created))
+  })
+
   it('serializes same-name creates across independent connections without a false success', async () => {
     const { a, b } = await setup()
     const barrier = gate(), attempted = deferred()

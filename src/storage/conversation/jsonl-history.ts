@@ -12,8 +12,8 @@
  *   truncate 只删除该墓碑之前 dbSeq > afterSeq 的消息，后续追加不受旧截断影响
  * - 删除是逻辑删（tombstone 行），物理清理只发生在 clear（rename .bak）时
  *
- * 落盘路径：`<DATA_DIR目录>/sessions/<tenantId>/<sessionId>.jsonl`
- * （DATA_DIR 现语义是 db 文件路径，取其 dirname 作根目录）
+ * 落盘路径：`<history-data-dir目录>/sessions/<tenantId>/<sessionId>.jsonl`
+ * 优先使用 AETHER_HISTORY_DATA_DIR / AETHER_ASSOCIATED_DB；DATA_DIR 仅是兼容回退。
  */
 import fs from 'node:fs'
 import path from 'node:path'
@@ -27,7 +27,7 @@ import { toolResultTextLength } from '../../core/utils/multimodal-context.js'
 import { CLEARED_TOOL_RESULT, CLEARED_TOOL_EVIDENCE_KEY, clearedToolEvidence, withoutToolEvidence } from '../../core/utils/tool-evidence.js'
 import { compressionSplitIndex, type CompressionOptions } from './compression.js'
 import { addMessageUsage, emptyBillingUsage } from './usage.js'
-import { getDb, getDbEpoch } from '../sqlite/db.js'
+import { getDb, getDbEpoch, mainDatabaseFile, peekOpenDb } from '../sqlite/db.js'
 import { advanceProjectionEpoch, commitProjectionReceipt, ensureProjectionReceipts, projectionEpoch, readProjectionReceipt, validateProjection } from './projection-receipts.js'
 import { acknowledgeAdmissionUser, readAdmissionSeed, validateAdmissionUser, type AdmissionMessageAnchor } from '../root-admission/projection.js'
 import { admissionError } from '../root-admission/index.js'
@@ -247,6 +247,7 @@ async function* reverseScopedRows(handle: Awaited<ReturnType<typeof fs.promises.
 export class JSONLConversationHistory implements ConversationHistory {
   readonly retainsArchive = true
   private readonly rootDir: string
+  private readonly ledgerFile = mainDatabaseFile()
   private readonly dataPath: string
   private readonly blobs: HistoryBlobStore
   private readonly maxTokens?: number
@@ -264,7 +265,7 @@ export class JSONLConversationHistory implements ConversationHistory {
 
   constructor(maxTokens?: number) {
     this.maxTokens = maxTokens
-    const dataDir = process.env.DATA_DIR ?? './data/agent.db'
+    const dataDir = process.env.AETHER_HISTORY_DATA_DIR ?? process.env.AETHER_ASSOCIATED_DB ?? process.env.DATA_DIR ?? './data/agent.db'
     this.dataPath = path.resolve(dataDir)
     this.blobs = new HistoryBlobStore(this.dataPath)
     this.rootDir = path.join(path.dirname(this.dataPath), 'sessions')
@@ -852,11 +853,23 @@ export class JSONLConversationHistory implements ConversationHistory {
     })
   }
 
-  private projectionDb() {
+  private assertProjectionSource() {
     // This file owner cannot use another data source's replay ledger after rebind.
-    if (path.resolve(process.env.DATA_DIR ?? './data/agent.db') !== this.dataPath)
+    if (path.resolve(process.env.AETHER_HISTORY_DATA_DIR ?? process.env.AETHER_ASSOCIATED_DB ?? process.env.DATA_DIR ?? './data/agent.db') !== this.dataPath
+      || mainDatabaseFile() !== this.ledgerFile)
       throw new Error('JSONL projection source changed; use a history instance for the current data source')
+  }
+
+  private projectionDb() {
+    this.assertProjectionSource()
     return getDb()
+  }
+
+  // In cli-lite the history location is only a hint (history.jsonl need never exist).
+  // Authenticate maintenance against the actual ledger, without opening one for standalone archives.
+  private existingProjectionDb() {
+    this.assertProjectionSource()
+    return this.ledgerFile === null ? peekOpenDb() : fs.existsSync(this.ledgerFile) ? getDb() : null
   }
 
   private async hasPersistedProjection(ctx: Ctx, message: Message, anchor: ConversationToolCallAnchor): Promise<boolean> {
@@ -1385,7 +1398,8 @@ export class JSONLConversationHistory implements ConversationHistory {
       // This fence survives rename and a failing clear fallback. A pending
       // projection can never resume into a recreated archive with the same IDs.
       await advanceProjectionEpoch(this.projectionDb(), ctx)
-      if (fs.existsSync(this.dataPath)) await invalidateJSONLDeliveries(this.projectionDb(), ctx)
+      const ledger = this.existingProjectionDb()
+      if (ledger) await invalidateJSONLDeliveries(ledger, ctx)
       try {
         if (fs.existsSync(file)) {
           await fs.promises.rename(file, `${file}.${Date.now()}.bak`)
@@ -1565,8 +1579,9 @@ export class JSONLConversationHistory implements ConversationHistory {
       // so large browser histories do not hold the tenant lock for minutes.
       await this.enqueue(this.sessionKey(ctx), async () => {
         const file = this.filePath(ctx)
-        const maintenance = fs.existsSync(this.dataPath) ? currentHistoryMaintenance(this.projectionDb(), ctx, 'jsonl') : undefined
-        if (!maintenance && fs.existsSync(this.dataPath)) await invalidateJSONLDeliveries(this.projectionDb(), ctx)
+        const ledger = this.existingProjectionDb()
+        const maintenance = ledger ? currentHistoryMaintenance(ledger, ctx, 'jsonl') : undefined
+        if (!maintenance && ledger) await invalidateJSONLDeliveries(ledger, ctx)
         let batch: JsonlRow[] = [], bytes = 0
         const flush = async () => {
           if (!batch.length) return
@@ -1689,7 +1704,8 @@ export class JSONLConversationHistory implements ConversationHistory {
       const all = structuredClone(state.messages)
       const preTokens = estimateModelHistoryTokens(all)
       const splitIdx = compressionSplitIndex(all, keepRecentOrOpts ?? {})
-      const maintenance = fs.existsSync(this.dataPath) ? currentHistoryMaintenance(this.projectionDb(), ctx, 'jsonl') : undefined
+      const ledger = this.existingProjectionDb()
+      const maintenance = ledger ? currentHistoryMaintenance(ledger, ctx, 'jsonl') : undefined
       const pinned = maintenance ? await maintenancePinnedIds(all, maintenance) : new Set<string>()
       const older = all.slice(0, splitIdx).filter(message => !pinned.has(message.id ?? ''))
       const recent = all.filter((message, index) => index >= splitIdx || pinned.has(message.id ?? ''))
@@ -1706,7 +1722,8 @@ export class JSONLConversationHistory implements ConversationHistory {
         leafUuid: leaf.id, leafSeq, retainedUuids: [...pinned], systemMessages }
     })
     if (!prepared.older.length) return { preTokens: prepared.preTokens, postTokens: prepared.preTokens }
-    const maintenance = fs.existsSync(this.dataPath) ? currentHistoryMaintenance(this.projectionDb(), ctx, 'jsonl') : undefined
+    const ledger = this.existingProjectionDb()
+    const maintenance = ledger ? currentHistoryMaintenance(ledger, ctx, 'jsonl') : undefined
     const summary = await awaitCompressionSummary(() => summarizeFn(maintenanceSummaryEvidence(prepared.older, maintenance), { systemMessages: prepared.systemMessages }), ctx.signal)
     return withHistoryLock(ctx.tenantId, async () => {
       assertCompressionContext(ctx)
@@ -1808,9 +1825,10 @@ export class JSONLConversationHistory implements ConversationHistory {
     const file = this.filePath(ctx)
     await fs.promises.mkdir(path.dirname(file), { recursive: true })
     beforeAppend?.()
-    const maintenance = fs.existsSync(this.dataPath) ? currentHistoryMaintenance(this.projectionDb(), ctx, 'jsonl') : undefined
+    const ledger = this.existingProjectionDb()
+    const maintenance = ledger ? currentHistoryMaintenance(ledger, ctx, 'jsonl') : undefined
     if (maintenance && (row.type === 'summary' || row.type === 'update')) { await this.appendMaintenanceRows(ctx, [row], maintenance); return }
-    if (fs.existsSync(this.dataPath) && (row.type === 'tombstone' || row.type === 'update' || row.type === 'summary')) await invalidateJSONLDeliveries(this.projectionDb(), ctx)
+    if (ledger && (row.type === 'tombstone' || row.type === 'update' || row.type === 'summary')) await invalidateJSONLDeliveries(ledger, ctx)
     await this.appendEncoded(file, await this.blobs.encode(row) + '\n')
   }
 
@@ -1841,8 +1859,8 @@ export class JSONLConversationHistory implements ConversationHistory {
   private async recoverCollaborationMaintenance(ctx: Ctx): Promise<void> {
     // Plain JSONL archives have no SQL authority to recover. Starting a receipt
     // datasource here would couple ordinary file appends to engine startup.
-    if (!fs.existsSync(this.dataPath)) return
-    const db = this.projectionDb()
+    const db = this.existingProjectionDb()
+    if (!db) return
     await ensureHistoryMaintenanceSchema(db)
     const pending = (await db.execute({ sql: `SELECT maintenance_id,history_epoch,typeof(history_epoch) AS epoch_type,anchor_id,anchor_fingerprint,payload_json,payload_hash
       FROM collaboration_history_maintenance WHERE tenant_id=? AND session_id=? AND backend='jsonl' AND state='pending' ORDER BY rowid`, args: [ctx.tenantId, ctx.sessionId] })).rows

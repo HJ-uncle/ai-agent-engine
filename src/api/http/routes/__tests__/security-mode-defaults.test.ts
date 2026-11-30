@@ -30,6 +30,21 @@ describe('security mode defaults', () => {
     return response.json().data.mode
   }
 
+  it('exposes a dry-run policy check without changing the session mode', async () => {
+    setSecurityMode('default', sessionId, 'safe')
+    const response = await app.inject({
+      method: 'POST',
+      url: '/security/policy/check',
+      payload: { command: 'rm', args: ['fixture.txt'], sessionId },
+    })
+    expect(response.statusCode).toBe(200)
+    expect(response.json()).toMatchObject({
+      code: 200,
+      data: { securityMode: 'safe', decision: { action: 'deny' }, hardBoundary: 'delete-command' },
+    })
+    expect(getSecurityMode('default', sessionId)).toBe('safe')
+  })
+
   it('uses standard in both the API and runtime when no default was configured', async () => {
     expect(await readMode()).toBe('standard')
     expect(getSecurityMode('default', sessionId)).toBe('standard')

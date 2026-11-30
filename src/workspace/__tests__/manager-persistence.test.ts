@@ -181,6 +181,24 @@ describe('WorkspaceManager persistent selections', () => {
     expect(fs.readdirSync(path.dirname(f.state))).toEqual([path.basename(f.state)])
   })
 
+  it('lists, renames and clears selected workspaces without touching the user project', () => {
+    const f = fixture(), project = f.directory('selected-project'), manager = f.manager()
+    fs.writeFileSync(path.join(project, 'keep.txt'), 'keep')
+    manager.bind(ctx(), project)
+
+    expect(manager.listBoundDirectories('tenant')).toEqual([
+      expect.objectContaining({ sessionId: 'session', workspaceRoot: project }),
+    ])
+    const renamed = manager.renameBoundDirectory(ctx(), ctx('tenant', 'renamed'))
+    expect(renamed).toEqual(expect.objectContaining({ root: project }))
+    expect(manager.getBoundDirectory(ctx())).toBeNull()
+    expect(manager.getBoundDirectory(ctx('tenant', 'renamed'))).toBe(project)
+    expect(fs.readFileSync(path.join(project, 'keep.txt'), 'utf8')).toBe('keep')
+
+    manager.clearBinding(ctx('tenant', 'renamed'))
+    expect(manager.listBoundDirectories('tenant')).toEqual([])
+    expect(fs.existsSync(project)).toBe(true)
+  })
   it('a configured private-root junction preserves canonical tenant isolation across manager restarts', () => {
     const f = fixture(), realRoot = path.join(f.root, 'real-private'), junction = path.join(f.root, 'private-junction')
     fs.mkdirSync(path.join(realRoot, 'a', 'project'), { recursive: true })

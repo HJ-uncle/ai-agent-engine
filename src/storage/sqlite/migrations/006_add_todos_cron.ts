@@ -1,6 +1,6 @@
 import type { Client } from '@libsql/client'
 
-export async function up(db: Client) {
+export async function ensureTodoSchema(db: Client) {
   // 待办任务表
   await db.execute(`
     CREATE TABLE IF NOT EXISTS todos (
@@ -19,6 +19,10 @@ export async function up(db: Client) {
   await db.execute(`CREATE INDEX IF NOT EXISTS idx_todos_tenant ON todos(tenant_id)`)
   await db.execute(`CREATE INDEX IF NOT EXISTS idx_todos_session ON todos(session_id)`)
 
+}
+
+export async function up(db: Client) {
+  await ensureTodoSchema(db)
   // 定时任务表
   await db.execute(`
     CREATE TABLE IF NOT EXISTS cron_jobs (

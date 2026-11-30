@@ -106,6 +106,12 @@ beforeEach(async () => {
   const old = getDb() as LocalSqliteProcessClient; await closeDb(); await old.whenClosed()
   directory = path.resolve('.e2e-tmp', 'collaboration-compaction-' + randomUUID()); fs.mkdirSync(directory, { recursive: true })
   vi.stubEnv('DATA_DIR', path.join(directory, 'fixture.db')); vi.stubEnv('HISTORY_BACKEND', backend)
+  if (backend === 'jsonl') {
+    // Production cli-lite uses history.jsonl as a location hint, not a database or a file to create.
+    vi.stubEnv('AETHER_ASSOCIATED_DB', path.join(directory, 'fixture.db'))
+    vi.stubEnv('AETHER_HISTORY_DATA_DIR', path.join(directory, 'history.jsonl'))
+    expect(fs.existsSync(process.env.AETHER_HISTORY_DATA_DIR!)).toBe(false)
+  }
   db = getDb() as LocalSqliteProcessClient
   observer = new LocalSqliteProcessClient({ url: 'file:' + path.join(directory, 'fixture.db').replaceAll('\\', '/') })
   await initDb()
@@ -191,6 +197,7 @@ describe.each(['jsonl', 'sqlite'] as const)('%s exact private compaction continu
     ctx.modelCaps = { contextWindow: 12000 }; ctx.tokenBudget = 12000
     await run()
     expect(llm.complete).toHaveBeenCalled()
+    expect(outcomes.at(-1)?.status, JSON.stringify(outcomes.at(-1))).toBe('succeeded')
     if (backend === 'sqlite') expect(String(vi.mocked(llm.complete).mock.calls[0][0][0].content)).not.toContain('[user, verbatim]')
     // The summary retired the peer's terminal body. The parent must receive it
     // once more for acceptance, without replaying the already retired mailbox.

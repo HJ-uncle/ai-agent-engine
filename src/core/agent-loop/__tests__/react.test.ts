@@ -370,6 +370,19 @@ describe('ReActStrategy', () => {
     expect(results[0]).toContain('[Error: LLM call failed - Network timeout]')
   })
 
+  it('reports the gateway inspection rejection without replaying a failed model call', async () => {
+    const raw = '400 event:error\ndata:{"request_id":"abc00123-0000-4000-8000-000000000001","code":"DataInspectionFailed","message":"Input data may contain inappropriate content."}\n'
+    const llm = makeLLMAdapter([])
+    vi.mocked(llm.stream).mockImplementation(async function* () { throw Object.assign(new Error(raw), { status: 400 }) })
+    const ctx = makeCtx()
+    const onOutcome = vi.fn(); ctx.runObserver = { onOutcome }
+    const text = (await collectYields(new ReActStrategy(llm, { maxIterations: 5 }).run('继续', ctx))).join('')
+    expect(onOutcome).toHaveBeenCalledWith(expect.objectContaining({ status: 'failed', stopReason: 'provider_error', error: {
+      code: 'DATA_INSPECTION_FAILED', retryable: false, message: expect.stringContaining('abc00123-0000-4000-8000-000000000001') } }))
+    expect(text).toContain('内容审核'); expect(text).not.toContain('event:error')
+    expect(llm.stream).toHaveBeenCalledTimes(1)
+  })
+
   // ── 6. Tool execution error is captured gracefully ───────────────────────────
   it('captures tool execution errors and adds them to history as tool messages', async () => {
     const llm = makeLLMAdapter([

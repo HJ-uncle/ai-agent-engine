@@ -10,6 +10,9 @@ import { promisify } from 'node:util'
 import { withFileLocks } from '../../../shared/file-version.js'
 import { StringDecoder } from 'node:string_decoder'
 import { registerWorkspaceSearchRoutes } from '../../../workspace/search/routes.js'
+import { terminalManager } from '../../../terminal/index.js'
+import { commandJobs } from '../../../core/command-jobs/index.js'
+import type { WorkspaceBindingSnapshot } from '../../../workspace/manager.js'
 
 const execFileAsync = promisify(execFile)
 
@@ -49,6 +52,46 @@ const sameCanonicalPath = (left: string, right: string) => {
   return process.platform === 'win32' ? a.toLowerCase() === b.toLowerCase() : a === b
 }
 
+/**
+ * cli-lite stores conversation history in per-session JSONL files. Keep the
+ * workspace picker useful when the coordination-only SQLite database has no
+ * legacy `conversations` table to query.
+ */
+function listJsonlSessionIds(tenantId: string): Set<string> {
+  const dataPath = path.resolve(process.env.AETHER_HISTORY_DATA_DIR
+    ?? process.env.AETHER_ASSOCIATED_DB
+    ?? process.env.DATA_DIR
+    ?? './data/agent.db')
+  const directory = path.join(path.dirname(dataPath), 'sessions', tenantId)
+  const active = new Set<string>()
+  try {
+    for (const entry of fs.readdirSync(directory, { withFileTypes: true })) {
+      if (!entry.isFile() || !entry.name.endsWith('.jsonl')) continue
+      active.add(entry.name.slice(0, -'.jsonl'.length))
+    }
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error
+  }
+  return active
+}
+function expectedBinding(request: FastifyRequest, fields?: { root?: unknown; epoch?: unknown }): WorkspaceBindingSnapshot | undefined {
+  const query = (request.query && typeof request.query === 'object' ? request.query : {}) as Record<string, unknown>
+  const body = (request.body && typeof request.body === 'object' && !Buffer.isBuffer(request.body) ? request.body : {}) as Record<string, unknown>
+  const root = fields?.root ?? query.expectedRoot ?? query.workspaceRoot ?? body.expectedRoot ?? body.workspaceRoot
+  const epoch = fields?.epoch ?? query.bindingEpoch ?? body.bindingEpoch
+  if (root === undefined && epoch === undefined) return undefined
+  if (typeof root !== 'string' || typeof epoch !== 'string' || !root.trim() || !epoch.trim() || !path.isAbsolute(root)) {
+    throw new Error('Invalid workspace binding snapshot')
+  }
+  return { root, epoch }
+}
+
+function captureWorkspace(tenantId: string, sessionId: string, request?: FastifyRequest, bindingSnapshot?: WorkspaceBindingSnapshot) {
+  const context = { tenantId, sessionId }
+  const binding = workspaceManager.bindingReadGuard(context, bindingSnapshot ?? (request ? expectedBinding(request) : undefined))
+  return { context, binding }
+}
+
 export async function workspaceRoutes(fastify: FastifyInstance) {
   registerWorkspaceSearchRoutes(fastify)
   // The client may select a server directory only when it is inside the
@@ -77,10 +120,41 @@ export async function workspaceRoutes(fastify: FastifyInstance) {
       // Work mode mounts the workspace and Git panels together. Their first
       // render can send duplicate bind requests, so queue behind the active
       // session lease instead of surfacing a transient 403 to the user.
+      const previous = workspaceManager.getBindingSnapshot(context)
       const selected = await workspaceManager.bindSnapshotAsync(context, workspaceRoot)
+      // A PTY is a long-lived workspace capability, not merely a view. Once
+      // the session binding changes, terminate terminals created under the old
+      // epoch so input/output cannot continue against the previous directory.
+      if (previous.root !== selected.root || previous.epoch !== selected.epoch) {
+        await terminalManager.killForSession(tenantId, sessionId)
+        await commandJobs.cancelForWorkspaceChange(tenantId, sessionId, previous, selected)
+      }
       return reply.code(200).send(success({ workspaceRoot: selected.root, bindingEpoch: selected.epoch, contractVersion: 2 }))
     } catch (e: any) {
-      return reply.code(200).send(fail(40300, e?.message ?? '无法绑定远端工作区'))
+      const code = e?.statusCode === 409 ? 40900 : 40300
+      return reply.code(200).send(fail(code, e?.message ?? '无法绑定远端工作区'))
+    }
+  })
+
+  // Read-only handshake used by terminal clients and desktop surfaces. It
+  // exposes only the selected canonical root and CAS epoch; it never reveals
+  // the engine's complete operator allow-list.
+  fastify.get<{ Querystring: { sessionId?: string } }>('/workspace/current', async (request, reply) => {
+    const tenantId = getTenantId(request)
+    const sessionId = request.query.sessionId || 'default'
+    try {
+      const context = { tenantId, sessionId }
+      const binding = workspaceManager.bindingReadGuard(context)
+      const selected = workspaceManager.getBoundDirectory(context)
+      binding.assertCurrent()
+      return reply.code(200).send(success({
+        workspaceRoot: binding.snapshot.root,
+        bindingEpoch: binding.snapshot.epoch,
+        bound: selected !== null,
+        contractVersion: 2,
+      }))
+    } catch (e: any) {
+      return reply.code(200).send(fail(40400, e?.message ?? '无法读取当前工作区'))
     }
   })
 
@@ -93,7 +167,7 @@ export async function workspaceRoutes(fastify: FastifyInstance) {
     const relative = request.query.path || '.'
     try {
       const context = { tenantId, sessionId }
-      const binding = workspaceManager.bindingReadGuard(context)
+      const binding = workspaceManager.bindingReadGuard(context, expectedBinding(request))
       const dir = workspaceManager.resolveSafePathForSnapshot(context, binding.snapshot, relative)
       let stat: fs.Stats
       try { stat = await fsp.stat(dir) }
@@ -132,26 +206,31 @@ export async function workspaceRoutes(fastify: FastifyInstance) {
     const tenantId = getTenantId(request)
     const sessionId = request.query.sessionId || 'default'
     
-    // Get the base path of the workspace
-    const baseDir = workspaceManager.getPath({ tenantId, sessionId })
-    if (!fs.existsSync(baseDir)) {
-      return reply.code(200).send(success({ name: sessionId, type: 'dir', children: [] }))
-    }
-
-    function buildTree(dir: string, name: string): WorkspaceItem {
-      const stats = fs.lstatSync(dir)
-      if (stats.isSymbolicLink()) return { name, type: 'file', size: 0, path: path.relative(baseDir, dir) }
-      if (stats.isDirectory()) {
-        const children = fs.readdirSync(dir)
-          .filter(f => !f.startsWith('.') && !fs.lstatSync(path.join(dir, f)).isSymbolicLink())
-          .map(f => buildTree(path.join(dir, f), f))
-        return { name, type: 'dir', children, path: path.relative(baseDir, dir) }
-      }
-      return { name, type: 'file', size: stats.size, path: path.relative(baseDir, dir) }
-    }
-
     try {
+      const { binding } = captureWorkspace(tenantId, sessionId, request)
+      // The selected project is the primary workspace.  An unbound session
+      // still resolves to its private scratch directory through the manager,
+      // preserving the first-run empty listing without creating storage.
+      const baseDir = binding.snapshot.root
+      if (!fs.existsSync(baseDir)) {
+        binding.assertCurrent()
+        return reply.code(200).send(success({ name: sessionId, type: 'dir', children: [] }))
+      }
+
+      function buildTree(dir: string, name: string): WorkspaceItem {
+        const stats = fs.lstatSync(dir)
+        if (stats.isSymbolicLink()) return { name, type: 'file', size: 0, path: path.relative(baseDir, dir) }
+        if (stats.isDirectory()) {
+          const children = fs.readdirSync(dir)
+            .filter(f => !f.startsWith('.') && !fs.lstatSync(path.join(dir, f)).isSymbolicLink())
+            .map(f => buildTree(path.join(dir, f), f))
+          return { name, type: 'dir', children, path: path.relative(baseDir, dir) }
+        }
+        return { name, type: 'file', size: stats.size, path: path.relative(baseDir, dir) }
+      }
+
       const tree = buildTree(baseDir, sessionId)
+      binding.assertCurrent()
       return reply.code(200).send(success(tree))
     } catch (e: any) {
       return reply.code(200).send(fail(50000, `Failed to read workspace: ${e.message}`))
@@ -161,22 +240,37 @@ export async function workspaceRoutes(fastify: FastifyInstance) {
   // GET /workspace/recent
   fastify.get('/workspace/recent', async (request, reply) => {
     const tenantId = getTenantId(request)
-    const tenantDir = path.dirname(workspaceManager.getPath({ tenantId, sessionId: 'dummy' }))
-    if (!fs.existsSync(tenantDir)) return reply.code(200).send(success([]))
     try {
+      const tenantDir = workspaceManager.getTenantDirectory(tenantId)
+      const selected = new Map(workspaceManager.listBoundDirectories(tenantId).map(item => [item.sessionId, item.workspaceRoot]))
+      const jsonlSessions = listJsonlSessionIds(tenantId)
+      if (!fs.existsSync(tenantDir) && selected.size === 0 && jsonlSessions.size === 0) return reply.code(200).send(success([]))
       const db = getDb()
-      const activeSessionsRes = await db.execute({
-        sql: 'SELECT DISTINCT session_id FROM conversations WHERE tenant_id = ?',
-        args: [tenantId]
-      })
-      const activeSessions = new Set(activeSessionsRes.rows.map(r => r.session_id as string))
-
-      const list = fs.readdirSync(tenantDir, { withFileTypes: true })
-        .filter(dirent => dirent.isDirectory() && !dirent.name.startsWith('.'))
-        .map(dirent => {
-          const fullPath = path.join(tenantDir, dirent.name)
+      let activeSessions: Set<string>
+      try {
+        const activeSessionsRes = await db.execute({
+          sql: 'SELECT DISTINCT session_id FROM conversations WHERE tenant_id = ?',
+          args: [tenantId]
+        })
+        activeSessions = new Set(activeSessionsRes.rows.map(r => r.session_id as string))
+      } catch {
+        // coordination-only databases intentionally omit the legacy content
+        // tables; the JSONL archive is the authoritative session index there.
+        activeSessions = jsonlSessions
+      }
+      const sessionRoots = new Map<string, string>(selected)
+      if (fs.existsSync(tenantDir)) {
+        for (const dirent of fs.readdirSync(tenantDir, { withFileTypes: true })) {
+          if (dirent.isDirectory() && !dirent.name.startsWith('.') && !sessionRoots.has(dirent.name)) {
+            sessionRoots.set(dirent.name, path.join(tenantDir, dirent.name))
+          }
+        }
+      }
+      const list = [...sessionRoots.entries()]
+        .filter(([, fullPath]) => fs.existsSync(fullPath) && fs.statSync(fullPath).isDirectory())
+        .map(([name, fullPath]) => {
           const stats = fs.statSync(fullPath)
-          return { name: dirent.name, path: fullPath, mtimeMs: stats.mtimeMs, hasSession: activeSessions.has(dirent.name) }
+          return { name, path: fullPath, mtimeMs: stats.mtimeMs, hasSession: activeSessions.has(name) }
         })
         .sort((a, b) => b.mtimeMs - a.mtimeMs)
         .slice(0, 10)
@@ -195,7 +289,8 @@ export async function workspaceRoutes(fastify: FastifyInstance) {
     if (!reqPath) return reply.code(200).send(fail(40001, 'path is required'))
 
     try {
-      const safePath = workspaceManager.resolveSafePath({ tenantId, sessionId }, reqPath)
+      const { context, binding } = captureWorkspace(tenantId, sessionId, request)
+      const safePath = workspaceManager.resolveSafePathForSnapshot(context, binding.snapshot, reqPath)
       if (!fs.existsSync(safePath)) return reply.code(200).send(fail(40400, 'File not found'))
       
       const stat = fs.statSync(safePath)
@@ -212,9 +307,12 @@ export async function workspaceRoutes(fastify: FastifyInstance) {
         isImage,
         workspacePath: safePath
       }
+      binding.assertCurrent()
       return reply.code(200).send(success({ ...fileInfo, isDirectory: stat.isDirectory(), mtimeMs: stat.mtimeMs }))
     } catch (e: any) {
-      return reply.code(200).send(fail(50000, `Failed to get file info: ${e.message}`))
+      const message = e?.message ?? 'Failed to get file info'
+      const code = /Workspace binding|Bound workspace/.test(message) ? 40400 : 50000
+      return reply.code(200).send(fail(code, `Failed to get file info: ${message}`))
     }
   })
 
@@ -226,11 +324,7 @@ export async function workspaceRoutes(fastify: FastifyInstance) {
     if (!reqPath) return reply.code(200).send(fail(40001, 'path is required'))
 
     try {
-      const expected = request.query.expectedRoot === undefined && request.query.bindingEpoch === undefined ? undefined : {
-        root: request.query.expectedRoot ?? '', epoch: request.query.bindingEpoch ?? ''
-      }
-      if (expected && (!path.isAbsolute(expected.root) || !expected.epoch || expected.epoch.length > 128)) throw new Error('Invalid workspace binding snapshot')
-      const binding = workspaceManager.bindingReadGuard({ tenantId, sessionId }, expected)
+      const binding = workspaceManager.bindingReadGuard({ tenantId, sessionId }, expectedBinding(request))
       const safePath = workspaceManager.resolveSafePathForSnapshot({ tenantId, sessionId }, binding.snapshot, reqPath)
       if (!fs.existsSync(safePath)) return reply.code(200).send(fail(40400, 'File not found'))
       
@@ -296,7 +390,8 @@ export async function workspaceRoutes(fastify: FastifyInstance) {
     if (!reqPath) return reply.code(400).send('path is required')
 
     try {
-      const safePath = workspaceManager.resolveSafePath({ tenantId, sessionId }, reqPath)
+      const { context, binding } = captureWorkspace(tenantId, sessionId, request)
+      const safePath = workspaceManager.resolveSafePathForSnapshot(context, binding.snapshot, reqPath)
       if (!fs.existsSync(safePath)) return reply.code(404).send('File not found')
 
       const ext = path.extname(safePath).toLowerCase()
@@ -306,6 +401,7 @@ export async function workspaceRoutes(fastify: FastifyInstance) {
       }
       const mime = mimeMap[ext] ?? 'application/octet-stream'
       const buffer = fs.readFileSync(safePath)
+      binding.assertCurrent()
       return reply.code(200).header('Content-Type', mime).header('Cache-Control', 'no-store').send(buffer)
     } catch (e: any) {
       return reply.code(500).send(`Failed to read image: ${e.message}`)
@@ -317,11 +413,16 @@ export async function workspaceRoutes(fastify: FastifyInstance) {
     const tenantId = getTenantId(request)
     const sessionId = request.params.sessionId
     try {
-      const dir = workspaceManager.getPath({ tenantId, sessionId })
+      const context = { tenantId, sessionId }
+      const selectedRoot = workspaceManager.getBoundDirectory(context)
+      const dir = workspaceManager.getScratchDirectory(context)
       if (fs.existsSync(dir)) {
         fs.rmSync(dir, { recursive: true, force: true })
       }
-      return reply.code(200).send(success(true))
+      // A selected project is user-owned and must never be deleted by the
+      // legacy "remove recent session" endpoint. Forget only the binding.
+      if (selectedRoot && !sameCanonicalPath(selectedRoot, dir)) workspaceManager.clearBinding(context)
+      return reply.code(200).send(success({ deleted: fs.existsSync(dir) === false, workspacePreserved: Boolean(selectedRoot) }))
     } catch (e: any) {
       return reply.code(200).send(fail(50000, `Failed to delete workspace: ${e.message}`))
     }
@@ -333,14 +434,22 @@ export async function workspaceRoutes(fastify: FastifyInstance) {
     const { oldName, newName } = request.body
     if (!oldName || !newName) return reply.code(200).send(fail(40001, 'oldName and newName are required'))
     
-    const oldPath = workspaceManager.getPath({ tenantId, sessionId: oldName })
-    const newPath = workspaceManager.getPath({ tenantId, sessionId: newName })
-    
-    if (!fs.existsSync(oldPath)) return reply.code(200).send(fail(40400, 'Workspace not found'))
-    if (fs.existsSync(newPath)) return reply.code(200).send(fail(40000, 'Target name already exists'))
-    
+    const oldContext = { tenantId, sessionId: oldName }
+    const newContext = { tenantId, sessionId: newName }
+    const selectedRoot = workspaceManager.getBoundDirectory(oldContext)
+    const oldPath = workspaceManager.getScratchDirectory(oldContext)
+    const newPath = workspaceManager.getScratchDirectory(newContext)
+
+    if (!selectedRoot && !fs.existsSync(oldPath)) return reply.code(200).send(fail(40400, 'Workspace not found'))
+    if (!selectedRoot && fs.existsSync(newPath)) return reply.code(200).send(fail(40000, 'Target name already exists'))
+    if (selectedRoot && workspaceManager.getBoundDirectory(newContext)) return reply.code(200).send(fail(40000, 'Target name already exists'))
+
     try {
-      fs.renameSync(oldPath, newPath)
+      // Renaming a selected session moves only the binding record; the
+      // external project directory itself belongs to the user and is not
+      // renamed as a side effect of a session metadata operation.
+      if (selectedRoot) workspaceManager.renameBoundDirectory(oldContext, newContext)
+      else fs.renameSync(oldPath, newPath)
       
       const db = getDb()
       // Update all relevant tables where session_id is used
@@ -363,14 +472,18 @@ export async function workspaceRoutes(fastify: FastifyInstance) {
     }
 
     try {
-      const safePath = workspaceManager.resolveSafePath({ tenantId, sessionId }, filePath)
+      const { context, binding } = captureWorkspace(tenantId, sessionId, request)
       const buffer = encoding === 'base64' ? Buffer.from(content, 'base64') : Buffer.from(content, 'utf-8')
-      await withFileLocks([safePath], async ([target]) => {
-        workspaceManager.resolveSafePath({ tenantId, sessionId }, target)
-        fs.mkdirSync(path.dirname(target), { recursive: true })
-        fs.writeFileSync(target, buffer)
+      await workspaceManager.withBindingLease(context, binding.snapshot, async lease => {
+        const safePath = workspaceManager.resolveSafePathForSnapshot(context, lease.snapshot, filePath)
+        await withFileLocks([safePath], async ([target]) => {
+          workspaceManager.resolveSafePathForSnapshot(context, lease.snapshot, target)
+          lease.assertCurrent()
+          fs.mkdirSync(path.dirname(target), { recursive: true })
+          fs.writeFileSync(target, buffer)
+        })
+        lease.assertCurrent()
       })
-      
       return reply.code(200).send(success({ path: filePath, size: buffer.length }))
     } catch (e: any) {
       return reply.code(200).send(fail(50000, `Failed to write file: ${e.message}`))
@@ -382,14 +495,20 @@ export async function workspaceRoutes(fastify: FastifyInstance) {
     const { sessionId, srcPath, destPath } = request.body
     if (!sessionId || !srcPath || !destPath) return reply.code(200).send(fail(40001, 'sessionId, srcPath and destPath are required'))
     try {
-      const source = workspaceManager.resolveSafePath({ tenantId, sessionId }, srcPath)
-      const destination = workspaceManager.resolveSafePath({ tenantId, sessionId }, destPath)
-      if (!fs.existsSync(source)) return reply.code(200).send(fail(40400, 'Source not found'))
-      if (fs.existsSync(destination)) return reply.code(200).send(fail(40000, 'Destination already exists'))
-      await fsp.mkdir(path.dirname(destination), { recursive: true })
-      await fsp.cp(source, destination, { recursive: true, errorOnExist: true })
+      const { context, binding } = captureWorkspace(tenantId, sessionId, request)
+      await workspaceManager.withBindingLease(context, binding.snapshot, async lease => {
+        const source = workspaceManager.resolveSafePathForSnapshot(context, lease.snapshot, srcPath)
+        const destination = workspaceManager.resolveSafePathForSnapshot(context, lease.snapshot, destPath)
+        if (!fs.existsSync(source)) throw Object.assign(new Error('Source not found'), { statusCode: 40400 })
+        if (fs.existsSync(destination)) throw Object.assign(new Error('Destination already exists'), { statusCode: 40000 })
+        lease.assertCurrent()
+        await fsp.mkdir(path.dirname(destination), { recursive: true })
+        await fsp.cp(source, destination, { recursive: true, errorOnExist: true })
+        lease.assertCurrent()
+      })
       return reply.code(200).send(success({ path: destPath }))
     } catch (e: any) {
+      if (e?.statusCode === 40400 || e?.statusCode === 40000) return reply.code(200).send(fail(e.statusCode, e.message))
       return reply.code(200).send(fail(50000, `Failed to copy: ${e?.message ?? e}`))
     }
   })
@@ -410,18 +529,24 @@ export async function workspaceRoutes(fastify: FastifyInstance) {
         return reply.code(200).send(fail(40001, 'path field is required'))
       }
 
-      const safePath = workspaceManager.resolveSafePath({ tenantId, sessionId }, uploadPath)
+      const expectedRoot = (data.fields as Record<string, { value?: unknown }> | undefined)?.expectedRoot?.value
+      const bindingEpoch = (data.fields as Record<string, { value?: unknown }> | undefined)?.bindingEpoch?.value
+      const { context, binding } = captureWorkspace(tenantId, sessionId, request, expectedBinding(request, { root: expectedRoot, epoch: bindingEpoch }))
       const chunks: Buffer[] = []
       for await (const chunk of data.file) {
         chunks.push(chunk)
       }
       const buffer = Buffer.concat(chunks)
-      await withFileLocks([safePath], async ([target]) => {
-        workspaceManager.resolveSafePath({ tenantId, sessionId }, target)
-        fs.mkdirSync(path.dirname(target), { recursive: true })
-        fs.writeFileSync(target, buffer)
+      await workspaceManager.withBindingLease(context, binding.snapshot, async lease => {
+        const safePath = workspaceManager.resolveSafePathForSnapshot(context, lease.snapshot, uploadPath)
+        await withFileLocks([safePath], async ([target]) => {
+          workspaceManager.resolveSafePathForSnapshot(context, lease.snapshot, target)
+          lease.assertCurrent()
+          fs.mkdirSync(path.dirname(target), { recursive: true })
+          fs.writeFileSync(target, buffer)
+        })
+        lease.assertCurrent()
       })
-
       return reply.code(200).send(success({ path: uploadPath, size: buffer.length, filename: data.filename }))
     } catch (e: any) {
       return reply.code(200).send(fail(50000, `Failed to upload file: ${e.message}`))
@@ -434,15 +559,19 @@ export async function workspaceRoutes(fastify: FastifyInstance) {
     const { sessionId, path: filePath } = request.body
     if (!sessionId || !filePath) return reply.code(200).send(fail(40001, 'sessionId and path are required'))
     try {
-      const safePath = workspaceManager.resolveSafePath({ tenantId, sessionId }, filePath)
-      const created = await withFileLocks([safePath], async ([target]) => {
-        workspaceManager.resolveSafePath({ tenantId, sessionId }, target)
-        fs.mkdirSync(path.dirname(target), { recursive: true })
-        try { fs.writeFileSync(target, '', { flag: 'wx' }); return true }
-        catch (error) {
-          if ((error as NodeJS.ErrnoException).code === 'EEXIST') return false
-          throw error
-        }
+      const { context, binding } = captureWorkspace(tenantId, sessionId, request)
+      const created = await workspaceManager.withBindingLease(context, binding.snapshot, async lease => {
+        const safePath = workspaceManager.resolveSafePathForSnapshot(context, lease.snapshot, filePath)
+        return withFileLocks([safePath], async ([target]) => {
+          workspaceManager.resolveSafePathForSnapshot(context, lease.snapshot, target)
+          lease.assertCurrent()
+          fs.mkdirSync(path.dirname(target), { recursive: true })
+          try { fs.writeFileSync(target, '', { flag: 'wx' }); return true }
+          catch (error) {
+            if ((error as NodeJS.ErrnoException).code === 'EEXIST') return false
+            throw error
+          }
+        })
       })
       if (!created) return reply.code(200).send(fail(40000, 'File already exists'))
       return reply.code(200).send(success({ path: filePath }))
@@ -457,11 +586,17 @@ export async function workspaceRoutes(fastify: FastifyInstance) {
     const { sessionId, path: folderPath } = request.body
     if (!sessionId || !folderPath) return reply.code(200).send(fail(40001, 'sessionId and path are required'))
     try {
-      const safePath = workspaceManager.resolveSafePath({ tenantId, sessionId }, folderPath)
-      if (fs.existsSync(safePath)) return reply.code(200).send(fail(40000, 'Folder already exists'))
-      fs.mkdirSync(safePath, { recursive: true })
+      const { context, binding } = captureWorkspace(tenantId, sessionId, request)
+      await workspaceManager.withBindingLease(context, binding.snapshot, async lease => {
+        const safePath = workspaceManager.resolveSafePathForSnapshot(context, lease.snapshot, folderPath)
+        if (fs.existsSync(safePath)) throw Object.assign(new Error('Folder already exists'), { statusCode: 40000 })
+        lease.assertCurrent()
+        fs.mkdirSync(safePath, { recursive: true })
+        lease.assertCurrent()
+      })
       return reply.code(200).send(success({ path: folderPath }))
     } catch (e: any) {
+      if (e?.statusCode === 40000) return reply.code(200).send(fail(40000, e.message))
       return reply.code(200).send(fail(50000, `Failed to create folder: ${e.message}`))
     }
   })
@@ -472,18 +607,27 @@ export async function workspaceRoutes(fastify: FastifyInstance) {
     const { sessionId, path: filePath } = request.body
     if (!sessionId || !filePath) return reply.code(200).send(fail(40001, 'sessionId and path are required'))
     try {
-      const safePath = workspaceManager.resolveSafePath({ tenantId, sessionId }, filePath)
-      return await withFileLocks([safePath], async () => {
-        if (!fs.existsSync(safePath)) return reply.code(200).send(fail(40400, 'File not found'))
-        try {
-          // @ts-expect-error trash may not be installed
-          const { default: trash } = await import('trash')
-          await trash(safePath)
-          return reply.code(200).send(success({ success: true }))
-        } catch {
+      const { context, binding } = captureWorkspace(tenantId, sessionId, request)
+      return await workspaceManager.withBindingLease(context, binding.snapshot, async lease => {
+        const safePath = workspaceManager.resolveSafePathForSnapshot(context, lease.snapshot, filePath)
+        return withFileLocks([safePath], async () => {
+          lease.assertCurrent()
+          if (!fs.existsSync(safePath)) return reply.code(200).send(fail(40400, 'File not found'))
+          let movedToTrash = false
+          try {
+            // @ts-expect-error trash may not be installed
+            const { default: trash } = await import('trash')
+            await trash(safePath)
+            movedToTrash = true
+          } catch {
+            movedToTrash = false
+          }
+          if (movedToTrash) return reply.code(200).send(success({ success: true }))
+          lease.assertCurrent()
           fs.rmSync(safePath, { recursive: true, force: true })
+          lease.assertCurrent()
           return reply.code(200).send(success({ success: true, fallback: 'permanent_delete' }))
-        }
+        })
       })
     } catch (e: any) {
       return reply.code(200).send(fail(50000, `Failed to delete: ${e.message}`))
@@ -496,15 +640,20 @@ export async function workspaceRoutes(fastify: FastifyInstance) {
     const { sessionId, srcPath, destPath } = request.body
     if (!sessionId || !srcPath || !destPath) return reply.code(200).send(fail(40001, 'sessionId, srcPath and destPath are required'))
     try {
-      const safeSrc = workspaceManager.resolveSafePath({ tenantId, sessionId }, srcPath)
-      const safeDest = workspaceManager.resolveSafePath({ tenantId, sessionId }, destPath)
-      return await withFileLocks([safeSrc, safeDest], async () => {
-        if (!fs.existsSync(safeSrc)) return reply.code(200).send(fail(40400, 'Source not found'))
-        if (fs.existsSync(safeDest)) return reply.code(200).send(fail(40000, 'Destination already exists'))
-        const destDir = path.dirname(safeDest)
-        if (!fs.existsSync(destDir)) fs.mkdirSync(destDir, { recursive: true })
-        await fsp.rename(safeSrc, safeDest)
-        return reply.code(200).send(success({ path: destPath }))
+      const { context, binding } = captureWorkspace(tenantId, sessionId, request)
+      return await workspaceManager.withBindingLease(context, binding.snapshot, async lease => {
+        const safeSrc = workspaceManager.resolveSafePathForSnapshot(context, lease.snapshot, srcPath)
+        const safeDest = workspaceManager.resolveSafePathForSnapshot(context, lease.snapshot, destPath)
+        return withFileLocks([safeSrc, safeDest], async () => {
+          lease.assertCurrent()
+          if (!fs.existsSync(safeSrc)) return reply.code(200).send(fail(40400, 'Source not found'))
+          if (fs.existsSync(safeDest)) return reply.code(200).send(fail(40000, 'Destination already exists'))
+          const destDir = path.dirname(safeDest)
+          if (!fs.existsSync(destDir)) fs.mkdirSync(destDir, { recursive: true })
+          await fsp.rename(safeSrc, safeDest)
+          lease.assertCurrent()
+          return reply.code(200).send(success({ path: destPath }))
+        })
       })
     } catch (e: any) {
       return reply.code(200).send(fail(50000, `Failed to move: ${e.message}`))
@@ -517,8 +666,9 @@ export async function workspaceRoutes(fastify: FastifyInstance) {
     const { sessionId, path: filePath, content } = request.body
     if (!sessionId || !filePath || content === undefined) return reply.code(200).send(fail(40001, 'Required fields missing'))
     try {
-      const safePath = workspaceManager.resolveSafePath({ tenantId, sessionId }, filePath)
-      const workspaceRoot = workspaceManager.getPath({ tenantId, sessionId })
+      const { context, binding } = captureWorkspace(tenantId, sessionId, request)
+      const safePath = workspaceManager.resolveSafePathForSnapshot(context, binding.snapshot, filePath)
+      const workspaceRoot = binding.snapshot.root
 
       // Try prettier first
       try {
@@ -530,14 +680,17 @@ export async function workspaceRoutes(fastify: FastifyInstance) {
             'npx', ['prettier', '--stdin-filepath', safePath],
             { input: content, cwd: workspaceRoot, timeout: 10000 } as any
           )
+          binding.assertCurrent()
           return reply.code(200).send(success({ content: stdout }))
         }
-      } catch { /* prettier not available or failed */ }
+        } catch { /* prettier not available or failed */ }
 
-      // Return as-is if no formatter available
+      // Return as-is if no formatter is available.  The binding is checked
+      // before the response so a workspace switch cannot return a stale edit.
+      binding.assertCurrent()
       return reply.code(200).send(success({ content }))
     } catch (e: any) {
-      return reply.code(200).send(success({ content })) // graceful fallback
+      return reply.code(200).send(fail(40900, e?.message ?? 'Workspace binding changed; retry the operation'))
     }
   })
 
@@ -548,12 +701,14 @@ export async function workspaceRoutes(fastify: FastifyInstance) {
     const reqPath = request.query.path
     if (!reqPath) return reply.code(400).send('path is required')
     try {
-      const safePath = workspaceManager.resolveSafePath({ tenantId, sessionId }, reqPath)
+      const { context, binding } = captureWorkspace(tenantId, sessionId, request)
+      const safePath = workspaceManager.resolveSafePathForSnapshot(context, binding.snapshot, reqPath)
       if (!fs.existsSync(safePath)) return reply.code(404).send('File not found')
       const stat = fs.statSync(safePath)
       if (!stat.isFile()) return reply.code(400).send('Not a file')
       const filename = path.basename(safePath)
       const stream = fs.createReadStream(safePath)
+      binding.assertCurrent()
       return reply.code(200)
         .header('Content-Type', 'application/octet-stream')
         .header('Content-Length', stat.size)
@@ -571,7 +726,8 @@ export async function workspaceRoutes(fastify: FastifyInstance) {
     const reqPath = request.query.path
     if (!reqPath) return reply.code(400).send('path is required')
     try {
-      const safePath = workspaceManager.resolveSafePath({ tenantId, sessionId }, reqPath)
+      const { context, binding } = captureWorkspace(tenantId, sessionId, request)
+      const safePath = workspaceManager.resolveSafePathForSnapshot(context, binding.snapshot, reqPath)
       if (!fs.existsSync(safePath)) return reply.code(404).send('File not found')
       const ext = path.extname(safePath).toLowerCase()
       const mimeMap: Record<string, string> = {
@@ -580,6 +736,7 @@ export async function workspaceRoutes(fastify: FastifyInstance) {
       }
       const mime = mimeMap[ext] ?? 'application/octet-stream'
       const stat = fs.statSync(safePath)
+      binding.assertCurrent()
       const rangeHeader = request.headers.range
       if (rangeHeader) {
         const [startStr, endStr] = rangeHeader.replace('bytes=', '').split('-')

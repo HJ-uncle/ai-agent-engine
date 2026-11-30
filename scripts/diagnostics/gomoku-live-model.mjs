@@ -5,7 +5,7 @@
 import assert from 'node:assert/strict'
 import { spawn } from 'node:child_process'
 import { createHash, randomBytes, randomUUID } from 'node:crypto'
-import { appendFileSync, existsSync, lstatSync, mkdirSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs'
+import { appendFileSync, copyFileSync, existsSync, lstatSync, mkdirSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs'
 import { createServer } from 'node:net'
 import { dirname, join, relative, resolve, sep } from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
@@ -14,6 +14,12 @@ const engineRoot = resolve(dirname(fileURLToPath(import.meta.url)), '../..')
 const PROMPT = '帮我做一个 五子棋的h5 游戏'
 const HELP = `Isolated real-model Gomoku reproduction (opt-in).
 Usage: node scripts/diagnostics/gomoku-live-model.mjs [--run] --source-profile <profile>
+  --export-replay        Two original exported user turns in one new Work session
+  --studio               Real three-hour six-role acceptance (separate from replay)
+  --resume-studio <dir>  Recommission the same six roles only after a stopped trial
+  --studio-review <roles>  After the completed 3h window, use --resume-studio <dir>
+                         for named roles (pm,po,fe,be,qa,market), in that order.
+                         Writes separate postflight evidence. Never resets the clock.
   --model <id>           Default: deepseek-v4.1-flash-1017 (root/child/utility)
   --engine-entry <file>  Default: dist/main.js; can select the desktop dev runtime
   --thinking-mode <low|off>  Default: low; off sends thinkingMode=false
@@ -35,11 +41,11 @@ Exit 0: engine reports succeeded (game behavior still requires separate verifica
 Exit 2: deadline/user-input wait/interruption; exit 1: engine failure or cleanup failure.`
 
 function options(args) {
-  const valueFlags = new Set(['--source-profile', '--model', '--engine-entry', '--thinking-mode', '--deadline-seconds', '--poll-ms', '--continue-after-stop-seconds'])
+  const valueFlags = new Set(['--source-profile','--resume-studio','--studio-review', '--model', '--engine-entry', '--thinking-mode', '--deadline-seconds', '--poll-ms', '--continue-after-stop-seconds'])
   const parsed = {}
   for (let i = 0; i < args.length; i++) {
     const key = args[i]
-    if (key === '--run' || key === '--help') { parsed[key] = true; continue }
+    if (['--run','--help','--export-replay','--studio'].includes(key)) { parsed[key] = true; continue }
     assert(valueFlags.has(key), 'Unknown option: ' + key)
     assert(args[i + 1] && !args[i + 1].startsWith('--'), 'Missing value: ' + key)
     assert(parsed[key] === undefined, 'Duplicate option: ' + key)
@@ -48,6 +54,7 @@ function options(args) {
   return parsed
 }
 const args = options(process.argv.slice(2))
+assert([args['--studio'], args['--export-replay'], args['--studio-review']].filter(Boolean).length <= 1, 'Select one scenario per isolated engine')
 const modelId = args['--model'] || 'deepseek-v4.1-flash-1017'
 const engineEntry = resolve(args['--engine-entry'] || join(engineRoot, 'dist/main.js'))
 const thinkingMode = args['--thinking-mode'] || 'low'
@@ -68,7 +75,13 @@ if (!args['--run']) {
 }
 assert(args['--source-profile'], '--run requires an explicit --source-profile')
 const sourceProfile = resolve(args['--source-profile'])
-const root = join(engineRoot, '.e2e-tmp/gomoku-live-model', new Date().toISOString().replace(/[:.]/g, '-') + '-' + randomUUID().slice(0, 8))
+const resume=args['--resume-studio'] ? resolve(args['--resume-studio']) : undefined
+const parent=join(engineRoot,'.e2e-tmp/gomoku-live-model')
+const reviewRoles = args['--studio-review']?.split(',')
+if(reviewRoles) assert(resume && reviewRoles.length===new Set(reviewRoles).size && reviewRoles.every(r=>['pm','po','fe','be','qa','market'].includes(r)), 'Choose distinct roles from a retained studio')
+if(resume) assert((args['--studio'] || reviewRoles) && dirname(resume)===parent,'Can only resume a retained isolated studio')
+const root = resume ?? join(parent, new Date().toISOString().replace(/[:.]/g, '-') + '-' + randomUUID().slice(0, 8))
+const evidenceRoot = reviewRoles ? join(root,'postflight',new Date().toISOString().replace(/[:.]/g,'-')+'-'+randomUUID().slice(0,8)) : root
 const profile = join(root, 'credential-profile'), database = join(root, 'state/agent.db'), workspace = join(root, 'workspace')
 const electron = resolve(engineRoot, '../aether-code/node_modules/electron/dist/electron.exe')
 const token = randomBytes(32).toString('hex'), secrets = [token]
@@ -115,8 +128,8 @@ function safe(value, key = '', depth = 0) {
   if (value && typeof value === 'object') return Object.fromEntries(Object.entries(value).map(([k, v]) => [k, safe(v, k, depth + 1)]))
   return value
 }
-function save(name, value) { const path = inside(join(root, name)); mkdirSync(dirname(path), { recursive: true }); writeFileSync(path, JSON.stringify(safe(value), null, 2), 'utf8') }
-function record(name, value) { appendFileSync(inside(join(root, name)), JSON.stringify(safe(value)) + '\n', 'utf8') }
+function save(name, value) { const path = inside(join(evidenceRoot, name)); mkdirSync(dirname(path), { recursive: true }); writeFileSync(path, JSON.stringify(safe(value), null, 2), 'utf8') }
+function record(name, value) { appendFileSync(inside(join(evidenceRoot, name)), JSON.stringify(safe(value)) + '\n', 'utf8') }
 function elapsed() { return chatStartedAt ? Date.now() - chatStartedAt : 0 }
 function progress(event, details = {}) { save('report.json', report); console.log('[gomoku-live] ' + redact({ event, elapsedMs: elapsed(), ...details })) }
 function cleanEnv() {
@@ -215,21 +228,22 @@ async function isolatedHost(entry) {
   await import(pathToFileURL(entry).href)
 }
 async function startEngine() {
-  mkdirSync(workspace, { recursive: true })
+  for(const directory of [workspace, join(root,'user/Roaming'), join(root,'user/Local'), join(root,'tmp')]) mkdirSync(inside(directory), {recursive:true})
   const listener = createServer()
   await new Promise((done, reject) => { listener.once('error', reject); listener.listen(0, '127.0.0.1', done) })
   const port = listener.address().port; await new Promise(done => listener.close(done))
   base = `http://127.0.0.1:${port}/api/v1`
-  const host = join(root, 'engine-host.mjs')
+  const host = join(root, resume ? `engine-host-${randomUUID().slice(0,8)}.mjs` : 'engine-host.mjs')
   writeFileSync(host, `await (${isolatedHost.toString()})(${JSON.stringify(engineEntry)});\n`, { flag: 'wx' })
   engineStartedAt = Date.now()
   engine = spawn(electron, [host], { cwd: root, windowsHide: true, stdio: ['ignore', 'pipe', 'pipe', 'ipc'], env: {
     ...cleanEnv(), ELECTRON_RUN_AS_NODE: '1', DATA_DIR: database, MEMORY_DB_PATH: join(root, 'state/memory.db'),
+    AETHER_HOME: join(root, 'global'), HOME: join(root,'user'), USERPROFILE: join(root,'user'), APPDATA: join(root,'user/Roaming'), LOCALAPPDATA: join(root,'user/Local'), TEMP: join(root,'tmp'), TMP: join(root,'tmp'),
     WORKSPACE_ROOT: workspace, AETHER_GLOBAL_DIR: join(root, 'global'), SKILLS_ROOT: join(root, 'skills'), MCP_CONFIG_PATH: join(root, 'mcp.json'),
     PROGRAMDATA: join(root, 'managed-config'),
     ENCRYPTION_KEY: config.key, AUTH_ENABLED: 'false', AETHER_INSTANCE_TOKEN: token, AETHER_DESKTOP_OWNED: '1',
     AETHER_ENGINE_HOST: '127.0.0.1', AETHER_ENGINE_PORT: String(port), NODE_ENV: 'development',
-    DEFAULT_SECURITY_MODE: 'standard', HISTORY_BACKEND: 'jsonl', OSM_MODE: 'off', ENABLE_LONG_TERM_MEMORY: 'false',
+    DEFAULT_SECURITY_MODE: 'standard', HISTORY_BACKEND: 'jsonl', OSM_MODE: args['--studio'] || reviewRoles ? 'balanced' : 'off', ENABLE_LONG_TERM_MEMORY: 'false',
     LOG_LEVEL: 'warn', QA_LOG_ENABLED: 'false', QA_LOG_DIR: join(root, 'qa'), LLM_PRIMARY_MODEL: modelId,
     LLM_MODEL: modelId, LLM_PROVIDER: config.model.provider, LLM_FALLBACK_MODEL: '' } })
   engineClosed = new Promise(done => { engine.once('error', error => done({ spawnError: error.message })); engine.once('close', (code, signal) => done({ code, signal })) })
@@ -237,7 +251,7 @@ async function startEngine() {
     // Host never sends request bodies/headers. Retain exact observed adapter and wire budgets.
     if (!['wire_request', 'wire_response', 'adapter_enter'].includes(data?.kind)) return
     record('adapter-wire.jsonl', { ...data, elapsedMs: elapsed() })
-    if (data.kind === 'wire_request') { report.wireRequests.push(safe({ ...data, elapsedMs: elapsed() })); progress('wire-request', { request: data.request, thinking: data.thinking, effort: data.reasoning_effort, maxTokens: data.max_tokens }) }
+    if (data.kind === 'wire_request' && (!args['--studio'] || data.request <= 6 || data.request % 20 === 0)) { report.wireRequests.push(safe({ ...data, elapsedMs: elapsed() })); progress('wire-request', { request: data.request, thinking: data.thinking, effort: data.reasoning_effort, maxTokens: data.max_tokens }) }
   })
   for (const stream of [engine.stdout, engine.stderr]) {
     let tail = ''
@@ -258,7 +272,8 @@ async function startEngine() {
     try { await api('GET', '/plugins', undefined, 1000); break } catch (error) { if (i === 89) throw error; await delay(500) }
   }
   assert.deepEqual((await api('GET', '/plugins')).plugins, [], 'Isolated engine must start empty')
-  const selected = await api('POST', '/models', config.model)
+  const previousModel = resume ? (await api('GET','/models')).find(m=>m.modelId===modelId) : undefined
+  const selected = previousModel ? await api('PUT','/models/'+encodeURIComponent(previousModel.id), {apiKey:config.model.apiKey,isEnabled:true}) : await api('POST', '/models', config.model)
   assert(selected.id, 'Missing isolated model record ID')
   await api('PUT', '/models/' + encodeURIComponent(selected.id), { isEnabled: true })
   report.model = { provider: config.model.provider, apiFormat: config.model.apiFormat, capabilities: selected.resolvedCapabilities || selected.capabilities }
@@ -510,25 +525,71 @@ async function cleanup() {
     report.engineExit = closed
   }
   // Delete only this script's explicit credential paths, after its process exits.
-  for (const target of [profile, database, database + '-wal', database + '-shm', database + '-journal']) {
+  for (const target of [profile, database, database + '-wal', database + '-shm', database + '-journal', join(root,'global/secrets/models.json')]) {
     if (existsSync(target)) rmSync(inside(target), { recursive: target === profile, force: true, maxRetries: 5, retryDelay: 100 })
   }
   report.cleanup = { shutdownRequested, engineStopped: !engine || engine.exitCode !== null || engine.signalCode !== null,
-    credentialProfileRemoved: !existsSync(profile), modelDatabaseRemoved: !existsSync(database),
+    credentialProfileRemoved: !existsSync(profile), modelDatabaseRemoved: !existsSync(database), modelCredentialFileRemoved: !existsSync(join(root,'global/secrets/models.json')),
     sourceCredentialFilesUnchanged: sourceFingerprints?.every(item => credentialHash(item.path) === item.hash) ?? true }
-  assert(report.cleanup.engineStopped && report.cleanup.credentialProfileRemoved && report.cleanup.modelDatabaseRemoved && report.cleanup.sourceCredentialFilesUnchanged, 'Cleanup or read-only credential verification failed')
+  assert(report.cleanup.engineStopped && report.cleanup.credentialProfileRemoved && report.cleanup.modelDatabaseRemoved && report.cleanup.modelCredentialFileRemoved && report.cleanup.sourceCredentialFilesUnchanged, 'Cleanup or read-only credential verification failed')
   save('workspace-files.json', inventory(workspace))
 }
-noLinks(root); assert(existsSync(engineEntry), 'Engine entry does not exist'); assert(existsSync(electron), 'Electron runtime not found')
-mkdirSync(root, { recursive: true })
+noLinks(root)
+// Refuse live/unverified reuse BEFORE entering credential cleanup. A refused resume
+// must never remove another host's model file or overwrite its report.
+let retained
+if (resume) {
+  const prior=JSON.parse(readFileSync(inside(join(root,'report.json')),'utf8'))
+  assert(prior.cleanup?.engineStopped && prior.cleanup.modelCredentialFileRemoved && prior.cleanup.modelDatabaseRemoved && prior.cleanup.credentialProfileRemoved
+    && prior.modelId===modelId && prior.scenario==='six-agent-studio','Previous host must be stopped and cleaned')
+  retained=JSON.parse(readFileSync(inside(join(root,'studio.json')),'utf8'))
+  if(reviewRoles) {
+    const end=Date.parse(retained.finishedAt), begin=Date.parse(retained.startedAt)
+    assert(Number.isFinite(end) && end-begin>=3*60*60*1000 && end>=Date.parse(retained.notBefore),'Formal three-hour window did not finish')
+    for(const role of reviewRoles) assert(!retained.blocked?.includes(role) && retained.members.some(m=>m.role===role && m.verifiedBinding===m.agentId),'Cannot retest a blocked or unverified role')
+  }
+}
+assert(existsSync(engineEntry), 'Engine entry does not exist'); assert(existsSync(electron), 'Electron runtime not found')
+mkdirSync(root, { recursive: true });noLinks(evidenceRoot)
+const hostLock=inside(join(root,'.operator-host.lock'));writeFileSync(hostLock,JSON.stringify({pid:process.pid,at:new Date().toISOString()}),{flag:'wx'})
+mkdirSync(evidenceRoot,{recursive:true})
 for (const signal of ['SIGINT', 'SIGTERM']) process.on(signal, () => stopped.abort(signal))
 try {
   ;({ stopCommandProcessTree: stopTree } = await import(pathToFileURL(join(dirname(engineEntry), 'core/command-jobs/process-tree.js')).href))
-  config = await readCredential(); await startEngine(); await runChat()
+  if(resume && !reviewRoles){
+    const dir=inside(join(root,'attempts',new Date().toISOString().replace(/[:.]/g,'-')));mkdirSync(dir,{recursive:true});
+    for(const name of ['studio.json','report.json','workspace-files.json'])if(existsSync(join(root,name)))copyFileSync(inside(join(root,name)),join(dir,name))
+  }
+  config = await readCredential(); await startEngine()
+  const host = {api,base,headers,modelId,canonical,record,save,root,workspace,resume,signal:stopped.signal}
+  if (args['--export-replay']) {
+    chatStartedAt = Date.now(); report.scenario='export-replay'; report.prompt='开发一个 五子棋游戏'; progress('export-replay-start')
+    await (await import('./gomoku-work-turn.mjs')).exportReplay(host,sessionId,deadlineMs); report.status='succeeded'
+  } else if(reviewRoles) {
+    chatStartedAt=Date.now(); report.scenario='studio-postflight'; report.status='running';progress('postflight-start')
+    const {workTurn}=await import('./gomoku-work-turn.mjs'),product=inside(join(workspace,'default/product'))
+    const fb=JSON.parse(readFileSync(inside(join(root,'operator-feedback.json')),'utf8'));report.review=[]
+    for(const role of reviewRoles) {
+      const m=retained.members.find(m=>m.role===role), binding=await api('GET','/sessions/'+encodeURIComponent(m.sessionId)+'/binding')
+      assert(binding.started && binding.agentId===m.agentId && (await api('GET','/agents/'+encodeURIComponent(m.agentId))).id===m.agentId,'Original session and agent must still match')
+      const result=await workTurn({...host,root:evidenceRoot},{sessionId:m.sessionId, agentId:m.agentId,workspace:product,label:'postflight-'+role,
+        message:`正式三小时窗口已经结束。这是单独计时的候选版补验，不要重做项目，不要把补验记入三小时。核对本岗位已经交付的文件和证据，按事实签核或记录阻塞，保持原岗位边界。${String(fb[role]??'').slice(0,1400)}。若有版本变动，注明本次修订。`,timeoutMs:deadlineMs})
+      report.review.push({role,runId:result.runId,status:result.status,errorCode:result.errorCode});progress('postflight-turn',{role,status:result.status})
+      if(result.status!=='succeeded'){process.exitCode=2;break}
+    }
+    report.status=report.review.length===reviewRoles.length && report.review.every(t=>t.status==='succeeded')?'succeeded':'incomplete'
+  } else if(args['--studio']) {
+    chatStartedAt=Date.now(); report.scenario='six-agent-studio'; report.status='running'; progress('studio-setup')
+    report.studio = await (await import('./gomoku-studio.mjs')).runStudio(host); report.status=report.studio.status
+    if(report.status!=='succeeded') process.exitCode=2
+  } else await runChat()
 } catch (error) {
   report.status = 'failed'; report.error = redact(error.stack || error.message); process.exitCode = 1
   progress('failed', { error: report.error })
 } finally {
   try { await cleanup() } catch (error) { report.cleanupError = redact(error.message); report.status = 'failed'; process.exitCode = 1 }
-  report.completedAt = new Date().toISOString(); progress('completed', { status: report.status, root, cleanup: report.cleanup })
+  try { report.completedAt = new Date().toISOString(); progress('completed', { status: report.status, root, evidenceRoot, cleanup: report.cleanup }) } finally {
+    // An unconfirmed shutdown or incomplete credential cleanup must not admit another host.
+    if(report.cleanup?.engineStopped && report.cleanup.credentialProfileRemoved && report.cleanup.modelDatabaseRemoved && report.cleanup.modelCredentialFileRemoved) rmSync(hostLock)
+  }
 }

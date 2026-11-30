@@ -21,6 +21,7 @@ export function resolveMemoryDbPath(): string {
   //   默认回退值：'./data/agent.db'
   // 通过 path.dirname 取出其所在目录，memory.db 写入同级 memory/ 子目录
   const dbFilePath = process.env.DATA_DIR ?? './data/agent.db'
+  if (process.env.AETHER_SQLITE_MODE === 'memory') return 'file::memory:'
   const dataDir = path.dirname(path.resolve(dbFilePath))
   const memoryDir = path.join(dataDir, 'memory')
   fs.mkdirSync(memoryDir, { recursive: true })
@@ -30,7 +31,8 @@ export function resolveMemoryDbPath(): string {
 export function getMemoryDb(): Client {
   if (client && !client.closed) return client
   if (client?.closed) { closingReceipt = closeLedger.retire(client); client = null; initialization = null }
-  client = new LocalSqliteProcessClient({ url: `file:${resolveMemoryDbPath()}` }, {
+  const resolved = resolveMemoryDbPath()
+  client = new LocalSqliteProcessClient({ url: resolved.startsWith('file:') ? resolved : `file:${resolved}` }, {
     cacheKb: 2000, mmapBytes: 0, readyAfter: closingReceipt?.then(() => {}),
   })
   return client

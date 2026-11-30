@@ -1,6 +1,8 @@
 import { isManagedChildTenant } from '../auth/account-scope.js'
 import { getDb } from '../storage/sqlite/db.js'
 import { auditLogStore } from './audit-log.js'
+import { loadProjectPolicyRules, type ProjectPolicyRule } from './project-rules.js'
+import type { ProjectConfigMode } from '../core/runtime-profile.js'
 
 export type PolicyAction = 'allow' | 'ask' | 'deny'
 
@@ -74,8 +76,17 @@ export interface PolicyRule {
   name: string
   /** 命令名（basename），大小写不敏感；支持 "*" 通配所有命令 */
   command: string
+  /** Project-only command prefix matcher (e.g. `git` or `git.`); database rules ignore it. */
+  commandPrefix?: string | null
+  /** Project-only exact any-of matcher; useful when one policy applies to several executables. */
+  commands?: string[] | null
   /** 可选：匹配"整个参数序列"（以空格 join 后的字符串）的正则 */
   argPattern?: string | null
+  /** Human-readable reason shown by policy checks and approval prompts. */
+  justification?: string | null
+  /** Load-time examples used to validate the rule contract. */
+  match?: string[] | null
+  notMatch?: string[] | null
   action: PolicyAction
   /** 数字越小越优先命中（默认 100） */
   priority: number
@@ -97,6 +108,12 @@ export interface PolicyDecisionInput {
   /** Background interpreter launches require an explicit confirmation even when
    * their arguments contain shell metacharacters; foreground invocations deny. */
   background?: boolean
+  /** Workspace root used to load trusted, project-local command rules. */
+  workspaceRoot?: string
+  /** Explicit mode used only by the policy dry-run endpoint; execution uses the session mode. */
+  securityMode?: SecurityMode
+  projectConfigMode?: ProjectConfigMode
+  dryRun?: boolean
 }
 
 export interface PolicyDecision {
@@ -106,6 +123,34 @@ export interface PolicyDecision {
   reason: string
   /** 触发了参数注入检测时，给出具体匹配片段 */
   injectionMatches?: string[]
+}
+
+export interface PolicyRuleMatch {
+  source: 'project' | 'database'
+  name: string
+  command: string
+  commandPrefix?: string | null
+  commands?: string[] | null
+  argPattern?: string | null
+  justification?: string | null
+  match?: string[] | null
+  notMatch?: string[] | null
+  action: PolicyAction
+  /** Action after the session security mode transform (raw `action` is kept for auditability). */
+  effectiveAction: PolicyAction
+  priority: number
+  enabled: boolean
+  id?: number
+  sourceFile?: string
+}
+
+export interface PolicyCheckResult {
+  command: string
+  args: string[]
+  securityMode: SecurityMode
+  decision: PolicyDecision
+  matchedRules: PolicyRuleMatch[]
+  hardBoundary?: 'delete-command' | 'inline-delete' | 'shell-injection' | 'safe-interpreter' | 'path-traversal'
 }
 
 // ─── 内置规则（落库前作为默认策略，用户可覆盖） ───────────────────────────
@@ -123,6 +168,13 @@ export interface PolicyDecision {
  *  - safe 模式：白名单严格检查，高危命令 deny。
  *  - full-access 模式：跳过所有策略，全部放行。
  */
+type PolicyAuditEntry = Parameters<typeof auditLogStore.append>[0]
+
+async function appendPolicyAudit(input: PolicyDecisionInput, entry: PolicyAuditEntry): Promise<void> {
+  if (input.dryRun) return
+  await auditLogStore.append(entry)
+}
+
 const DEFAULT_RULES: PolicyRule[] = [
   // ── 高危操作：safe 下 deny，standard 下降为 ask 让用户自决 ──
   { name: 'ask-sudo',     command: 'sudo',     action: 'deny', priority: 5,  enabled: true, description: 'sudo 提权（safe:拒绝 / standard:需确认）' },
@@ -320,7 +372,7 @@ export class PolicyEngine {
     await seedDefaultsIfEmpty()
     const cmd  = baseName(input.command).toLowerCase()
     const args = input.args ?? []
-    const mode = getSecurityMode(input.tenantId ?? 'default', input.sessionId ?? '')
+    const mode = input.securityMode ?? getSecurityMode(input.tenantId ?? 'default', input.sessionId ?? '')
 
     // -1) 删除类操作硬拦截：所有模式（含 full-access / 已审批命令）一律拒绝。
     //     删除必须走 delete_file 工具进入改动记录与用户确认管线，可撤回。
@@ -332,7 +384,7 @@ export class PolicyEngine {
     if (DELETE_COMMANDS.has(cmdBare) || isGitClean || inlineHits.length > 0) {
       const target = isGitClean ? 'git clean' : inlineHits.length > 0 ? `内联删除调用: ${inlineHits.join(' | ')}` : cmd
       const decision: PolicyDecision = { action: 'deny', reason: DELETE_COMMAND_REDIRECT }
-      await auditLogStore.append({
+      await appendPolicyAudit(input, {
         tenantId: input.tenantId,
         sessionId: input.sessionId,
         category: 'cmd',
@@ -350,7 +402,7 @@ export class PolicyEngine {
         action: 'allow',
         reason: input.approved ? '用户已审批通过当前工具调用' : '用户已在当前会话中审批通过该命令',
       }
-      await auditLogStore.append({
+      await appendPolicyAudit(input, {
         tenantId: input.tenantId,
         sessionId: input.sessionId,
         category: 'cmd',
@@ -368,7 +420,7 @@ export class PolicyEngine {
         action: 'allow',
         reason: '安全模式: full-access，跳过策略检查',
       }
-      await auditLogStore.append({
+      await appendPolicyAudit(input, {
         tenantId: input.tenantId,
         sessionId: input.sessionId,
         category: 'cmd',
@@ -391,7 +443,7 @@ export class PolicyEngine {
         reason: `检测到 shell 元字符/命令注入: ${injections.join(' | ')}`,
         injectionMatches: injections,
       }
-      await auditLogStore.append({
+      await appendPolicyAudit(input, {
         tenantId: input.tenantId,
         sessionId: input.sessionId,
         category: 'cmd',
@@ -403,6 +455,48 @@ export class PolicyEngine {
       return decision
     }
 
+    // Trusted project rules may tighten the command policy before the generic
+    // interpreter guard. A project rule with allow never weakens that guard.
+    const projectRules = input.workspaceRoot ? loadProjectPolicyRules({ workspaceRoot: input.workspaceRoot, projectConfigMode: input.projectConfigMode }).rules : []
+    const argStr = args.join(' ')
+    const matchesRule = (rule: PolicyRule | ProjectPolicyRule): boolean => {
+      if (!rule.enabled || !matchesPolicyCommand(rule, cmd)) return false
+      if (!rule.argPattern) return true
+      try { return new RegExp(rule.argPattern).test(argStr) } catch { return false }
+    }
+    const decideRule = async (rule: PolicyRule | ProjectPolicyRule, projectRule: boolean): Promise<PolicyDecision> => {
+      const finalAction = effectivePolicyAction(rule.action, mode)
+      const reasonSuffix = mode === 'standard' && rule.action !== finalAction ? ' (standard: ' + rule.action + '→' + finalAction + ')' : ''
+      const ruleName = projectRule ? 'project:' + rule.name : rule.name
+      const decision: PolicyDecision = {
+        action: finalAction,
+        ...(rule.id !== undefined ? { ruleId: rule.id } : {}),
+        ruleName,
+        reason: '命中' + (projectRule ? '项目' : '') + '规则' + (rule.id !== undefined ? ' #' + rule.id : '') + ' ' + ruleName + reasonSuffix + (rule.justification ? '：' + rule.justification : ''),
+      }
+      const sourceFile = projectRule && 'sourceFile' in rule ? rule.sourceFile : undefined
+      await appendPolicyAudit(input, { tenantId: input.tenantId, sessionId: input.sessionId, category: 'cmd',
+        target: [cmd, ...args].join(' '), decision: finalAction, ruleId: rule.id ?? null, reason: decision.reason,
+        details: { securityMode: mode, ...(rule.justification ? { justification: rule.justification } : {}), ...(projectRule ? { source: 'project', ...(sourceFile ? { sourceFile } : {}) } : { source: 'database' }) } })
+      return decision
+    }
+    const databaseRules = await this.listRules()
+    // A rule's priority orders rules within the same action. It must not allow
+    // a lower-priority `allow` to beat a matching `ask`/`deny` from another
+    // source. Aggregate every match first, then apply the most restrictive
+    // action (`deny` > `ask` > `allow`) just like the dry-run explanation.
+    const matchedRules = [
+      ...projectRules.filter(matchesRule).map(rule => ({ rule, projectRule: true })),
+      ...databaseRules.filter(matchesRule).map(rule => ({ rule, projectRule: false })),
+    ].sort(comparePolicyMatches)
+    const selected = matchedRules[0]
+    if (selected) {
+      // Safe mode cannot make an arbitrary interpreter safe through an allow
+      // rule; keep the generic interpreter confirmation below in that case.
+      if (!(selected.rule.action === 'allow' && mode === 'safe' && isHostInterpreter(cmd))) {
+        return decideRule(selected.rule, selected.projectRule)
+      }
+    }
     // Safe mode cannot make an arbitrary interpreter safe through a command
     // name allow-list. Keep the command available behind the normal approval
     // flow (handled above) and require confirmation for every new invocation.
@@ -413,7 +507,7 @@ export class PolicyEngine {
         action: 'ask',
         reason: '解释器/包执行器可访问工作区外文件和网络，安全模式需要逐次确认',
       }
-      await auditLogStore.append({
+      await appendPolicyAudit(input, {
         tenantId: input.tenantId,
         sessionId: input.sessionId,
         category: 'cmd',
@@ -435,7 +529,7 @@ export class PolicyEngine {
         action,
         reason: `参数疑似路径穿越: ${traversal.join(' | ')}`,
       }
-      await auditLogStore.append({
+      await appendPolicyAudit(input, {
         tenantId: input.tenantId,
         sessionId: input.sessionId,
         category: 'cmd',
@@ -447,60 +541,15 @@ export class PolicyEngine {
       return decision
     }
 
-    // 3) 按 priority 升序匹配规则
-    const rules = await this.listRules()
-    const argStr = args.join(' ')
-    for (const r of rules) {
-      if (!r.enabled) continue
-      if (r.command !== '*' && r.command !== cmd) continue
-      if (r.argPattern) {
-        try {
-          const re = new RegExp(r.argPattern)
-          if (!re.test(argStr)) continue
-        } catch {
-          // 无效正则：跳过
-          continue
-        }
-      }
-
-      let finalAction = r.action
-      if (mode === 'standard') {
-        // standard 模式：
-        //   deny  → ask  （不硬报错，交用户确认）
-        //   ask   → allow（常规操作自动放行）
-        if (finalAction === 'deny') finalAction = 'ask'
-        else if (finalAction === 'ask') finalAction = 'allow'
-      }
-
-      let reasonSuffix = ''
-      if (mode === 'standard' && r.action !== finalAction) {
-        reasonSuffix = ` (standard: ${r.action}→${finalAction})`
-      }
-
-      const decision: PolicyDecision = {
-        action: finalAction,
-        ruleId: r.id,
-        ruleName: r.name,
-        reason: `命中规则 #${r.id} ${r.name}${reasonSuffix}`,
-      }
-      await auditLogStore.append({
-        tenantId: input.tenantId,
-        sessionId: input.sessionId,
-        category: 'cmd',
-        target: [cmd, ...args].join(' '),
-        decision: finalAction,
-        ruleId: r.id ?? null,
-        reason: decision.reason,
-        details: { securityMode: mode },
-      })
-      return decision
+    // 3) 按 priority 升序匹配数据库规则；项目规则已在通用解释器保护前处理。
+    for (const rule of databaseRules) {
+      if (matchesRule(rule)) return decideRule(rule, false)
     }
-
     // 4) 无规则兜底（DEFAULT_RULES 已注入 default-ask，正常不会到达）
     //    standard 下直接放行，safe 下 ask
     const fallbackAction: PolicyAction = mode === 'standard' ? 'allow' : 'ask'
     const decision: PolicyDecision = { action: fallbackAction, reason: `未命中任何策略，${mode === 'standard' ? '自动放行' : '默认询问'}` }
-    await auditLogStore.append({
+    await appendPolicyAudit(input, {
       tenantId: input.tenantId,
       sessionId: input.sessionId,
       category: 'cmd',
@@ -510,6 +559,96 @@ export class PolicyEngine {
     })
     return decision
   }
+
+  /**
+   * Explain the same policy path used for command execution without writing an
+   * audit event. This is intentionally a dry-run, not a second policy engine.
+   */
+  async check(input: Omit<PolicyDecisionInput, 'dryRun'>): Promise<PolicyCheckResult> {
+    const command = baseName(input.command).toLowerCase()
+    const args = input.args ?? []
+    const mode = input.securityMode ?? getSecurityMode(input.tenantId ?? 'default', input.sessionId ?? '')
+    const projectRules = input.workspaceRoot
+      ? loadProjectPolicyRules({ workspaceRoot: input.workspaceRoot, projectConfigMode: input.projectConfigMode }).rules
+      : []
+    const databaseRules = await this.listRules()
+    const matches = (rule: PolicyRule | ProjectPolicyRule): boolean => {
+      if (!rule.enabled || !matchesPolicyCommand(rule, command)) return false
+      if (!rule.argPattern) return true
+      try { return new RegExp(rule.argPattern).test(args.join(' ')) } catch { return false }
+    }
+    const toMatch = (rule: PolicyRule | ProjectPolicyRule, source: 'project' | 'database'): PolicyRuleMatch => ({
+      source,
+      name: rule.name,
+      command: rule.command,
+      ...(rule.commandPrefix ? { commandPrefix: rule.commandPrefix } : {}),
+      ...(rule.commands?.length ? { commands: rule.commands } : {}),
+      argPattern: rule.argPattern ?? null,
+      ...(rule.justification ? { justification: rule.justification } : {}),
+      ...(rule.match?.length ? { match: rule.match } : {}),
+      ...(rule.notMatch?.length ? { notMatch: rule.notMatch } : {}),
+      action: rule.action,
+      effectiveAction: effectivePolicyAction(rule.action, mode),
+      priority: rule.priority,
+      enabled: rule.enabled,
+      ...(rule.id === undefined ? {} : { id: rule.id }),
+      ...(source === 'project' && 'sourceFile' in rule ? { sourceFile: rule.sourceFile } : {}),
+    })
+    const matchedRules = [
+      ...projectRules.filter(matches).map(rule => ({ rule, projectRule: true, match: toMatch(rule, 'project') })),
+      ...databaseRules.filter(matches).map(rule => ({ rule, projectRule: false, match: toMatch(rule, 'database') })),
+    ].sort(comparePolicyMatches).map(item => item.match)
+    const decision = await this.evaluate({ ...input, args, dryRun: true })
+    const cmdBare = command.replace(/\.(?:exe|cmd|bat|ps1|com)$/i, '')
+    const inlineHits = inlineDeleteHits(args)
+    const isDelete = DELETE_COMMANDS.has(cmdBare) || cmdBare === 'git' && args.some(value => /^clean$/i.test(value))
+    const hardBoundary = isDelete
+      ? 'delete-command' as const
+      : inlineHits.length > 0 && decision.action === 'deny'
+        ? 'inline-delete' as const
+        : detectInjection(args).length > 0 && decision.action === 'deny'
+          ? 'shell-injection' as const
+          : undefined
+    return { command, args: [...args], securityMode: mode, decision, matchedRules, ...(hardBoundary ? { hardBoundary } : {}) }
+  }
+}
+
+type PolicyCandidate = {
+  rule: PolicyRule | ProjectPolicyRule
+  projectRule: boolean
+}
+
+/** Keep dry-run explanations in the exact order used by execution. */
+function comparePolicyMatches(left: PolicyCandidate, right: PolicyCandidate): number {
+  const actionDelta = policyActionRank(right.rule.action) - policyActionRank(left.rule.action)
+  return actionDelta
+    || left.rule.priority - right.rule.priority
+    // Database rules are the stable tie-breaker. A project rule can tighten a
+    // decision, but a same-action/same-priority match must not win by load order.
+    || Number(left.projectRule) - Number(right.projectRule)
+    || left.rule.name.localeCompare(right.rule.name)
+    || ('sourceFile' in left.rule ? left.rule.sourceFile.localeCompare('sourceFile' in right.rule ? right.rule.sourceFile : '') : 0)
+    || ('sourceIndex' in left.rule ? left.rule.sourceIndex : 0) - ('sourceIndex' in right.rule ? right.rule.sourceIndex : 0)
+}
+
+function effectivePolicyAction(action: PolicyAction, mode: SecurityMode): PolicyAction {
+  if (mode !== 'standard') return action
+  if (action === 'deny') return 'ask'
+  if (action === 'ask') return 'allow'
+  return 'allow'
+}
+
+function matchesPolicyCommand(rule: Pick<PolicyRule, 'command' | 'commandPrefix' | 'commands'>, command: string): boolean {
+  if (rule.commands?.length) return rule.commands.some(candidate => candidate === '*' || candidate.toLowerCase() === command)
+  if (rule.commandPrefix) {
+    const prefix = rule.commandPrefix.toLowerCase()
+    return command === prefix || command.startsWith(`${prefix}.`)
+  }
+  return rule.command === '*' || rule.command === command
+}
+
+function policyActionRank(action: PolicyAction): number {
+  return action === 'deny' ? 2 : action === 'ask' ? 1 : 0
 }
 
 function baseName(cmd: string): string {

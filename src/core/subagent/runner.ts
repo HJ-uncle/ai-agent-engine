@@ -568,8 +568,15 @@ export class SubagentRunner {
 }
 
 let singleton: SubagentRunner | undefined
-export function setSubagentConcurrencyLimit(limit: number): void { singleton?.setConcurrencyLimit(limit) }
-export function getSubagentConcurrencyLimit(): number { return singleton?.concurrencyLimit ?? configuredSubagentConcurrency() }
+/** Explicit runtime override; deliberately not persisted as model or launch configuration. */
+let runtimeSubagentConcurrency: number | undefined
+export function setSubagentConcurrencyLimit(limit: number): void {
+  runtimeSubagentConcurrency = limit
+  singleton?.setConcurrencyLimit(limit)
+}
+export function getSubagentConcurrencyLimit(): number {
+  return singleton?.concurrencyLimit ?? runtimeSubagentConcurrency ?? configuredSubagentConcurrency()
+}
 export function getSubagentRunner(): SubagentRunner {
   const store = getSubagentStore()
   if (!singleton || singleton.store !== store) singleton = new SubagentRunner(store)

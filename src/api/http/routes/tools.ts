@@ -4,7 +4,6 @@ import { createToolRegistry } from '../../../tools/registry-factory.js'
 import { paginateArray, success } from '../response.js'
 import { skillsRegistry } from '../../../skills/index.js'
 import { SQLiteAgentStore } from '../../../storage/agent/index.js'
-import { workspaceManager } from '../../../workspace/index.js'
 import { toolSource } from '../../../core/runtime-capabilities.js'
 import { recommendedAgentTools } from '../../../core/agent-management.js'
 import { SessionStore } from '../../../storage/session/index.js'
@@ -13,19 +12,16 @@ import type { AuthContext } from '../../../auth/types.js'
 import { pluginCatalogue, pluginToolDefinitions } from '../../../plugins/catalogue.js'
 import { assertPluginManagementAccess } from '../../../plugins/access.js'
 import { assertMcpManagementAccess } from '../../../storage/mcp/management-service.js'
+import { assertWorkspaceRouteBinding, captureWorkspaceRouteBinding } from '../workspace-request.js'
 
-interface ToolQuery { current?: number; pageSize?: number; agentId?: string; path?: string }
-
-function catalogueWorkspaceRoot(request: FastifyRequest<{ Querystring: ToolQuery }>, tenantId: string): string | undefined {
-  const value: unknown = request.query.path
-  if (value === undefined || value === '') return undefined
-  if (typeof value !== 'string' || value.length > 4096 || /[\u0000-\u001f\u007f]/.test(value)) {
-    throw Object.assign(new Error('path must be a valid workspace directory'), { statusCode: 400 })
-  }
-  try { return workspaceManager.resolveProjectDirectory(tenantId, value) }
-  catch (error) {
-    throw Object.assign(new Error(error instanceof Error ? error.message : 'Workspace directory is not available'), { statusCode: 403 })
-  }
+interface ToolQuery {
+  current?: number
+  pageSize?: number
+  agentId?: string
+  path?: string
+  sessionId?: string
+  workspaceRoot?: string
+  bindingEpoch?: string
 }
 
 export async function toolRoutes(fastify: FastifyInstance) {
@@ -35,7 +31,7 @@ export async function toolRoutes(fastify: FastifyInstance) {
     if (getRequestToolProfile(request) !== 'general') return reply.send(success({ toolkits: [] }))
     const auth = (request as FastifyRequest & { authContext?: AuthContext }).authContext
     const tenantId = auth?.tenantId ?? 'default'
-    if (request.query.path) catalogueWorkspaceRoot(request, tenantId)
+    const workspace = captureWorkspaceRouteBinding(request)
     const binding = request.query.sessionId ? await new SessionStore().getBinding(request.query.sessionId, tenantId) : undefined
     const agentId = binding ? binding.agentId : request.query.agentId
     const agent = agentId ? await agentStore.getById(agentId, tenantId) : undefined
@@ -60,6 +56,7 @@ export async function toolRoutes(fastify: FastifyInstance) {
       return { ...toolkit, available: !reason, ...(reason ? { reason } : {}) }
     })
     const plugins = await pluginCatalogue(tenantId, [agent?.allowedTools])
+    assertWorkspaceRouteBinding(workspace)
     return reply.send(success({ toolkits: [...builtin, ...plugins.map(plugin => agentId && !agent ? { ...plugin, available: false, reason: '绑定的 Agent 已不可用，请重新选择' } : plugin)] }))
   })
 
@@ -68,7 +65,8 @@ export async function toolRoutes(fastify: FastifyInstance) {
     const toolProfile = getRequestToolProfile(request)
     const { current, pageSize, agentId } = request.query
     const tenantId = (request as any).authContext?.tenantId ?? 'default'
-    const workspaceRoot = catalogueWorkspaceRoot(request, tenantId)
+    const workspace = captureWorkspaceRouteBinding(request)
+    const workspaceRoot = workspace.projectRoot
 
     let allowedTools: string[] | null = null
     let allowedSkills: string[] | null = null
@@ -97,6 +95,7 @@ export async function toolRoutes(fastify: FastifyInstance) {
       defaultEnabled: defaultTools.has(t.name),
       ...(t.outputSchema ? { outputSchema: t.outputSchema } : {}),
     }))
+    assertWorkspaceRouteBinding(workspace)
     return reply.code(200).send(paginateArray(toolsList, current, pageSize))
   })
 
@@ -105,7 +104,8 @@ export async function toolRoutes(fastify: FastifyInstance) {
     const toolProfile = getRequestToolProfile(request)
     const { current, pageSize, agentId } = request.query
     const tenantId = (request as any).authContext?.tenantId ?? 'default'
-    const workspaceRoot = catalogueWorkspaceRoot(request, tenantId)
+    const workspace = captureWorkspaceRouteBinding(request)
+    const workspaceRoot = workspace.projectRoot
 
     // 不传 agentId 时：不做任何过滤，返回全量系统工具（用于展示可选工具列表）
     // 传 agentId 时：按 Agent 配置过滤，返回该 Agent 实际可用的工具
@@ -138,12 +138,16 @@ export async function toolRoutes(fastify: FastifyInstance) {
         defaultEnabled: defaultTools.has(t.name),
         ...(t.outputSchema ? { outputSchema: t.outputSchema } : {}),
       }))
+    assertWorkspaceRouteBinding(workspace)
     return reply.code(200).send(paginateArray(toolsList, current, pageSize))
   })
 
   // 获取自定义技能列表（SKILLs 目录中的技能）
-  fastify.get<{ Querystring: { current?: number; pageSize?: number } }>('/external-skills', async (request, reply) => {
-    const skills = skillsRegistry.getSkills()
+  fastify.get<{ Querystring: { current?: number; pageSize?: number; path?: string } }>('/external-skills', async (request, reply) => {
+    const tenantId = (request as any).authContext?.tenantId ?? 'default'
+    const workspace = captureWorkspaceRouteBinding(request)
+    const workspaceRoot = workspace.projectRoot
+    const skills = skillsRegistry.getSkills(workspaceRoot)
     const skillsList = skills.map(s => ({
       name: s.name,
       description: s.description,
@@ -151,6 +155,7 @@ export async function toolRoutes(fastify: FastifyInstance) {
       order: s.order,
     }))
     const { current, pageSize } = request.query
+    assertWorkspaceRouteBinding(workspace)
     return reply.code(200).send(paginateArray(skillsList, current, pageSize))
   })
 }

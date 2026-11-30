@@ -181,7 +181,10 @@ export class WorkspaceManager {
   }
 
   private canonicalPrivateRoot(): string {
-    return canonicalFilePathSync(this.root)
+    // Keep a not-yet-created private root's final path component. canonicalFilePathSync
+    // intentionally folds missing paths to their existing parent, which would make
+    // a sibling project look like the private root until the first session initializes.
+    return fs.existsSync(this.root) ? canonicalFilePathSync(this.root) : path.resolve(this.root)
   }
 
   /** IDs are path components, never user supplied paths. Keep this strict on
@@ -422,6 +425,72 @@ export class WorkspaceManager {
     return bound ? this.validateBoundDirectory(ctx, bound, bindings) : null
   }
 
+  /** Read persisted selections without exposing the private scratch layout as the selected root. */
+  listBoundDirectories(tenantId: string): Array<{ sessionId: string; workspaceRoot: string; bindingEpoch: string }> {
+    this.validateId(tenantId, 'tenantId')
+    const bindings = this.readBindings()
+    const prefix = `${tenantId}\u0000`
+    const result: Array<{ sessionId: string; workspaceRoot: string; bindingEpoch: string }> = []
+    for (const [key, root] of bindings) {
+      if (!key.startsWith(prefix)) continue
+      const sessionId = key.slice(prefix.length)
+      const workspaceRoot = this.validateBoundDirectory({ tenantId, sessionId }, root, bindings)
+      result.push({ sessionId, workspaceRoot, bindingEpoch: bindings.epochs.get(key)! })
+    }
+    return result
+  }
+
+  /** Move a persisted selection to a renamed session without renaming the user's project directory. */
+  renameBoundDirectory(
+    oldContext: Pick<CtxLike, 'tenantId' | 'sessionId'>,
+    nextContext: Pick<CtxLike, 'tenantId' | 'sessionId'>,
+  ): Readonly<WorkspaceBindingSnapshot> | null {
+    this.assertContext(oldContext)
+    this.assertContext(nextContext)
+    const oldKey = this.bindingKey(oldContext)
+    const nextKey = this.bindingKey(nextContext)
+    if (oldKey === nextKey) return this.getBindingSnapshot(oldContext)
+    const session = acquireResourceLease(this.sessionLeaseFile(oldContext), 'workspace session', { tenantId: oldContext.tenantId!, sessionId: oldContext.sessionId! })
+    try {
+      const state = acquireResourceLease(`${this.bindingsFile()}.write.lock`, 'workspace binding state')
+      try {
+        const bindings = this.readBindings()
+        const bound = bindings.get(oldKey)
+        if (!bound) return null
+        if (bindings.has(nextKey)) throw new Error('Target session already has a workspace binding')
+        const validated = this.validateBoundDirectory(oldContext, bound, bindings)
+        const epoch = randomUUID()
+        bindings.delete(oldKey)
+        bindings.epochs.delete(oldKey)
+        bindings.set(nextKey, validated)
+        bindings.epochs.set(nextKey, epoch)
+        this.persistBindings(bindings)
+        return Object.freeze({ root: validated, epoch })
+      } finally { state.release() }
+    } finally { session.release() }
+  }
+  /** Private per-tenant scratch container used only for legacy session history APIs. */
+  getTenantDirectory(tenantId: string): string {
+    this.validateId(tenantId, 'tenantId')
+    return path.join(this.root, tenantId)
+  }
+
+  /** Forget a session selection without deleting the selected user project. */
+  clearBinding(ctx: Pick<CtxLike, 'tenantId' | 'sessionId'>): void {
+    this.assertContext(ctx)
+    const session = acquireResourceLease(this.sessionLeaseFile(ctx), 'workspace session', { tenantId: ctx.tenantId!, sessionId: ctx.sessionId! })
+    try {
+      const state = acquireResourceLease(`${this.bindingsFile()}.write.lock`, 'workspace binding state')
+      try {
+        const bindings = this.readBindings()
+        const key = this.bindingKey(ctx)
+        if (!bindings.has(key)) return
+        bindings.delete(key)
+        bindings.epochs.delete(key)
+        this.persistBindings(bindings)
+      } finally { state.release() }
+    } finally { session.release() }
+  }
   getPaths(ctx: CtxLike): string[] {
     this.assertContext(ctx)
     const child = this.childScope(ctx)
@@ -517,21 +586,23 @@ export class WorkspaceManager {
   /** Catalogue discovery checks the same directory boundary as binding, without
    * changing any session selection. Single-user desktop contexts already allow
    * explicit local projects; authenticated engines require the operator roots. */
-  resolveProjectDirectory(tenantId: string, workspaceRoot: string): string {
+  resolveProjectDirectory(tenantId: string, workspaceRoot: string, allowMissing = false): string {
     this.validateId(tenantId, 'tenantId')
     const authenticated = this.isAuthenticated(tenantId)
-    return this.validateSelectedDirectory(tenantId, workspaceRoot, authenticated || isPersonalAccountTenant(tenantId) ? this.readBindings() : new Map(), authenticated)
+    return this.validateSelectedDirectory(tenantId, workspaceRoot, authenticated || isPersonalAccountTenant(tenantId) ? this.readBindings() : new Map(), authenticated, allowMissing)
   }
 
-  private validateSelectedDirectory(tenantId: string, workspaceRoot: string, bindings: Map<string, string>, restrictToAllowedRoots = true): string {
+  private validateSelectedDirectory(tenantId: string, workspaceRoot: string, bindings: Map<string, string>, restrictToAllowedRoots = true, allowMissing = false): string {
     if (typeof workspaceRoot !== 'string' || workspaceRoot.length > 4096 || /[\u0000-\u001f\u007f]/.test(workspaceRoot)) throw new Error('workspaceRoot must be a valid server path')
     if (!workspaceRoot.trim() || !path.isAbsolute(workspaceRoot)) throw new Error('workspaceRoot must be an absolute server path')
     const resolved = path.resolve(workspaceRoot)
     const actual = canonicalFilePathSync(resolved)
     const allowed = this.allowedRoots.some(base => this.hasAllowedPathSpelling(base, resolved, canonicalFilePathSync(base), actual))
     if (restrictToAllowedRoots && !allowed) throw new Error('workspaceRoot is outside the engine allowed workspace roots')
-    if (!fs.existsSync(resolved) || !fs.statSync(resolved).isDirectory()) throw new Error('workspaceRoot must be an existing directory')
-    const canonical = fs.realpathSync(resolved)
+    const exists = fs.existsSync(resolved)
+    if (!exists && !allowMissing) throw new Error('workspaceRoot must be an existing directory')
+    if (exists && !fs.statSync(resolved).isDirectory()) throw new Error('workspaceRoot must be an existing directory')
+    const canonical = exists ? fs.realpathSync(resolved) : actual
     const canonicalAllowed = this.allowedRoots.some(base => this.isContained(canonicalFilePathSync(base), actual))
     if (restrictToAllowedRoots && !canonicalAllowed) throw new Error('workspaceRoot resolves outside the engine allowed workspace roots')
     // A configured root is an operator allow-list, not a tenant sharing grant.

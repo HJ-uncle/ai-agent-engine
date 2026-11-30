@@ -1,5 +1,5 @@
 {
-  "$comment": "Aether Engine 项目级配置基线。字段留空则回退 .env/DB 默认值；DB 中通过 UI 设置页保存的值优先级更高。用户级 ~/.aether/aether.json 优先级低于本文件。",
+  "$comment": "兼容读取的项目级配置基线。新的项目配置写入 <workspace>/.ae/aether.json；用户级 ~/.aether/aether.json 与可选 profile 在本文件之前，显式 CLI/环境变量和受管配置在本文件之后。",
   "defaultSecurityMode": "standard",
   "osmMode": "balanced"
 }

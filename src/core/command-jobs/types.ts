@@ -15,6 +15,9 @@ export interface CommandJobSnapshot {
   command: string
   args: string[]
   cwd: string
+  /** Workspace binding captured before admission; old snapshots may omit it. */
+  workspaceRoot?: string
+  workspaceBindingEpoch?: string
   background: boolean
   createdAt: number
   updatedAt: number
@@ -87,6 +90,9 @@ export interface CommandJobScope {
   runId?: string
   ownerSessionId?: string
   ownerRunId?: string
+  /** Optional expected binding supplied by an HTTP/CLI caller. */
+  workspaceRoot?: string
+  workspaceBindingEpoch?: string
 }
 
 declare const capturedScopeAuthority: unique symbol
@@ -104,6 +110,9 @@ export interface CommandJobLaunch {
   command: string
   args: string[]
   cwd: string
+  /** Optional caller-captured binding; the manager always captures/validates it itself. */
+  workspaceRoot?: string
+  workspaceBindingEpoch?: string
   background: boolean
   /** Optional deadline. Omit for a command that runs until it exits or is cancelled. */
   timeoutMs?: number

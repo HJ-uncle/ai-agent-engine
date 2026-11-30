@@ -2,12 +2,14 @@
   "name": "aether-engine",
   "version": "2.0.0",
   "type": "module",
+  "author": "HJ-uncle",
   "files": [
     "dist/**",
     "package.json",
     "scripts/apply-node-pty-patch.mjs",
     "scripts/provision-default-admin.mjs",
     "docs/operations/engine-admin.md",
+    "docs/cli.md",
     "scripts/patches/**",
     "README.md"
   ],
@@ -24,7 +26,7 @@
     "memory:migrate": "tsx src/storage/memory/migrate.ts",
     "test": "vitest",
     "test:coverage": "vitest --coverage",
-    "lint": "eslint src/",
+    "lint": "eslint src",
     "typecheck": "tsc --noEmit",
     "test:conv": "tsx sdk/test-conversation-id.ts",
     "test:skills": "tsx sdk/test-skills.ts",
@@ -32,7 +34,8 @@
     "build:sdk": "npm run build && cd sdk-package && npm run build:full",
     "build:sdk:release": "npm run build && cd sdk-package && npm run build:release",
     "build:cdn": "npm run build:sdk && cd sdk-package && npm run cdn:pack",
-    "build:cdn:release": "npm run build:sdk:release && cd sdk-package && npm run cdn:pack"
+    "build:cdn:release": "npm run build:sdk:release && cd sdk-package && npm run cdn:pack",
+    "cli": "tsx src/cli.ts"
   },
   "dependencies": {
     "@anthropic-ai/sdk": "^0.20",
@@ -87,5 +90,8 @@
     "tsx": "^4",
     "typescript": "^5",
     "vitest": "^2.1.9"
+  },
+  "bin": {
+    "aether": "dist/cli.js"
   }
 }

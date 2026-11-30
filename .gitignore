@@ -40,7 +40,25 @@ logs/
 # MCP config (may contain sensitive info)
 mcp.config.json
 .aether/mcp.json
-.ae/
+# Project configuration: keep the non-secret, reviewable contract visible to
+# Git while ignoring MCP credentials, runtime state and ad-hoc local files.
+.ae/*
+!.ae/
+!.ae/aether.json
+!.ae/AE.md
+!.ae/AE.override.md
+!.ae/AGENTS.md
+!.ae/AGENTS.override.md
+!.ae/.agents.md
+!.ae/.agents.override.md
+!.ae/CLAUDE.md
+!.ae/CLAUDE.override.md
+!.ae/skills/
+!.ae/skills/**
+.ae/mcp.json
+.ae/secrets/
+.ae/state/
+.ae/cache/
 
 # OS files
 .DS_Store

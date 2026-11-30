@@ -6,6 +6,7 @@ import { up as up33 } from './migrations/033_account_families.js'
 import { up as up34 } from './migrations/034_account_activation.js'
 import { up as up35 } from './migrations/035_account_admin_audit.js'
 import { up as up36 } from './migrations/036_child_passwords.js'
+import { up as up37 } from './migrations/037_add_agent_runtime_fields.js'
 import { up as up28 } from './migrations/028_task_plans.js'
 import { up as up27 } from './migrations/027_cron_timeout.js'
 import type { Client } from '@libsql/client'
@@ -18,12 +19,12 @@ import { up as up2 } from './migrations/002_add_message_id.js'
 import { up as up3 } from './migrations/003_drop_deleted_at.js'
 import { up as up4 } from './migrations/004_add_agents.js'
 import { up as up5 } from './migrations/005_add_token_usage.js'
-import { up as up6 } from './migrations/006_add_todos_cron.js'
+import { ensureTodoSchema, up as up6 } from './migrations/006_add_todos_cron.js'
 import { up as up7 } from './migrations/007_add_models_management.js'
 import { up as up8 } from './migrations/008_add_agent_allowed_tools.js'
 import { up as up9 } from './migrations/009_add_sessions.js'
 import { up as up10 } from './migrations/010_add_system_config.js'
-import { up as up11 } from './migrations/011_add_security_and_perf.js'
+import { ensureSecuritySchema, up as up11 } from './migrations/011_add_security_and_perf.js'
 import { up as up12 } from './migrations/012_add_message_model_id.js'
 import { up as up13 } from './migrations/013_add_user_name.js'
 import { up as up14 } from './migrations/014_add_model_capabilities.js'
@@ -56,6 +57,19 @@ export function peekOpenDb(): Client | null {
   return client && !client.closed ? client : null
 }
 
+/** Resolve the physical coordination ledger without opening it; null denotes an in-memory ledger. */
+export function mainDatabaseFile(): string | null {
+  const legacyDataPath = process.env.DATA_DIR ?? './data/agent.db'
+  const associatedPath = process.env.AETHER_ASSOCIATED_DB?.trim()
+  // cli-lite keeps model/config/history bodies in files, while this small
+  // compatibility store remains durable for root/admission/subagent and
+  // other cross-process coordination facts. It deliberately never reuses the
+  // legacy agent.db path when an associated store is configured.
+  const dbPath = associatedPath || legacyDataPath
+  const memory = !associatedPath && (process.env.AETHER_SQLITE_MODE === 'memory' || dbPath === ':memory:' || dbPath.startsWith('file::memory:'))
+  return memory ? null : path.resolve(dbPath)
+}
+
 export function getDb(): Client {
   if (client && !client.closed) return client
   if (client?.closed) {
@@ -63,19 +77,14 @@ export function getDb(): Client {
     client = null; initialization = null
   }
 
-  const dbPath = process.env.DATA_DIR ?? './data/agent.db'
-  const dbDir = path.dirname(path.resolve(dbPath))
-
-  if (!fs.existsSync(dbDir)) {
-    fs.mkdirSync(dbDir, { recursive: true })
-  }
-
-  // @libsql/client uses file: prefix for local SQLite
-  const url = `file:${path.resolve(dbPath)}`
+  const dbFile = mainDatabaseFile()
+  if (dbFile) fs.mkdirSync(path.dirname(dbFile), { recursive: true })
+  const url = dbFile ? `file:${dbFile}` : 'file::memory:'
   client = new LocalSqliteProcessClient({ url }, {
     cacheKb: Number(process.env.SQLITE_CACHE_KB ?? 20000),
     mmapBytes: Number(process.env.SQLITE_MMAP_BYTES ?? 268435456),
     busyTimeoutMs: Number(process.env.SQLITE_BUSY_TIMEOUT_MS ?? 5000),
+    inspectOnly: process.env.AETHER_SQLITE_INSPECT_ONLY === '1',
     readyAfter: closingReceipt?.then(() => {}),
   })
 
@@ -117,6 +126,28 @@ export function initDb(): Promise<void> {
 }
 
 async function initializeSchema(db: Client): Promise<void> {
+  // cli-lite starts with an empty coordination database. Conversation/model/
+  // settings bodies live in file backends, while root admission, collaboration,
+  // command jobs and subagent stores create only their own transactional tables
+  // when a request actually enables that capability. Existing databases are
+  // never destructively pruned; AETHER_SQLITE_SCHEMA=full remains the explicit
+  // compatibility escape hatch for legacy deployments.
+  if ((process.env.AETHER_SQLITE_SCHEMA ?? '').trim().toLowerCase() === 'coordination-only') {
+    await db.execute('PRAGMA foreign_keys = ON')
+    // All Work entry points (including a bare first chat) need the stable
+    // session-to-agent association before root admission; no history body is stored here.
+    await up9(db)
+    const sessionColumns = (await db.execute('PRAGMA table_info(sessions)')).rows
+    if (!sessionColumns.some(column => column.name === 'metadata')) await db.execute('ALTER TABLE sessions ADD COLUMN metadata TEXT')
+    // Keep tenant identity scoping and command/network policy + audit intact in lite Work.
+    await up16(db)
+    await ensureSecuritySchema(db)
+    await up31(db)
+    // Reconnection reads session-scoped tasks even if no plan tool was used.
+    await ensureTodoSchema(db)
+    await up28(db)
+    return
+  }
   // 运行完整迁移（所有 CREATE TABLE IF NOT EXISTS，幂等）
   await repairLegacyCronTimeoutSchema(db)
   await up(db)
@@ -155,6 +186,7 @@ async function initializeSchema(db: Client): Promise<void> {
   await up34(db)
   await up35(db)
   await up36(db)
+  await up37(db)
   // 兼容旧数据库：补充新列
   // 必须串行执行并单独捕获异常。SQLite 不支持 ALTER TABLE ADD COLUMN IF NOT EXISTS，
   // 若使用 batch 批量执行，当遇到已存在的列时会抛出异常，导致事务回滚并中断后续的列补充，引发严重的数据不一致隐患。

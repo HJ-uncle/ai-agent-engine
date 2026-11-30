@@ -6,15 +6,16 @@ import { afterEach, beforeEach, expect, it, vi } from 'vitest'
 import { withFileLocks } from '../../../../shared/file-version.js'
 import { workspaceRoutes } from '../workspace.js'
 
-const { resolveSafePath, resolveSafePathForSnapshot, bindingReadGuard, getBoundDirectory, getBindingSnapshot, bindSnapshotAsync } = vi.hoisted(() => ({
+const { resolveSafePath, resolveSafePathForSnapshot, bindingReadGuard, getBoundDirectory, getBindingSnapshot, bindSnapshotAsync, withBindingLease } = vi.hoisted(() => ({
   resolveSafePath: vi.fn(),
   resolveSafePathForSnapshot: vi.fn(),
   bindingReadGuard: vi.fn(),
   getBoundDirectory: vi.fn(),
   getBindingSnapshot: vi.fn(),
-  bindSnapshotAsync: vi.fn()
+  bindSnapshotAsync: vi.fn(),
+  withBindingLease: vi.fn()
 }))
-vi.mock('../../../../workspace/index.js', () => ({ workspaceManager: { resolveSafePath, resolveSafePathForSnapshot, bindingReadGuard, getBoundDirectory, getBindingSnapshot, bindSnapshotAsync } }))
+vi.mock('../../../../workspace/index.js', () => ({ workspaceManager: { resolveSafePath, resolveSafePathForSnapshot, bindingReadGuard, getBoundDirectory, getBindingSnapshot, bindSnapshotAsync, withBindingLease } }))
 let app: FastifyInstance
 let fixture: string
 beforeEach(async () => {
@@ -23,6 +24,14 @@ beforeEach(async () => {
   getBoundDirectory.mockReset()
   getBindingSnapshot.mockReset()
   bindSnapshotAsync.mockReset()
+  withBindingLease.mockReset().mockImplementation(async (_context: unknown, expected: { root: string; epoch: string } | undefined, action: (lease: unknown) => Promise<unknown>) => {
+    const snapshot = expected ?? { root: fixture, epoch: 'test-epoch' }
+    return action({
+      snapshot,
+      assertCurrent: vi.fn(),
+      resource: { file: path.join(fixture, 'binding.lock'), generation: 'test-generation', pid: process.pid }
+    })
+  })
   bindingReadGuard.mockReset().mockImplementation(() => ({ snapshot: { root: fixture, epoch: 'test-epoch' }, assertCurrent: vi.fn() }))
   resolveSafePathForSnapshot.mockReset().mockImplementation((_context, _snapshot, name: string) => path.join(fixture, name))
   app = Fastify()
@@ -52,7 +61,7 @@ it('manual REST writes wait for the same file lock as tools and rollback', async
     sessionId: 'test', path: 'file.txt', content: 'manual edit',
   } }).then(response => response)
   try {
-    await vi.waitFor(() => expect(resolveSafePath).toHaveBeenCalled())
+    await vi.waitFor(() => expect(resolveSafePathForSnapshot).toHaveBeenCalled())
     expect(fs.readFileSync(target, 'utf8')).toBe('initial')
   } finally { release(); await holder }
   expect((await pending).json().code).toBe(200)
@@ -90,7 +99,7 @@ it('racing manual creates cannot truncate an existing file', async () => {
   const pending = app.inject({ method: 'POST', url: '/workspace/file/create', payload: {
     sessionId: 'test', path: 'file.txt',
   } }).then(response => response)
-  try { await vi.waitFor(() => expect(resolveSafePath).toHaveBeenCalled()) }
+  try { await vi.waitFor(() => expect(resolveSafePathForSnapshot).toHaveBeenCalled()) }
   finally { release(); await holder }
   expect((await pending).json().code).toBe(40000)
   expect(fs.readFileSync(target, 'utf8')).toBe('created by another operation')

@@ -11,17 +11,21 @@
  */
 
 import fs from 'node:fs'
-import os from 'node:os'
 import path from 'node:path'
 import { loadExternalSkills, type ExternalSkill } from './external-loader.js'
 import { logger } from '../observability/index.js'
 import { loadProjectSkills, projectSkillRoots } from './project-skills.js'
 import { loadBuiltinOfficeSkills } from './builtin-office.js'
+import { getUserAetherDir } from '../core/aether-config.js'
 
 /** 全局层根目录（集群部署时可设 AETHER_GLOBAL_DIR 指向共享卷） */
 function globalLayerRoot(): string {
-  if (process.env.AETHER_GLOBAL_DIR) return path.resolve(process.env.AETHER_GLOBAL_DIR, 'skills')
-  return path.join(os.homedir(), '.aether', 'skills')
+  return path.join(getUserAetherDir(), 'skills')
+}
+
+/** The Engine may run from a packaged state directory; project discovery follows the launch workspace. */
+function launchProjectRoot(): string {
+  return path.resolve(process.env.WORKSPACE_ROOT?.trim() || process.cwd())
 }
 
 export class SkillsRegistry {
@@ -46,7 +50,7 @@ export class SkillsRegistry {
     this.explicitRoot = skillsRoot || process.env.SKILLS_ROOT ? path.resolve(skillsRoot || process.env.SKILLS_ROOT!) : null
     // Explicit deployments retain their root; auto-discovery reads all legacy
     // layers so creating .ae never hides unrelated existing project skills.
-    const rawRoot = skillsRoot || process.env.SKILLS_ROOT || projectSkillRoots(process.cwd()).find((root) => fs.existsSync(root)) || ''
+    const rawRoot = skillsRoot || process.env.SKILLS_ROOT || projectSkillRoots(launchProjectRoot()).find((root) => fs.existsSync(root)) || ''
 
     // 单 root 模式：显式指定时禁用全局层（保持部署确定性）
     // An explicit argument is a deliberately isolated single-root deployment.
@@ -55,7 +59,7 @@ export class SkillsRegistry {
     this.singleRootMode = Boolean(skillsRoot)
 
     if (rawRoot) {
-      this.skillsRoot = path.resolve(process.cwd(), rawRoot)
+      this.skillsRoot = path.resolve(launchProjectRoot(), rawRoot)
       if (!fs.existsSync(this.skillsRoot)) {
         logger.warn({ root: this.skillsRoot }, 'SkillsRegistry: skills root does not exist')
         this.skillsRoot = null
@@ -80,7 +84,7 @@ export class SkillsRegistry {
     this.reload()
 
     // 启动文件监听（所有存在的层）
-    for (const root of [this.globalRoot, ...(this.explicitRoot ? [this.skillsRoot] : projectSkillRoots(process.cwd()))]) {
+    for (const root of [this.globalRoot, ...(this.explicitRoot ? [this.skillsRoot] : projectSkillRoots(launchProjectRoot()))]) {
       if (!root || !fs.existsSync(root)) continue
       this.watchLayer(root)
     }
@@ -116,7 +120,7 @@ export class SkillsRegistry {
   ensureGlobalLayer(): void {
     if (!this.explicitRoot && process.env.SKILLS_ROOT) this.explicitRoot = path.resolve(process.env.SKILLS_ROOT)
     let changed = false
-    const candidates = this.explicitRoot ? [this.explicitRoot] : projectSkillRoots(process.cwd())
+    const candidates = this.explicitRoot ? [this.explicitRoot] : projectSkillRoots(launchProjectRoot())
     const available = candidates.filter((root) => fs.existsSync(root))
     if (this.skillsRoot !== (available[0] ?? null)) {
       this.skillsRoot = available[0] ?? null
@@ -182,7 +186,7 @@ export class SkillsRegistry {
       }
     }
     if (!this.explicitRoot) {
-      for (const skill of loadProjectSkills(process.cwd())) merged.set(skill.name.toLowerCase(), skill)
+      for (const skill of loadProjectSkills(launchProjectRoot())) merged.set(skill.name.toLowerCase(), skill)
     }
     this.allSkills = [...merged.values()]
     this.skills = this.allSkills.filter((skill) => skill.enabled)
@@ -221,7 +225,7 @@ export class SkillsRegistry {
     } else if (workspaceRoot) {
       return loadProjectSkills(workspaceRoot)
     } else if (!this.explicitRoot) {
-      return loadProjectSkills(process.cwd())
+      return loadProjectSkills(launchProjectRoot())
     } else if (this.skillsRoot) {
       roots.push(this.skillsRoot)
     }

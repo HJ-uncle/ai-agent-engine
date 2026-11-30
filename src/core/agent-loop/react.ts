@@ -1,3 +1,4 @@
+import { inspectionFailure } from '../llm-adapter/data-inspection.js'
 import { isThinkingDisabled } from '../llm-adapter/thinking.js'
 import type { LoopStrategy } from './strategy.js'
 import type { AgentContext } from '../agent-context/index.js'
@@ -1360,7 +1361,8 @@ export class ReActStrategy implements LoopStrategy {
         }
         failureReason = err.name === 'AbortError' || ctx.signal?.aborted ? 'cancelled'
           : err?.code === 'TOKEN_BUDGET_EXCEEDED' ? 'budget' : 'provider_error'
-        failureDiagnostic = err instanceof Error ? err.message : String(err)
+        const refusal = failureReason === 'provider_error' ? inspectionFailure(err) : undefined
+        failureDiagnostic = refusal?.message ?? (err instanceof Error ? err.message : String(err))
         await persistInterruptedPartial()
         const interruptionFrames = await settleInterruptedStream()
         await reportInterruptedPersistenceFailure()
@@ -1377,6 +1379,11 @@ export class ReActStrategy implements LoopStrategy {
             await ctx.runObserver?.onOutcome?.({ status: 'failed', stopReason: 'budget', partialOutput: evidence,
               error: { code: 'TOKEN_BUDGET_EXCEEDED', message, retryable: false } })
             failureNotice = '\n\n' + message + (partialOutput ? '' : '\n\n' + evidence)
+          } else if (refusal) {
+            ctx.logger.warn({ code: refusal.code, direction: refusal.direction, providerRequestId: refusal.providerRequestId }, 'Provider content inspection rejected call')
+            await ctx.runObserver?.onOutcome?.({ status: 'failed', stopReason: 'provider_error', partialOutput,
+              error: { code: refusal.code, message: refusal.message, retryable: false } })
+            failureNotice = '\n\n' + refusal.message
           } else {
             ctx.logger.error({ err }, 'LLM call failed')
             await ctx.runObserver?.onOutcome?.({ status: 'failed', stopReason: 'provider_error', partialOutput,

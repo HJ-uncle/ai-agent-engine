@@ -2,6 +2,7 @@ import { getDb } from '../sqlite/db.js'
 import { v4 as uuidv4 } from 'uuid'
 import type { Client, InValue, Transaction } from '@libsql/client'
 import { AgentConfigurationConflict, agentConfigurationRevision } from './configuration.js'
+import { ensureAgentSchema } from './schema.js'
 
 export interface Agent {
   id: string
@@ -9,12 +10,17 @@ export interface Agent {
   name: string
   description?: string
   systemPrompt?: string
+  /** Optional developer-level instructions for file-backed custom agents. */
+  developerInstructions?: string
   model?: string
+  reasoningEffort?: 'low' | 'medium' | 'high'
   temperature?: number
   skills: string[]
   mcpServers: string[]
   knowledgeBases: string[]
   allowedTools: string[]
+  /** Project-scoped templates default to read-only; persisted DB agents omit this legacy field. */
+  readOnly?: boolean
   createdAt: number
   updatedAt: number
 }
@@ -29,16 +35,19 @@ export class SQLiteAgentStore {
       const id = uuidv4()
 
       await db.execute({
-        sql: `INSERT INTO agents (id, tenant_id, name, description, system_prompt, model, temperature)
-            VALUES (?, ?, ?, ?, ?, ?, ?)`,
+        sql: `INSERT INTO agents (id, tenant_id, name, description, system_prompt, developer_instructions, model, reasoning_effort, temperature, read_only)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
         args: [
           id,
           tenantId,
           input.name,
           input.description ?? null,
           input.systemPrompt ?? null,
+          input.developerInstructions ?? null,
           input.model ?? null,
+          input.reasoningEffort ?? null,
           input.temperature ?? null,
+          input.readOnly == null ? null : input.readOnly ? 1 : 0,
         ]
       })
 
@@ -86,6 +95,10 @@ export class SQLiteAgentStore {
       systemPrompt: row['system_prompt'] ? String(row['system_prompt']) : undefined,
       model: row['model'] ? String(row['model']) : undefined,
       temperature: row['temperature'] != null ? Number(row['temperature']) : undefined,
+      ...(row['developer_instructions'] ? { developerInstructions: String(row['developer_instructions']) } : {}),
+      ...(row['reasoning_effort'] === 'low' || row['reasoning_effort'] === 'medium' || row['reasoning_effort'] === 'high'
+        ? { reasoningEffort: row['reasoning_effort'] } : {}),
+      ...(row['read_only'] == null ? {} : { readOnly: Number(row['read_only']) !== 0 }),
       skills: skills.rows.map(r => String(r['skill_name'])),
       mcpServers: mcpServers.rows.map(r => String(r['mcp_server_name'])),
       knowledgeBases: knowledgeBases.rows.map(r => String(r['knowledge_id'])),
@@ -152,6 +165,10 @@ export class SQLiteAgentStore {
           systemPrompt: row['system_prompt'] ? String(row['system_prompt']) : undefined,
           model: row['model'] ? String(row['model']) : undefined,
           temperature: row['temperature'] != null ? Number(row['temperature']) : undefined,
+          ...(row['developer_instructions'] ? { developerInstructions: String(row['developer_instructions']) } : {}),
+          ...(row['reasoning_effort'] === 'low' || row['reasoning_effort'] === 'medium' || row['reasoning_effort'] === 'high'
+            ? { reasoningEffort: row['reasoning_effort'] } : {}),
+          ...(row['read_only'] == null ? {} : { readOnly: Number(row['read_only']) !== 0 }),
           skills: skillsMap[id] ?? [],
           mcpServers: mcpsMap[id] ?? [],
           knowledgeBases: kbsMap[id] ?? [],
@@ -178,8 +195,11 @@ export class SQLiteAgentStore {
       if (input.name !== undefined) { fields.push('name = ?'); args.push(input.name) }
       if (input.description !== undefined) { fields.push('description = ?'); args.push(input.description) }
       if (input.systemPrompt !== undefined) { fields.push('system_prompt = ?'); args.push(input.systemPrompt) }
+      if (input.developerInstructions !== undefined) { fields.push('developer_instructions = ?'); args.push(input.developerInstructions) }
       if (input.model !== undefined) { fields.push('model = ?'); args.push(input.model) }
+      if (input.reasoningEffort !== undefined) { fields.push('reasoning_effort = ?'); args.push(input.reasoningEffort) }
       if (input.temperature !== undefined) { fields.push('temperature = ?'); args.push(input.temperature) }
+      if (input.readOnly !== undefined) { fields.push('read_only = ?'); args.push(input.readOnly ? 1 : 0) }
 
       const bindingsChanged = input.skills !== undefined || input.mcpServers !== undefined
         || input.knowledgeBases !== undefined || input.allowedTools !== undefined
@@ -263,7 +283,9 @@ export class SQLiteAgentStore {
   }
 
   private async transaction<T>(mode: 'read' | 'write', operation: (db: Transaction) => Promise<T>): Promise<T> {
-    const tx = await getDb().transaction(mode)
+    const db = getDb()
+    await ensureAgentSchema(db)
+    const tx = await db.transaction(mode)
     try {
       const result = await operation(tx)
       await tx.commit()

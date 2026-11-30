@@ -11,9 +11,14 @@
  *
  *   ~/.aether/        用户级配置（全局技能/AE.md/aether.json，优先级低于项目级）
  *
- * 优先级（低 → 高）：
- *   内置默认 → .env → ~/.aether/aether.json → <project>/.ae/aether.json
- *   → DB system_config（UI 设置页） → 请求级透传
+ * 稳定启动配置按字段合并：受管 requirement 是不可降级的约束，受管
+ * default 允许显式 CLI/环境覆盖；其余普通值按以下顺序（低 → 高）解析：
+ *   内置默认 → ~/.aether/aether.json → ~/.aether/profiles/<name>.json
+ *   → <project>/.ae/aether.json → 显式 CLI/环境变量
+ *
+ * 运行中的 settings.json 只承载可变运行设置；它不能重定向启动契约，
+ * 也不能覆盖受管或显式启动值。这样配置文件、Engine、CLI 和 Desktop
+ * 对同一个字段会有唯一且可解释的来源。
  */
 
 import fs from 'node:fs'
@@ -21,6 +26,9 @@ import path from 'node:path'
 import os from 'node:os'
 import { logger } from '../observability/index.js'
 import { firstExistingProjectDataPath, projectDataPath } from './project-storage.js'
+import { DEFAULT_PROJECT_DOC_FALLBACK_FILENAMES } from './runtime-profile.js'
+import type { ProjectConfigMode, RuntimeConfigStore, RuntimeHistoryBackend, RuntimeModelStore, RuntimeProfile, RuntimeSqliteSchema, SqliteMode } from './runtime-profile.js'
+import { isFileConfigEnvKeyAllowed, isManagedConfigEnvKeyAllowed, restrictProjectConfig, restrictProjectEnv, restrictUserEnv } from './config-policy.js'
 
 // ─── 配置结构 ─────────────────────────────────────────────────────────────────
 
@@ -37,7 +45,37 @@ export interface AetherAgentConfig {
   toolOutputMaxChars?: number
 }
 
+export interface AetherAgentsConfig {
+  /** Disable all subagent creation while keeping existing runs inspectable. */
+  enabled?: boolean
+  /** Default model and reasoning level for children without an explicit choice. */
+  defaultModel?: string
+  defaultReasoningEffort?: 'low' | 'medium' | 'high'
+  /** Optional operator/user-facing interruption guidance. */
+  interruptionMessage?: string
+}
+
 export interface AetherConfig {
+  /** Shared Engine launch profile: full or cli-lite. */
+  runtimeProfile?: RuntimeProfile
+  /** File or SQLite model backend. */
+  modelStore?: RuntimeModelStore
+  /** File or SQLite mutable system settings backend. */
+  configStore?: RuntimeConfigStore
+  /** JSONL or SQLite conversation history backend. */
+  historyBackend?: RuntimeHistoryBackend
+  /** Optional in-memory mode for legacy/optional SQLite adapters. */
+  sqliteMode?: SqliteMode
+  /** Physical schema for the associated SQLite store; not a project-owned setting. */
+  sqliteSchema?: RuntimeSqliteSchema
+  /** Trust mode for workspace-owned aether.json. User/operator controlled only. */
+  projectConfigMode?: ProjectConfigMode
+  /** Named user profile under ~/.aether/profiles/<name>.json. */
+  configProfile?: string
+  /** Maximum combined bytes loaded from layered project instruction files. */
+  projectDocMaxBytes?: number
+  /** Fallback instruction filenames after AE.md at each directory level. */
+  projectDocFallbackFilenames?: string[]
   /** 默认安全模式：safe | standard | full-access（→ DEFAULT_SECURITY_MODE） */
   defaultSecurityMode?: 'safe' | 'standard' | 'full-access'
   /** OSM 能力档位：off | balanced | methodology | max（→ OSM_MODE） */
@@ -45,14 +83,15 @@ export interface AetherConfig {
   /** 技能根目录覆盖（→ SKILLS_ROOT），默认自动探测 .ae/skills → .aether/skills → SKILLs/ */
   skillsPath?: string
   agent?: AetherAgentConfig
+  agents?: AetherAgentsConfig
   /** 任意额外的环境变量覆盖（常用于企业受管配置强制注入 API_KEY 等） */
   env?: Record<string, string>
 }
 
 // ─── 文件定位 ─────────────────────────────────────────────────────────────────
 
-export function getProjectAetherDir(): string {
-  return projectDataPath(process.cwd())
+export function getProjectAetherDir(projectRoot = process.cwd()): string {
+  return projectDataPath(projectRoot)
 }
 
 export function getUserAetherDir(): string {
@@ -86,8 +125,34 @@ function readAetherJson(dir: string, filename = 'aether.json'): Partial<AetherCo
   }
 }
 
+function profileName(value: string | undefined): string | undefined {
+  const name = value?.trim()
+  return name && /^[A-Za-z0-9_-]{1,64}$/.test(name) ? name : undefined
+}
+
+function readUserProfile(dir: string): Partial<AetherConfig> | null {
+  const selected = profileName(process.env.AETHER_CONFIG_PROFILE)
+  if (!selected) return null
+  const candidates = [
+    path.join(dir, 'profiles', `${selected}.json`),
+    path.join(dir, `${selected}.config.json`),
+  ]
+  for (const candidate of candidates) {
+    if (fs.existsSync(candidate)) return readAetherJson(path.dirname(candidate), path.basename(candidate))
+  }
+  return null
+}
+
 function isPlainObject(v: unknown): v is Record<string, unknown> {
   return typeof v === 'object' && v !== null && !Array.isArray(v)
+}
+
+function sanitizeFileConfig(value: Partial<AetherConfig>, env: Record<string, string>): Partial<AetherConfig> {
+  if (Object.keys(env).length === 0) {
+    const { env: _ignored, ...rest } = value
+    return rest
+  }
+  return { ...value, env }
 }
 
 /** 深合并（仅一层 agent 子对象；undefined 字段不覆盖） */
@@ -95,8 +160,8 @@ function mergeConfig(base: Partial<AetherConfig>, override: Partial<AetherConfig
   const merged: Partial<AetherConfig> = { ...base }
   for (const [k, v] of Object.entries(override)) {
     if (v === undefined) continue
-    if (k === 'agent' && isPlainObject(v) && isPlainObject(merged.agent)) {
-      merged.agent = { ...merged.agent, ...v } as AetherAgentConfig
+    if ((k === 'agent' || k === 'agents') && isPlainObject(v) && isPlainObject(merged[k])) {
+      ;(merged as Record<string, unknown>)[k] = { ...(merged[k] as Record<string, unknown>), ...v }
     } else {
       ;(merged as Record<string, unknown>)[k] = v
     }
@@ -110,13 +175,18 @@ function mergeConfig(base: Partial<AetherConfig>, override: Partial<AetherConfig
  * 加载并合并用户级 + 项目级 aether.json（项目级优先）。
  * 文件不存在时返回空对象，零配置即可启动。
  */
-export function loadAetherConfig(): Partial<AetherConfig> {
-  const userCfg = readAetherJson(getUserAetherDir())
-  const projectCfg = readAetherJson(path.dirname(firstExistingProjectDataPath(process.cwd(), 'aether.json')))
-  if (!userCfg && !projectCfg) return {}
+export function loadAetherConfig(projectRoot = process.cwd(), userDir = getUserAetherDir()): Partial<AetherConfig> {
+  const userCfg = readAetherJson(userDir)
+  const profileCfg = readUserProfile(userDir)
+  const projectCfg = projectConfigAllowsLaunchConfig(userCfg, profileCfg)
+    ? readAetherJson(path.dirname(firstExistingProjectDataPath(projectRoot, 'aether.json')))
+    : null
+  const safeProjectCfg = projectCfg ? restrictProjectConfig(projectCfg) as Partial<AetherConfig> : null
+  if (!userCfg && !profileCfg && !safeProjectCfg) return {}
   let cfg: Partial<AetherConfig> = {}
-  if (userCfg) cfg = mergeConfig(cfg, userCfg)
-  if (projectCfg) cfg = mergeConfig(cfg, projectCfg)
+  if (userCfg) cfg = mergeConfig(cfg, sanitizeFileConfig(userCfg, restrictUserEnv(userCfg.env)))
+  if (profileCfg) cfg = mergeConfig(cfg, sanitizeFileConfig(profileCfg, restrictUserEnv(profileCfg.env)))
+  if (safeProjectCfg) cfg = mergeConfig(cfg, sanitizeFileConfig(safeProjectCfg, restrictProjectEnv(safeProjectCfg.env)))
   return cfg
 }
 
@@ -129,8 +199,11 @@ export const MANAGED_KEYS = new Set<string>()
 
 export function applyAetherConfigToEnv(cfg: Partial<AetherConfig>, isManaged = false): string[] {
   const applied: string[] = []
-  const setEnv = (key: string, value: string | undefined) => {
+  const setEnv = (key: string, value: string | undefined, force = isManaged) => {
     if (value === undefined) return
+    // Explicit launcher values are the highest local authority. Managed
+    // settings are the only layer allowed to intentionally replace them.
+    if (!force && process.env[key] !== undefined && process.env[key] !== '') return
     process.env[key] = value
     applied.push(key)
     if (isManaged) {
@@ -138,6 +211,27 @@ export function applyAetherConfigToEnv(cfg: Partial<AetherConfig>, isManaged = f
     }
   }
 
+  // Runtime profile is a launch contract. A caller that explicitly selected
+  // one (for example the CLI child process) must not be silently changed by a
+  // project file loaded later in startup.
+  if (process.env.AETHER_RUNTIME_PROFILE === undefined) setEnv('AETHER_RUNTIME_PROFILE', cfg.runtimeProfile)
+  setEnv('AETHER_MODEL_STORE', cfg.modelStore)
+  setEnv('AETHER_CONFIG_STORE', cfg.configStore)
+  setEnv('HISTORY_BACKEND', cfg.historyBackend)
+  setEnv('AETHER_SQLITE_MODE', cfg.sqliteMode)
+  setEnv('AETHER_SQLITE_SCHEMA', cfg.sqliteSchema)
+  setEnv('AETHER_PROJECT_CONFIG_MODE', cfg.projectConfigMode)
+  setEnv('AETHER_CONFIG_PROFILE', cfg.configProfile)
+  if (cfg.projectDocMaxBytes !== undefined && Number.isInteger(cfg.projectDocMaxBytes)) {
+    setEnv('AETHER_PROJECT_DOC_MAX_BYTES', String(Math.min(Math.max(cfg.projectDocMaxBytes, 1024), 1024 * 1024)))
+  }
+  if (cfg.projectDocFallbackFilenames !== undefined) {
+    const filenames = cfg.projectDocFallbackFilenames
+      .filter((value): value is string => typeof value === 'string')
+      .map(value => value.trim())
+      .filter(value => /^[A-Za-z0-9_.-]{1,128}\.md$/i.test(value))
+    setEnv('AETHER_PROJECT_DOC_FALLBACK_FILENAMES', JSON.stringify(filenames.length ? [...new Set(filenames)] : [...DEFAULT_PROJECT_DOC_FALLBACK_FILENAMES]))
+  }
   setEnv('DEFAULT_SECURITY_MODE', cfg.defaultSecurityMode)
   setEnv('OSM_MODE', cfg.osmMode)
   setEnv('SKILLS_ROOT', cfg.skillsPath)
@@ -149,6 +243,7 @@ export function applyAetherConfigToEnv(cfg: Partial<AetherConfig>, isManaged = f
 
   if (cfg.env) {
     for (const [k, v] of Object.entries(cfg.env)) {
+      if (isManaged ? !isManagedConfigEnvKeyAllowed(k) : !isFileConfigEnvKeyAllowed(k)) continue
       setEnv(k, v)
     }
   }
@@ -167,4 +262,23 @@ export function applyAetherConfigToEnv(cfg: Partial<AetherConfig>, isManaged = f
 export function loadManagedConfig(): Partial<AetherConfig> {
   const managedCfg = readAetherJson(getManagedAetherDir(), 'settings.json')
   return managedCfg || {}
+}
+
+/**
+ * Project instructions remain available in all modes, but workspace-owned
+ * launch configuration is only loaded when the resolved trust mode is
+ * `trusted`. The runtime resolver sets this before calling this function in
+ * the Engine process; defaulting to trusted preserves the zero-config local
+ * developer experience for direct callers and older integrations.
+ */
+function projectConfigAllowsLaunchConfig(userCfg: Partial<AetherConfig> | null, profileCfg: Partial<AetherConfig> | null): boolean {
+  const managedCfg = readAetherJson(getManagedAetherDir(), 'settings.json')
+  const mode = String(
+    managedCfg?.projectConfigMode
+      ?? process.env.AETHER_PROJECT_CONFIG_MODE
+      ?? profileCfg?.projectConfigMode
+      ?? userCfg?.projectConfigMode
+      ?? 'trusted',
+  ).trim().toLowerCase()
+  return mode !== 'instructions-only' && mode !== 'disabled'
 }

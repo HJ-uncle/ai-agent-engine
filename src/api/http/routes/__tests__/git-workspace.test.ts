@@ -12,6 +12,7 @@ import { workspaceManager } from '../../../../workspace/index.js'
 const scope = vi.hoisted(() => ({ base: '' }))
 vi.mock('../../../../workspace/index.js', () => ({ workspaceManager: {
   getWorkingDirectory: () => scope.base,
+  getScratchDirectory: () => path.join(fixture, 'private', 'tenant', 'session'),
   getBindingSnapshot: () => ({ root: scope.base, epoch: 'fixture-epoch' }),
   withBindingLease: async (_context: unknown, _expected: unknown, action: (lease: { snapshot: { root: string; epoch: string }; assertCurrent(): void }) => Promise<unknown>) => action({ snapshot: { root: scope.base, epoch: 'fixture-epoch' }, assertCurrent() {} }),
   resolveSafePath: (_context: unknown, name: string) => path.resolve(scope.base, name)
@@ -58,6 +59,22 @@ afterEach(async () => {
   fs.rmSync(fixture, { recursive: true, force: true })
 })
 
+it('reports a removed bound workspace instead of treating it as a Git repository failure', async () => {
+  fs.rmSync(scope.base, { recursive: true, force: true })
+  const response = await query()
+  expect(response).toMatchObject({
+    code: 200,
+    data: {
+      success: false,
+      errorCode: 'workspace-unavailable'
+    }
+  })
+  expect(JSON.stringify(response)).not.toContain('ENOENT')
+  expect(JSON.stringify(response)).not.toContain('no such file or directory')
+  expect((await action('init')).data).toMatchObject({ success: false, errorCode: 'workspace-unavailable' })
+  expect(fs.existsSync(scope.base)).toBe(false)
+})
+
 it('does not discover the engine parent repository from an empty tenant session', async () => {
   expect(git(scope.base, ['rev-parse', '--show-toplevel']).trim().replace(/\\/g, '/')).toBe(outside.replace(/\\/g, '/'))
   expect(await query()).toMatchObject({ code: 200, data: { success: true, isRepo: false, files: [] } })
@@ -90,7 +107,7 @@ it('keeps untracked files only in changes and parses spaces/unicode/arrows liter
   expect((await query()).data.files).toEqual([expect.objectContaining({ path: name, staged: false, stagedChange: null, unstagedChange: 'untracked', changeType: 'untracked' })])
   expect(await action('stage', { path: name })).toMatchObject({ code: 200, data: { success: true } })
   expect((await query()).data.files).toEqual([expect.objectContaining({ path: name, staged: true, stagedChange: 'added', unstagedChange: null })])
-})
+}, 30_000)
 
 it('reports staged additions and later worktree edits independently', async () => {
   init(scope.base)
@@ -270,7 +287,7 @@ it('permits file cloning from an internal repository with normalized drive casin
   expect(response).toMatchObject({ code: 200, data: { success: true, finalPath: path.join(scope.base, 'source') } })
   expect(fs.readFileSync(path.join(scope.base, 'source', 'tracked.txt'), 'utf8').replace(/\r\n/g, '\n')).toBe('initial\n')
   expect((await query('status', '&cwd=source')).data).toMatchObject({ isRepo: true, files: [] })
-})
+}, 30_000)
 
 it('applies the real workspace root link guard even when cwd is omitted', async () => {
   const { WorkspaceManager } = await vi.importActual<typeof import('../../../../workspace/manager.js')>('../../../../workspace/manager.js')

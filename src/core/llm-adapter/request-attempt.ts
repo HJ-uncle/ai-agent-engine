@@ -1,3 +1,4 @@
+import { inspectionFailure } from './data-inspection.js'
 import { randomUUID } from 'node:crypto'
 import { requestDispatchDiagnostic } from './dispatch-diagnostics.js'
 import type { LLMAdapterOptions, RequestAttemptUsage } from './types.js'
@@ -48,7 +49,7 @@ export async function observeRequest<T>(
     return result
   } catch (error) {
     if (isAbortError(error, options?.signal)) outcome = 'cancelled'
-    throw error
+    throw inspectionFailure(error) ?? error
   } finally { await finish(outcome, usage) }
 }
 
@@ -60,7 +61,7 @@ export async function observeStreamRequest<T>(
   const finish = await begin(options, provider, model)
   let stream: AsyncIterable<T>
   try { throwIfAborted(options?.signal); stream = await request() }
-  catch (error) { await finish(isAbortError(error, options?.signal) ? 'cancelled' : 'failed'); throw error }
+  catch (error) { await finish(isAbortError(error, options?.signal) ? 'cancelled' : 'failed'); throw inspectionFailure(error) ?? error }
   return (async function* () {
     let outcome: Outcome = 'cancelled'
     let usage: RequestAttemptUsage | undefined
@@ -77,7 +78,7 @@ export async function observeStreamRequest<T>(
         code: 'INCOMPLETE_STREAM', retryable: true,
       })
       outcome = 'succeeded'
-    } catch (error) { outcome = isAbortError(error, options?.signal) ? 'cancelled' : 'failed'; throw error }
+    } catch (error) { outcome = isAbortError(error, options?.signal) ? 'cancelled' : 'failed'; throw inspectionFailure(error) ?? error }
     finally { await finish(outcome, usage) }
   })()
 }

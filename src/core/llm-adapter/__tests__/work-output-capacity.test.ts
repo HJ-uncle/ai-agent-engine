@@ -125,7 +125,7 @@ describe('Work defaults use available output capacity across actual provider rec
     expect(f.execute.mock.calls[0].slice(0, 2)).toEqual(['write_file', input])
     expect([...f.files.entries()]).toEqual([[input.path, input.content]])
     expect(frames.filter(frame => !frame.startsWith('\x00__')).join('')).toBe(RESULT)
-    expect(f.outcomes).toEqual([{ status: 'succeeded', output: RESULT, stopReason: 'completed' }])
+    expect(f.outcomes).toEqual([{ status: 'succeeded', output: RESULT, finalOutput: RESULT, stopReason: 'completed' }])
     const segments = f.history.filter(message => message.metadata?.outputReasoningRecovery)
     expect(segments).toHaveLength(3)
     expect(segments.every(message => message.metadata?.responseDiagnostics?.providerStream?.protocol === 'anthropic')).toBe(true)

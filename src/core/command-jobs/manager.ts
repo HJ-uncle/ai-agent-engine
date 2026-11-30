@@ -1,3 +1,4 @@
+import path from 'node:path'
 import { spawn, type ChildProcess } from 'node:child_process'
 import { randomUUID } from 'node:crypto'
 import { StringDecoder } from 'node:string_decoder'
@@ -7,13 +8,15 @@ import { ExecutionParkError, throwIfAborted } from '../utils/abort.js'
 import { stopCommandProcessTree } from './process-tree.js'
 import { createCommandLaunchPlan } from './launch-plan.js'
 import { getCommandOutputFiles, type CommandOutputReader } from './output-files.js'
+import { workspaceManager } from '../../workspace/index.js'
+import type { WorkspaceBindingGuard, WorkspaceBindingSnapshot } from '../../workspace/manager.js'
 import { COMMAND_OUTPUT_BYTES, COMMAND_PAGE_BYTES, commandJobIsTerminal,
   type CommandJobLaunch, type CommandJobOutput, type CommandJobScope, type CommandJobSnapshot, type CommandOutputEntry, type CommandOutputOptions, type CommandScopeCapture, type CommandChangeObserver } from './types.js'
 
 const schemas = new WeakMap<Client, Promise<void>>()
 const writeGates = new WeakMap<Client, Promise<void>>()
 
-interface StoredJob { tenantId: string; job: CommandJobSnapshot; entries: CommandOutputEntry[]; outputStorageVersion?: number }
+interface StoredJob { tenantId: string; job: CommandJobSnapshot; entries: CommandOutputEntry[]; outputStorageVersion?: number; bindingGuard?: WorkspaceBindingGuard }
 interface LiveJob extends StoredJob {
   db: Client
   child?: ChildProcess
@@ -41,6 +44,8 @@ interface LiveJob extends StoredJob {
   persistedVersion: number
   changeObserver?: CommandChangeObserver
   wasSpawned?: boolean
+  binding: WorkspaceBindingSnapshot
+  launchErrorCode?: string
 }
 
 export interface CommandJobManagerOptions {
@@ -63,7 +68,38 @@ const scopeMatches = (stored: StoredJob, scope: CommandJobScope) => stored.tenan
   (scope.ownerSessionId === undefined || stored.job.ownerSessionId === scope.ownerSessionId) &&
   (scope.ownerRunId === undefined || stored.job.ownerRunId === scope.ownerRunId)
 const badRequest = (message: string) => Object.assign(new Error(message), { statusCode: 400, code: 'COMMAND_CURSOR_INVALID' })
+const workspaceConflict = (message = 'Command job workspace binding is stale') =>
+  Object.assign(new Error(message), { statusCode: 409, code: 'COMMAND_JOB_WORKSPACE_CHANGED', commandCode: 'COMMAND_WORKSPACE_CHANGED' })
 const clone = <T>(value: T): T => structuredClone(value)
+
+type StoredBinding = WorkspaceBindingSnapshot | null | undefined
+
+const expectedBinding = (value: Pick<CommandJobScope, 'workspaceRoot' | 'workspaceBindingEpoch'> | Pick<CommandJobLaunch, 'workspaceRoot' | 'workspaceBindingEpoch'>): WorkspaceBindingSnapshot | undefined => {
+  const hasRoot = value.workspaceRoot !== undefined
+  const hasEpoch = value.workspaceBindingEpoch !== undefined
+  if (hasRoot !== hasEpoch || hasRoot && (!value.workspaceRoot || !value.workspaceBindingEpoch)) {
+    throw Object.assign(new Error('workspaceRoot and workspaceBindingEpoch must be provided together'), { statusCode: 400, code: 'COMMAND_WORKSPACE_BINDING_INVALID' })
+  }
+  return hasRoot ? { root: value.workspaceRoot!, epoch: value.workspaceBindingEpoch! } : undefined
+}
+
+const workspaceContext = (tenantId: string, sessionId: string, fallbackRoot: string) => {
+  const root = path.resolve(fallbackRoot)
+  return { tenantId, sessionId, cwd: root, projectRoot: root, workspacePaths: [root], scratchDir: root }
+}
+
+const storedBinding = (job: CommandJobSnapshot): StoredBinding => {
+  const hasRoot = job.workspaceRoot !== undefined
+  const hasEpoch = job.workspaceBindingEpoch !== undefined
+  if (hasRoot !== hasEpoch) return null
+  return hasRoot ? { root: job.workspaceRoot!, epoch: job.workspaceBindingEpoch! } : undefined
+}
+
+const sameRoot = (left: string, right: string): boolean => path.resolve(left) === path.resolve(right)
+const isContained = (base: string, target: string): boolean => {
+  const relative = path.relative(path.resolve(base), path.resolve(target))
+  return relative === '' || (!path.isAbsolute(relative) && relative !== '..' && !relative.startsWith('..' + path.sep))
+}
 
 /** Same-process command handles, with bounded durable tails for reload/restart inspection. */
 export class CommandJobManager {
@@ -90,6 +126,61 @@ export class CommandJobManager {
   }
 
   private get db(): Client { return this.options.db ?? getDb() }
+
+  /** Capture the session's binding before any durable admission work begins. */
+  private captureLaunchBinding(input: CommandJobLaunch): WorkspaceBindingGuard {
+    const expected = expectedBinding(input)
+    const guard = workspaceManager.bindingReadGuard(workspaceContext(input.tenantId, input.sessionId, input.cwd), expected)
+    if (!isContained(guard.snapshot.root, input.cwd)) {
+      throw Object.assign(new Error('Command cwd is outside the session workspace'), { statusCode: 403, code: 'COMMAND_WORKSPACE_PATH_INVALID' })
+    }
+    return guard
+  }
+
+  private bindingForJob(scope: CommandJobScope, job: CommandJobSnapshot): WorkspaceBindingGuard | null {
+    const expected = expectedBinding(scope)
+    const fallbackRoot = job.workspaceRoot ?? job.cwd
+    let guard: WorkspaceBindingGuard
+    try {
+      guard = workspaceManager.bindingReadGuard(workspaceContext(scope.tenantId, scope.sessionId, fallbackRoot), expected)
+    } catch (error) {
+      if (error instanceof Error && 'statusCode' in error && error.statusCode === 400) throw error
+      return null
+    }
+    const binding = storedBinding(job)
+    if (binding === null) return null
+    if (binding) return sameRoot(guard.snapshot.root, binding.root) && guard.snapshot.epoch === binding.epoch ? guard : null
+    // Snapshots written before binding metadata existed are only visible while
+    // their recorded cwd remains inside the current binding. This is a
+    // conservative compatibility path: a persisted rebind to another root
+    // makes the legacy job invisible instead of guessing its old epoch.
+    return isContained(guard.snapshot.root, job.cwd) ? guard : null
+  }
+
+  private assertBindingCurrent(stored: StoredJob): void {
+    try { stored.bindingGuard?.assertCurrent() }
+    catch (error) { throw workspaceConflict(error instanceof Error ? error.message : undefined) }
+  }
+
+  private jobMatchesBinding(job: CommandJobSnapshot, binding: WorkspaceBindingSnapshot): boolean {
+    const stored = storedBinding(job)
+    if (stored === null) return false
+    if (stored) return sameRoot(stored.root, binding.root) && stored.epoch === binding.epoch
+    return isContained(binding.root, job.cwd)
+  }
+
+  private admissionMatchesBinding(scope: CommandJobScope, input: CommandJobLaunch): boolean {
+    const expected = expectedBinding(scope)
+    const fallbackRoot = input.workspaceRoot ?? input.cwd
+    let guard: WorkspaceBindingGuard
+    try {
+      guard = workspaceManager.bindingReadGuard(workspaceContext(scope.tenantId, scope.sessionId, fallbackRoot), expected)
+    } catch { return false }
+    const binding = input.workspaceRoot && input.workspaceBindingEpoch
+      ? { root: input.workspaceRoot, epoch: input.workspaceBindingEpoch }
+      : guard.snapshot
+    return sameRoot(guard.snapshot.root, binding.root) && guard.snapshot.epoch === binding.epoch
+  }
 
   private async writeTransaction(db: Client): Promise<Transaction> {
     const files = await getCommandOutputFiles(db, this.options.isolatedOutputRoot)
@@ -439,6 +530,8 @@ export class CommandJobManager {
   }
 
   private async startAdmitted(input: CommandJobLaunch, admission: Admission): Promise<CommandJobSnapshot> {
+    const bindingGuard = this.captureLaunchBinding(input)
+    const binding = bindingGuard.snapshot
     await this.initialize()
     throwIfAborted(input.signal)
     if (this.db !== admission.db) throw new Error('Command datasource changed during admission')
@@ -452,12 +545,13 @@ export class CommandJobManager {
       schemaVersion: 1, jobId: randomUUID(), sessionId: input.sessionId, ownerSessionId: input.ownerSessionId,
       runId: input.runId, ownerRunId: input.ownerRunId, turnId: input.turnId, toolCallId: input.toolCallId,
       version: 1, status: 'running', command: input.command, args: [...input.args], cwd: input.cwd,
+      workspaceRoot: binding.root, workspaceBindingEpoch: binding.epoch,
       background: input.background, createdAt: now, updatedAt: now, exitCode: null, signal: null, cursor: 0, earliestCursor: 0,
     }
     let resolve!: (value: CommandJobSnapshot) => void
     const completion = new Promise<CommandJobSnapshot>(done => { resolve = done })
     const live: LiveJob = { db: admission.db, tenantId: input.tenantId, job, entries: [], outputStorageVersion: 1, retainedBytes: 0, completion, resolve, persistedVersion: 0,
-      closed: false, cleanupSignal: () => {}, writes: Promise.resolve(), pendingOutput: [], pendingOutputBytes: 0, outputPaused: false }
+      closed: false, cleanupSignal: () => {}, writes: Promise.resolve(), pendingOutput: [], pendingOutputBytes: 0, outputPaused: false, binding, bindingGuard }
     admission.live = live
     try {
       await this.persist(live)
@@ -474,6 +568,10 @@ export class CommandJobManager {
       }
       throwIfAborted(input.signal)
       if (this.stopping || admission.cancelled) throw new Error('Command service or owner is stopping')
+      try { bindingGuard.assertCurrent() } catch (error) {
+        live.launchErrorCode = 'COMMAND_WORKSPACE_CHANGED'
+        throw workspaceConflict(error instanceof Error ? error.message : undefined)
+      }
       this.active.set(job.jobId, live)
       const windows = process.platform === 'win32'
       const plan = createCommandLaunchPlan(input.command, input.args, input.cwd, input.env)
@@ -542,7 +640,7 @@ export class CommandJobManager {
     job.exitCode = code; job.signal = signal
     job.status = live.stopError ? 'failed' : live.stopReason ?? (error || code !== 0 ? 'failed' : 'succeeded')
     if (live.stopError) job.error = { code: 'COMMAND_TERMINATION_FAILED', message: live.stopError.message }
-    else if (error && !live.stopReason) job.error = { code: 'COMMAND_SPAWN_FAILED', message: error.message }
+    else if (error && !live.stopReason) job.error = { code: live.launchErrorCode ?? 'COMMAND_SPAWN_FAILED', message: error.message }
     else if (!live.stopReason && code !== 0) job.error = { code: 'COMMAND_EXIT_FAILED', message: `Command exited with ${signal ? `signal ${signal}` : `code ${code}`}` }
     job.version++; job.updatedAt = job.finishedAt = Date.now()
     try { await this.persist(live) } catch (persistError) {
@@ -591,27 +689,54 @@ export class CommandJobManager {
   private async lookup(scope: CommandJobScope, jobId: string, includeEntries = false): Promise<StoredJob | null> {
     await this.initialize()
     const live = this.active.get(jobId)
-    if (live) return scopeMatches(live, scope) ? live : null
+    if (live) {
+      if (!scopeMatches(live, scope)) return null
+      const guard = this.bindingForJob(scope, live.job)
+      if (!guard) return null
+      live.bindingGuard = guard
+      return live
+    }
     const result = await this.db.execute({ sql: `SELECT tenant_id,snapshot,storage_version${includeEntries ? ',entries' : ''} FROM command_jobs WHERE tenant_id=? AND session_id=? AND job_id=?`,
       args: [scope.tenantId, scope.sessionId, jobId] })
     if (!result.rows[0]) return null
     const row = result.rows[0]
-    const stored = { tenantId: String(row.tenant_id), job: JSON.parse(String(row.snapshot)) as CommandJobSnapshot,
+    const stored: StoredJob = { tenantId: String(row.tenant_id), job: JSON.parse(String(row.snapshot)) as CommandJobSnapshot,
       entries: includeEntries ? JSON.parse(String(row.entries)) as CommandOutputEntry[] : [], outputStorageVersion: Number(row.storage_version) }
-    return scopeMatches(stored, scope) ? stored : null
+    if (!scopeMatches(stored, scope)) return null
+    const guard = this.bindingForJob(scope, stored.job)
+    return guard ? { ...stored, bindingGuard: guard } : null
   }
 
   async get(scope: CommandJobScope, jobId: string): Promise<CommandJobSnapshot | null> {
     const stored = await this.lookup(scope, jobId, false)
-    return stored ? clone(stored.job) : null
+    if (!stored) return null
+    this.assertBindingCurrent(stored)
+    return clone(stored.job)
   }
 
   async list(scope: CommandJobScope): Promise<CommandJobSnapshot[]> {
     await this.initialize()
     const result = await this.db.execute({ sql: 'SELECT tenant_id,snapshot FROM command_jobs WHERE tenant_id=? AND session_id=?', args: [scope.tenantId, scope.sessionId] })
-    return result.rows.map(row => this.active.get(JSON.parse(String(row.snapshot)).jobId) ?? {
-      tenantId: String(row.tenant_id), job: JSON.parse(String(row.snapshot)) as CommandJobSnapshot, entries: [],
-    }).filter(stored => scopeMatches(stored, scope)).map(stored => clone(stored.job)).sort((a, b) => a.createdAt - b.createdAt || a.jobId.localeCompare(b.jobId))
+    const stored = result.rows.map(row => {
+      const parsed = JSON.parse(String(row.snapshot)) as CommandJobSnapshot
+      return this.active.get(parsed.jobId) ?? { tenantId: String(row.tenant_id), job: parsed, entries: [] }
+    }).filter(job => scopeMatches(job, scope))
+    if (!stored.length) {
+      expectedBinding(scope)
+      return []
+    }
+    const first = stored[0].job
+    let guard: WorkspaceBindingGuard
+    try {
+      guard = workspaceManager.bindingReadGuard(workspaceContext(scope.tenantId, scope.sessionId,
+        scope.workspaceRoot ?? first.workspaceRoot ?? first.cwd), expectedBinding(scope))
+    } catch (error) {
+      if (error instanceof Error && 'statusCode' in error && error.statusCode === 400) throw error
+      return []
+    }
+    const visible = stored.filter(job => this.jobMatchesBinding(job.job, guard.snapshot)).map(job => clone(job.job))
+    try { guard.assertCurrent() } catch (error) { throw workspaceConflict(error instanceof Error ? error.message : undefined) }
+    return visible.sort((a, b) => a.createdAt - b.createdAt || a.jobId.localeCompare(b.jobId))
   }
 
   /**
@@ -621,6 +746,29 @@ export class CommandJobManager {
    * workspace; command arguments and output are deliberately omitted by the
    * caller before persisting a wait receipt.
    */
+  /** Stop in-process commands captured under a binding that is being replaced.
+   * A stale job must not remain a write-capable process after the session moves. */
+  async cancelForWorkspaceChange(tenantId: string, sessionId: string, previous: WorkspaceBindingSnapshot, next: WorkspaceBindingSnapshot): Promise<void> {
+    if (sameRoot(previous.root, next.root) && previous.epoch === next.epoch) return
+    for (const admission of this.admissions) {
+      if (admission.input.tenantId !== tenantId || admission.input.sessionId !== sessionId) continue
+      const captured = expectedBinding(admission.input)
+      const belongs = captured
+        ? sameRoot(captured.root, previous.root) && captured.epoch === previous.epoch
+        : isContained(previous.root, admission.input.cwd)
+      if (belongs) admission.cancelled = true
+    }
+    const liveJobs = [...this.active.values()].filter(live =>
+      live.tenantId === tenantId && live.job.sessionId === sessionId &&
+      sameRoot(live.binding.root, previous.root) && live.binding.epoch === previous.epoch)
+    const errors: unknown[] = []
+    for (const live of liveJobs) {
+      try { await this.stop(live, 'cancelled', 'Workspace binding changed; command cancelled') }
+      catch (error) { errors.push(error) }
+    }
+    if (errors.length) throw workspaceConflict('Workspace changed, but one or more command jobs could not be stopped')
+  }
+
   async listActiveForTenant(tenantId: string): Promise<CommandJobSnapshot[]> {
     await this.initialize()
     const result = await this.db.execute({
@@ -640,14 +788,17 @@ export class CommandJobManager {
   async output(scope: CommandJobScope, jobId: string, options: CommandOutputOptions = {}): Promise<CommandJobOutput | null> {
     let stored = await this.lookup(scope, jobId, false)
     if (!stored) return null
+    this.assertBindingCurrent(stored)
     // Flush a live job before reading so the API has one durable, gap-free cursor.
     const live = this.active.get(jobId)
     if (live) {
       if (live.pendingOutput.length || live.pendingWrite || live.persistedVersion < live.job.version) await this.persist(live)
       stored = await this.lookup(scope, jobId, false)
       if (!stored) return null
+      this.assertBindingCurrent(stored)
     }
     await this.migrateLegacyOutput(stored)
+    this.assertBindingCurrent(stored)
     stored = { ...stored, job: clone(stored.job), entries: [] }
     if (options.tail !== undefined && typeof options.tail !== 'boolean') throw badRequest('tail must be boolean')
     if (options.tail && (options.cursor !== undefined || options.cursorOffset !== undefined)) throw badRequest('tail cannot be combined with cursor or cursorOffset')
@@ -760,6 +911,7 @@ export class CommandJobManager {
     if (cursorOffset && !entries.length) throw badRequest('cursorOffset has no corresponding output entry')
     const legacyMore = stored.outputStorageVersion === 0 && nextCursor < stored.job.cursor
       ? Number((await this.db.execute({ sql: 'SELECT tail_migrated FROM command_jobs WHERE job_id=?', args: [jobId] })).rows[0]?.tail_migrated) === 0 : false
+    this.assertBindingCurrent(stored)
     return clone({ job: stored.job, entries, nextCursor, ...(partial ? { nextOffset } : {}), earliestCursor,
       truncated: !options.tail && cursor < earliestCursor, hasMore: more.rows.length > 0 || legacyMore, ...(options.tail ? { tail: true as const } : {}) })
   }
@@ -770,9 +922,10 @@ export class CommandJobManager {
     const stored = await this.lookup(scope, jobId, false)
     throwIfAborted(signal)
     if (!stored) return null
+    this.assertBindingCurrent(stored)
     const live = this.active.get(jobId)
     if (!live) return clone(stored.job)
-    return new Promise((resolve, reject) => {
+    const result = await new Promise<CommandJobSnapshot>((resolve, reject) => {
       const cleanup = () => { live.completionWaiters?.delete(done); signal?.removeEventListener('abort', abort) }
       const done = (job: CommandJobSnapshot) => { cleanup(); resolve(job) }
       const abort = () => { cleanup(); reject(signal?.reason ?? new DOMException('Operation cancelled', 'AbortError')) }
@@ -780,46 +933,62 @@ export class CommandJobManager {
       signal?.addEventListener('abort', abort, { once: true })
       if (signal?.aborted) abort()
     })
+    this.assertBindingCurrent(stored)
+    return result
   }
 
   async wait(scope: CommandJobScope, jobId: string): Promise<CommandJobSnapshot | null> {
     const stored = await this.lookup(scope, jobId)
     if (!stored) return null
+    this.assertBindingCurrent(stored)
     const live = this.active.get(jobId)
-    return live ? live.completion : clone(stored.job)
+    if (!live) return clone(stored.job)
+    const result = await live.completion
+    this.assertBindingCurrent(stored)
+    return result
   }
 
   async restart(scope: CommandJobScope, jobId: string, launch: Pick<CommandJobLaunch, 'cwd' | 'env'>): Promise<CommandJobSnapshot | null> {
     const stored = await this.lookup(scope, jobId)
     if (!stored) return null
+    this.assertBindingCurrent(stored)
     if (!stored.job.background || !commandJobIsTerminal(stored.job.status)) {
       throw Object.assign(new Error('Only a terminal background command job can be restarted'), { statusCode: 409, code: 'COMMAND_JOB_NOT_TERMINAL' })
     }
+    const binding = storedBinding(stored.job) ?? stored.bindingGuard?.snapshot
     // A restart is a new top-level user action, never a continuation of the old run/tool ownership.
     return this.start({ tenantId: scope.tenantId, sessionId: scope.sessionId, ownerSessionId: scope.sessionId,
-      command: stored.job.command, args: [...stored.job.args], cwd: launch.cwd, background: stored.job.background, env: { ...launch.env } })
+      command: stored.job.command, args: [...stored.job.args], cwd: launch.cwd, background: stored.job.background, env: { ...launch.env },
+      ...(binding ? { workspaceRoot: binding.root, workspaceBindingEpoch: binding.epoch } : {}) })
   }
 
   async delete(scope: CommandJobScope, jobId: string): Promise<boolean> {
     const stored = await this.lookup(scope, jobId)
     if (!stored) return false
+    this.assertBindingCurrent(stored)
     if (!stored.job.background || !commandJobIsTerminal(stored.job.status)) {
       throw Object.assign(new Error('Only a terminal background command job can be deleted'), { statusCode: 409, code: 'COMMAND_JOB_NOT_TERMINAL' })
     }
     await this.writeBatch(this.db, [
-      { sql: 'INSERT OR IGNORE INTO command_output_gc(tenant_id,session_id,job_id) VALUES(?,?,?)', args: [scope.tenantId, scope.sessionId, jobId] },
-      { sql: 'DELETE FROM command_job_output WHERE tenant_id=? AND session_id=? AND job_id=?', args: [scope.tenantId, scope.sessionId, jobId] },
-      { sql: "DELETE FROM command_jobs WHERE tenant_id=? AND session_id=? AND job_id=? AND status NOT IN ('running','cancelling')", args: [scope.tenantId, scope.sessionId, jobId] },
+      { sql: 'INSERT OR IGNORE INTO command_output_gc(tenant_id,session_id,job_id) VALUES(?,?,?)', args: [stored.tenantId, stored.job.sessionId, jobId] },
+      { sql: 'DELETE FROM command_job_output WHERE tenant_id=? AND session_id=? AND job_id=?', args: [stored.tenantId, stored.job.sessionId, jobId] },
+      { sql: "DELETE FROM command_jobs WHERE tenant_id=? AND session_id=? AND job_id=? AND status NOT IN ('running','cancelling')", args: [stored.tenantId, stored.job.sessionId, jobId] },
     ])
+    this.assertBindingCurrent(stored)
     await this.collectOutputFiles(this.db, jobId)
+    this.assertBindingCurrent(stored)
     return true
   }
 
   async cancel(scope: CommandJobScope, jobId: string, reason = 'Stopped by user'): Promise<CommandJobSnapshot | null> {
     const stored = await this.lookup(scope, jobId)
     if (!stored) return null
+    this.assertBindingCurrent(stored)
     const live = this.active.get(jobId)
-    return live ? this.stop(live, 'cancelled', reason) : clone(stored.job)
+    if (!live) return clone(stored.job)
+    const result = await this.stop(live, 'cancelled', reason)
+    this.assertBindingCurrent(stored)
+    return result
   }
 
   captureScope(scope: CommandJobScope): CommandScopeCapture {
@@ -828,8 +997,9 @@ export class CommandJobManager {
       admission.input.tenantId === scope.tenantId && admission.input.sessionId === scope.sessionId &&
       (scope.runId === undefined || admission.input.runId === scope.runId) &&
       (scope.ownerSessionId === undefined || admission.input.ownerSessionId === scope.ownerSessionId) &&
-      (scope.ownerRunId === undefined || admission.input.ownerRunId === scope.ownerRunId))
-    const jobs = [...this.active.values()].filter(job => job.db === db && scopeMatches(job, scope))
+      (scope.ownerRunId === undefined || admission.input.ownerRunId === scope.ownerRunId) &&
+      this.admissionMatchesBinding(scope, admission.input))
+    const jobs = [...this.active.values()].filter(job => job.db === db && scopeMatches(job, scope) && this.bindingForJob(scope, job.job) !== null)
     const capture = Object.freeze({}) as CommandScopeCapture
     this.capturedScopes.set(capture, { db, admissions, jobs })
     return capture

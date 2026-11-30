@@ -28,10 +28,29 @@ export async function withGitBinding<T>(context: { tenantId: string; sessionId: 
   const bindingWaitMs = 30_000
   return workspaceManager.withBindingLease(context, expected, async binding => {
     const cwd=workspaceManager.resolveSafePath(context,cwdRelative||'.')
-    const cloning=scopedCloneLease(binding.snapshot.root,cwd);if(cloning)rejectBusyRepositoryLease(cloning)
-    const workspace = await resolveGitWorkspace(binding.snapshot.root, cwd)
+    let workspace = await resolveGitWorkspace(binding.snapshot.root, cwd)
     binding.assertCurrent()
+    // A new task's private root is lazy. Scanning reports no repository without
+    // creating that directory (even a repository lease would create it).
+    if (workspace.unavailable === 'missing' && !cwdRelative && (access === 'read' || prepareInit) &&
+        path.relative(binding.snapshot.root, workspaceManager.getScratchDirectory(context)) === '' &&
+        workspaceManager.getBoundDirectory(context) === null) {
+      if (access === 'read') return action({ base: workspace.base, cwd: workspace.cwd, assertBinding: binding.assertCurrent })
+      // Only explicit init materializes this exact root under its binding lease.
+      // Re-check path components before mkdir and discover the repository afresh.
+      fs.mkdirSync(workspaceManager.resolveSafePathForSnapshot(context, binding.snapshot, '.'), { recursive: true })
+      workspace = await resolveGitWorkspace(binding.snapshot.root, cwd)
+      binding.assertCurrent()
+    }
     workspace.assertBinding = binding.assertCurrent
+    // A bound task directory can disappear after the session is created. Keep
+    // this a typed, read-only outcome instead of calling realpathSync/cwd Git
+    // discovery and leaking an ENOENT into the Git panel.
+    if (workspace.unavailable && !cloneOnly) return await action(workspace)
+    if (!workspace.unavailable) {
+      const cloning=scopedCloneLease(binding.snapshot.root,cwd)
+      if(cloning)rejectBusyRepositoryLease(cloning)
+    }
     workspace.bindingResource={...binding.resource,root:binding.snapshot.root,epoch:binding.snapshot.epoch}
     if(cloneOnly)return action(workspace)
     if(prepareInit && !workspace.repository) fs.mkdirSync(path.join(workspace.cwd,'.git'),{recursive:true})

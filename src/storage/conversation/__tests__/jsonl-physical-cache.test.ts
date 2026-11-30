@@ -152,6 +152,24 @@ describe('physical snapshots reuse only complete, unchanged scoped bytes', () =>
     expect((await inspect()).active[0].content).toMatch(/^source /)
   })
 
+  it('does not switch receipt ledgers when the JSONL location stays the same', async () => {
+    const oldHint = process.env.AETHER_HISTORY_DATA_DIR, oldLedger = process.env.AETHER_ASSOCIATED_DB
+    const hint = path.join(directory, 'history.jsonl'), alternate = path.join(directory, 'other-associations.db')
+    try {
+      process.env.AETHER_HISTORY_DATA_DIR = hint
+      process.env.AETHER_ASSOCIATED_DB = path.join(directory, 'fixture.db')
+      const source = new JSONLConversationHistory()
+      await source.append({ id: 'fixed-ledger-input', role: 'user', content: 'one input' }, scope)
+      process.env.AETHER_ASSOCIATED_DB = alternate
+      await expect(source.append({ id: 'wrong-ledger-write', role: 'assistant', content: 'not persisted' }, scope)).rejects.toThrow('projection source changed')
+      expect(fs.existsSync(alternate)).toBe(false); expect(fs.existsSync(hint)).toBe(false)
+      expect(fs.readFileSync(file, 'utf8')).not.toContain('wrong-ledger-write')
+    } finally {
+      if (oldHint === undefined) delete process.env.AETHER_HISTORY_DATA_DIR; else process.env.AETHER_HISTORY_DATA_DIR = oldHint
+      if (oldLedger === undefined) delete process.env.AETHER_ASSOCIATED_DB; else process.env.AETHER_ASSOCIATED_DB = oldLedger
+    }
+  })
+
   it('rejects a changed data source even with a warm physical snapshot', async () => {
     await seed(); await inspect()
     process.env.DATA_DIR = path.join(directory, 'different.db')

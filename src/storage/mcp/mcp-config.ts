@@ -5,10 +5,10 @@
  */
 
 import fs from 'node:fs'
-import os from 'node:os'
 import path from 'node:path'
 import { logger } from '../../observability/index.js'
 import { projectDataPath, projectDataReadPaths } from '../../core/project-storage.js'
+import { getUserAetherDir } from '../../core/aether-config.js'
 import { validateOperationTimeout } from '../../core/utils/operation-timeout.js'
 
 // ─── 标准 MCP Server 数据格式 ─────────────────────────────────────────────────
@@ -61,9 +61,7 @@ export function resolveConfigReadPath(projectRoot?: string): string {
 
 /** 用户级（全局）MCP 配置路径 */
 export function resolveGlobalConfigPath(): string {
-  const globalDir = process.env.AETHER_GLOBAL_DIR
-    ? path.resolve(process.env.AETHER_GLOBAL_DIR)
-    : path.join(os.homedir(), '.aether')
+  const globalDir = getUserAetherDir()
   return path.join(globalDir, 'mcp.json')
 }
 

@@ -9,8 +9,11 @@ export async function up(client: Client): Promise<void> {
       name TEXT NOT NULL,
       description TEXT,
       system_prompt TEXT,
+      developer_instructions TEXT,
       model TEXT,
+      reasoning_effort TEXT CHECK (reasoning_effort IS NULL OR reasoning_effort IN ('low', 'medium', 'high')),
       temperature REAL,
+      read_only INTEGER CHECK (read_only IS NULL OR read_only IN (0, 1)),
       created_at INTEGER NOT NULL DEFAULT (unixepoch()),
       updated_at INTEGER NOT NULL DEFAULT (unixepoch())
     )`,

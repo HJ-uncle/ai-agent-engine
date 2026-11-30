@@ -1,7 +1,8 @@
 import { createHash } from 'node:crypto'
 import { AnthropicError } from '@anthropic-ai/sdk'
 
-const MAX_EVENT_BYTES = 8192
+import { DataInspectionError, inspectionPayload, MAX_ERROR_FRAME as MAX_EVENT_BYTES, safeProviderId as safeId } from './data-inspection.js'
+type StreamFailure = AnthropicStreamError | DataInspectionError
 const knownTypes = {
   overloaded_error: 'transient', rate_limit_error: 'transient', api_error: 'transient',
   internal_error: 'transient', internal_server_error: 'transient', timeout_error: 'transient',
@@ -22,9 +23,6 @@ const knownCodes = {
   rate_limit_exceeded: 'transient', too_many_requests: 'transient', server_error: 'transient',
   insufficient_quota: 'quota', invalid_api_key: 'authentication', context_length_exceeded: 'request',
 } as const
-const safeId = (value: unknown): string | undefined => typeof value === 'string' &&
-  (/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(value)
-    || /^(?:req|request|msg|resp)_[A-Za-z0-9]{8,64}$/.test(value)) ? value : undefined
 const safeStatus = (value: unknown): number | undefined =>
   typeof value === 'number' && Number.isInteger(value) && value >= 400 && value <= 599 ? value : undefined
 interface ResponseDiagnostics { responseStatus?: number; providerRequestId?: string; providerResponseId?: string }
@@ -95,9 +93,9 @@ class ErrorEventScanner {
   private data = ''
   private dataTruncated = false
   private decoder = new TextDecoder()
-  constructor(private readonly response: ResponseDiagnostics) {}
+  constructor(private readonly response: ResponseDiagnostics, private readonly protocol: 'openai' | 'anthropic') {}
 
-  private finishLine(): AnthropicStreamError | undefined {
+  private finishLine(): StreamFailure | undefined {
     const bytes = Uint8Array.from(this.line)
     this.line = []
     const line = this.decoder.decode(bytes)
@@ -107,7 +105,11 @@ class ErrorEventScanner {
       if (this.event === 'message_start' && !this.dataTruncated) {
         try { this.response.providerResponseId = safeId(object(object(JSON.parse(this.data))?.message)?.id) } catch { /* No raw data retained. */ }
       }
-      const error = this.event === 'error' ? new AnthropicStreamError(this.data, this.dataTruncated, this.response) : undefined
+      let error: StreamFailure | undefined
+      if ((this.event === 'error' || this.protocol === 'openai' && !this.event) && !this.dataTruncated && this.data.includes('DataInspectionFailed')) {
+        try { error = inspectionPayload(JSON.parse(this.data), this.response.providerRequestId) } catch { /* Let the SDK handle malformed frames. */ }
+      }
+      if (!error && this.event === 'error' && this.protocol === 'anthropic') error = new AnthropicStreamError(this.data, this.dataTruncated, this.response)
       this.event = ''; this.data = ''; this.dataTruncated = false
       return error
     }
@@ -122,7 +124,7 @@ class ErrorEventScanner {
     return undefined
   }
 
-  accept(bytes: Uint8Array): { error: AnthropicStreamError; boundary: number } | undefined {
+  accept(bytes: Uint8Array): { error: StreamFailure; boundary: number } | undefined {
     for (let index = 0; index < bytes.length; index++) {
       const value = bytes[index]
       if (this.skipLf) { this.skipLf = false; if (value === 10) continue }
@@ -141,11 +143,15 @@ class ErrorEventScanner {
 
 /** Per-response state is bounded and isolated; successful bytes are never rewritten. */
 export function preserveAnthropicStreamErrors(response: Response, signal?: AbortSignal | null): Response {
+  return preserveProviderStreamErrors(response, 'anthropic', signal)
+}
+
+export function preserveProviderStreamErrors(response: Response, protocol: 'openai' | 'anthropic', signal?: AbortSignal | null): Response {
   if (!response.ok || !response.body || !/^text\/event-stream(?:\s*;|$)/i.test(response.headers.get('content-type') ?? '')) return response
   const reader = response.body.getReader()
   const scanner = new ErrorEventScanner({ responseStatus: response.status,
-    providerRequestId: safeId(response.headers.get('request-id')) ?? safeId(response.headers.get('x-request-id')) })
-  let pendingError: AnthropicStreamError | undefined
+    providerRequestId: safeId(response.headers.get('request-id')) ?? safeId(response.headers.get('x-request-id')) }, protocol)
+  let pendingError: StreamFailure | undefined
   let cleanupPromise: Promise<void> | undefined
   let finished = false
   let cancelled = false
@@ -167,7 +173,7 @@ export function preserveAnthropicStreamErrors(response: Response, signal?: Abort
       abortListener = () => {
         if (finished) return
         finished = true
-        const error = new DOMException('Anthropic request aborted', 'AbortError')
+        const error = new DOMException('Provider request aborted', 'AbortError')
         const reject = () => { if (!cancelled) controller.error(error) }
         void cleanup(true, error).then(reject, reject)
       }

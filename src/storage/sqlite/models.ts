@@ -83,7 +83,7 @@ function mapModelRow(row: Row): ModelConfig {
   }
 }
 
-export class ModelsStore {
+export class SqliteModelsStore {
   async getWhitelists(): Promise<ModelWhitelist[]> {
     const db = getDb()
     const result = await db.execute('SELECT * FROM model_whitelists')
@@ -213,5 +213,73 @@ export class ModelsStore {
       sql: 'UPDATE models SET deleted_at = (unixepoch()) WHERE id = ? AND tenant_id = ?',
       args: [id, tenantId]
     })
+  }
+}
+
+export type ModelsStoreBackend = 'sqlite' | 'file' | 'file-fallback'
+
+export interface ModelsStoreOptions {
+  /** Explicit backend for tests/embedders; otherwise AETHER_MODEL_STORE is read. */
+  backend?: ModelsStoreBackend
+  /** Optional root override for the file backend. */
+  fileRoot?: string
+}
+
+function configuredBackend(explicit?: ModelsStoreBackend): ModelsStoreBackend {
+  if (explicit) return explicit
+  const value = (process.env.AETHER_MODEL_STORE ?? process.env.AETHER_MODELS_STORE ?? 'sqlite').trim().toLowerCase()
+  if (value === 'file' || value === 'file-fallback' || value === 'sqlite') return value
+  return 'sqlite'
+}
+
+/**
+ * Stable model-store facade. Existing callers can keep using `ModelsStore`
+ * while local/CLI deployments opt into file-backed model configuration with
+ * `AETHER_MODEL_STORE=file` or `file-fallback`.
+ */
+export class ModelsStore {
+  readonly backend: ModelsStoreBackend
+  private readonly sqlite = new SqliteModelsStore()
+  private fileStorePromise?: Promise<import('../models/file-store.js').FileModelsStore>
+
+  constructor(private readonly options: ModelsStoreOptions = {}) {
+    this.backend = configuredBackend(options.backend)
+  }
+
+  private async fileStore(): Promise<import('../models/file-store.js').FileModelsStore> {
+    this.fileStorePromise ??= import('../models/file-store.js').then(({ FileModelsStore }) => new FileModelsStore(this.options.fileRoot))
+    return this.fileStorePromise
+  }
+
+  private async useFileForReads(): Promise<boolean> {
+    if (this.backend === 'file') return true
+    if (this.backend === 'sqlite') return false
+    return (await this.fileStore()).hasDocument()
+  }
+
+  async getWhitelists(): Promise<ModelWhitelist[]> {
+    if (await this.useFileForReads()) return (await this.fileStore()).getWhitelists()
+    return this.sqlite.getWhitelists()
+  }
+
+  async getModels(tenantId: string): Promise<ModelConfig[]> {
+    return (await this.useFileForReads() ? (await this.fileStore()).getModels(tenantId) : this.sqlite.getModels(tenantId))
+  }
+
+  async getModelById(id: string, tenantId: string): Promise<ModelConfig | null> {
+    return (await this.useFileForReads() ? (await this.fileStore()).getModelById(id, tenantId) : this.sqlite.getModelById(id, tenantId))
+  }
+
+  async createModel(data: Omit<ModelConfig, 'id' | 'createdAt' | 'updatedAt'>): Promise<ModelConfig> {
+    return this.backend === 'sqlite' ? this.sqlite.createModel(data) : (await this.fileStore()).createModel(data)
+  }
+
+  async updateModel(id: string, tenantId: string, data: ModelUpdate): Promise<ModelConfig | null> {
+    return this.backend === 'sqlite' ? this.sqlite.updateModel(id, tenantId, data) : (await this.fileStore()).updateModel(id, tenantId, data)
+  }
+
+  async deleteModel(id: string, tenantId: string): Promise<void> {
+    if (this.backend === 'sqlite') await this.sqlite.deleteModel(id, tenantId)
+    else await (await this.fileStore()).deleteModel(id, tenantId)
   }
 }

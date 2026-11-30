@@ -20,7 +20,8 @@ async function readStartupToken(): Promise<{ desktop: true } | { desktop: false;
   process.env.LOG_LEVEL = 'silent'
   process.env.NODE_ENV = 'production'
   const { loadAetherConfig, loadManagedConfig, applyAetherConfigToEnv } = await import('./core/aether-config.js')
-  applyAetherConfigToEnv(loadAetherConfig())
+  const { resolveRuntimeWorkspaceRoot } = await import('./core/runtime-profile.js')
+  applyAetherConfigToEnv(loadAetherConfig(resolveRuntimeWorkspaceRoot()))
   // AETHER_INSTANCE_TOKEN is a TRUSTED_STARTUP_KEY: the server skips it during DB hydration.
   applyAetherConfigToEnv(loadManagedConfig(), true)
   return { desktop: false, value: process.env.AETHER_INSTANCE_TOKEN }

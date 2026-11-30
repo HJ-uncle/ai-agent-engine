@@ -37,24 +37,47 @@ flowchart TD
 | 单请求上下文 | 默认 `CONTEXT_WINDOW_BUDGET=268000`；取它、已知模型窗口、Work 显式上下文预算的最小值 | [context-budget.ts](../src/core/context-budget.ts) |
 | 压缩触发比 | 默认 `0.92`，有效正值最高 `0.95`；OSM max 使用 `0.7`，即更早触发 | [react.ts](../src/core/agent-loop/react.ts) |
 | 工具输出投影 | `general` 基数 4000 字符，OSM off×1、balanced/methodology×2、max×4；`code` 默认 65536 字符；部分工具另有分页/文件大小限制 | [tool-output-limit.ts](../src/core/agent-loop/tool-output-limit.ts) |
-| 子代理并发 | 每个父会话默认 5，最大 16；设置可热更新，降低不杀死正在运行的任务 | [concurrency.ts](../src/core/subagent/concurrency.ts)、[pool.ts](../src/core/subagent/pool.ts) |
+| 子代理并发 | 内部调度默认 5；仅作为运行时排队保护，设置可热更新且降低时不杀死正在运行的任务；不属于模型能力或 `~/.aether` 启动配置 | [concurrency.ts](../src/core/subagent/concurrency.ts)、[pool.ts](../src/core/subagent/pool.ts) |
 | 安全模式 | 未配置为 `standard`；非法默认配置降为 `safe` | [policy-engine.ts](../src/security/policy-engine.ts) |
 
 OSM 表仍保留旧倍率 helper；不能由此推导“所有任务预算自动乘 2/5”。无累计上限也不等于无限模型上下文、无限内存或无权限检查。
 
+## 统一启动合约与工作区切换
+
+CLI、本地直接启动 Engine、Aether 桌面内置 Engine 使用同一套启动解析：
+
+1. `WORKSPACE_ROOT` 是当前请求/会话的工作区根目录；桌面 Engine 从运行时 state 目录启动时，也必须由启动器显式传入实际工作区。
+2. 用户级配置固定在 `~/.aether/`（可用 `AETHER_GLOBAL_DIR` 或 CLI `--global-dir` 做受管部署/隔离测试覆盖）；项目级配置固定在 `<workspace>/.ae/`。
+3. 稳定配置按字段区分 `managed requirement` 与 `managed default`：前者不可由显式 CLI/env 降级，后者允许显式 CLI/env 覆盖；普通值再按 `explicit CLI/env > trusted project > selected user profile > user base > defaults` 解析。`--config-profile` 只选择 `~/.aether/profiles/<name>.json` 的差异字段。`AETHER_PROJECT_CONFIG_MODE=instructions-only|disabled` 可阻止项目 `aether.json` 参与启动解析，但不会阻止 `AE.md`/`AGENTS.md` 指令加载。
+4. 默认 profile 是 `cli-lite`，默认模型存储是文件，默认历史是 JSONL；`full` 和持久 SQLite 只能由显式环境变量、配置文件或 CLI 参数选择。桌面启动器不得再把 `<userData>/engine/config` 当成另一套用户配置入口。关联库 schema 通过 `AETHER_SQLITE_SCHEMA=coordination-only|full` 明确选择；`cli-lite` 默认只创建协调表。
+5. `/meta` 的 `launchContract` 是不含凭据的握手摘要，合同版本、后端、SQLite schema、项目配置模式、工作区绑定模式和功能开关由所有入口共用；其中 `sources` 还报告每个启动字段的 `lockedBy`、`phase`、`mergePolicy`、`requirementKind`，不返回密钥或任意环境值；本地 CLI `/config` 可进一步显示实际路径。
+6. `MCP_CONFIG_PATH` 只有在部署者显式设置时才覆盖项目/全局 MCP 文件；否则 Engine 会按当前绑定工作区读取 `<workspace>/.ae/mcp.json`，并合并 `~/.aether/mcp.json`。
+7. 项目级 `aether.json` 只允许覆盖工作区行为字段：运行 profile、后端选择、指令预算、`osmMode`、Agent 预算和少量行为环境变量；不会通过 `env` 改写 API 密钥、认证、全局目录、关联库、实例令牌、SQLite schema 或项目配置模式。安全/提供商/身份类设置放在用户级、受管配置或进程环境中。
+
+子代理的启动行为放在用户/受管 `aether.json` 的 `agents` 对象中（项目 `aether.json` 不可设置该对象）：`enabled`、`defaultModel`、`defaultReasoningEffort`、`interruptionMessage`。并发不是模型能力，不进入分层启动配置；运行时设置页的默认队列容量为 5，仅在用户显式调整时生效。项目/用户模板本身分别放在 `<workspace>/.ae/agents/` 与 `~/.aether/agents/`；项目模板默认只读，模板、父任务工具集和工作区授权只允许向更窄方向合并。
+
+工作区不是 Engine 进程的全局 cwd，而是**按 tenant + session 持久绑定**的会话状态。切换流程如下：
+
+- CLI：`/workspace` 查看当前根目录和 `bindingEpoch`；`/workspace use <绝对或本地目录>` 先启动并检查新的轻量 Engine，再绑定同一个 session，成功后才停止旧 Engine。
+- 远程 Engine：CLI 或桌面客户端调用 `POST /api/v1/workspace/bind`，Engine 原地更新该 session 的绑定，不重启服务。
+- 后续 `/chat`、旧消息编辑/重生成、终端、工具/MCP、Skills、`AE.md`、目录浏览、文件读写、上传、复制、移动、删除、格式化和下载接口都从同一个 binding snapshot 解析路径，并在异步读写前后检查 `bindingEpoch`。
+- 旧请求携带旧 `workspaceBindingEpoch` 时会被拒绝；切换失败不会替换原绑定。删除“最近会话”只清理 Engine 私有 scratch，绝不删除用户选中的外部项目；重命名带外部绑定的会话只移动绑定记录，不重命名用户项目目录。
+
+因此，“切换工作区”不是改变桌面进程 cwd，也不是把多个项目拼到 `workspacePaths` 中，而是对当前 session 做一次受保护的绑定切换。切换完成后，所有入口看到的工作区、配置层和安全边界必须一致。
+
 ## 存储分层与备份范围
 
-`DATA_DIR` 是主 SQLite **文件路径**，默认 `./data/agent.db`。默认历史是 JSONL，不是内存数据库，也不是“所有正文都在 SQLite”。
+`cli-lite` 是所有入口的默认运行 profile；`full` 需要显式配置。`cli-lite` 中 `DATA_DIR` 仍可作为兼容参数传入，但用户配置和大块正文不再依赖 legacy `agent.db`：模型、系统设置、会话正文、回退日志分别写入 `~/.aether/` 下的文件。为保证 root run、admission、subagent、命令任务等跨请求关联事实的事务性，默认仍创建独立的 `~/.aether/state/associations.db`；新库使用 `AETHER_SQLITE_SCHEMA=coordination-only`，必要表由能力按需创建，已有库不会被自动删表。需要旧式完整 schema 时显式设置 `AETHER_SQLITE_SCHEMA=full` 或使用 `full` profile。`AETHER_SQLITE_MODE=memory` 只控制可选的旧 SQLite 适配器，不会把这个关联库变成内存库。`full` 才把 `DATA_DIR` 作为 legacy 主库路径。默认历史是 JSONL，不是“所有正文都在 SQLite”。
 
 | 数据 | 当前存放位置/生命周期 |
 | --- | --- |
-| 主会话、子会话历史 | 主库同级 `sessions/<tenant>/<session>.jsonl`；追加消息、摘要、更新和删除标记。`HISTORY_BACKEND=sqlite` 可选另一实现 |
-| 大历史正文 | 主库同级 `blobs/<tenantHash>/<hash前2>/<hash>.gz`；可外置字段从 16 KiB 起进行内容寻址，引用仍在历史行中 |
-| 子代理任务、输出、工具详情正文 | `<主库文件>.subagent-payloads/` 下按租户哈希和内容哈希分片 gzip；单 payload 最大 128 MiB，范围读取最大 4 MiB |
-| 命令 stdout/stderr 正文 | `<主库文件>.command-output/<tenantHash>/<sessionHash>/<jobHash>.log`；按接收顺序追加 UTF-8，SQLite 只存任务元数据、流类型与字节范围索引 |
-| 运行索引/事件摘要/协调回执 | 主 SQLite 中 root runs、subagent 表及 collaboration 表；维持恢复身份、顺序、幂等和授权，不因正文外置而消失 |
-| 已登记交付附件 | 主库同级 `result-assets/` 内容寻址副本，加 SQLite 成果记录；不是任意工作区文件列表 |
-| 文件变更 | 主库 `file_changes` 的版本、归属和快照引用；大文件快照由变更存储管理，不能只备份成果副本代替 |
+| 主会话、子会话历史 | `~/.aether/state/sessions/<tenant>/<session>.jsonl`；追加消息、摘要、更新和删除标记。`HISTORY_BACKEND=sqlite` 可选 legacy 实现 |
+| 大历史正文 | `~/.aether/state/blobs/<tenantHash>/<hash前2>/<hash>.gz`；可外置字段从 16 KiB 起进行内容寻址，引用仍在历史行中 |
+| 子代理任务、输出、工具详情正文 | `~/.aether/state/subagent-payloads/` 下按租户哈希和内容哈希分片 gzip；单 payload 最大 128 MiB，范围读取最大 4 MiB |
+| 命令 stdout/stderr 正文 | `~/.aether/state/command-output/<tenantHash>/<sessionHash>/<jobHash>.log`；按接收顺序追加 UTF-8，关联 SQLite 只存任务元数据、流类型与字节范围索引 |
+| 运行索引/事件摘要/协调回执 | `~/.aether/state/associations.db` 中 root runs、subagent、admission 及必要关联表；维持恢复身份、顺序、幂等和授权，不承载模型配置或会话正文 |
+| 已登记交付附件 | `~/.aether/state/result-assets/` 内容寻址副本，加关联 SQLite 成果记录；不是任意工作区文件列表 |
+| 文件变更 | 关联 SQLite 的 `file_changes` 版本、归属和快照引用；大文件快照由变更存储管理，不能只备份成果副本代替 |
 | 长期记忆 | 主库同级 `memory/memory.db`，持久图节点、边、标签和可选向量；不是会话 JSONL |
 | 知识库 | 默认主库同级 `knowledge.db`；`KNOWLEDGE_DATA_DIR` 可指定数据库文件；测试/显式 shared 配置才使用主库 |
 | 工作区文件 | 会话沙箱或明确绑定的外部项目目录；可能不在主库同级目录 |
@@ -62,11 +85,11 @@ OSM 表仍保留旧倍率 helper；不能由此推导“所有任务预算自动
 
 源码：[历史工厂](../src/storage/conversation/factory.ts)、[JSONL](../src/storage/conversation/jsonl-history.ts)、[blob](../src/storage/conversation/history-blobs.ts)、[子代理文件](../src/core/subagent/payload-files.ts)、[成果](../src/storage/results/index.ts)、[记忆](../src/storage/memory/db.ts)、[知识库](../src/storage/knowledge/db.ts)。JSONL 活跃缓存有 64 会话和 64 MiB 双上限；这不是进程总内存上限，单次文件/模型请求仍会分配内存。
 
-命令日志先写盘并同步，再提交 SQLite 索引；失败重试按已提交的字节边界与序号恢复，避免重复追加。启动不全量搬迁旧日志；访问旧任务时每批最多搬迁 64 条、256 KiB，单条过大的旧正文继续从 SQLite 有界读取。删除/过期清理先持久登记文件回收任务，删除失败可重试。默认保留终态命令最多 7 天、每会话 100 项、全局 500 项；正文落盘不表示无限保留。实现见[任务管理](../src/core/command-jobs/manager.ts)与[日志文件](../src/core/command-jobs/output-files.ts)。
+命令日志先写盘并同步，再提交关联 SQLite 索引；失败重试按已提交的字节边界与序号恢复，避免重复追加。启动不全量搬迁旧日志；访问旧任务时每批最多搬迁 64 条、256 KiB，单条过大的旧正文继续从 legacy SQLite 有界读取。删除/过期清理先持久登记文件回收任务，删除失败可重试。默认保留终态命令最多 7 天、每会话 100 项、全局 500 项；正文落盘不表示无限保留。实现见[任务管理](../src/core/command-jobs/manager.ts)与[日志文件](../src/core/command-jobs/output-files.ts)。
 
 客户端日志视图首次取末尾 64 KiB，后续按 UTF-8 游标增量读一页；隐藏或关闭后停止读取并释放正文缓存。每任务最多缓存 256 KiB、最多 4 个任务，总正文最多 1 MiB；这是正文缓存预算，不是整个应用内存上限。日志更新只通知对应任务，状态列表使用短期请求合并。存储监控把侧车目录计入“命令日志（磁盘）”，仍在进入时采样并由用户手动刷新。
 
-SQLite 文件大小包含有效页、空闲页及 WAL 影响；删除逻辑行不保证文件立即变小。安全备份应停写并同时保留数据库、WAL 状态对应的数据、JSONL、blob、子代理 payload、命令日志目录、成果资产、文件快照及外部工作区。单独复制 `agent.db` 或 JSONL 不是完整备份。归档、GC 与离线 VACUUM 见[存储维护](operations/session-storage-maintenance.md)。
+关联 SQLite 文件大小包含有效页、空闲页及 WAL 影响；删除逻辑行不保证文件立即变小。安全备份应停写并同时保留 `associations.db`、WAL 状态对应的数据、JSONL、blob、子代理 payload、命令日志目录、成果资产、文件快照及外部工作区。旧 full profile 仍需额外备份 `agent.db` 及其侧车文件；单独复制任一数据库或 JSONL 都不是完整备份。归档、GC 与离线 VACUUM 见[存储维护](operations/session-storage-maintenance.md)。
 
 隔离性能验证入口：`npx tsx scripts/diagnostics/command-storage-benchmark.ts`。可用 `--baseline <旧版manager.ts>` 对比旧实现、`--mib 32` 调整每个命令的输出量；固定 3 个并发真实 Node 命令和独立 SQLite 子进程，验证完整回读 SHA-256、SQLite 正文清空及静默读取零写入。数据库、日志和报告统一写到 `.e2e-tmp/command-storage/`，不读取生产数据。报告中的 IPC 参数字节不是物理磁盘写入量，宿主 RSS/heap 不含 SQLite 与命令子进程。
 

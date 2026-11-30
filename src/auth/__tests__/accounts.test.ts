@@ -401,7 +401,12 @@ describe('account and tenant administrator boundaries', () => {
     expect(stored.rows[0]).toMatchObject({ display_name: 'Original', deleted_at: null })
     expect((await app.inject({ method: 'POST', url: `/api/v1/models/${id}/test`, headers: headers(b), payload: {} })).statusCode).toBe(404)
   })
-  it.each(['http://127.0.0.1:12323', 'http://169.254.169.254', 'http://[::1]', 'http://[::ffff:127.0.0.1]', 'http://10.0.0.1', 'http://2130706433', 'http://0.0.0.0', 'file:///etc/passwd', 'http://user:pass@models.example.com'])('rejects private or invalid temporary model probe endpoint %s before making a network call', async baseUrl => {
+  it.each(['http://127.0.0.1:12323', 'http://169.254.169.254', 'http://[::1]', 'http://[::ffff:127.0.0.1]', 'http://10.0.0.1', 'http://2130706433', 'http://0.0.0.0'])('allows local and private model endpoints %s', async baseUrl => {
+    const account = await register()
+    const response = await app.inject({ method: 'POST', url: '/api/v1/models', headers: headers(account), payload: { provider: 'openai', modelId: `local-${counter}`, apiKey: 'fixture-model-key-12345', baseUrl } })
+    expect(response.statusCode).toBe(200)
+  })
+  it.each(['file:///etc/passwd', 'http://user:pass@models.example.com'])('rejects malformed or credential-bearing temporary model probe endpoint %s before making a network call', async baseUrl => {
     const account = await register()
     const response = await app.inject({ method: 'POST', url: '/api/v1/models/new/test', headers: headers(account), payload: { provider: 'openai', modelId: 'test', apiKey: 'fixture-only', baseUrl } })
     expect(response.statusCode).toBe(400)

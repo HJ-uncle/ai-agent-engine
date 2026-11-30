@@ -15,9 +15,9 @@
  */
 
 import fs from 'node:fs'
-import os from 'node:os'
 import path from 'node:path'
 import { projectDataPath } from '../core/project-storage.js'
+import { getUserAetherDir } from '../core/aether-config.js'
 import { gunzipSync } from 'node:zlib'
 import { unzipSync } from 'fflate'
 
@@ -92,8 +92,7 @@ export type SkillScope = 'project' | 'global'
 
 /** 全局技能目录：~/.aether/skills（单机多项目共享；集群时挂共享卷） */
 export function globalSkillsRoot(): string {
-  if (process.env.AETHER_GLOBAL_DIR) return path.resolve(process.env.AETHER_GLOBAL_DIR, 'skills')
-  return path.join(os.homedir(), '.aether', 'skills')
+  return path.join(getUserAetherDir(), 'skills')
 }
 
 /**

@@ -1,11 +1,7 @@
 // 1. 必须最先加载环境变量，确保后续导入的模块（如加密、数据库）能正确读取配置
 import './env.js'
 
-// Fix Windows console UTF-8 encoding (prevent garbled Chinese/emoji output)
 if (process.platform === 'win32') {
-  process.stdout.setEncoding('utf8')
-  process.stderr.setEncoding('utf8')
-  // Attempt to set console code page to UTF-8 via env hint (works with newer Node)
   process.env.PYTHONIOENCODING = 'utf-8'
 }
 
@@ -37,7 +33,7 @@ import { skillsRegistry } from './skills/index.js'
 import { initDb, closeDb, getDb } from './storage/sqlite/db.js'
 import { initMemoryDb, closeMemoryDb, MEMORY_SCHEMA, MemoryConsolidator } from './storage/memory/index.js'
 import { systemConfigStore, TRUSTED_STARTUP_KEYS } from './storage/sqlite/system-config.js'
-import { loadAetherConfig, applyAetherConfigToEnv, loadManagedConfig } from './core/aether-config.js'
+import { applyManagedRuntimeEnvironment, resolveRuntimeLaunchConfig, resolveRuntimeWorkspaceRoot } from './core/runtime-profile.js'
 import { networkInterfaces } from 'node:os'
 import { isAbsolute, relative, sep } from 'node:path'
 import { fileURLToPath } from 'node:url'
@@ -65,28 +61,31 @@ function tokenShowCommand(): string {
 
 async function main() {
   try {
-    // 0. 加载 .aether/ 统一配置目录（用户级 ~/.aether + 项目级 .aether/）
-    //    显式字段覆盖 .env；后续 DB system_config 同步会再覆盖（DB 优先级最高）
-    applyAetherConfigToEnv(loadAetherConfig())
-    // Resolve managed deployment settings before mutable DB keys can redirect their location.
-    // Apply them last, preserving their precedence and matching the operator CLI.
-    const managedConfig = loadManagedConfig()
+    // 0. Resolve the same launch contract used by the CLI child and desktop
+    // Engine. The static env import already bootstrapped once; this pass is
+    // important for embedded launchers whose cwd is not the selected project.
+    const launch = resolveRuntimeLaunchConfig({ workspaceRoot: resolveRuntimeWorkspaceRoot() })
+    // The immutable launch contract has already loaded ~/.aether and the
+    // selected workspace's .ae/ before static stores are imported. Do not
+    // re-parse those files through a second aether-config seam.
+    const runtime = launch.features
 
-    // 1. 并行初始化核心组件：主数据库、记忆数据库
+    // 1. 并行初始化核心组件：主数据库、可选记忆数据库
     // 这些操作互不依赖，可以并发执行以缩短总启动时间
-    await Promise.all([
+    const startupTasks: Promise<void>[] = [
       initDb().then(() => {
         logger.info('Main database initialized')
       }),
-      initMemoryDb(MEMORY_SCHEMA).then(() => {
-        logger.info('Memory database initialized')
-      }),
-    ])
+    ]
+    if (runtime.memory) startupTasks.push(initMemoryDb(MEMORY_SCHEMA).then(() => {
+      logger.info('Memory database initialized')
+    }))
+    await Promise.all(startupTasks)
 
     // 2. 数据库就绪后，继续执行后续步骤
     // 启动记忆整理守护进程（它会自动处理延迟执行，不阻塞）
-    const consolidator = new MemoryConsolidator()
-    consolidator.startDaemon('default')
+    const consolidator = runtime.memory ? new MemoryConsolidator() : undefined
+    consolidator?.startDaemon('default')
 
     // 3. 串行获取系统配置和构建服务器（确保构建前 process.env 已注入最新配置）
     const dbConfig = await systemConfigStore.getAll()
@@ -103,8 +102,9 @@ async function main() {
     }
     // logger.info({ keys: Object.keys(dbConfig).length }, 'Synced system_config from DB to process.env')
 
-    // 3.5 加载受管配置 (Managed Settings) 并应用（最高优先级，覆盖 DB 和本地配置）
-    applyAetherConfigToEnv(managedConfig, true)
+    // 3.5 Managed settings remain the operator boundary. Re-apply them through
+    // the same launch resolver rather than a second parser.
+    applyManagedRuntimeEnvironment(launch)
 
     // 4. SkillsRegistry 必须在 DB→env 同步之后启动：
     //    SKILLS_ROOT / AETHER_GLOBAL_DIR 等路径配置此时才最终定型，
@@ -116,8 +116,8 @@ async function main() {
     const bound = server.server.address()
     const wildcard = !!bound && typeof bound === 'object' && (bound.address === '0.0.0.0' || bound.address === '::')
     if (wildcard) endpoint.hostname = bound.address === '::' ? '[::1]' : '127.0.0.1'
-    const auditMaintenance = startAuditMaintenance()
-    const historyMaintenance = startHistoryMaintenance(getDb())
+    const auditMaintenance = runtime.auditMaintenance ? startAuditMaintenance() : { stop: async () => undefined }
+    const historyMaintenance = runtime.historyMaintenance ? startHistoryMaintenance(getDb()) : { stop: async () => undefined }
     
     const localUrl = endpoint.origin
     const lanUrls = wildcard ? Object.values(networkInterfaces()).flatMap(interfaces =>
@@ -151,13 +151,13 @@ async function main() {
     // 优雅关闭：停止文件监听
     let shutdownPromise: Promise<void> | undefined
     const shutdown = (): Promise<void> => shutdownPromise ??= observeShutdownStage(logger, 'engine.shutdown', async () => {
-      await observeShutdownStage(logger, 'engine.consolidator.stop', () => consolidator.stopDaemon())
+      await observeShutdownStage(logger, 'engine.consolidator.stop', () => consolidator?.stopDaemon())
       await observeShutdownStage(logger, 'engine.skills.stop', () => skillsRegistry.stop())
       await observeShutdownStage(logger, 'http.server.close', () => server.close())
       await observeShutdownStage(logger, 'maintenance.audit.stop', () => auditMaintenance.stop())
       await observeShutdownStage(logger, 'maintenance.history.stop', () => historyMaintenance.stop())
       const receipts = await Promise.all([
-        observeShutdownStage(logger, 'sqlite.memory.close', () => closeMemoryDb()),
+        ...(runtime.memory ? [observeShutdownStage(logger, 'sqlite.memory.close', () => closeMemoryDb())] : []),
         observeShutdownStage(logger, 'sqlite.main.close', () => closeDb()),
       ])
       const unhealthy = receipts.filter(receipt => receipt && !receipt.healthy)

@@ -53,30 +53,35 @@ export async function terminalRoutes(fastify: FastifyInstance) {
     const { sessionId, cwd: cwdOverride, cols = 120, rows = 30 } = request.body
     if (!validId(sessionId)) return reply.code(400).send(fail(40001, 'Invalid sessionId'))
 
-    // 默认 cwd 为 workspace 根目录；允许调用方传入子目录（相对路径）
-    let workspaceRoot: string
-    try { workspaceRoot = workspaceManager.getPath({ tenantId, sessionId }) }
+    // Capture one binding snapshot so the terminal cwd and its allow-list
+    // cannot be assembled from different workspaces during a switch.
+    const context = { tenantId, sessionId }
+    let binding: ReturnType<typeof workspaceManager.bindingReadGuard>
+    try { binding = workspaceManager.bindingReadGuard(context) }
     catch (error) { return reply.code(400).send(fail(40001, error instanceof Error ? error.message : 'Invalid workspace')) }
+    const workspaceRoot = binding.snapshot.root
     let cwd = workspaceRoot
     if (cwdOverride) {
       try {
-        cwd = workspaceManager.resolveSafePath({ tenantId, sessionId }, cwdOverride)
+        cwd = workspaceManager.resolveSafePathForSnapshot(context, binding.snapshot, cwdOverride)
       } catch (error) { return reply.code(400).send(fail(40001, error instanceof Error ? error.message : 'Invalid cwd')) }
     }
-
     // A terminal never silently falls back to a different directory.
     const { existsSync } = await import('node:fs')
     if (!existsSync(cwd)) {
       return reply.code(400).send(fail(40001, 'Terminal working directory does not exist'))
     }
 
-    // 获取所有绑定的工作空间路径（多工作空间支持）
-    const allWorkspacePaths = workspaceManager.getPaths({ tenantId, sessionId })
-
+    // The terminal process receives the same selected root plus its private
+    // scratch area as the tool allow-list. Do not re-read the mutable binding.
+    const allWorkspacePaths = [...new Set([binding.snapshot.root, workspaceManager.getScratchDirectory(context)])]
+    binding.assertCurrent()
     const id = randomUUID()
     try {
       console.log(`[Terminal] Creating terminal ${id} in ${cwd}`)
-      await terminalManager.create(id, cwd, cols, rows, allWorkspacePaths, { tenantId, userId, sessionId })
+      await terminalManager.create(id, cwd, cols, rows, allWorkspacePaths, {
+        tenantId, userId, sessionId, workspaceBindingEpoch: binding.snapshot.epoch,
+      })
 
       return reply.code(200).send(success({ terminalId: id, cwd }))
     } catch (e: any) {
@@ -117,8 +122,19 @@ export async function terminalRoutes(fastify: FastifyInstance) {
       const account = authContext(req)
       let stopped = false
       const close = (code: number): void => { stopped = true; ws.close(code) }
+      const checkWorkspaceBinding = (): boolean => {
+        if (stopped || !session.sessionId || !session.workspaceBindingEpoch) return !stopped
+        try {
+          const current = workspaceManager.getBindingSnapshot({ tenantId: session.tenantId, sessionId: session.sessionId })
+          if (current.epoch === session.workspaceBindingEpoch) return true
+        } catch { /* A removed binding is also a stale terminal. */ }
+        close(1008)
+        void terminalManager.kill(id).catch(() => undefined)
+        return false
+      }
       const checkAccount = async (): Promise<boolean> => {
         if (stopped || ws.readyState !== 1) return false
+        if (!checkWorkspaceBinding()) return false
         if (account?.method === 'session') {
           try { await revalidateAccountAuth(account) }
           catch { close(1008); return false }
@@ -135,6 +151,11 @@ export async function terminalRoutes(fastify: FastifyInstance) {
         void checkAccount().finally(() => { checking = false })
       }, 5_000) : undefined
       authTimer?.unref()
+      // Workspace switches are session-scoped capability changes. Close idle
+      // terminals as well; otherwise an old PTY could keep writing to the
+      // previous project even when no WebSocket input is being sent.
+      const workspaceTimer = setInterval(() => { checkWorkspaceBinding() }, 1_000)
+      workspaceTimer.unref()
 
       // PTY → WebSocket
       const onData = (data: string) => {
@@ -208,6 +229,7 @@ export async function terminalRoutes(fastify: FastifyInstance) {
       ws.on('close', () => {
         stopped = true
         if (authTimer) clearInterval(authTimer)
+        clearInterval(workspaceTimer)
         pending.length = 0; pendingBytes = 0
         const remaining = (socketCounts.get(id) ?? 1) - 1
         if (remaining > 0) socketCounts.set(id, remaining); else socketCounts.delete(id)

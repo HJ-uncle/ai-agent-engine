@@ -37,6 +37,7 @@ import { claimTaskKey, bindTaskKey } from '../../core/subagent/dependency-hooks.
 import { inheritPluginRegistryBindings, pluginRegistryBindings } from '../../plugins/identity.js'
 import { restorePluginBindings, withPluginTools } from '../../plugins/continuation.js'
 import { retainDelegatedInput } from '../../core/subagent/delegated-input.js'
+import { loadConfiguredAgent } from '../../core/subagent/project-agents.js'
 
 /**
  * Subagent 工具
@@ -259,12 +260,17 @@ export const subagentStartTool: Tool = {
 /** The authorization flag is server-owned and never accepted from model tool arguments. */
 export async function executeSubagent(rawArgs: unknown, ctx: AgentContext, options: { userDelegated?: boolean; agent?: SubagentContinuationProfile['agent']; asynchronous?: boolean } = {}): Promise<ToolResult> {
     const args = rawArgs !== null && typeof rawArgs === 'object' ? rawArgs as Record<string, unknown> : {}
+    if (process.env.SUBAGENT_ENABLED?.trim().toLowerCase() === 'false') {
+      return { success: false, output: process.env.SUBAGENT_INTERRUPTION_MESSAGE?.trim() || '当前运行配置已停用新子代理；已有子代理仍可查看其状态和结果。', metadata: { blocked: true, code: 'SUBAGENT_DISABLED' } }
+    }
     if (args.taskKey !== undefined && (!options.asynchronous || typeof args.taskKey !== 'string'
       || !/^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/.test(args.taskKey))) return { success: false, output: 'taskKey仅用于异步启动，必须是1–128位字母、数字、点、下划线或横线。' }
     const taskText = typeof args.task === 'string' ? args.task.trim() : ''
     const suppliedPrompt = typeof args.systemPrompt === 'string' ? args.systemPrompt : undefined
     // Preserve the existing recovery for providers that put the complete task in systemPrompt.
     let task = taskText || suppliedPrompt?.trim() || ''
+    const explicitTaskProvided = args.task !== undefined || args.systemPrompt !== undefined
+    if (explicitTaskProvided && !hasSubagentTaskContent(task)) return { success: false, output: 'subagent: task 需要包含实际任务，不能只有空白或标点。请补充要完成的工作。' }
     if (args.builtinRole !== undefined && !isBuiltinAgentRole(args.builtinRole)) return { success: false, output: `subagent: builtinRole 必须为 ${BUILTIN_AGENT_ROLES.join(' / ')}。` }
     if (args.builtinRole !== undefined && (args.agentId !== undefined || options.agent || args.role !== undefined)) return { success: false, output: '内置角色不能与自定义 Agent 或旧 role 同时指定。' }
     if (args.builtinRole === 'research' && args.access === 'inherit') return { success: false, output: '调研角色不能继承写入权限，请使用执行或通用角色创建新的子代理。' }
@@ -284,28 +290,34 @@ export async function executeSubagent(rawArgs: unknown, ctx: AgentContext, optio
     if (continueTask) task = prior!.task
     if (!hasSubagentTaskContent(task)) return { success: false, output: 'subagent: task 需要包含实际任务，不能只有空白或标点。请补充要完成的工作。' }
     const saved = prior?.continuation
+    const workspace = captureSubagentWorkspace(ctx)
     if (saved && args.builtinRole !== undefined && args.builtinRole !== saved.builtinRole) return { success: false, output: '继续子代理不能修改原内置角色；如需新角色请创建新子代理。' }
     const agentId = typeof args.agentId === 'string' ? args.agentId.trim() : undefined
     if (args.agentId !== undefined && !agentId) return { success: false, output: 'subagent: agentId 必须是非空字符串。' }
     if (saved && agentId !== undefined && agentId !== saved.agent?.id) return { success: false, output: '继续子代理不能更换原 Agent。请为新 Agent 创建子代理。' }
-    const configuredAgent = saved?.agent ?? options.agent ?? (agentId ? await new SQLiteAgentStore().getById(agentId, ctx.tenantId) : undefined)
+    const configuredAgent = saved?.agent ?? options.agent ?? (agentId
+      ? agentId.startsWith('project:') || agentId.startsWith('user:')
+        ? loadConfiguredAgent(workspace.snapshot.root, agentId)
+        : await new SQLiteAgentStore().getById(agentId, ctx.tenantId) ?? loadConfiguredAgent(workspace.snapshot.root, agentId)
+      : undefined)
     if (agentId && !configuredAgent) return { success: false, output: '指定的 Agent 不存在或不属于当前账户，未执行子代理。' }
+    if (configuredAgent?.readOnly === true && args.access === 'inherit') return { success: false, output: '该 Agent 被定义为只读，不能通过 access=inherit 扩大权限；请创建新的执行 Agent。' }
     const userDelegated = saved?.userDelegated ?? options.userDelegated === true
-    const workspace = captureSubagentWorkspace(ctx)
     if (saved && !subagentWorkspaceMatches(saved, ctx, workspace)) return { success: false, output: '原子代理工作区不在当前父任务授权范围内，请恢复原工作区后继续。' }
     if (saved && ((args.role !== undefined && args.role !== saved.role) || args.systemPrompt !== undefined || (args.access !== undefined && (args.access === 'read-only') !== saved.readOnly))) return { success: false, output: '继续子代理不能修改原角色、系统提示或访问权限；如需新角色请创建新子代理。' }
     const role = (saved?.role ?? args.role) as SubagentRole | undefined
     const builtinRole = saved?.builtinRole ?? (isBuiltinAgentRole(args.builtinRole) ? args.builtinRole : undefined)
     const builtinTemplate = builtinRole ? BUILTIN_AGENT_TEMPLATES[builtinRole] : undefined
     const reviewer = role === 'spec-reviewer' || role === 'code-quality-reviewer'
-    const readOnly = saved?.readOnly ?? (reviewer || builtinTemplate?.readOnly === true || (args.access ? args.access === 'read-only' : builtinTemplate ? false : !configuredAgent && role !== 'implementer'))
+    const readOnly = saved?.readOnly ?? (configuredAgent?.readOnly === true || reviewer || builtinTemplate?.readOnly === true || (args.access ? args.access === 'read-only' : builtinTemplate ? false : !configuredAgent && role !== 'implementer'))
     // 子代理没有产品层的探索步数天花板。旧客户端可能仍发送 maxSteps；
     // 兼容时故意忽略它，避免模型或旧 UI 把长任务截断成“达到步骤上限”。
     // 循环只由用户取消、模型/上下文能力、明确的请求预算以及无进展保护收口。
     const maxSteps = Number.POSITIVE_INFINITY
+    const configuredDefaultModel = process.env.SUBAGENT_DEFAULT_MODEL?.trim() || undefined
     const requestedModel = typeof args.model === 'string' && args.model.trim() ? args.model.trim()
-      : continueTask ? prior!.modelId : configuredAgent ? prior?.modelId || configuredAgent.model || ctx.subagentModel || ctx.modelName
-        : ctx.subagentModel || prior?.modelId || ctx.modelName
+      : continueTask ? prior!.modelId : configuredAgent ? prior?.modelId || configuredAgent.model || configuredDefaultModel || ctx.subagentModel || ctx.modelName
+        : configuredDefaultModel || ctx.subagentModel || prior?.modelId || ctx.modelName
     const description = (typeof args.description === 'string' && args.description.trim() ? args.description.trim() : continueTask ? prior!.description : task.replace(/\s+/g, ' ')).slice(0, 100)
     const mode = resolveOSMMode(ctx.logger)
     const rolePrompt = role && OSM_MODE_CONFIG[mode].methodology ? loadRoleTemplate(role) : null
@@ -317,7 +329,9 @@ export async function executeSubagent(rawArgs: unknown, ctx: AgentContext, optio
       '共享文件先明确责任范围；不要覆盖用户或同伴的修改。可用 report_artifacts 时，把已完成文件登记为候选成果并向主 Agent 返回 childSessionId/runId/artifactId、用途和验证结果；否则返回真实路径与版本信息。由主 Agent 验收并登记最终交付，不能把创建文件等同于完成交付。',
       '最终结果必须用文本给出结论、证据和文件定位，不要仅写文件或复述过程。',
       '按请求深度收敛：概览只看入口与少量关键文件；优先搜索再按行范围读取，不要批量全文读取。证据足够就回答；同一工具错误不要原样重试。遇到取消、请求预算、上下文容量或无进展保护时如实说明未核实范围；不要自行制造步数上限。',
+      process.env.SUBAGENT_INTERRUPTION_MESSAGE?.trim() ? `如果执行被中断，请保留已完成证据并明确说明未核实范围：${process.env.SUBAGENT_INTERRUPTION_MESSAGE.trim()}` : undefined,
       configuredAgent ? `你是用户配置的 Agent「${configuredAgent.name}」。${configuredAgent.description ?? ''}` : undefined,
+      configuredAgent?.developerInstructions,
       configuredAgent?.systemPrompt,
       builtinTemplate?.systemPrompt,
       ctx.toolProfile === 'code' ? CODE_AGENT_HANDOFF_PROMPT : undefined,
@@ -371,7 +385,8 @@ export async function executeSubagent(rawArgs: unknown, ctx: AgentContext, optio
       role, readOnly, systemPrompt, userDelegated,
       ...(builtinTemplate ? { builtinRole: builtinTemplate.id, builtinRoleVersion: builtinTemplate.version } : {}),
       ...(configuredAgent ? { agent: { id: configuredAgent.id, name: configuredAgent.name, description: configuredAgent.description,
-        systemPrompt: configuredAgent.systemPrompt, model: configuredAgent.model, temperature: configuredAgent.temperature,
+        systemPrompt: configuredAgent.systemPrompt, developerInstructions: configuredAgent.developerInstructions,
+        model: configuredAgent.model, reasoningEffort: configuredAgent.reasoningEffort, temperature: configuredAgent.temperature, readOnly: configuredAgent.readOnly,
         skills: [...configuredAgent.skills], mcpServers: [...configuredAgent.mcpServers],
         knowledgeBases: [...configuredAgent.knowledgeBases], allowedTools: [...configuredAgent.allowedTools] } } : {}),
       toolNames: plannedToolNames, knowledgeReadScope: [...knowledgeReadScope], ...(pluginToolkits.length ? { pluginToolkits } : {}), workspacePaths: workspace.roots,
@@ -467,7 +482,15 @@ export async function executeSubagent(rawArgs: unknown, ctx: AgentContext, optio
       const skillsPrompt = buildSkillsSystemPrompt(childSkills)
       const officePrompt = buildOfficeExecutionPrompt(ctx.toolProfile ?? 'general', childTools, childSkills)
       throwIfAborted(signal)
-      const resolved = await resolveModelConfig({ tenantId: ctx.tenantId, model: requestedModel, parent: ctx.resolvedModel })
+      const configuredReasoningEffort = process.env.SUBAGENT_REASONING_EFFORT?.trim()
+      const requestedReasoningEffort = continuation.agent?.reasoningEffort
+        ?? (configuredReasoningEffort === 'low' || configuredReasoningEffort === 'medium' || configuredReasoningEffort === 'high' ? configuredReasoningEffort : undefined)
+      const resolved = await resolveModelConfig({
+        tenantId: ctx.tenantId,
+        model: requestedModel,
+        parent: ctx.resolvedModel,
+        ...(requestedReasoningEffort ? { overrides: { reasoningEffort: requestedReasoningEffort } } : {}),
+      })
       const llm = createAdapterFromResolved(resolved)
       // 子代理预算 = 父/子模型窗口中已知的较小者；都未知则不注入本地预算（undefined），
       // 避免把"未配置"误当成 0 传给 createAgentContext 反而把子代理卡死。

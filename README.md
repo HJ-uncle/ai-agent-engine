@@ -9,6 +9,7 @@ TypeScript / Node.js 智能体运行时，为同级 [Aether 桌面](../aether-co
 - [文档首页](docs/README.md)：全部功能与专题入口。
 - [桌面用户指南](../aether-code/docs/user-guide.md)：配置模型、开始任务和管理工作区。
 - [独立运行](docs/docs/getting-started.md)、[引擎管理后台](docs/operations/engine-admin.md)、[HTTP/SSE 接入](docs/docs/third-party-integration.md)。
+- [终端 CLI](docs/cli.md)：连接真实 Engine、流式会话、审批和断线恢复。
 - [运行机制](docs/runtime-guide.md)、[安全边界](docs/security-architecture.md)、[存储维护](docs/operations/session-storage-maintenance.md)。
 - [插件公开参考](../aether-code/docs/plugin-api/dist/index.html)：在前端运行 `npm run docs:build` 后离线打开。
 
@@ -18,7 +19,7 @@ TypeScript / Node.js 智能体运行时，为同级 [Aether 桌面](../aether-co
 
 当前桌面只有一个默认界面；代码中的 Work/Code 兼容标识和后端工具 profile 不代表两个可切换界面。引擎启动后同端口自动提供 `/admin/` 管理后台，可管理后台成员、角色权限、审计及监控规则，并查看服务器状态与令牌配置，无需另外启动 Web 项目。
 
-会话正文默认采用磁盘 JSONL，子代理大载荷有独立文件；SQLite 仍保留账户、配置、索引与运行元数据。模型上下文、显示历史、成果快照各自承担不同职责。
+默认 Engine/CLI 运行 profile 为 `cli-lite`：模型配置、系统设置和会话正文写入 `~/.aether/` 的文件后端，协调事实保存在 `AETHER_SQLITE_SCHEMA=coordination-only` 的最小 `~/.aether/state/associations.db`，回退幂等日志写入 `rollback-journal.json`；它不再把用户配置或会话正文写入 legacy `agent.db`。需要完整旧式持久化能力时显式设置 `AETHER_RUNTIME_PROFILE=full` 或 `AETHER_SQLITE_SCHEMA=full`。对来源不明的项目可使用 `AETHER_PROJECT_CONFIG_MODE=instructions-only`，只加载 AE/AGENTS 指令而不执行项目 `aether.json` 的启动配置。模型上下文、显示历史、成果快照各自承担不同职责。
 
 ## 开发
 

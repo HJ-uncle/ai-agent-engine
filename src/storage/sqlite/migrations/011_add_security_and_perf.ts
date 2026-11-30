@@ -10,7 +10,7 @@ import type { Client } from '@libsql/client'
  *
  * 工具调用统计复用已有的 tool_metrics 表（migration 001）。
  */
-export async function up(db: Client): Promise<void> {
+export async function ensureSecuritySchema(db: Client): Promise<void> {
   const stmts = [
     `CREATE TABLE IF NOT EXISTS security_policies (
       id           INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -48,6 +48,13 @@ export async function up(db: Client): Promise<void> {
       updated_at  INTEGER NOT NULL DEFAULT (unixepoch())
     )`,
 
+  ]
+  for (const sql of stmts) await db.execute(sql)
+}
+
+export async function up(db: Client): Promise<void> {
+  await ensureSecuritySchema(db)
+  const stmts = [
     `CREATE TABLE IF NOT EXISTS lsp_diagnostics_cache (
       file_path    TEXT NOT NULL,
       content_hash TEXT NOT NULL,

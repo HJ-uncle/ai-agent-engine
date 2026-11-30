@@ -81,7 +81,7 @@ export async function preflightCommand(rawArgs: unknown, ctx: AgentContext): Pro
     // separate sessions for history and job ownership.
     sessionId: ctx.rootSessionId ?? ctx.sessionId, ignoreSessionApproval: ctx.toolProfile === 'code',
     approved: Boolean(ctx.currentToolCallId && ctx.currentToolCallId === ctx.approvedToolCallId),
-    background: args.background === true })
+    background: args.background === true, workspaceRoot: workspaceManager.getWorkingDirectory(ctx) })
   if (decision.action === 'allow') return undefined
   if (decision.action === 'deny') return { success: false, output: `命令被策略拒绝: ${decision.reason}`, metadata: { blocked: true } }
   return { success: false, needsConfirmation: true,

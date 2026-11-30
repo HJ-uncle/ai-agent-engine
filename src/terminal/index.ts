@@ -15,6 +15,9 @@ export interface TerminalSession {
   events: EventEmitter
   tenantId: string
   userId?: string
+  sessionId?: string
+  /** CAS token of the session workspace used to start this PTY. */
+  workspaceBindingEpoch?: string
 }
 
 interface CleanupFailure {
@@ -46,6 +49,7 @@ export interface TerminalOwner {
   tenantId: string
   userId?: string
   sessionId?: string
+  workspaceBindingEpoch?: string
 }
 
 class TerminalManager {
@@ -117,7 +121,7 @@ class TerminalManager {
       if (!process) throw new Error('Failed to start restricted workspace shell')
       const events = new EventEmitter()
       const session: TerminalSession = { id, pty: process, cwd, title: plan ? 'isolated-linux' : 'workspace-shell', events,
-        tenantId, userId: owner?.userId }
+        tenantId, userId: owner?.userId, sessionId: owner?.sessionId, workspaceBindingEpoch: owner?.workspaceBindingEpoch }
       this.sessions.set(id, session)
       if (plan) this.cleanups.set(id, plan.cleanup)
       const exit = deferred<ExitInfo>()
@@ -154,6 +158,14 @@ class TerminalManager {
     if (session) return session
     this.pruneReceipts()
     return this.receipts.get(id)
+  }
+
+  /** Stop PTYs that were created for a session before its workspace changed. */
+  async killForSession(tenantId: string, sessionId: string): Promise<void> {
+    const ids = [...this.sessions.values()]
+      .filter(session => session.tenantId === tenantId && session.sessionId === sessionId)
+      .map(session => session.id)
+    await Promise.allSettled(ids.map(id => this.kill(id)))
   }
 
   write(id: string, data: string): boolean {

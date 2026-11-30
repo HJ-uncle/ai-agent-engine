@@ -5,6 +5,19 @@ import { observeRequest, observeStreamRequest, openAIUsage, openAIUsageSnapshot,
   type OpenAIUsageSnapshot } from './request-attempt.js'
 import { throwIfAborted } from '../utils/abort.js'
 import OpenAI from 'openai'
+import type { Headers as SdkHeaders } from 'openai/core'
+import { inspectionBody, inspectionPayload } from './data-inspection.js'
+import { preserveProviderStreamErrors } from './anthropic-stream-error.js'
+
+// OpenAI SDK 4 discards a top-level JSON error code unless it is nested under `error`.
+class GatewayOpenAI extends OpenAI {
+  protected override makeStatusError(status: number | undefined, payload: object | undefined, message: string | undefined, headers: SdkHeaders | undefined) {
+    const id = headers?.['x-request-id'] ?? headers?.['request-id']
+    const refusal = inspectionPayload(payload, id) ?? inspectionBody(message, id)
+    if (refusal) throw refusal
+    return super.makeStatusError(status, payload, message, headers)
+  }
+}
 import http from 'node:http'
 import https from 'node:https'
 import type { LLMAdapter, LLMResponse, LLMAdapterOptions, EmbedOptions, LLMStreamChunk, RequestAttemptUsage } from './types.js'
@@ -16,7 +29,8 @@ const httpsAgent = new https.Agent({ keepAlive: true, maxSockets: 100 })
 const keepAliveFetch = async (url: RequestInfo | URL, init?: RequestInit) => {
   const parsedUrl = new URL(url.toString())
   const agent = parsedUrl.protocol === 'http:' ? httpAgent : httpsAgent
-  return globalThis.fetch(url, { ...init, dispatcher: undefined, ...{ agent } } as any)
+  const response = await globalThis.fetch(url, { ...init, dispatcher: undefined, ...{ agent } } as any)
+  return preserveProviderStreamErrors(response, 'openai', init?.signal)
 }
 import type { Message, Tool } from '../agent-context/index.js'
 import { estimateTokens } from '../utils/tokens.js'
@@ -389,15 +403,6 @@ function messagesToOpenAI(
       if (trimmedRaw.startsWith('{') || trimmedRaw.startsWith('[')) {
         try {
           const parsed = JSON.parse(rawToolContent)
-          console.log(`[openai.ts] read_image tool result parse attempt:`, {
-            hasDataUrl: !!parsed?.dataUrl,
-            dataUrlStripped: !!parsed?.dataUrlStripped,
-            dataUrlPrefix: parsed?.dataUrl ? String(parsed.dataUrl).slice(0, 30) : null,
-            filename: parsed?.filename,
-            mimeType: parsed?.mimeType,
-            size: parsed?.size,
-            rawLength: rawToolContent.length,
-          })
           if (imageToolPayload(rawToolContent)) {
             const browserText = browserSnapshotImageText(parsed)
             // 先正常返回 tool result（不含 base64，太大）
@@ -431,12 +436,10 @@ function messagesToOpenAI(
                 : `Image "${parsed.filename ?? 'image'}" (${parsed.mimeType ?? ''}, ${parsed.size ?? 0} bytes) has no retained image payload. Prior delivery is unverified; read it again for pixel-level inspection.`,
             })
             imageInjected = true
-            console.log(`[openai.ts] ℹ️ dataUrl stripped in history for "${parsed.filename}", emitting summary tool result`)
           } else if (typeof parsed?.dataUrl === 'string') {
             result.push({ role: 'tool', tool_call_id: tcId, content: 'Image pixels were not sent: the native image payload is invalid or exceeds the byte limit.' })
             imageInjected = true
-          } else {
-            console.log(`[openai.ts] ⚠️ tool result is NOT a read_image dataUrl, treating as plain text. keys:`, Object.keys(parsed ?? {}))
+
           }
         } catch {
           // Ordinary files can contain dataUrl examples. Malformed JSON or a
@@ -509,21 +512,6 @@ function messagesToOpenAI(
       })
     }
   }
-  // 最终消息列表摘要日志
-  const msgSummary = result.map((m, i) => {
-    const role = m.role
-    const content = m.content
-    if (Array.isArray(content)) {
-      // nullish guard：content 数组中可能含 undefined 元素（第三方 API 返回异常格式）
-      const types = content.map((p: any) => p?.type ?? 'unknown').join('+')
-      const hasImage = content.some((p: any) => p?.type === 'image_url')
-      return `[${i}] ${role}: [${types}]${hasImage ? ' ← IMAGE ✅' : ''}`
-    }
-    const preview = typeof content === 'string' ? content.slice(0, 60).replace(/\n/g, '\\n') : String(content).slice(0, 60)
-    return `[${i}] ${role}: "${preview}"`
-  })
-  console.log(`[openai.ts] messagesToOpenAI result (${result.length} messages):\n` + msgSummary.join('\n'))
-
   return result
 }
 
@@ -651,7 +639,7 @@ export class OpenAIAdapter implements LLMAdapter {
     this.resolvedApiKey = apiKey || process.env.OPENAI_API_KEY || undefined
 
     const hasTokenAuth = defaultHeaders && 'X-Access-Token' in defaultHeaders
-    this.client = new OpenAI({
+    this.client = new GatewayOpenAI({
       apiKey: this.resolvedApiKey ?? OPENAI_KEY_PLACEHOLDER,
       maxRetries: 0,
       baseURL: normalizeBaseURL(rawBaseURL),

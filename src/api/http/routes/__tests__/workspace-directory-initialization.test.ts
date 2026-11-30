@@ -8,6 +8,7 @@ import { afterEach, beforeEach, expect, it, vi } from 'vitest'
 import { clearSecurityMode, setSecurityMode } from '../../../../security/policy-engine.js'
 import { WorkspaceManager, workspaceManager } from '../../../../workspace/index.js'
 import { workspaceRoutes } from '../workspace.js'
+import { gitRoutes } from '../git.js'
 
 const identity = { tenantId: 'directory-tenant', sessionId: 'work-home-empty' }
 let fixture: string, scratch: string, project: string, manager: WorkspaceManager, app: FastifyInstance
@@ -30,10 +31,12 @@ beforeEach(async () => {
   vi.spyOn(workspaceManager, 'resolveSafePath').mockImplementation((context, name) => manager.resolveSafePath(context, name))
   vi.spyOn(workspaceManager, 'getScratchDirectory').mockImplementation(context => manager.getScratchDirectory(context))
   vi.spyOn(workspaceManager, 'getBoundDirectory').mockImplementation(context => manager.getBoundDirectory(context))
+  vi.spyOn(workspaceManager, 'withBindingLease').mockImplementation((context, expected, action) => manager.withBindingLease(context, expected, action))
   app = Fastify()
   app.decorateRequest('authContext', null)
   app.addHook('onRequest', async request => { Object.assign(request, { authContext: { tenantId: identity.tenantId } }) })
   await app.register(workspaceRoutes, { prefix: '/api/v1' })
+  await app.register(gitRoutes, { prefix: '/api/v1' })
   await app.ready()
 })
 
@@ -64,6 +67,21 @@ it.each(['false', 'true'])('returns an empty first scratch listing without creat
   expect(fs.existsSync(path.join(fixture, 'private'))).toBe(false)
   expect(fs.existsSync(path.join(fixture, 'state', 'bindings.json'))).toBe(false)
 })
+
+it('offers Git initialization for an uncreated private root without creating it on scan', async () => {
+  const { root, epoch } = manager.getBindingSnapshot(identity)
+  const target = { sessionId: identity.sessionId, cwd: '.', expectedRoot: root, bindingEpoch: epoch }
+  const status = (cwd = '.') => app.inject({ method: 'GET', url: `/api/v1/git/status?${new URLSearchParams({ ...target, cwd })}` })
+  const init = (overrides = {}) => app.inject({ method: 'POST', url: '/api/v1/git/action', payload: { ...target, op: 'init', ...overrides } })
+  expect((await status()).json()).toMatchObject({ code: 200, data: { success: true, isRepo: false, files: [] } })
+  expect((await status('missing-child')).json().data).toMatchObject({ success: false, errorCode: 'workspace-unavailable' })
+  expect((await init({ cwd: 'missing-child' })).json().data.success).toBe(false)
+  expect((await init({ bindingEpoch: 'stale' })).json().data.success).toBe(false)
+  expect(fs.existsSync(scratch)).toBe(false)
+  expect((await init()).json()).toMatchObject({ code: 200, data: { success: true } })
+  expect(fs.statSync(path.join(scratch, '.git', 'HEAD')).isFile()).toBe(true)
+  expect((await status()).json().data).toMatchObject({ success: true, isRepo: true })
+}, 30_000)
 
 it.each([
   { route: 'file', name: 'notes/first.txt', directory: false },
@@ -122,7 +140,52 @@ it('rejects an empty-root response if the session selects a project during the r
   expect((await listing()).json()).toMatchObject({ code: 200, data: { root: fs.realpathSync(project), entries: [] } })
 })
 
+it('uses the selected binding for legacy tree and file mutation APIs', async () => {
+  manager.bind(identity, project)
+  const selectedFile = path.join(project, 'selected.txt')
+  fs.writeFileSync(selectedFile, 'selected')
+
+  const tree = await app.inject({ method: 'GET', url: `/api/v1/workspace/files?sessionId=${encodeURIComponent(identity.sessionId)}` })
+  expect(tree.json()).toMatchObject({ code: 200, data: {
+    name: identity.sessionId,
+    children: [{ name: 'selected.txt', type: 'file', size: 8 }],
+  } })
+
+  const info = await app.inject({ method: 'GET', url: `/api/v1/workspace/file/info?${new URLSearchParams({ sessionId: identity.sessionId, path: 'selected.txt' })}` })
+  expect(info.json()).toMatchObject({ code: 200, data: { name: 'selected.txt', workspacePath: selectedFile } })
+
+  const write = await app.inject({ method: 'POST', url: '/api/v1/workspace/file', payload: {
+    sessionId: identity.sessionId, path: 'written.txt', content: 'bound write',
+  } })
+  expect(write.json()).toMatchObject({ code: 200, data: { path: 'written.txt', size: 11 } })
+  expect(fs.readFileSync(path.join(project, 'written.txt'), 'utf8')).toBe('bound write')
+  expect(fs.existsSync(path.join(scratch, 'written.txt'))).toBe(false)
+})
+
 it('keeps out-of-workspace requests rejected before the empty-root fallback', async () => {
   expect((await listing('../other-session')).json()).toMatchObject({ code: 40400 })
   expect(fs.existsSync(scratch)).toBe(false)
+})
+
+it('rejects stale workspace snapshots across directory and mutation APIs', async () => {
+  const other = path.join(fixture, 'other-project')
+  fs.mkdirSync(other)
+  manager.bind(identity, project)
+  const stale = manager.getBindingSnapshot(identity)
+  manager.bind(identity, other)
+
+  const staleQuery = new URLSearchParams({ sessionId: identity.sessionId, path: '.', expectedRoot: stale.root, bindingEpoch: stale.epoch })
+  const directory = await app.inject({ method: 'GET', url: `/api/v1/workspace/directory?${staleQuery}` })
+  expect(directory.json()).toMatchObject({ code: 40400 })
+
+  const info = await app.inject({ method: 'GET', url: `/api/v1/workspace/file/info?${new URLSearchParams({
+    sessionId: identity.sessionId, path: 'stale.txt', expectedRoot: stale.root, bindingEpoch: stale.epoch,
+  })}` })
+  expect(info.json()).toMatchObject({ code: 40400 })
+
+  const write = await app.inject({ method: 'POST', url: '/api/v1/workspace/file', payload: {
+    sessionId: identity.sessionId, path: 'stale.txt', content: 'must not cross', expectedRoot: stale.root, bindingEpoch: stale.epoch,
+  } })
+  expect(write.json()).toMatchObject({ code: 50000 })
+  expect(fs.existsSync(path.join(other, 'stale.txt'))).toBe(false)
 })

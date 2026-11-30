@@ -38,6 +38,26 @@ async function seedUsage() {
   await recordToolCall({ tenantId: 'tenant-b', sessionId: 'session-b', toolName: 'write_file', durationMs: 15, success: true })
 }
 
+describe('GET /meta launch contract', () => {
+  it('exposes the shared contract without local paths or credentials', async () => {
+    const response = await app.inject({ method: 'GET', url: '/meta' })
+    expect(response.statusCode).toBe(200)
+    const data = response.json().data
+    expect(data.launchContract).toMatchObject({
+      contractVersion: 1,
+      profile: expect.any(String),
+      features: expect.any(Object),
+      instructionPolicy: {
+        maxBytes: expect.any(Number),
+        fallbackFilenames: expect.any(Array),
+      },
+      workspaceBindingMode: 'session-cas',
+    })
+    expect(data.launchContract).not.toHaveProperty('workspaceRoot')
+    expect(data.launchContract).not.toHaveProperty('configFiles')
+    expect(data.launchContract).not.toHaveProperty('storage')
+  })
+})
 describe('GET /metrics response contract', () => {
   it('serializes an empty database as a successful standard JSON response', async () => {
     const response = await app.inject({ method: 'GET', url: '/metrics' })

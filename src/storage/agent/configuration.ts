@@ -6,7 +6,8 @@ export function agentConfigurationRevision(agent: Agent): string {
   const bindings = (values: string[]) => [...values].sort()
   return createHash('sha256').update(JSON.stringify([
     agent.id, agent.tenantId, agent.createdAt, agent.updatedAt,
-    agent.name, agent.description ?? '', agent.systemPrompt ?? '', agent.model ?? '', agent.temperature ?? null,
+    agent.name, agent.description ?? '', agent.systemPrompt ?? '', agent.developerInstructions ?? '', agent.model ?? '',
+    agent.reasoningEffort ?? null, agent.temperature ?? null, agent.readOnly ?? null,
     bindings(agent.skills), bindings(agent.mcpServers), bindings(agent.knowledgeBases), bindings(agent.allowedTools),
   ])).digest('hex')
 }

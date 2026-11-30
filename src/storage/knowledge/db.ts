@@ -22,10 +22,11 @@ export function getKnowledgeDb(): Client {
   const configured = process.env.KNOWLEDGE_DATA_DIR
   const mainPath = process.env.DATA_DIR
   const dbPath = configured || (mainPath ? path.join(path.dirname(path.resolve(mainPath)), 'knowledge.db') : path.resolve('./data/knowledge.db'))
-  fs.mkdirSync(path.dirname(path.resolve(dbPath)), { recursive: true })
+  const memory = process.env.AETHER_SQLITE_MODE === 'memory'
+  if (!memory) fs.mkdirSync(path.dirname(path.resolve(dbPath)), { recursive: true })
   // The separate knowledge writer must supply its own exit/ACK evidence;
   // the main database's receipt cannot prove this native connection closed.
-  client = new LocalSqliteProcessClient({ url: `file:${path.resolve(dbPath)}` }, {
+  client = new LocalSqliteProcessClient({ url: memory ? 'file::memory:' : `file:${path.resolve(dbPath)}` }, {
     readyAfter: closingReceipt?.then(() => {}),
   })
   return client
@@ -42,6 +43,7 @@ export function closeKnowledgeDb(): Promise<SqliteDatabaseCloseReceipt | null> {
 }
 
 export function knowledgeDbPath(): string {
+  if (process.env.AETHER_SQLITE_MODE === 'memory') return ':memory:'
   const configured = process.env.KNOWLEDGE_DATA_DIR
   const mainPath = process.env.DATA_DIR
   return path.resolve(configured || (mainPath ? path.join(path.dirname(path.resolve(mainPath)), 'knowledge.db') : './data/knowledge.db'))

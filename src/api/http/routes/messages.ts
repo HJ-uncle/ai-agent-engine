@@ -26,6 +26,7 @@ import { buildMemoryRecallBlock, extractAndStoreMemories, reserveMemoryExtractio
 import { CODE_AGENT_EXECUTION_PROMPT } from '../../../core/code-agent-prompt.js'
 import { buildMemoryRequestContext, MEMORY_REFERENCE_GUIDANCE } from '../../../core/memory-request-context.js'
 import { createMemoryUsageObserver } from '../../../middleware/memory/usage.js'
+import { workspaceManager } from '../../../workspace/index.js'
 
 // ── Validation Schemas ──────────────────────────────────────────────────────
 const UpdateMessageSchema = z.object({
@@ -35,6 +36,8 @@ const UpdateMessageSchema = z.object({
   thinkingMode: z.boolean().optional(),
   memoryScope: z.enum(['off', 'global', 'session']).optional(),
   metadata: z.any().optional(),
+  workspaceRoot: z.string().optional(),
+  workspaceBindingEpoch: z.string().optional(),
 })
 
 const RegenerateSchema = z.object({
@@ -43,10 +46,21 @@ const RegenerateSchema = z.object({
   thinkingMode: z.boolean().optional(),
   memoryScope: z.enum(['off', 'global', 'session']).optional(),
   metadata: z.any().optional(),
+  workspaceRoot: z.string().optional(),
+  workspaceBindingEpoch: z.string().optional(),
 })
 
 // ── Helpers ──────────────────────────────────────────────────────────────────
 const getTenantId = (req: FastifyRequest) => (req as any).authContext?.tenantId ?? 'default'
+
+type WorkspaceExpectation = { root: string; epoch: string }
+
+function workspaceExpectation(body: { workspaceRoot?: string; workspaceBindingEpoch?: string }): WorkspaceExpectation | undefined {
+  const hasRoot = body.workspaceRoot !== undefined
+  const hasEpoch = body.workspaceBindingEpoch !== undefined
+  if (hasRoot !== hasEpoch) throw new Error('workspaceRoot and workspaceBindingEpoch must be provided together')
+  return hasRoot ? { root: body.workspaceRoot!, epoch: body.workspaceBindingEpoch! } : undefined
+}
 
 import { StreamBus, activeStreams, busToIterable } from '../../../core/stream-pipeline/stream-bus.js'
 
@@ -125,8 +139,18 @@ export async function messagesRoutes(fastify: FastifyInstance) {
     metadata?: any,
     toolProfile: ToolProfile = 'general',
     requestedMemoryScope?: MemoryMode,
+    expectedWorkspace?: WorkspaceExpectation,
   ) {
     const reqLogger = createRequestLogger(requestId, tenantId, sessionId)
+    // Legacy edit/regenerate requests must use the same selected workspace as
+    // /chat. Falling back to the Engine process cwd here would make a workspace
+    // switch appear to work in chat while silently loading the wrong MCP/skills
+    // and AE.md for the next edit.
+    const workspaceBinding = workspaceManager.bindingReadGuard({ tenantId, sessionId }, expectedWorkspace && {
+      root: expectedWorkspace.root,
+      epoch: expectedWorkspace.epoch,
+    })
+    const workspaceRoot = workspaceBinding.snapshot.root
 
     // The legacy edit/regenerate endpoint shares the same session as /chat.
     // Resolve its persisted memory policy as well, otherwise memory tools
@@ -148,12 +172,15 @@ export async function messagesRoutes(fastify: FastifyInstance) {
         : tenantIdentity
     }
 
+    workspaceBinding.assertCurrent()
+
     // Build tool registry（统一工厂，含所有内置工具 + MCP + Skills）
     const { registry, externalSkills, toolCategories } = await createToolRegistry({
       toolProfile,
       memoryScope: effectiveMemoryScope,
       memoryScopes: effectiveMemoryScopes,
       securityContext: { tenantId, sessionId, toolProfile },
+      workspaceRoot,
     })
 
     const ctx = createAgentContext({
@@ -162,6 +189,9 @@ export async function messagesRoutes(fastify: FastifyInstance) {
       tenantId,
       memoryScope: effectiveMemoryScope,
       memoryScopes: effectiveMemoryScopes,
+      workspacePaths: [workspaceRoot],
+      projectRoot: workspaceRoot,
+      cwd: workspaceRoot,
       tools: registry,
       history,
       logger: reqLogger,
@@ -171,7 +201,7 @@ export async function messagesRoutes(fastify: FastifyInstance) {
 
     const skillsPrompt = buildSkillsSystemPrompt(externalSkills)
     // ── 项目上下文（AE.md）注入（与 chat 路由保持一致）─────────────────────────
-    const projectContextBlock = getProjectContextBlock()
+    const projectContextBlock = getProjectContextBlock(workspaceRoot, workspaceRoot)
     const finalSystemPrompt = prependBootstrapToSystemPrompt(
       [effectiveSystemPrompt, skillsPrompt, projectContextBlock].filter(Boolean).join('\n\n'),
       reqLogger,
@@ -412,6 +442,12 @@ export async function messagesRoutes(fastify: FastifyInstance) {
       return reply.code(200).send(fail(50000, 'Session not found for message'))
     }
 
+    let expectedWorkspace: WorkspaceExpectation | undefined
+    try { expectedWorkspace = workspaceExpectation(result.data) }
+    catch (error) { return reply.code(409).send(fail(40900, error instanceof Error ? error.message : String(error))) }
+    try { workspaceManager.bindingReadGuard({ tenantId, sessionId }, expectedWorkspace).assertCurrent() }
+    catch (error) { return reply.code(409).send(fail(40900, error instanceof Error ? error.message : String(error))) }
+
     // 更新消息内容，重置 tokens，更新 metadata（如果有）
     const estimatedTokens = estimateTokens(content)
     await history.updateMessageContent(messageId, tenantId, content, estimatedTokens, metadata ?? message.metadata)
@@ -421,7 +457,7 @@ export async function messagesRoutes(fastify: FastifyInstance) {
 
     // Then run AI to generate a response for the updated history
     const requestId = uuidv4()
-    await runAIForSession(sessionId, tenantId, requestId, systemPrompt, reply, maxAskUserCount, content, thinkingMode, undefined, metadata ?? message.metadata, toolProfile, memoryScope)
+    await runAIForSession(sessionId, tenantId, requestId, systemPrompt, reply, maxAskUserCount, content, thinkingMode, undefined, metadata ?? message.metadata, toolProfile, memoryScope, expectedWorkspace)
   })
 
   // 4. 重新生成最后一条 AI 回复
@@ -458,6 +494,12 @@ export async function messagesRoutes(fastify: FastifyInstance) {
       return reply.code(200).send(fail(50000, 'Session not found for message'))
     }
 
+    let expectedWorkspace: WorkspaceExpectation | undefined
+    try { expectedWorkspace = workspaceExpectation(result.data) }
+    catch (error) { return reply.code(409).send(fail(40900, error instanceof Error ? error.message : String(error))) }
+    try { workspaceManager.bindingReadGuard({ tenantId, sessionId }, expectedWorkspace).assertCurrent() }
+    catch (error) { return reply.code(409).send(fail(40900, error instanceof Error ? error.message : String(error))) }
+
     if (message.conversationId) {
       // 删除该轮对话产生的所有非用户消息（包含中间的 tool calls）
       await db.execute({
@@ -472,7 +514,7 @@ export async function messagesRoutes(fastify: FastifyInstance) {
 
     const requestId = uuidv4()
     
-    await runAIForSession(sessionId, tenantId, requestId, systemPrompt, reply, maxAskUserCount, undefined, thinkingMode, undefined, metadata, toolProfile, memoryScope)
+    await runAIForSession(sessionId, tenantId, requestId, systemPrompt, reply, maxAskUserCount, undefined, thinkingMode, undefined, metadata, toolProfile, memoryScope, expectedWorkspace)
     return reply
   })
 }

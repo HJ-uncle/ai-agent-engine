@@ -14,6 +14,7 @@ import { taskRoutes } from './routes/tasks.js'
 import { toolRoutes } from './routes/tools.js'
 import { pluginRoutes } from './routes/plugins.js'
 import { metricsRoutes } from './routes/metrics.js'
+import { configRoutes } from './routes/config.js'
 import { mcpRoutes } from './routes/mcp.js'
 import { knowledgeRoutes } from './routes/knowledge.js'
 import { messagesRoutes } from './routes/messages.js'
@@ -159,6 +160,7 @@ export async function buildServer(startup: RequestAuthenticationStartup = {}, pa
     await api.register(commandJobRoutes)
     await api.register(browserRoutes)
     await api.register(workbenchRoutes)
+    await api.register(configRoutes)
   }, { prefix: '/api/v1' })
 
   // Health and metrics at root level
@@ -170,8 +172,9 @@ export async function buildServer(startup: RequestAuthenticationStartup = {}, pa
   await fastify.register(accountRoutes)
   await fastify.register(externalAccountRoutes)
 
-  // 启动定时任务调度器
-  cronScheduler.start()
+  // cli-lite keeps the same request/tool semantics but does not create a
+  // background cron owner. Full/desktop engines retain the scheduler.
+  if (process.env.AETHER_CRON_ENABLED !== 'false') cronScheduler.start()
 
   // 静态文件：托管前端构建产物（SPA 单页应用）
   const publicDir = process.env.PUBLIC_DIR || join(process.cwd(), 'public')

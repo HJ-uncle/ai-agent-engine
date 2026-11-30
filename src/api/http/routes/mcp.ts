@@ -29,6 +29,7 @@ import { logger } from '../../../observability/index.js'
 import { success, fail, paginateArray } from '../response.js'
 import { z } from 'zod'
 import { MAX_OPERATION_TIMEOUT_MS } from '../../../core/utils/operation-timeout.js'
+import { assertWorkspaceRouteBinding, captureWorkspaceRouteBinding, type WorkspaceRouteBinding } from '../workspace-request.js'
 
 // ── Helpers ──────────────────────────────────────────────────────────────────
 const getTenantId = (req: FastifyRequest) => (req as any).authContext?.tenantId ?? 'default'
@@ -64,22 +65,32 @@ const UpdateMcpSchema = McpBaseSchema.omit({ id: true, isBuiltIn: true, scope: t
 
 export async function mcpRoutes(fastify: FastifyInstance) {
   // ── List ────────────────────────────────────────────────────────────────────
-  type ProjectQuery = { path?: string; scope?: 'project' | 'global' }
-  const projectPath = (req: FastifyRequest<{ Querystring: ProjectQuery }>): string | undefined => {
-    const value = req.query?.path
-    return typeof value === 'string' && value.trim() ? value : undefined
+  type ProjectQuery = { path?: string; scope?: 'project' | 'global'; sessionId?: string; workspaceRoot?: string; bindingEpoch?: string }
+  const bindings = new WeakMap<object, WorkspaceRouteBinding>()
+  const projectBinding = (req: FastifyRequest<{ Querystring: ProjectQuery }>): WorkspaceRouteBinding => {
+    const cached = bindings.get(req)
+    if (cached) return cached
+    const binding = captureWorkspaceRouteBinding(req)
+    bindings.set(req, binding)
+    return binding
   }
 
   fastify.get<{ Querystring: ProjectQuery & { current?: number; pageSize?: number } }>('/mcp/servers', async (req, reply) => {
     const { current, pageSize } = req.query
-    return reply.code(200).send(paginateArray(listServers(projectPath(req), req.query.scope), current, pageSize))
+    const workspace = captureWorkspaceRouteBinding(req)
+    const result = listServers(workspace.projectRoot, req.query.scope)
+    assertWorkspaceRouteBinding(workspace)
+    return reply.code(200).send(paginateArray(result, current, pageSize))
   })
 
   // JSON-first import/export. Import validates the entire document before the
   // single atomic rename performed by the storage layer.
   fastify.get<{ Querystring: ProjectQuery }>('/mcp/config/export', async (req, reply) => {
     const scope = req.query.scope
-    return reply.code(200).send(success(exportConfigDocument(projectPath(req), scope)))
+    const workspace = captureWorkspaceRouteBinding(req)
+    const result = exportConfigDocument(workspace.projectRoot, scope)
+    assertWorkspaceRouteBinding(workspace)
+    return reply.code(200).send(success(result))
   })
 
   fastify.post<{ Querystring: ProjectQuery; Body: { scope?: 'project' | 'global'; config?: unknown } }>('/mcp/config/import', async (req, reply) => {
@@ -88,7 +99,9 @@ export async function mcpRoutes(fastify: FastifyInstance) {
     if (scope !== 'project' && scope !== 'global') return reply.code(200).send(fail(40001, 'scope 必须是 project 或 global'))
     try {
       const config = body.config ?? body
-      const servers = importConfigDocument(config, scope, projectPath(req))
+      const workspace = projectBinding(req)
+      const servers = importConfigDocument(config, scope, workspace.projectRoot)
+      assertWorkspaceRouteBinding(workspace)
       return reply.code(200).send(success({ servers }, 'MCP 配置已原子导入'))
     } catch (err) {
       return reply.code(200).send(fail(40001, err instanceof Error ? err.message : 'MCP 配置无效'))
@@ -104,7 +117,9 @@ export async function mcpRoutes(fastify: FastifyInstance) {
     }
 
     try {
-      const entry = createServer(result.data, projectPath(req))
+      const workspace = projectBinding(req)
+      const entry = createServer(result.data, workspace.projectRoot)
+      assertWorkspaceRouteBinding(workspace)
       return reply.code(200).send(success(entry))
     } catch (err: any) {
       return reply.code(200).send(fail(40900, err instanceof Error ? err.message : 'Conflict'))
@@ -113,7 +128,9 @@ export async function mcpRoutes(fastify: FastifyInstance) {
 
   // ── Get one ─────────────────────────────────────────────────────────────────
   fastify.get<{ Params: { id: string }; Querystring: ProjectQuery }>('/mcp/servers/:id', async (req, reply) => {
-    const server = getServer(req.params.id, projectPath(req), req.query.scope)
+    const workspace = projectBinding(req)
+    const server = getServer(req.params.id, workspace.projectRoot, req.query.scope)
+    assertWorkspaceRouteBinding(workspace)
     if (!server) {
       return reply.code(200).send(fail(40400, `MCP server "${req.params.id}" not found`))
     }
@@ -128,12 +145,14 @@ export async function mcpRoutes(fastify: FastifyInstance) {
       return reply.code(200).send(fail(40001, `参数验证失败：${firstError.message}`))
     }
 
-    const existing = getServer(req.params.id, projectPath(req), req.query.scope)
+    const workspace = projectBinding(req)
+    const existing = getServer(req.params.id, workspace.projectRoot, req.query.scope)
     if (!existing) return reply.code(200).send(fail(40400, `MCP server "${req.params.id}" not found`))
     const merged = existing ? { ...existing, ...result.data } : null
     const valid = merged ? CreateMcpSchema.safeParse(merged) : null
     if (!valid?.success) return reply.code(200).send(fail(40001, valid?.error.errors[0]?.message ?? 'MCP server not found'))
-    const updated = updateServer(req.params.id, result.data, projectPath(req), req.query.scope)
+    const updated = updateServer(req.params.id, result.data, workspace.projectRoot, req.query.scope)
+    assertWorkspaceRouteBinding(workspace)
     if (!updated) {
       return reply.code(200).send(fail(40400, `MCP server "${req.params.id}" not found`))
     }
@@ -148,12 +167,14 @@ export async function mcpRoutes(fastify: FastifyInstance) {
       return reply.code(200).send(fail(40001, `参数验证失败：${firstError.message}`))
     }
 
-    const existing = getServer(req.params.id, projectPath(req), req.query.scope)
+    const workspace = projectBinding(req)
+    const existing = getServer(req.params.id, workspace.projectRoot, req.query.scope)
     if (!existing) return reply.code(200).send(fail(40400, `MCP server "${req.params.id}" not found`))
     const merged = existing ? { ...existing, ...result.data } : null
     const valid = merged ? CreateMcpSchema.safeParse(merged) : null
     if (!valid?.success) return reply.code(200).send(fail(40001, valid?.error.errors[0]?.message ?? 'MCP server not found'))
-    const updated = updateServer(req.params.id, result.data, projectPath(req), req.query.scope)
+    const updated = updateServer(req.params.id, result.data, workspace.projectRoot, req.query.scope)
+    assertWorkspaceRouteBinding(workspace)
     if (!updated) {
       return reply.code(200).send(fail(40400, `MCP server "${req.params.id}" not found`))
     }
@@ -163,7 +184,9 @@ export async function mcpRoutes(fastify: FastifyInstance) {
   // ── Delete ───────────────────────────────────────────────────────────────────
   fastify.delete<{ Params: { id: string }; Querystring: ProjectQuery }>('/mcp/servers/:id', async (req, reply) => {
     // ?scope=global 删除全局层定义；默认删项目层（项目层删除后同名全局定义重新生效）
-    const ok = deleteServer(req.params.id, req.query.scope === 'global' ? 'global' : 'project', projectPath(req))
+    const workspace = projectBinding(req)
+    const ok = deleteServer(req.params.id, req.query.scope === 'global' ? 'global' : 'project', workspace.projectRoot)
+    assertWorkspaceRouteBinding(workspace)
     if (!ok) {
       return reply.code(200).send(fail(40400, `MCP server "${req.params.id}" not found`))
     }
@@ -172,7 +195,9 @@ export async function mcpRoutes(fastify: FastifyInstance) {
 
   // ── Enable ───────────────────────────────────────────────────────────────────
   fastify.post<{ Params: { id: string }; Querystring: ProjectQuery }>('/mcp/servers/:id/enable', async (req, reply) => {
-    const updated = toggleServer(req.params.id, true, projectPath(req), req.query.scope)
+    const workspace = projectBinding(req)
+    const updated = toggleServer(req.params.id, true, workspace.projectRoot, req.query.scope)
+    assertWorkspaceRouteBinding(workspace)
     if (!updated) {
       return reply.code(200).send(fail(40400, `MCP server "${req.params.id}" not found`))
     }
@@ -181,7 +206,9 @@ export async function mcpRoutes(fastify: FastifyInstance) {
 
   // ── Disable ──────────────────────────────────────────────────────────────────
   fastify.post<{ Params: { id: string }; Querystring: ProjectQuery }>('/mcp/servers/:id/disable', async (req, reply) => {
-    const updated = toggleServer(req.params.id, false, projectPath(req), req.query.scope)
+    const workspace = projectBinding(req)
+    const updated = toggleServer(req.params.id, false, workspace.projectRoot, req.query.scope)
+    assertWorkspaceRouteBinding(workspace)
     if (!updated) {
       return reply.code(200).send(fail(40400, `MCP server "${req.params.id}" not found`))
     }
@@ -190,7 +217,9 @@ export async function mcpRoutes(fastify: FastifyInstance) {
 
   // ── Test connection ───────────────────────────────────────────────────────────
   fastify.post<{ Params: { id: string }; Querystring: ProjectQuery }>('/mcp/servers/:id/test', async (req, reply) => {
-    const server = getServer(req.params.id, projectPath(req), req.query.scope)
+    const workspace = projectBinding(req)
+    const server = getServer(req.params.id, workspace.projectRoot, req.query.scope)
+    assertWorkspaceRouteBinding(workspace)
     if (!server) {
       return reply.code(200).send(fail(40400, `MCP server "${req.params.id}" not found`))
     }
@@ -204,7 +233,7 @@ export async function mcpRoutes(fastify: FastifyInstance) {
       if (server.transportType !== 'stdio' && !server.url) {
         return reply.code(200).send(fail(40001, 'Server has no URL configured'))
       }
-      client = new HTTPMCPClient({ id: server.id, name: server.name || server.id, url: server.url, command: server.command, args: server.args, env: server.env, transportType: server.transportType, headers: server.headers, timeoutMs: server.timeoutMs }, { tenantId: getTenantId(req), sessionId: '' })
+      client = new HTTPMCPClient({ id: server.id, name: server.name || server.id, url: server.url, command: server.command, args: server.args, env: server.env, transportType: server.transportType, headers: server.headers, timeoutMs: server.timeoutMs }, { tenantId: getTenantId(req), sessionId: req.query.sessionId ?? '' })
       const tools = await client.toTools(controller.signal)
       return reply.code(200).send(success({
         success: true,

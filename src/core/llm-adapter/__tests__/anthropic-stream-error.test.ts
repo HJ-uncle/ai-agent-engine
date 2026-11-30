@@ -37,6 +37,13 @@ async function consume(wire: string, chunks: LLMStreamChunk[] = [], fragmentByte
 }
 
 describe('Anthropic SSE gateway errors', () => {
+  it('preserves a structured inspection refusal and ignores a later success marker', async () => {
+    const chunks: LLMStreamChunk[] = [], attempts: LLMRequestAttemptEvent[] = []
+    await expect(consume(start + frame('error', { code: 'DataInspectionFailed', message: 'Input or output data may contain inappropriate content.', request_id: 'unsafe id' }) + terminal, chunks, 3, attempts)).rejects.toMatchObject({ code: 'DATA_INSPECTION_FAILED', retryable: false, direction: 'unknown', providerRequestId: undefined })
+    expect(chunks.some(chunk => chunk.done)).toBe(false)
+    expect(attempts.at(-1)).toMatchObject({ outcome: 'failed' })
+  })
+
   it('preserves allowlisted type/message and retry classification without retrying in the raw adapter', async () => {
     const chunks: LLMStreamChunk[] = [], attempts: LLMRequestAttemptEvent[] = []
     await expect(consume(start + failure('overloaded_error', 'Overloaded'), chunks, undefined, attempts)).rejects.toMatchObject({

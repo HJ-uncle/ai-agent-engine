@@ -104,6 +104,9 @@ interface ChatBody {
   thinkingMode?: boolean | 'low' | 'medium' | 'high'
   inheritContext?: boolean
   workspacePaths?: string[]
+  /** Canonical session binding returned by /workspace/bind. */
+  workspaceRoot?: string
+  workspaceBindingEpoch?: string
   toolResponse?: { toolCallId: string, name: string, output: string, requestId: string, runId: string }
   /**
    * 附件清单。
@@ -602,6 +605,8 @@ export async function chatRoutes(fastify: FastifyInstance, options: ChatRouteOpt
           thinkingMode: { type: ['boolean', 'string'], enum: [true, false, 'low', 'medium', 'high'] },
           inheritContext: { type: 'boolean' },
           workspacePaths: { type: 'array', items: { type: 'string' } },
+          workspaceRoot: { type: 'string' },
+          workspaceBindingEpoch: { type: 'string' },
           ragTopK: { type: 'number' },
           model: { type: 'string' },
           subagentModel: { type: 'string' },
@@ -1010,7 +1015,16 @@ export async function chatRoutes(fastify: FastifyInstance, options: ChatRouteOpt
     // stale request paths. Use one captured binding for project skill discovery,
     // AE.md and context construction; scratch remains a separate output location.
     const { workspaceManager } = await import('../../../workspace/index.js')
-    const preparingWorkspace = workspaceManager.bindingReadGuard({ tenantId, sessionId, workspacePaths })
+    const requestedWorkspaceRoot = request.body.workspaceRoot
+    const requestedBindingEpoch = request.body.workspaceBindingEpoch
+    if ((requestedWorkspaceRoot === undefined) !== (requestedBindingEpoch === undefined)) {
+      return reply.code(409).send(fail(40900, 'workspaceRoot and workspaceBindingEpoch must be provided together'))
+    }
+    const expectedWorkspace = requestedWorkspaceRoot === undefined ? undefined : {
+      root: requestedWorkspaceRoot,
+      epoch: requestedBindingEpoch!,
+    }
+    const preparingWorkspace = workspaceManager.bindingReadGuard({ tenantId, sessionId, workspacePaths }, expectedWorkspace)
     // Project ownership follows the operator binding, not reconnect hints or
     // the implicit scratch directory. Legacy no-auth callers may still select
     // their project explicitly through workspacePaths.
@@ -1137,7 +1151,11 @@ export async function chatRoutes(fastify: FastifyInstance, options: ChatRouteOpt
       memoryScopes: effectiveMemoryScopes,
       sessionId,
       tenantId,
-      workspacePaths,
+      // The persisted binding is authoritative after a workspace switch. Do
+      // not carry a stale client hint into the agent context, especially in
+      // desktop no-auth mode where workspacePaths also participates in the
+      // tool path allow-list.
+      workspacePaths: admittedWorkspacePaths,
       projectRoot: preparingWorkspace.snapshot.root,
       cwd: preparingWorkspace.snapshot.root,
       tools: registry,
@@ -1206,7 +1224,7 @@ export async function chatRoutes(fastify: FastifyInstance, options: ChatRouteOpt
 
     // ── 项目上下文（AE.md）注入 ────────────────────────────────────────────────
     // .aether/AE.md / ~/.aether/AE.md 的内容作为项目说明追加到系统提示词末尾
-    const projectContextBlock = getProjectContextBlock(ctx.projectRoot ?? ctx.cwd)
+    const projectContextBlock = getProjectContextBlock(ctx.projectRoot ?? ctx.cwd, ctx.cwd)
     if (projectContextBlock) {
       reqLogger.info('Project context (AE.md) injected into systemPrompt')
     }

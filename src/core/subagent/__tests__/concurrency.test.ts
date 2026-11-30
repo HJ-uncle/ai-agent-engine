@@ -6,8 +6,8 @@ describe('subagent concurrency', () => {
   it('defaults to five, keeps explicit deployment limits and validates writes strictly', () => {
     expect(configuredSubagentConcurrency('')).toBe(5)
     expect(configuredSubagentConcurrency('3')).toBe(3)
-    expect(configuredSubagentConcurrency('25')).toBe(16)
-    for (const value of [0, -1, 17, 1.5, true, null, '', '1e1', 'bad']) expect(parseSubagentConcurrency(value)).toBeUndefined()
+    expect(configuredSubagentConcurrency('25')).toBe(25)
+    for (const value of [0, -1, 1.5, true, null, '', '1e1', 'bad']) expect(parseSubagentConcurrency(value)).toBeUndefined()
     expect(parseSubagentConcurrency('5')).toBe(5)
     expect(parseSubagentConcurrency(16)).toBe(16)
   })

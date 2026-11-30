@@ -51,12 +51,15 @@ export interface SubagentContinuationProfile {
     name: string
     description?: string
     systemPrompt?: string
+    developerInstructions?: string
     model?: string
+    reasoningEffort?: 'low' | 'medium' | 'high'
     temperature?: number
     skills: string[]
     mcpServers: string[]
     knowledgeBases: string[]
     allowedTools: string[]
+    readOnly?: boolean
   }
   /** Only a server-validated, explicit user delegation may use its Agent's own tool catalog. */
   userDelegated?: boolean

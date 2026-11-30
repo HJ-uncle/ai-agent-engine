@@ -69,6 +69,7 @@ beforeEach(() => {
   manager.bind({ tenantId: 'fixture', sessionId: 'parent' }, fixtureDir)
   vi.spyOn(workspaceManager, 'getPaths').mockImplementation(scope => manager.getPaths(scope))
   vi.spyOn(workspaceManager, 'bindingReadGuard').mockImplementation((scope, expected) => manager.bindingReadGuard(scope, expected))
+  vi.spyOn(workspaceManager, 'getBindingSnapshot').mockImplementation(scope => manager.getBindingSnapshot(scope))
   captured.child = undefined
   captured.input = undefined
   captured.prior = null
@@ -239,6 +240,27 @@ describe('subagent continuation tool preserves original capabilities', () => {
   })
 })
 
+
+describe('project Agent defaults', () => {
+  it('keeps project templates read-only unless they explicitly opt in', async () => {
+    fs.mkdirSync(path.join(fixtureDir, '.ae', 'agents'), { recursive: true })
+    fs.writeFileSync(path.join(fixtureDir, '.ae', 'agents', 'reviewer.json'), JSON.stringify({
+      name: 'Project reviewer',
+      allowedTools: ['read_file', 'write_file'],
+    }), 'utf8')
+    vi.stubEnv('AETHER_PROJECT_CONFIG_MODE', 'trusted')
+    const tools = new ToolRegistry()
+    for (const name of ['read_file', 'write_file']) tools.register({ name, description: name, parameters: { type: 'object' }, execute: async () => ({ success: true, output: name }) })
+    const parent = createAgentContext({ tenantId: 'fixture', sessionId: 'parent', projectRoot: fixtureDir,
+      logger: pino({ level: 'silent' }), tools, history: createConversationHistory(), modelName: 'fixture' })
+
+    const result = await executeSubagent({ task: 'Review the project without changing files', agentId: 'project:reviewer' }, parent)
+    expect(result.success, result.output).toBe(true)
+    expect(captured.input?.continuation?.agent).toMatchObject({ id: 'project:reviewer', readOnly: true })
+    expect(captured.input?.continuation?.readOnly).toBe(true)
+    expect(captured.child?.tools.has('write_file')).toBe(false)
+  })
+})
 
 describe('custom Agent and legacy child builtin planning defaults', () => {
   it.each([

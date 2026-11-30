@@ -87,6 +87,13 @@ describe('model API format', () => {
     })
   })
 
+  it.each(['http://127.0.0.1:11434/v1', 'http://localhost:8080/v1', 'http://192.168.1.20:9000/v1'])(
+    'accepts a local or private model endpoint %s without a public-host gate', async baseUrl => {
+      const response = await create({ baseUrl, modelId: `local-${baseUrl.replace(/[^a-z0-9]/gi, '-')}` })
+      expect(response.statusCode).toBe(200)
+      expect(response.json().data.baseUrl).toBe(baseUrl)
+    })
+
   it.each(['auto', 'openai', 'anthropic'] as const)('persists and reads an explicitly created %s format', async apiFormat => {
     const response = await create({ apiFormat })
     expect(response.statusCode).toBe(200)

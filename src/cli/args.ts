@@ -1,0 +1,261 @@
+import path from 'node:path'
+import os from 'node:os'
+import type { ProjectConfigMode, RuntimeProfile } from '../core/runtime-profile.js'
+
+export type CliCommand = 'chat' | 'models' | 'models-export' | 'help'
+export type CliToolProfile = 'code' | 'general'
+export type CliModelStore = 'sqlite' | 'file' | 'file-fallback'
+
+export interface CliOptions {
+  command: CliCommand
+  prompt?: string
+  dataDir: string
+  cwd: string
+  tenantId: string
+  model?: string
+  modelStore?: CliModelStore
+  runtimeProfile?: RuntimeProfile
+  configProfile?: string
+  projectConfigMode?: ProjectConfigMode
+  workspaceBindingEpoch?: string
+  globalDir?: string
+  sourceSqlite?: string
+  apply?: boolean
+  profile: CliToolProfile
+  sessionId?: string
+  showThinking: boolean
+  noTools: boolean
+  json: boolean
+  url?: string
+  instanceToken?: string
+  apiKey?: string
+}
+
+export class CliUsageError extends Error {
+  constructor(message: string) {
+    super(message)
+    this.name = 'CliUsageError'
+  }
+}
+
+export const CLI_USAGE = `用法：aether [chat] [选项] [消息]
+       aether models [选项]
+       aether models export --from-sqlite <文件> [--apply]
+       aether help
+
+启动方式：
+  默认                 启动一个本地引擎子进程并进入交互式 CLI
+  --url <地址>         连接已经运行的引擎（不会启动子进程）
+
+聊天选项：
+  --data <文件>        引擎关联状态文件（默认 ~/.aether/state/associations.db）
+  --cwd <目录>         工作区目录（默认当前目录）
+  --tenant <租户>      租户 ID（默认 default）
+  --model <模型>       模型 ID 或模型记录 ID；默认先选启用模型，否则交给引擎运行时配置
+  --model-store <类型>  本地引擎使用 sqlite、file 或 file-fallback（cli-lite 默认 file）
+  --runtime-profile <类型>  Engine 运行 profile：full 或 cli-lite（默认 cli-lite）
+  --global-dir <目录>   覆盖用户级 ~/.aether 配置目录
+  --config-profile <名>  选择 ~/.aether/profiles/<名>.json 配置档案
+  --project-config <模式>  本地引擎项目配置模式：trusted、instructions-only 或 disabled
+  --profile <类型>     code 或 general（默认 code）
+  --session <ID>       固定会话 ID；不传则自动生成
+  --no-tools           禁用所有工具，仅进行模型对话
+  --show-thinking      在 stderr 展示模型思考增量
+  -p, --prompt <文本>  单次发送文本并退出；也可直接把文本写在选项后
+  --instance-token     连接已保护引擎时使用的实例令牌，也可用 AETHER_INSTANCE_TOKEN
+  --api-key <密钥>     连接已认证引擎时使用 X-API-Key，也可用 AETHER_API_KEY
+  --json               models 命令以 JSON 输出
+
+模型迁移选项：
+  --from-sqlite <文件>  只读读取指定 SQLite 中的 models 表（必填）
+  --apply               将模型合并写入 ~/.aether/models.json；默认仅预览
+  --dry-run             明确执行预览，不写入文件
+  -h, --help           显示帮助
+
+交互命令：
+  /models              刷新并列出模型；引擎可先启动、后配置模型
+  /config              查看当前引擎实际采用的配置层、存储后端和优先级
+  /model add           在引擎启动后通过 CLI 配置并启用模型（API Key 不回显）
+  /model [ID|default]  查看或切换当前模型
+  /jobs                列出当前会话的后台命令任务
+  /job <jobId>         查看命令任务结构化状态
+  /job-output <jobId>  分页读取命令 stdout/stderr（可加 --tail）
+  /job-cancel <jobId>  取消后台命令任务
+  /engine              显示引擎和管理端地址
+  /workspace           显示当前工作区
+  /workspace list      显示工作区切换帮助
+  /workspace use <目录>  切换当前会话工作区
+
+环境：
+  ENCRYPTION_KEY       启动本地引擎读取加密模型配置所需的 64 位 hex 密钥
+  AETHER_CLI_ENGINE_ENTRY  覆盖本地引擎入口（高级/测试用途）
+  AETHER_MODEL_STORE      sqlite、file 或 file-fallback；模型文件位于 ~/.aether/models.json
+  AETHER_GLOBAL_DIR        覆盖用户级配置根目录（默认 ~/.aether）
+  AETHER_SQLITE_SCHEMA     关联库 schema：coordination-only 或 full
+  AETHER_PROJECT_CONFIG_MODE  项目配置模式；不影响 AE.md/AGENTS.md 指令加载
+`
+
+function value(args: readonly string[], index: number, flag: string): string {
+  const next = args[index + 1]
+  if (!next || next.startsWith('-')) throw new CliUsageError(`${flag} 需要一个值`)
+  return next
+}
+
+function resolveDataDir(value: string | undefined): string {
+  const globalDir = process.env.AETHER_GLOBAL_DIR?.trim() ? path.resolve(process.env.AETHER_GLOBAL_DIR) : path.join(os.homedir(), '.aether')
+  return path.resolve(value ?? process.env.AETHER_ASSOCIATED_DB ?? process.env.DATA_DIR ?? path.join(globalDir, 'state', 'associations.db'))
+}
+
+function joinPrompt(parts: string[]): string | undefined {
+  const prompt = parts.join(' ').trim()
+  return prompt || undefined
+}
+
+export function parseCliArgs(argv: readonly string[]): CliOptions {
+  let command: CliCommand = 'chat'
+  let dataDir = resolveDataDir(undefined)
+  let cwd = path.resolve(process.cwd())
+  let tenantId = 'default'
+  let model: string | undefined
+  let modelStore: CliModelStore | undefined
+  let runtimeProfile: RuntimeProfile | undefined
+  let configProfile: string | undefined
+  let projectConfigMode: ProjectConfigMode | undefined
+  let globalDir: string | undefined
+  let sourceSqlite: string | undefined
+  let apply = false
+  let applyFlag: 'apply' | 'dry-run' | undefined
+  let profile: CliToolProfile = 'code'
+  let sessionId: string | undefined
+  let showThinking = false
+  let noTools = false
+  let json = false
+  let url: string | undefined
+  let instanceToken: string | undefined
+  let apiKey: string | undefined
+  let prompt: string | undefined
+  const positional: string[] = []
+  let afterSeparator = false
+
+  for (let index = 0; index < argv.length; index += 1) {
+    const arg = argv[index]
+    if (afterSeparator) {
+      positional.push(arg)
+      continue
+    }
+    if (arg === '--') {
+      afterSeparator = true
+      continue
+    }
+    if (arg === '-h' || arg === '--help' || arg === 'help') {
+      command = 'help'
+      continue
+    }
+    if (arg === 'models' && !positional.length && command === 'chat') {
+      command = 'models'
+      continue
+    }
+    if (arg === 'chat' && !positional.length && command === 'chat') continue
+    if ((arg === 'export' || arg === 'migrate') && !positional.length && command === 'models') { command = 'models-export'; continue }
+    if (arg === '--data' || arg === '--db' || arg === '--data-dir') {
+      dataDir = resolveDataDir(value(argv, index, arg)); index += 1; continue
+    }
+    if (arg === '--cwd') {
+      cwd = path.resolve(value(argv, index, arg)); index += 1; continue
+    }
+    if (arg === '--tenant' || arg === '--tenant-id') {
+      tenantId = value(argv, index, arg); index += 1; continue
+    }
+    if (arg === '--model') {
+      model = value(argv, index, arg); index += 1; continue
+    }
+    if (arg === '--global-dir' || arg === '--config-dir') {
+      globalDir = path.resolve(value(argv, index, arg)); index += 1; continue
+    }
+    if (arg === '--config-profile') {
+      const candidate = value(argv, index, arg)
+      if (!/^[A-Za-z0-9_-]{1,64}$/.test(candidate)) throw new CliUsageError('--config-profile 只能包含字母、数字、连字符和下划线（1-64 个字符）')
+      configProfile = candidate
+      index += 1
+      continue
+    }
+    if (arg === '--project-config' || arg === '--project-config-mode') {
+      const candidate = value(argv, index, arg)
+      if (candidate !== 'trusted' && candidate !== 'instructions-only' && candidate !== 'disabled') {
+        throw new CliUsageError('--project-config 只能是 trusted、instructions-only 或 disabled')
+      }
+      projectConfigMode = candidate
+      index += 1
+      continue
+    }
+    if (arg === '--from-sqlite' || arg === '--source-sqlite' || arg === '--source-db') {
+      sourceSqlite = path.resolve(value(argv, index, arg)); index += 1; continue
+    }
+    if (arg === '--apply' || arg === '--dry-run') {
+      const nextFlag = arg === '--apply' ? 'apply' : 'dry-run'
+      if (applyFlag && applyFlag !== nextFlag) throw new CliUsageError('不能同时使用 --apply 和 --dry-run')
+      applyFlag = nextFlag
+      apply = nextFlag === 'apply'
+      continue
+    }
+    if (arg === '--model-store') {
+      const candidate = value(argv, index, arg)
+      if (candidate !== 'sqlite' && candidate !== 'file' && candidate !== 'file-fallback') throw new CliUsageError('--model-store 只能是 sqlite、file 或 file-fallback')
+      modelStore = candidate
+      index += 1
+      continue
+    }
+    if (arg === '--runtime-profile' || arg === '--runtime') {
+      const candidate = value(argv, index, arg)
+      if (candidate !== 'full' && candidate !== 'cli-lite') throw new CliUsageError('--runtime-profile 只能是 full 或 cli-lite')
+      runtimeProfile = candidate
+      index += 1
+      continue
+    }
+    if (arg === '--profile') {
+      const candidate = value(argv, index, arg)
+      if (candidate !== 'code' && candidate !== 'general') throw new CliUsageError('--profile 只能是 code 或 general')
+      profile = candidate
+      index += 1
+      continue
+    }
+    if (arg === '--session' || arg === '--session-id') {
+      sessionId = value(argv, index, arg); index += 1; continue
+    }
+    if (arg === '--prompt' || arg === '-p') {
+      prompt = value(argv, index, arg); index += 1; continue
+    }
+    if (arg === '--url') {
+      url = value(argv, index, arg); index += 1; continue
+    }
+    if (arg === '--instance-token') {
+      instanceToken = value(argv, index, arg); index += 1; continue
+    }
+    if (arg === '--api-key') {
+      apiKey = value(argv, index, arg); index += 1; continue
+    }
+    if (arg === '--show-thinking') { showThinking = true; continue }
+    if (arg === '--no-tools') { noTools = true; continue }
+    if (arg === '--json') { json = true; continue }
+    if (arg.startsWith('-')) throw new CliUsageError(`未知选项：${arg}`)
+    positional.push(arg)
+  }
+
+  if (command === 'help') return { command, dataDir, cwd, tenantId, modelStore, runtimeProfile, configProfile, projectConfigMode, globalDir, sourceSqlite, apply, profile, showThinking, noTools, json, url, instanceToken, apiKey }
+  if (command === 'models-export') {
+    if (!sourceSqlite) throw new CliUsageError('models export 必须提供 --from-sqlite <文件>')
+    if (prompt || positional.length) throw new CliUsageError('models export 不接受消息文本')
+    if (url) throw new CliUsageError('models export 不能与 --url 一起使用')
+    return { command, dataDir, cwd, tenantId, model, modelStore, runtimeProfile, configProfile, projectConfigMode, globalDir, sourceSqlite, apply, profile, showThinking, noTools, json, url, instanceToken, apiKey }
+  }
+  if (command === 'models') {
+    if (prompt || positional.length) throw new CliUsageError('models 命令不接受消息文本')
+    if (sourceSqlite || applyFlag) throw new CliUsageError('请使用 aether models export --from-sqlite <文件>')
+    return { command, dataDir, cwd, tenantId, model, modelStore, runtimeProfile, configProfile, projectConfigMode, globalDir, profile, showThinking, noTools, json, url, instanceToken, apiKey }
+  }
+  if (prompt && positional.length) throw new CliUsageError('不能同时使用 --prompt 和位置消息')
+  if (sourceSqlite || applyFlag) throw new CliUsageError('模型迁移选项只能用于 aether models export')
+  return { command, prompt: prompt ?? joinPrompt(positional), dataDir, cwd, tenantId, model, modelStore, runtimeProfile, configProfile, projectConfigMode, globalDir, profile, sessionId, showThinking, noTools, json, url, instanceToken, apiKey }
+}
+
+

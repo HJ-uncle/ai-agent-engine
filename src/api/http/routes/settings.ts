@@ -115,12 +115,13 @@ export async function settingsRoutes(fastify: FastifyInstance) {
       EMBEDDING_SEND_DIMENSIONS: getStr('EMBEDDING_SEND_DIMENSIONS', 'false') === 'true',
       // ── Performance ──────────────────────────────────────────────────────
       TOOL_CONCURRENCY_LIMIT: parseInt(getStr('TOOL_CONCURRENCY_LIMIT', '8'),      10),
-      SUBAGENT_CONCURRENCY_LIMIT: configuredSubagentConcurrency(getStr('SUBAGENT_CONCURRENCY_LIMIT', '')),
+      // Runtime queue capacity only. It is intentionally not a model field,
+      // launch contract, or persisted setting.
       subagentConcurrency: {
         defaultLimit: DEFAULT_SUBAGENT_CONCURRENCY,
         min: 1,
         max: MAX_SUBAGENT_CONCURRENCY,
-        effectiveLimit: getSubagentConcurrencyLimit(),
+        effectiveLimit: getSubagentConcurrencyLimit() || configuredSubagentConcurrency(),
         scope: 'parent-session',
         hotReload: true,
       },
@@ -181,8 +182,12 @@ export async function settingsRoutes(fastify: FastifyInstance) {
   fastify.put<{ Body: Record<string, string | number | boolean | WebFetchConfig | null> }>('/settings', { preHandler: requireRoles('admin') }, async (request, reply) => {
     const updates = request.body
 
-    if (Object.prototype.hasOwnProperty.call(updates, 'SUBAGENT_CONCURRENCY_LIMIT') && parseSubagentConcurrency(updates.SUBAGENT_CONCURRENCY_LIMIT) === undefined) {
-      return reply.code(400).send(fail(400, `SUBAGENT_CONCURRENCY_LIMIT must be an integer between 1 and ${MAX_SUBAGENT_CONCURRENCY}`))
+    if (Object.prototype.hasOwnProperty.call(updates, 'SUBAGENT_CONCURRENCY_LIMIT')) {
+      const raw = updates.SUBAGENT_CONCURRENCY_LIMIT
+      const reset = raw === null || (typeof raw === 'string' && raw.trim() === '')
+      if (!reset && parseSubagentConcurrency(raw) === undefined)
+        return reply.code(400).send(fail(400, `SUBAGENT_CONCURRENCY_LIMIT must be a positive safe integer up to ${MAX_SUBAGENT_CONCURRENCY}`))
+      setSubagentConcurrencyLimit(reset ? DEFAULT_SUBAGENT_CONCURRENCY : parseSubagentConcurrency(raw)!)
     }
 
     if (Object.prototype.hasOwnProperty.call(updates, 'CONTEXT_WINDOW_BUDGET')) {
@@ -244,6 +249,9 @@ export async function settingsRoutes(fastify: FastifyInstance) {
 
     // 其余所有字段写入数据库
     for (const [k, v] of Object.entries(updates)) {
+      // Runtime queue capacity is applied above and never persisted as a
+      // product/model configuration field.
+      if (k === 'SUBAGENT_CONCURRENCY_LIMIT') continue
       if (k === 'runtimeLimits' || k === 'managedKeys' || k === 'subagentConcurrency' || k === 'permissions') continue
       if (MANAGED_KEYS.has(k)) {
         engineLogger.warn({ key: k }, 'Attempted to modify a managed setting, ignoring.')
@@ -290,7 +298,6 @@ export async function settingsRoutes(fastify: FastifyInstance) {
       }
       // 同步更新 process.env，保证当前进程内立即生效
       process.env[k] = strVal
-      if (k === 'SUBAGENT_CONCURRENCY_LIMIT') setSubagentConcurrencyLimit(Number(strVal))
     }
 
     // 立即应用：工具并发池大小可热更

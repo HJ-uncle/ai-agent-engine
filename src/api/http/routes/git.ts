@@ -99,6 +99,17 @@ function gitErrorText(error: unknown): string {
   return String(detail?.stderr || detail?.message || error)
 }
 
+function gitQueryFailure(error: unknown): { success: false; error: string; errorCode?: 'workspace-unavailable' | 'git-not-installed' } {
+  const raw = gitErrorText(error)
+  // A removed bound directory can fail during path validation before Git is
+  // ever launched. Do not turn its `lstat/stat ENOENT` into "Git is missing".
+  if (/当前工作区目录不可用|Bound workspace is no longer available|workspaceRoot must be an existing directory|(?:ENOENT|ENOTDIR|no such file or directory)[^\n]*(?:lstat|stat|realpath|workspace|directory)|(?:lstat|stat|realpath|workspace|directory)[^\n]*(?:ENOENT|ENOTDIR|no such file or directory)/i.test(raw))
+    return { success: false, error: '当前工作区目录不可用：目录不存在或已被移除。', errorCode: 'workspace-unavailable' }
+  if (/(?:spawn|exec(?:file)?)[^\n]*git(?:\.exe)?[^\n]*(?:ENOENT|not found)|git(?:\.exe)?\s+command\s+not\s+found|command not found/i.test(raw))
+    return { success: false, error: '未找到 git 命令：请安装 Git 并加入 PATH 后重试。', errorCode: 'git-not-installed' }
+  return { success: false, error: raw || 'Git 查询失败' }
+}
+
 async function unstagePaths(cwd: GitWorkspace, files: string[]): Promise<void> {
   if (!files.length) return
   let hasHead = true
@@ -355,6 +366,7 @@ export async function gitRoutes(fastify: FastifyInstance) {
       if(body.op==='recover-lease')return reply.send(success({success:true,lease:await recoverGitLease(context,cwdRelative,expectedBinding(body,true),argument(body.generation,'generation',128))}))
       const data = await withGitBinding(context, cwdRelative, expectedBinding(body, true), async cwd => {
         admitted=true
+        if (cwd.unavailable) return { success: false, error: '当前工作区目录不可用：目录不存在或已被移除。', errorCode: 'workspace-unavailable' as const }
         if (!cwd.repository && body.op !== 'init' && body.op !== 'clone') throw new Error('The current workspace is not a Git repository')
         return runAction(cwd, body)
       },0,body.op==='init',body.op==='clone')
@@ -389,6 +401,7 @@ export async function gitRoutes(fastify: FastifyInstance) {
       if (op === 'binding') return reply.send(success({ ...workspaceManager.getBindingSnapshot({ tenantId: tenant(request), sessionId }), contractVersion: 2, mutationRequiresBinding: true }))
       // A successful response must certify the native process scope and lease have closed.
       const data = await withGitBinding({ tenantId: tenant(request), sessionId }, cwdRelative, expectedBinding(request.query, false), async cwd => {
+      if (cwd.unavailable) return success({ success: false, error: '当前工作区目录不可用：目录不存在或已被移除。', errorCode: 'workspace-unavailable' as const })
       if (!cwd.repository && op === 'branch-info') return success({ success: true, isRepo: false, info: null })
       if (op !== 'status' && !cwd.repository) throw new Error('The current workspace is not a Git repository')
       switch (op) {
@@ -397,19 +410,25 @@ export async function gitRoutes(fastify: FastifyInstance) {
           const raw = await run(cwd, ['status', '--porcelain=v1', '-z', '--branch', '--untracked-files=all'])
           const header = raw.split('\0').find((line) => line.startsWith('##')) ?? ''
           const branch = header.slice(3).replace(/^No commits yet on /, '').split('...')[0].split(' ')[0] || ''
-          // Porcelain v1 -z always names paths from the repository root, while
-          // task actions and relative numstat use the selected cwd instead.
+          // Porcelain v1 -z names files from the repository root. Preserve
+          // that stable contract even when the caller asks for a subdirectory;
+          // callers can then pass the returned path back to every Git action
+          // without accidentally prefixing the selected cwd twice.
           const repositoryRoot = cwd.repository.workTree
-          const relativeToCwd = (filePath: string): string | undefined => {
-            const relative = path.relative(cwd.cwd, path.resolve(repositoryRoot, filePath))
+          const repositoryRelative = (filePath: string): string | undefined => {
+            const normalized = filePath.replace(/\\/g, '/')
+            const absolute = path.resolve(repositoryRoot, normalized)
+            const relative = path.relative(repositoryRoot, absolute)
             if (!relative || path.isAbsolute(relative) || relative === '..' || relative.startsWith('..' + path.sep)) return undefined
             return relative.split(path.sep).join('/')
           }
           const files = parseStatus(raw).flatMap(file => {
-            const relative = relativeToCwd(file.path)
-            return relative ? [{ ...file, path: relative, ...(file.oldPath ? { oldPath: relativeToCwd(file.oldPath) } : {}) }] : []
+            const relative = repositoryRelative(file.path)
+            return relative ? [{ ...file, path: relative, ...(file.oldPath ? { oldPath: repositoryRelative(file.oldPath) } : {}) }] : []
           })
-          await fillStatusStats(cwd.cwd, files, args => run(cwd, args))
+          // The status paths are repository-relative, so numstat and untracked
+          // byte counting must use the same root rather than `cwd`.
+          await fillStatusStats(repositoryRoot, files, args => run(cwd, args.filter(argument => argument !== '--relative')))
           return success({ success: true, isRepo: true, files, branch, ...await mergeState(cwd) })
         }
         case 'branch-info': {
@@ -482,6 +501,9 @@ export async function gitRoutes(fastify: FastifyInstance) {
       // mutations wait only for known readers and still refuse another writer.
       }, 30_000, false, false, 'read')
       return reply.send(data)
-    } catch (error) { return reply.code(200).send(fail(50000, error instanceof Error ? error.message : String(error))) }
+    } catch (error) {
+      const failure = gitQueryFailure(error)
+      return reply.code(200).send(fail(50000, failure.error, failure))
+    }
   })
 }
