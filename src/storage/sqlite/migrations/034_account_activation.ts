@@ -1,7 +1,7 @@
 import type { Client } from '@libsql/client'
 
 /** A primary account and its consumed activation are committed together in the business database. */
-export async function up(db: Client): Promise<void> {
+export async function up(db: Pick<Client, 'batch'>): Promise<void> {
   await db.batch([
     `CREATE TABLE IF NOT EXISTS account_activation_codes (
       id TEXT PRIMARY KEY, code_hash TEXT NOT NULL UNIQUE, issued_by TEXT NOT NULL,

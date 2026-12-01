@@ -207,19 +207,30 @@ describe('enterprise management authorization using real HTTP and a separate SQL
     expect(fs.existsSync(alternate+'.admin.sqlite')).toBe(true)
   },15000)
 
-  it('provisions a separate offline recovery identity without rotating the service key, and rolls back failed delivery',async () => {
-    const {provisionOfflineAdmin}=await import('../../api/http/admin/rbac-storage.js')
-    const serviceKey=randomBytes(32).toString('base64url')
-    await ok(call('POST','/auth/user',root,{userId:'default',token:serviceKey})); const before=(await database.getDb().execute('SELECT id,api_key_hash FROM users')).rows
-    const output=path.join(directory,'delivered.key')
-    const recovery=await provisionOfflineAdmin(primary,'离线管理员',value=>fs.writeFileSync(output,value,{flag:'wx',mode:0o600})); const key=fs.readFileSync(output,'utf8')
-    expect(await identity(key)).toMatchObject({id:recovery.memberId,roleId:'super-admin',recovery:false}); const count=(await members()).items.length
-    let failedKey=''; await expect(provisionOfflineAdmin(primary,'不应存在的成员',value=>{failedKey=value;throw new Error('output unavailable')})).rejects.toThrow('output unavailable')
-    expect((await members()).items).toHaveLength(count); expect((await call('GET','/admin/me',adminKey(failedKey))).statusCode).toBe(401)
-    expect((await database.getDb().execute('SELECT id,api_key_hash FROM users')).rows).toEqual(before)
-    expect((await ok<AdminMe>(call('GET','/admin/me',{'x-api-key':serviceKey}))).recovery).toBe(true)
-    expect((await audit('?q=offline.recovery.create')).items.map(x=>x.outcome)).toEqual(['failed','success'])
-    await expect(provisionOfflineAdmin(primary+'.admin.sqlite','错误文件',()=>{throw new Error('should not deliver')})).rejects.toThrow('引擎主数据库')
+  it('keeps the bootstrap seal even after a verified operator removes the only member and its credentials',async () => {
+    const member=await addMember('曾经签发过密钥的成员','viewer'); await issue(member.id)
+    await ok(call('DELETE','/admin/members/'+member.id)); expect((await members()).items).toHaveLength(0)
+    const {bootstrapCredential}=await import('../../admin-bootstrap.js'), output=path.join(directory,'must-not-exist.key')
+    const owner=await bootstrapCredential(primary,'admin',output)
+    expect(owner.state==='existing' && !owner.file).toBe(true)
+    expect((await bootstrapCredential(primary,'default-tenant-admin',output)).state).toBe('blocked')
+    expect(fs.existsSync(output)).toBe(false); expect((await members()).items).toHaveLength(0)
+    expect((await audit('?q=offline.setup')).items.map(e=>e.outcome)).toEqual(['denied'])
+  })
+  it('never issues an offline owner for a registered default tenant without its backup; verified operators can still delegate',async () => {
+    const {bootstrapCredential}=await import('../../admin-bootstrap.js')
+    const serviceKey=randomBytes(32).toString('base64url'), credential={'x-api-key':serviceKey}
+    await ok(call('POST','/auth/user',root,{userId:'default',token:serviceKey}))
+    const query='SELECT id,api_key_hash FROM users', before=(await database.getDb().execute(query)).rows
+    const output=path.join(directory,'must-not-exist.key')
+    expect((await bootstrapCredential(primary,'admin',output)).state).toBe('blocked')
+    expect(fs.existsSync(output)).toBe(false); expect((await members()).items).toHaveLength(0)
+    expect((await database.getDb().execute(query)).rows).toEqual(before)
+    expect((await ok<AdminMe>(call('GET','/admin/me',credential))).recovery).toBe(true)
+    const member=await ok<AdminMember>(call('POST','/admin/members',credential,{name:'经授权的管理员',roleId:'super-admin'}))
+    const issued=await ok<Key>(call('POST',`/admin/members/${member.id}/credentials`,credential,{}))
+    expect(await identity(issued.key)).toMatchObject({id:member.id,roleId:'super-admin',recovery:false})
+    await expect(bootstrapCredential(primary+'.admin.sqlite','admin',output)).rejects.toThrow('引擎主数据库')
     expect(fs.existsSync(primary+'.admin.sqlite.admin.sqlite')).toBe(false)
   },15000)
 })

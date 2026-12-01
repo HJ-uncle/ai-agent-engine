@@ -1,6 +1,8 @@
 import type { FastifyInstance } from 'fastify'
 import { createHash } from 'node:crypto'
 import { v4 as uuidv4 } from 'uuid'
+import type { Transaction } from '@libsql/client'
+import { adminErrorReply, AdminHttpError, registerDefaultTenant, registerAdminRbacLifecycle } from '../admin/rbac-access.js'
 import { getDb } from '../../../storage/sqlite/db.js'
 import { success, fail } from '../response.js'
 import { isOwnedDesktopRequest } from '../middleware.js'
@@ -34,6 +36,7 @@ import type { AuthContext } from '../../../auth/types.js'
  *  }
  */
 export async function authRoutes(fastify: FastifyInstance) {
+  registerAdminRbacLifecycle(fastify)
   fastify.post('/auth/user', {
     schema: {
       body: {
@@ -69,57 +72,29 @@ export async function authRoutes(fastify: FastifyInstance) {
       return reply.code(400).send(fail(40000, 'API Key 须为 1 至 4096 个可见 ASCII 字符，不能包含空白。'))
     }
     if (token.startsWith(ADMIN_KEY_PREFIX)) return reply.code(400).send(fail(40000, '后台密钥前缀不能用于业务 API Key。'))
-    const db = getDb()
     const tokenHash = createHash('sha256').update(token).digest('hex')
-    const now = Math.floor(Date.now() / 1000)
-
-    // 查询是否已存在
-    const existing = await db.execute({
-      sql: 'SELECT id FROM users WHERE tenant_id = ?',
-      args: [tenantId],
-    })
-
-    let id: string
-    if (existing.rows.length > 0) {
-      if (!authenticatedAdmin) return reply.code(403).send(fail(40300, '更新密钥需要已验证的管理员身份'))
-      // UPDATE — 刷新 token hash，可选更新 name / email
-      id = existing.rows[0]['id'] as string
-      await db.execute({
-        sql: `UPDATE users
-              SET api_key_hash = ?,
-                  external_id  = ?,
-                  name         = COALESCE(?, name),
-                  email        = COALESCE(?, email)
-              WHERE tenant_id = ?`,
-        args: [tokenHash, tenantId, name ?? null, email ?? null, tenantId],
-      })
-    } else {
-      // INSERT
-      id = uuidv4()
-      await db.execute({
-        sql: `INSERT INTO users (id, tenant_id, api_key_hash, external_id, name, email, created_at)
-              VALUES (?, ?, ?, ?, ?, ?, ?)`,
-        args: [id, tenantId, tokenHash, tenantId, name ?? null, email ?? null, now],
-      })
+    const save = async (db: Pick<Transaction,'execute'>) => {
+      // A desktop first-registration must never update, even in a racing request.
+      const onConflict = authenticatedAdmin ? `DO UPDATE SET api_key_hash=excluded.api_key_hash,
+        external_id=excluded.external_id, name=COALESCE(excluded.name,users.name), email=COALESCE(excluded.email,users.email)` : 'DO NOTHING'
+      const row = (await db.execute({sql:`INSERT INTO users(id,tenant_id,api_key_hash,external_id,name,email,created_at)
+        VALUES(?,?,?,?,?,?,unixepoch()) ON CONFLICT(tenant_id) ${onConflict} RETURNING id,tenant_id,name,email,external_id,created_at`,
+        args:[uuidv4(),tenantId,tokenHash,tenantId,name??null,email??null]})).rows[0]
+      if (!row) throw new AdminHttpError(403,'更新密钥需要已验证的管理员身份。')
+      return {id:row.id, tenantId:row.tenant_id, name:row.name??null, email:row.email??null, externalId:row.external_id??null, createdAt:row.created_at}
     }
-
-    // 返回最新用户信息
-    const row = (
-      await db.execute({
-        sql: 'SELECT id, tenant_id, name, email, external_id, created_at FROM users WHERE id = ?',
-        args: [id],
+    if (tenantId !== 'default') return reply.send(success(await save(getDb())))
+    try {
+      const result = await registerDefaultTenant(fastify, !authenticatedAdmin, async tx => {
+        const tables = new Set((await tx.execute("SELECT name FROM sqlite_master WHERE type='table' AND name IN ('users','sessions','tenant_configs')")).rows.map(r=>r.name))
+        if (!tables.has('users') && tables.has('sessions') && tables.has('tenant_configs')) {
+          const { prepareLiteAccounts } = await import('../../../storage/sqlite/lite-accounts.js')
+          await prepareLiteAccounts(tx)
+        }
+        return save(tx)
       })
-    ).rows[0]
-
-    return reply.code(200).send(
-      success({
-        id:         row['id'],
-        tenantId:   row['tenant_id'],
-        name:       row['name'] ?? null,
-        email:      row['email'] ?? null,
-        externalId: row['external_id'] ?? null,
-        createdAt:  row['created_at'],
-      }),
-    )
+      return reply.send(success(result))
+    }
+    catch (error) { return adminErrorReply(reply, error) }
   })
 }

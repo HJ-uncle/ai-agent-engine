@@ -1,5 +1,14 @@
 import type { Client } from '@libsql/client'
 
+export const userTableSql = `CREATE TABLE IF NOT EXISTS users (
+      id TEXT PRIMARY KEY,
+      tenant_id TEXT NOT NULL,
+      api_key_hash TEXT,
+      email TEXT,
+      created_at INTEGER NOT NULL DEFAULT (unixepoch()),
+      UNIQUE(tenant_id)
+    )`
+
 export async function up(client: Client): Promise<void> {
   const statements = [
     // Conversation history
@@ -114,14 +123,7 @@ export async function up(client: Client): Promise<void> {
     )`,
 
     // Users (for auth, P2)
-    `CREATE TABLE IF NOT EXISTS users (
-      id TEXT PRIMARY KEY,
-      tenant_id TEXT NOT NULL,
-      api_key_hash TEXT,
-      email TEXT,
-      created_at INTEGER NOT NULL DEFAULT (unixepoch()),
-      UNIQUE(tenant_id)
-    )`,
+    userTableSql,
 
     // Tool call metrics
     `CREATE TABLE IF NOT EXISTS tool_metrics (

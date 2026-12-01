@@ -7,6 +7,12 @@ import { ADMIN_WRITE_ONLY_JS } from './console-write-only.js'
 import { ADMIN_OVERVIEW_JS } from './console-overview.js'
 import { ADMIN_RULES_JS, ADMIN_RULES_CSS } from './rules-ui.js'
 
+// Compile-time help only: the public login shell copies commands, never executes them.
+function commandRow(label: string, command: string) {
+  const id = 'admin-command-' + command.replaceAll(' ', '-')
+  return `<div><dt>${label}</dt><dd class="command-line"><code id="${id}">node dist/admin-cli.js ${command}</code><button type="button" class="secondary command-copy" data-copy-target="${id}" aria-describedby="${id}" aria-label="复制命令：${label}">复制命令</button></dd></div>`
+}
+
 /** Shipped with the engine. The public shell contains no service or credential state. */
 export const ADMIN_HTML = `<!doctype html>
 <html lang="zh-CN"><head>
@@ -65,33 +71,36 @@ export const ADMIN_HTML = `<!doctype html>
   </section>${ADMIN_VIEW}</div></div>
   <div id="guide-home"><aside class="deployment-guide" id="configuration-guide" aria-labelledby="guide-title">
     <details open>
-      <summary id="guide-title"><h2>创建或恢复管理员</h2></summary>
-      <p class="guide-intro">在服务器的引擎安装目录打开终端，按需复制一条命令执行，无需修改参数。</p>
-      <ul class="command-cards" aria-label="初始化命令">
-        <li class="command-card">
-          <div class="command-title"><h3>创建后台管理员</h3><span class="command-tag recommended">推荐</span></div>
-          <p>创建独立的后台账号。按终端提示打开私有密钥文件，登录时将整行密钥填入「管理员密钥」。</p>
-          <div class="command-line">
-            <code id="admin-command-create">node dist/admin-cli.js admin create</code>
-            <button type="button" class="secondary command-copy" id="admin-command-copy-create" data-copy-target="admin-command-create" aria-describedby="admin-command-create">复制命令</button>
-          </div>
-        </li>
-        <li class="command-card">
-          <div class="command-title"><h3>初始化默认租户管理员</h3><span class="command-tag">仅首次</span></div>
-          <p>为默认租户创建首个管理员，并将密钥保存到私有文件。已有账号和密钥不会被覆盖。</p>
-          <div class="command-line">
-            <code id="admin-command-default-admin">node scripts/provision-default-admin.mjs</code>
-            <button type="button" class="secondary command-copy" id="admin-command-copy-default-admin" data-copy-target="admin-command-default-admin" aria-describedby="admin-command-default-admin">复制命令</button>
-          </div>
-        </li>
-      </ul>
+      <summary id="guide-title"><h2>服务器管理命令</h2></summary>
+      <div class="command-card" role="group" aria-labelledby="guide-title">
+        <p><strong>首次创建管理员</strong><br>在服务器的引擎安装目录，用运行服务的账号执行。一次创建后台管理员和默认租户管理员，已有账号不变。</p>
+        <div class="command-line">
+          <code id="admin-command-setup">node dist/admin-cli.js admin setup</code>
+          <button type="button" class="secondary command-copy" id="admin-command-copy-setup" data-copy-target="admin-command-setup" aria-describedby="admin-command-setup">复制命令</button>
+        </div>
+        <p>按终端末尾的「使用说明」登录。已有账号但找不到密钥？使用下方「恢复管理员访问」，不用重新部署。</p>
+      </div>
       <p id="command-copy-note" class="footnote" role="status" aria-live="polite" hidden></p>
-      <details class="advanced-commands"><summary>其他诊断命令（可选）</summary>
+      <details class="advanced-commands" open><summary>账号与凭据管理</summary>
         <dl class="diagnostic-list">
-          <div><dt>查看配置状态</dt><dd class="command-line"><code id="admin-command-token-status">node dist/admin-cli.js token status</code><button type="button" class="secondary command-copy" data-copy-target="admin-command-token-status" aria-describedby="admin-command-token-status">复制命令</button></dd></div>
-          <div><dt>查看完整令牌</dt><dd class="command-line"><code id="admin-command-token-show">node dist/admin-cli.js token show</code><button type="button" class="secondary command-copy" data-copy-target="admin-command-token-show" aria-describedby="admin-command-token-show">复制命令</button></dd></div>
-          <div><dt>生成候选令牌</dt><dd class="command-line"><code id="admin-command-token-generate">node dist/admin-cli.js token generate</code><button type="button" class="secondary command-copy" data-copy-target="admin-command-token-generate" aria-describedby="admin-command-token-generate">复制命令</button></dd></div>
+          ${commandRow('查看管理员状态','admin status')}
+          ${commandRow('查看已存密钥','admin show')}
+          ${commandRow('恢复管理员访问','admin recover')}
+          ${commandRow('查看后台成员','admin list')}
+          ${commandRow('查看租户与账号','tenant list')}
+          ${commandRow('查看操作审计','admin audit')}
         </dl>
+        <p>查看不会换钥。恢复时，终端列出要重签的账号和将失效的密钥，确认才执行；不删除业务数据。</p>
+      </details>
+      <details class="advanced-commands"><summary>定期更换密钥</summary>
+        <dl class="diagnostic-list">${commandRow('更换后台密钥','admin rotate owner')}${commandRow('更换租户 API Key','admin rotate tenant')}</dl>
+      </details>
+      <details class="advanced-commands"><summary>数据备份与恢复</summary>
+        <dl class="diagnostic-list">${commandRow('查看存储位置','data paths')}${commandRow('备份两个数据库','data backup')}${commandRow('列出已完成备份','data backups')}${commandRow('恢复到新目录','data restore')}</dl>
+        <p>数据库备份包含主库和管理库；恢复会校验副本，不覆盖在线数据。文件型会话、工作区、附件、配置和密钥须另行备份。</p>
+      </details>
+      <details class="advanced-commands"><summary>实例令牌诊断</summary>
+        <dl class="diagnostic-list">${commandRow('查看配置状态','token status')}${commandRow('查看完整令牌','token show')}${commandRow('生成候选令牌','token generate')}</dl>
         <p><code>show</code> 会在当前终端显示实例令牌明文，请勿粘贴到聊天或日志。要启用实例令牌，须在服务端启动配置中设置 <code>AETHER_INSTANCE_TOKEN</code> 并重启引擎。</p>
       </details>
     </details>
@@ -119,13 +128,7 @@ summary{width:fit-content;max-width:100%;color:var(--sub);font-size:13px;padding
 .deployment-guide>details>summary::after{content:"";width:7px;height:7px;margin-inline-end:4px;border:solid var(--sub);border-width:0 1.5px 1.5px 0;transform:rotate(-45deg)}
 .deployment-guide>details[open]>summary::after{transform:rotate(45deg)}
 .deployment-guide p{color:var(--sub);font-size:13px;line-height:1.55}
-.guide-intro{margin:0 3px 12px}
-.command-cards{list-style:none;margin:0;padding:0;display:grid;gap:10px}
 .command-card{display:grid;min-width:0;gap:8px;padding:14px 16px;border:1px solid var(--line);border-radius:12px;background:var(--panel)}
-.command-title{display:flex;align-items:center;flex-wrap:wrap;gap:4px 8px}
-.command-title h3{margin:0;font-size:15px;line-height:1.5;font-weight:650}
-.command-tag{padding:1px 7px;border-radius:5px;background:var(--nav);color:var(--sub);font-size:12px;font-weight:550}
-.command-tag.recommended{background:var(--accent-wash);color:var(--accent)}
 .command-line{display:flex;align-items:center;flex-wrap:wrap;gap:6px 10px;min-width:0;padding:5px 6px 5px 12px;border:1px solid var(--rule);border-radius:8px;background:var(--bg)}
 .command-line code{flex:1 1 40ch;min-width:0;border:0;border-radius:0;padding:0;background:transparent;font-size:13px;line-height:1.5}
 .command-line .command-copy{flex:none;min-inline-size:6em;margin-inline-start:auto}
@@ -252,7 +255,7 @@ export const ADMIN_JS = String.raw`(() => {
     } catch(e){if(controller.signal.aborted||active!==controller)return;
       if(credentials.kind==='desktop'){
         offlineLabel=e.status===403?'无后台权限':e.status===401?'需要登录':'连接失败';
-        notify(e.status===403?'当前账号没有此引擎的后台权限。请联系该服务的管理员。':e.status===401?'当前登录已失效。请返回桌面设置重新登录，再打开管理后台。':e.message);
+        notify(e.sealed?e.message:e.status===403?'当前账号没有此引擎的后台权限。请联系该服务的管理员。':e.status===401?'当前登录已失效。请返回桌面设置重新登录，再打开管理后台。':e.message);
         disconnect.hidden=false;disconnect.focus();return;
       }
       focusField=e.instance?token:key;

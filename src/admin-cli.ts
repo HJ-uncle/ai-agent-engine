@@ -3,14 +3,21 @@ import { resolve } from 'node:path'
 import { pathToFileURL } from 'node:url'
 import { instanceTokenState } from './auth/instance-token.js'
 
-const usage = `用法：node dist/admin-cli.js token <status|show|generate>
-  或：node dist/admin-cli.js admin create
-  高级：node dist/admin-cli.js admin create [--data <主数据库>] [--out <新私有文件>] [--name <姓名>]
-  admin create 不填写参数时自动读取当前引擎配置，并将后台密钥保存到 ~/.aether/secrets/。
-  status    输出 not-set（未设）、empty（设置为空）或 configured（已配置），不显示值。
-  show      明文输出本次独立启动配置中的实例令牌。
-  generate  输出一个 32 字节随机候选值，不读取配置、不保存、不轮换。
-请在与服务相同的目录和启动环境中运行。此命令不读取运行中进程或桌面临时令牌。\n`
+const usage = `服务器管理：node dist/admin-cli.js <命令>（使用与引擎相同的服务账号、目录和启动环境）
+  首次创建   admin setup                一次准备后台管理员和默认租户管理员，重跑不轮换
+  日常查看   admin status / admin show   查看状态 / 在交互终端显示匹配的私有备份
+             admin list / tenant list   管理成员 / 租户与账号目录
+             admin audit                查看后台审计。以上三份目录可用 --page 翻页
+  恢复访问   admin recover [owner|tenant]  只补缺少有效备份的凭据，先说明影响再确认
+  定期换钥   admin rotate owner / admin rotate tenant   指定一种身份，确认后轮换
+             多位后台主管理员可交互选择，或用 --member 指定成员 ID
+  数据管理   data paths / data backup / data backups    查看存储位置 / 备份双库 / 列出备份
+             data restore [--from <备份目录>]   校验并恢复到新目录，不覆盖原库
+  兼容创建   admin create [--out <新私有文件>] [--name <姓名>] / tenant init [--out <新私有文件>]
+  实例令牌   token status / token show / token generate   查看配置状态 / 明文显示 / 生成候选值
+账号与数据库命令自动使用本实例；自定义主库可加 --data <主数据库>。实例令牌诊断不读取其他进程或桌面临时令牌。\n`
+const managementActions = {status:'status',list:'list',audit:'audit',show:'show',recover:'recover',rotate:'rotate'} as const
+const dataActions = {paths:'paths',backup:'backup',backups:'backups',restore:'restore'} as const
 
 async function readStartupToken(): Promise<{ desktop: true } | { desktop: false; value: string | undefined }> {
   // Use main's .env parser, including its rule that an inherited empty value is authoritative.
@@ -30,12 +37,18 @@ async function readStartupToken(): Promise<{ desktop: true } | { desktop: false;
 }
 
 export async function runAdminCli(args: readonly string[]): Promise<number> {
-  if ((args.length === 1 || (args.length === 2 && args[0] === 'token') || (args.length === 3 && args[0] === 'admin' && args[1] === 'create')) && ['-h', '--help', 'help'].includes(args.at(-1)!)) {
-    process.stdout.write(usage)
-    return 0
+  const [group, action, ...options] = args
+  const mode = group === 'admin' ? (action === 'setup' ? 'setup' : action === 'create' ? 'owner' : null)
+    : group === 'tenant' && action === 'init' ? 'tenant' : null
+  const mgmt = group==='admin' && Object.hasOwn(managementActions,action) ? managementActions[action as keyof typeof managementActions]
+    : group==='tenant' && action==='list' ? 'tenants' : undefined
+  const data = group==='data' && Object.hasOwn(dataActions,action) ? dataActions[action as keyof typeof dataActions] : undefined
+  if (['-h','--help','help'].includes(args.at(-1) ?? '') && (args.length === 1 || (['token','admin','tenant','data'].includes(group) && args.length === 2) || ((mode || mgmt || data) && options.length === 1))) {
+    process.stdout.write(usage); return 0
   }
-  const [group, action] = args
-  if (group === 'admin' && action === 'create') return (await import('./admin-provision.js')).createManagementOwner(args.slice(2))
+  if (mode) return (await import('./admin-provision.js')).runProvision(mode, options)
+  if (mgmt) return (await import('./admin-management.js')).runManagement(mgmt,options)
+  if (data) return (await import('./admin-data.js')).runData(data,options)
   if (args.length !== 2 || group !== 'token' || !['status', 'show', 'generate'].includes(action)) {
     process.stderr.write(usage) // Arguments may contain an accidentally pasted credential.
     return 2

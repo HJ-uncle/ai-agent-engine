@@ -1,3 +1,4 @@
+import type { Transaction } from '@libsql/client'
 import { createHash } from 'node:crypto'
 import type { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify'
 import { isAdminKey } from '../../../auth/admin-key-format.js'
@@ -5,11 +6,12 @@ import { canAdministerTenant } from '../../../auth/guards.js'
 import type { AuthContext } from '../../../auth/types.js'
 import { getDb } from '../../../storage/sqlite/db.js'
 import { fail, success } from '../response.js'
+import { hasDefaultTenant } from './bootstrap-state.js'
 import { desktopWindowGrant } from './desktop-session.js'
 import { isOwnedDesktopRequest } from '../desktop-ownership.js'
 import { isAdminPath } from './surface.js'
-import { ADMIN_HEADER, type AdminMe, type AdminPermission } from './rbac-contract.js'
-import { AdminHttpError, AdminRbacStore, digestAdminKey, managementDatabasePath, publicActor, recoveryActor, desktopActor, type AdminOperation, type AdminProof, type AdminTask } from './rbac-storage.js'
+import { ADMIN_HEADER, BOOTSTRAP_CLOSED_CODE, type AdminMe, type AdminPermission } from './rbac-contract.js'
+import { AdminHttpError, AdminRbacStore, digestAdminKey, managementDatabasePath, publicActor, recoveryActor, type AdminOperation, type AdminProof, type AdminTask } from './rbac-storage.js'
 export { AdminHttpError } from './rbac-storage.js'
 
 interface Entry { migrations: Map<string, readonly string[]>; store?: Promise<AdminRbacStore>; lifecycle: boolean }
@@ -46,6 +48,20 @@ function storeFor(app: FastifyInstance): Promise<AdminRbacStore> {
     try { await store.ready(); return store } catch (error) { await store.close(); throw error }
   })().catch(error => { entry.store = undefined; throw error })
 }
+/** Caller has verified same-tenant admin or owned-desktop first registration before reaching here. */
+export async function registerDefaultTenant<T>(app: FastifyInstance, firstOnly: boolean, work: (tx: Transaction) => Promise<T>): Promise<T> {
+  // An explicitly in-memory instance has no management sidecar. Use its own live transaction;
+  // never fall back to this path when a persistent store is missing, locked, or unreadable.
+  const primary = getDb(), main = (await primary.execute('PRAGMA database_list')).rows.find(r => r.name === 'main')
+  if (main?.file === '') {
+    const tx = await primary.transaction('write')
+    try {
+      if (firstOnly && await hasDefaultTenant(tx)) throw new AdminHttpError(403, '更新密钥需要已验证的管理员身份。')
+      const result = await work(tx); await tx.commit(); return result
+    } finally { try { if (!tx.closed) await tx.rollback() } finally { tx.close() } }
+  }
+  return (await storeFor(app)).registerDefaultTenant(firstOnly, work)
+}
 function proofFor(req: FastifyRequest): AdminProof {
   const dedicated = req.headers[ADMIN_HEADER]
   if (dedicated !== undefined) {
@@ -78,7 +94,7 @@ async function verifiedProof(req: FastifyRequest, action: string, targetId: stri
   catch (error) { if (error instanceof AdminHttpError) await auditAdminGateDenial(req,error.reason,action,targetId); throw error }
 }
 export function adminErrorReply(reply: FastifyReply, error: unknown): FastifyReply {
-  if (error instanceof AdminHttpError) return reply.code(error.status).send(fail(error.status * 100, error.message))
+  if (error instanceof AdminHttpError) return reply.code(error.status).send(fail(error.reason === 'bootstrap_closed' ? BOOTSTRAP_CLOSED_CODE : error.status * 100, error.message))
   // Framework parsing errors may embed attacker-controlled body/URL snippets in their message.
   const status = typeof error === 'object' && error !== null ? (error as { statusCode?: unknown }).statusCode : undefined
   const clientErrors: Record<number,string> = { 400:'请求格式不正确。', 404:'后台资源不存在。', 405:'此后台接口不支持该请求方式。', 413:'请求正文过大。', 415:'不支持的请求内容类型。', 429:'请求过于频繁。' }
@@ -92,7 +108,6 @@ export async function requireAdminPermission(req: FastifyRequest, reply: Fastify
     const cached = requestActors.get(req)
     if (cached && (!permission || cached.permissions.includes(permission))) return cached
     const proof = await verifiedProof(req, permission ?? 'admin.authentication')
-    if (proof.kind === 'desktop') return publicActor(desktopActor(proof))
     if (proof.kind === 'recovery') return publicActor(recoveryActor(proof.id))
     const store = await storeFor(req.server)
     const actor = await store.authorize(proof, { permission, action: permission ?? 'admin.authentication', targetId: null, requestId: req.id })

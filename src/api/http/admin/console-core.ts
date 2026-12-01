@@ -1,3 +1,4 @@
+import { BOOTSTRAP_CLOSED_CODE } from './rbac-contract.js'
 /** Browser code embedded in app.js. No window-level credential or storage access. */
 export const ADMIN_CORE_JS = String.raw`
 const pages = new Map(), pageState = new Map();
@@ -26,7 +27,9 @@ function failStatus(status,body) {
   let message=instance?'实例令牌缺失或不匹配。请填写此服务启动时配置的令牌。':({400:'内容或筛选条件无效，请检查后再试。',401:'管理员凭据无效或已过期。请重新输入。',403:'当前角色没有执行此操作的权限。',404:'条目不存在或已删除。',409:'操作与当前配置冲突，请刷新后重试。',429:'请求过于频繁，请稍后重试。'}[status]||'服务暂时无法完成此操作。');
   // Only display bounded, human-written validation messages; never render request values, SQL, stacks or credentials.
   if([400,403,409,422].includes(status)&&raw.length<=140&&/^[\p{Script=Han}\p{N}\s，。；、：（）至]+$/u.test(raw))message=raw;
-  const error=new Error(message);error.status=status;error.code=body?.code;error.instance=instance;return error;
+  const sealed=status===403&&body?.code===${BOOTSTRAP_CLOSED_CODE};
+  if(sealed)message='此引擎已初始化。请在普通浏览器打开此管理地址，用已有管理员凭据登录。如缺少凭据，请服务器管理员在引擎安装目录运行 node dist/admin-cli.js admin recover。';
+  const error=new Error(message);error.sealed=sealed;error.status=status;error.code=body?.code;error.instance=instance;return error;
 }
 async function http(credentials,path,options={},signal) {
   if(!safe||!credentials||signal?.aborted)throw abortError();
@@ -68,8 +71,8 @@ function confirmAction(options) {return modal({ ...options, confirmLabel:options
 el('dialog-cancel').addEventListener('click',()=>endModal());el('admin-dialog').addEventListener('cancel',e=>{e.preventDefault();endModal();});
 el('admin-dialog-form').addEventListener('submit',async e=>{e.preventDefault();const m=modalState;if(!m||m.saving)return;m.saving=true;el('dialog-error').hidden=true;const accept=el('dialog-accept');accept.disabled=true;el('dialog-cancel').disabled=true;try{if(m.options.commit)await m.options.commit();if(modalState===m)endModal(true,true);}catch(err){if(modalState!==m||err.name==='AbortError')return;const n=el('dialog-error');n.hidden=false;n.textContent=err.message||'操作失败，请重试。';n.setAttribute('tabindex','-1');n.focus();}finally{if(modalState===m){m.saving=false;accept.disabled=false;el('dialog-cancel').disabled=false;}}});
 function resetConsole() {if(viewController)viewController.abort();viewController=null;identityRequest=null;endModal(false,true);shell.hidden=true;document.body.classList.remove('console-open');el('disconnect').hidden=true;showMenu(false);profile=null;pageState.clear();section='overview';announce('');setupHome.append(setup);guideHome.append(guide);el('view-content').replaceChildren();el('page-actions').replaceChildren();discardSamples();for(const id of ['viewer-name','viewer-role','view-title','view-intro','nav-current'])el(id).textContent='';el('admin-page').hidden=true;for(const b of nav.querySelectorAll('[data-page]')){b.hidden=true;b.removeAttribute('aria-current');}}
-function expired(err) {const previousKind=session?.kind;forget();if(desktopSession){notify('当前登录已失效。请返回桌面设置重新打开管理后台。');disconnect.hidden=false;disconnect.focus();return;}if(previousKind==='bearer'){kind.value='bearer';el('auth-options').open=true;updateKind();}notify(err.message);const element=err.instance?token:key;element.setAttribute('aria-invalid','true');element.focus();}
-async function boundApi(path,options,ctrl) {if(!session||ctrl.signal.aborted)throw abortError();try{return await http(session,path,options,ctrl.signal);}catch(e){if(!ctrl.signal.aborted&&e.status===401)expired(e);else if(!ctrl.signal.aborted&&e.status===403&&options?.method&&options.method!=='GET')void refreshIdentity(true);throw e;}}
+function expired(err) {const previousKind=session?.kind;forget();if(desktopSession){notify(err.sealed?err.message:'当前登录已失效。请返回桌面设置重新打开管理后台。');disconnect.hidden=false;disconnect.focus();return;}if(previousKind==='bearer'){kind.value='bearer';el('auth-options').open=true;updateKind();}notify(err.message);const element=err.instance?token:key;element.setAttribute('aria-invalid','true');element.focus();}
+async function boundApi(path,options,ctrl) {if(!session||ctrl.signal.aborted)throw abortError();try{return await http(session,path,options,ctrl.signal);}catch(e){if(!ctrl.signal.aborted&&(e.status===401||e.sealed))expired(e);else if(!ctrl.signal.aborted&&e.status===403&&options?.method&&options.method!=='GET')void refreshIdentity(true);throw e;}}
 function panel(title,text,action) {const box=node('div',null,'panel-note');box.append(node('strong',title));if(text)box.append(node('p',text));if(action)box.append(action);return box;}
 function entry(label,control) {const wrap=node('div',null,'dialog-field'),caption=node('label',label);caption.htmlFor=control.id;wrap.append(caption,control);return wrap;}
 function inputControl(id,value='',type='text') {const i=node('input');i.id=id;i.type=type;i.value=value;i.autocomplete='off';return i;}

@@ -1,5 +1,6 @@
 /** Management-only HTTP contract. These are console permissions, never agent/tool capabilities. */
 export { ADMIN_HEADER, ADMIN_KEY_PREFIX } from '../../../auth/admin-key-format.js'
+export const BOOTSTRAP_CLOSED_CODE = 40301
 export const ADMIN_PERMISSIONS = {
   'status.read': '查看实例概览', 'metrics.read': '查看运行指标', 'rules.read': '查看运维规则', 'rules.manage': '管理运维规则',
   'members.read': '查看后台成员', 'members.write': '管理后台成员', 'credentials.write': '签发和撤销后台密钥',

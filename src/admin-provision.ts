@@ -1,123 +1,81 @@
-import { execFile } from 'node:child_process'
-import { promisify } from 'node:util'
-import { constants, open, mkdir, lstat, unlink } from 'node:fs/promises'
-import { dirname, join, resolve } from 'node:path'
-import os from 'node:os'
-import { provisionOfflineAdmin } from './api/http/admin/rbac-storage.js'
+import { resolve } from 'node:path'
+import { bootstrapCredential, type BootstrapResult } from './admin-bootstrap.js'
+import { adminCommand, display, label, primaryDatabase, title, OperatorError } from './admin-operator.js'
+import type { KeyFileName } from './admin-key-file.js'
+import { readEngineListenAddress } from './server-listen.js'
 
-// chmod on Windows does not establish a private ACL. Restrict the empty new file before writing a key.
-async function privateWindowsFile(file: string): Promise<void> {
-  if (process.platform !== 'win32') return
-  const system = join(process.env.SystemRoot || 'C:\\Windows', 'System32'), run = promisify(execFile)
-  const who = await run(join(system,'whoami.exe'), ['/user','/fo','csv','/nh'], {windowsHide:true,timeout:5000})
-  const sid = who.stdout.match(/"(S-1-[0-9]+(?:-[0-9]+)+)"\s*$/im)?.[1]
-  if (!sid) throw new Error('Cannot identify the operating account')
-  await run(join(system,'icacls.exe'), [file,'/inheritance:r','/grant:r','*'+sid+':(F)'], {windowsHide:true,timeout:5000})
+export type ProvisionMode = 'setup' | 'owner' | 'tenant'
+function report(kind: KeyFileName, result: BootstrapResult): boolean {
+  if (result.state === 'blocked') {
+    process.stdout.write(`${title[kind]}：未创建。本实例已有管理员记录，未验证到另一项管理员身份的有效备份，不能按首次部署补建。\n\n`)
+    return false
+  }
+  const lines = [`${title[kind]}：${result.state === 'created' ? '已创建' : '已存在初始化记录（未修改账号和密钥）'}`]
+  if (result.file) {
+    if (process.stdin.isTTY && process.stdout.isTTY) lines.push(`${label[kind]}：${result.file.key}`)
+    lines.push(`密钥文件：${display(result.file.path)}`)
+  } else {
+    lines.push('未找到与本实例匹配的本地备份；保存在其他位置的有效原件仍可登录。')
+  }
+  process.stdout.write(lines.join('\n')+'\n\n')
+  return !!result.file
 }
 
-const DEFAULT_ADMIN_NAME = '运维后台管理员'
-const DEFAULT_KEY_DIR_NAME = 'secrets'
+export function quickStart(owner: boolean, tenant: boolean, retryTenant = false): void {
+  if (!owner && !tenant) {
+    process.stderr.write(`下一步：已有原件可直接登录；如需恢复访问，在服务器终端执行 ${adminCommand} admin recover。首次创建命令不会替换密钥。\n`)
+    return
+  }
+  const { host, port } = readEngineListenAddress()
+  const loopback = ['0.0.0.0','127.0.0.1','localhost'].includes(host) ? '127.0.0.1' : ['::','::1'].includes(host) ? '[::1]' : undefined
+  const url = loopback && port > 0 && port <= 65535 ? `（服务器本机：http://${loopback}:${port}/admin/）` : ''
+  const key = owner ? label.admin : label['default-tenant-admin']
+  const steps = [`登录后台：打开引擎启动日志中的「管理后台」地址${url}。把「${key}」粘贴到「管理员密钥」，点「连接」。仅在服务已配置时填写「实例令牌」；远程访问请用 HTTPS。`]
+  if (tenant) steps.push('登录默认租户：在 Aether「设置 → 引擎管理」连接同一服务，再到「个人账号 → 登录已有账号」，把「默认租户 API Key」粘贴到「恢复码」。',
+    '给新用户开户：在后台进入「租户与账号 → 一键创建租户」，只交付该用户自己的恢复凭证。')
+  if (retryTenant) steps.push('默认租户尚未就绪。保留已生成的后台管理员密钥文件，处理上述问题后再运行同一条命令。')
+  process.stdout.write('使用说明\n' + steps.map((step, i) => `${i + 1}. ${step}`).join('\n') + '\n请将管理员凭据分别备份到安全位置，不要分享终端截图。\n')
+}
 
-/** This command uses local filesystem authority. It does not load service or desktop secrets. */
-export async function createManagementOwner(args: readonly string[]): Promise<number> {
-  const options = parseOptions(args)
-  if (!options) return usage()
+function parseOptions(mode: ProvisionMode, args: readonly string[]) {
+  const values: {data?: string; out?: string; name?: string} = {}
+  for (let i=0; i<args.length; i+=2) {
+    const flag=args[i], value=args[i+1]
+    if (!value?.trim() || value.startsWith('--')) return null
+    if (flag==='--data' && !values.data) values.data=value
+    else if (mode!=='setup' && flag==='--out' && !values.out) values.out=resolve(value)
+    else if (mode==='owner' && flag==='--name' && !values.name) values.name=value
+    else return null
+  }
+  return values
+}
+
+export async function runProvision(mode: ProvisionMode, args: readonly string[]): Promise<number> {
+  const options = parseOptions(mode, args)
+  if (!options) { process.stderr.write('参数无效。首次部署请运行 node dist/admin-cli.js admin setup；高级选项见 --help。\n'); return 2 }
+  let owner = false, tenant = false, blocked = false, incomplete = false
   try {
-    await loadRuntimeEnvironment()
-    const db = resolveDatabasePath(options.data)
-    const output = options.out ? resolve(options.out) : await chooseDefaultKeyPath('admin.key')
-    await assertSqliteFile(db)
-    if (await exists(output)) {
-      process.stderr.write('输出文件已存在，本次不会覆盖。请删除无效文件后重试，或使用 --out 指定新的私有文件。\n')
-      return 1
+    const primary = await primaryDatabase(options.data)
+    if (mode !== 'tenant') {
+      const result = await bootstrapCredential(primary, 'admin', options.out, options.name)
+      owner = report('admin', result); blocked = result.state === 'blocked'; incomplete ||= result.state === 'blocked' || (result.state === 'existing' && !result.file)
     }
-    let owned: { dev: bigint; ino: bigint } | undefined
-    try {
-      await provisionOfflineAdmin(db, options.name || DEFAULT_ADMIN_NAME, async key => {
-        await mkdir(dirname(output), {recursive:true, mode:0o700})
-        const file = await open(output,'wx',0o600)
-        try { owned = await file.stat({bigint:true}); await file.chmod(0o600); await privateWindowsFile(output); await file.writeFile(key+'\n','utf8'); await file.sync() } finally { await file.close() }
-      })
-      process.stdout.write(`后台主管理员已创建。\n密钥文件：${output}\n请打开该私有文件，将其中整行内容粘贴到后台登录页；密钥不会显示在终端，也不会覆盖既有凭据。\n`)
-      return 0
-    } catch {
-      if (owned) { // The store never throws after confirming commit. Only clean up our own unsuccessful file.
-        try { const actual=await lstat(output,{bigint:true}); if(actual.isFile()&&actual.dev===owned.dev&&actual.ino===owned.ino) await unlink(output) } catch { /* the operator may already have moved it */ }
-      }
-      throw new Error('provisioning failed')
+    if (mode !== 'owner') {
+      const result = await bootstrapCredential(primary, 'default-tenant-admin', options.out)
+      tenant = report('default-tenant-admin', result); blocked ||= result.state === 'blocked'; incomplete ||= result.state === 'blocked' || (result.state === 'existing' && !result.file)
     }
+    if ((owner || tenant) && !(process.stdin.isTTY && process.stdout.isTTY)) process.stdout.write('当前输出不是交互终端，不显示密钥明文。请使用列出的私有文件。\n\n')
+    if ((owner || tenant) && ((mode !== 'tenant' && !owner) || (mode !== 'owner' && !tenant))) process.stdout.write(`缺少另一项凭据的本地备份？在服务器终端执行 ${adminCommand} admin recover。\n`)
+    quickStart(owner, tenant)
+    return !blocked && !incomplete && (owner || tenant) ? 0 : 1
   } catch (error) {
-    const message = error instanceof Error && error.message === 'provisioning failed'
-      ? '未能确认后台管理员创建成功。请检查管理员文件、数据库与目录权限；不要覆盖已有的密钥文件。'
-      : error instanceof Error && error.message === 'memory database'
-        ? '当前引擎使用内存数据库，无法离线创建后台管理员；请切换到持久化部署后重试。'
-        : '请先启动引擎，并确保当前终端使用与引擎相同的启动目录和配置。若数据库路径不是默认值，请用 --data 指定实际主数据库。'
-    process.stderr.write(message + '\n')
+    const partial = mode === 'setup' && owner
+    const message = partial ? '后台管理员已就绪，但默认租户未完成。保留现有凭据，检查数据库与密钥目录权限后，再运行同一条命令即可继续。'
+      : (error as NodeJS.ErrnoException)?.code === 'EEXIST' ? '输出文件已存在，本次没有覆盖。请使用新的 --out 文件名。'
+      : error instanceof OperatorError ? error.message
+      : '无法完成初始化。请先启动一次引擎，再在相同的安装目录和启动环境中执行，检查数据库与密钥目录权限；自定义数据库可用 --data 指定。'
+    process.stderr.write(message+'\n')
+    if (partial) quickStart(true, false, true)
     return 1
   }
-}
-
-function parseOptions(args: readonly string[]): { data?: string; out?: string; name?: string } | null {
-  if (args.length === 1 && ['-h', '--help', 'help'].includes(args[0])) return null
-  if (args.length % 2 !== 0) return null
-  const options: { data?: string; out?: string; name?: string } = {}
-  for (let i = 0; i < args.length; i += 2) {
-    const name = args[i], value = args[i + 1]
-    if (!['--data','--out','--name'].includes(name) || !value || value.startsWith('--')) return null
-    if (name === '--data') { if (options.data) return null; options.data = value }
-    else if (name === '--out') { if (options.out) return null; options.out = value }
-    else { if (options.name) return null; options.name = value }
-  }
-  return options
-}
-
-async function loadRuntimeEnvironment(): Promise<void> {
-  // Keep CLI, direct Engine and desktop-owned Engine on the same ~/.aether/.ae
-  // startup contract. The dynamic import also keeps token-only CLI commands fast.
-  await import('./env.js')
-  const { resolveRuntimeLaunchConfig, resolveRuntimeWorkspaceRoot } = await import('./core/runtime-profile.js')
-  resolveRuntimeLaunchConfig({ workspaceRoot: resolveRuntimeWorkspaceRoot() })
-}
-
-function resolveDatabasePath(explicit: string | undefined): string {
-  const configured = explicit?.trim() || process.env.DATA_DIR?.trim() || process.env.AETHER_ASSOCIATED_DB?.trim() || './data/agent.db'
-  if (configured === ':memory:' || configured.startsWith('file::memory:')) throw new Error('memory database')
-  return resolve(configured)
-}
-
-function defaultKeyDirectory(): string {
-  const globalDir = process.env.AETHER_GLOBAL_DIR?.trim() ? resolve(process.env.AETHER_GLOBAL_DIR) : join(os.homedir(), '.aether')
-  return join(globalDir, DEFAULT_KEY_DIR_NAME)
-}
-
-async function chooseDefaultKeyPath(fileName: string): Promise<string> {
-  const dir = defaultKeyDirectory()
-  const extension = fileName.endsWith('.key') ? '.key' : ''
-  const base = extension ? fileName.slice(0, -extension.length) : fileName
-  for (let index = 0; index < 1000; index++) {
-    const suffix = index === 0 ? '' : `-${Date.now()}${index > 1 ? `-${index}` : ''}`
-    const candidate = join(dir, `${base}${suffix}${extension}`)
-    if (!(await exists(candidate))) return candidate
-  }
-  throw new Error('key path unavailable')
-}
-
-async function exists(file: string): Promise<boolean> {
-  try { await lstat(file); return true }
-  catch (error) { if ((error as NodeJS.ErrnoException).code === 'ENOENT') return false; throw error }
-}
-
-async function assertSqliteFile(db: string): Promise<void> {
-  try {
-    const check = await open(db, constants.O_RDONLY)
-    try {
-      const header = Buffer.alloc(16)
-      if ((await check.read(header, 0, 16, 0)).bytesRead !== 16 || header.toString('latin1') !== 'SQLite format 3\0') throw new Error()
-    } finally { await check.close() }
-  } catch { throw new Error('database unavailable') }
-}
-
-function usage(): number {
-  process.stderr.write('用法：node dist/admin-cli.js admin create [--data <主数据库>] [--out <私有文件>] [--name <管理员姓名>]\n不填写参数时，会自动读取当前引擎配置，并将密钥保存到 ~/.aether/secrets/admin.key（已有文件会自动使用新的文件名）。\n')
-  return 2
 }

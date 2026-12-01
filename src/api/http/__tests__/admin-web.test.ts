@@ -36,6 +36,15 @@ async function runServer(enabled: boolean, expectedToken: string | undefined, le
   const server = await buildServer({ listenHost: '127.0.0.1', desktopOwned: !!parent }, parent)
   try { await server.ready(); await run(server) } finally { await server.close() }
 }
+// Do not temporarily remove identities from the shared fixture to simulate a new deployment.
+async function onFreshDatabase(test: () => Promise<void>, mode: 'full'|'coordination-only'|'memory' = 'full') {
+  const previous = process.env.DATA_DIR, schema = process.env.AETHER_SQLITE_SCHEMA
+  await database.closeDb()
+  vi.stubEnv('DATA_DIR',mode==='memory'?':memory:':path.join(fixture,randomUUID()+'.db'))
+  vi.stubEnv('AETHER_SQLITE_SCHEMA',mode==='memory'?'full':mode)
+  try { await database.initDb(); await test() }
+  finally { await database.closeDb(); vi.stubEnv('DATA_DIR',previous); vi.stubEnv('AETHER_SQLITE_SCHEMA',schema); await database.initDb() }
+}
 class TestParent extends EventEmitter {
   connected = true
   enabled = false
@@ -92,7 +101,8 @@ async function withRuleConsole(server: FastifyInstance, adminKey: string, verify
 
 beforeAll(async () => {
   fs.mkdirSync(fixtureParent, { recursive: true }); fixture = fs.mkdtempSync(path.join(fixtureParent, 'profile-'))
-  for (const [name, value] of Object.entries({ DATA_DIR: path.join(fixture, 'db', 'engine.db'), MEMORY_DB_PATH: path.join(fixture, 'memory', 'memory.db'),
+  for (const [name, value] of Object.entries({ AETHER_RUNTIME_PROFILE:'full', AETHER_SQLITE_SCHEMA:'full', AETHER_ASSOCIATED_DB:'',
+    DATA_DIR: path.join(fixture, 'db', 'engine.db'), MEMORY_DB_PATH: path.join(fixture, 'memory', 'memory.db'),
     AETHER_GLOBAL_DIR: path.join(fixture, 'global'), PROGRAMDATA: path.join(fixture, 'managed'), WORKSPACE_ROOT: path.join(fixture, 'workspace'),
     SKILLS_ROOT: path.join(fixture, 'skills'), MCP_CONFIG_PATH: path.join(fixture, 'mcp.json'), QA_LOG_DIR: path.join(fixture, 'qa'),
     QA_LOG_ENABLED: 'false', ENABLE_LONG_TERM_MEMORY: 'false', LOG_LEVEL: 'silent', JWT_SECRET: seed, ENCRYPTION_KEY: randomBytes(32).toString('hex') })) vi.stubEnv(name, value)
@@ -148,7 +158,7 @@ describe('built-in engine administration web', () => {
     })
   })
 
-  it('shows copyable zero-argument provisioning commands without placeholder inputs', async () => {
+  it('offers one copyable zero-argument setup command, including a manual copy fallback', async () => {
     await runServer(true, instance, false, async server => {
       const page = await server.inject({ url: '/admin/' }), script = await server.inject({ url: '/admin/app.js' })
       const { JSDOM } = createRequire(import.meta.url)('jsdom') as {
@@ -161,29 +171,38 @@ describe('built-in engine administration web', () => {
         window.eval(script.body)
         const doc = window.document, guide = doc.querySelector<HTMLDetailsElement>('#configuration-guide > details')!
         expect(guide.open).toBe(true)
-        expect(guide.querySelector<HTMLDetailsElement>('details')!.open).toBe(false)
+        expect(guide.querySelector<HTMLDetailsElement>('details')!.open).toBe(true)
         expect(page.body).not.toContain('&lt;实际主库&gt;')
         expect(page.body).not.toContain('&lt;新私有文件&gt;')
-        for (const [id, command] of [['create', 'node dist/admin-cli.js admin create'], ['default-admin', 'node scripts/provision-default-admin.mjs']]) {
-          const copy = doc.querySelector<HTMLButtonElement>('#admin-command-copy-' + id)!
-          expect(copy.closest('details')).toBe(guide)
-          expect(doc.getElementById('admin-command-' + id)?.textContent).toBe(command)
-          copy.click()
-          await vi.waitFor(() => expect(copy.textContent).toBe('已复制'))
-          expect(writeText).toHaveBeenLastCalledWith(command)
+        const actions = [...guide.querySelectorAll<HTMLButtonElement>('button[data-copy-target]')].filter(button => button.closest('details') === guide)
+        expect(actions).toHaveLength(1)
+        const [copy] = actions, command = 'node dist/admin-cli.js admin setup'
+        expect(doc.getElementById(copy.dataset.copyTarget!)?.textContent).toBe(command)
+        expect(guide.textContent).not.toContain('scripts/provision-default-admin.mjs')
+        expect(guide.textContent).not.toContain('admin create')
+        expect(guide.textContent).toContain('恢复管理员访问')
+        expect(guide.textContent).not.toContain('丢失后无法找回')
+        const commands=[...guide.querySelectorAll<HTMLButtonElement>('.advanced-commands .command-copy')]
+        const expected=['admin status','admin show','admin recover','admin list','tenant list','admin audit','admin rotate owner','admin rotate tenant','data paths','data backup','data backups','data restore','token status','token show','token generate']
+        expect(commands.length).toBe(expected.length)
+        for(const [i,button] of commands.entries()) {
+          const text='node dist/admin-cli.js '+expected[i];expect(doc.getElementById(button.dataset.copyTarget!)?.textContent).toBe(text)
+          button.click();await vi.waitFor(()=>expect(writeText).toHaveBeenLastCalledWith(text))
         }
+        copy.click()
+        await vi.waitFor(() => expect(copy.textContent).toBe('已复制'))
+        expect(writeText).toHaveBeenLastCalledWith(command)
         writeText.mockRejectedValueOnce(new Error('clipboard unavailable'))
-        const tenantCopy = doc.querySelector<HTMLButtonElement>('#admin-command-copy-default-admin')!
-        tenantCopy.click()
-        await vi.waitFor(() => expect(tenantCopy.textContent).toBe('已选中'))
-        expect(window.getSelection()?.toString()).toBe('node scripts/provision-default-admin.mjs')
+        copy.click()
+        await vi.waitFor(() => expect(copy.textContent).toBe('已选中'))
+        expect(window.getSelection()?.toString()).toBe(command)
         expect(doc.getElementById('command-copy-note')?.textContent).toContain('Ctrl+C')
       } finally { window.close() }
     })
   })
   it('binds desktop owner authority to a single live parent window, with independent instance and account checks', async () => {
     const parent = new TestParent()
-    await runServer(false, instance, false, async server => {
+    await onFreshDatabase(() => runServer(false, instance, false, async server => {
       const hint = { 'x-aether-admin-entry': 'current' }
       expect((await server.inject({url:'/admin/',headers:hint})).body).toContain('<html lang="zh-CN" data-current-session>')
       await denied(server, { ...hint, ...gate }, 401)
@@ -198,8 +217,61 @@ describe('built-in engine administration web', () => {
       first.close();expect((await me(second.headers)).statusCode).toBe(200)
       second.close();expect((await me(second.headers)).statusCode).toBe(401)
       const final = parent.open();parent.emit('disconnect');expect((await me(final.headers)).statusCode).toBe(401)
-    }, parent)
+    }, parent))
+  }, 20_000)
+
+  it('seals live and newly opened local windows and legacy default-key registration after the first owner is issued', async () => {
+    await onFreshDatabase(async () => {
+      const parent=new TestParent(); let saved=''
+      const check = async (server:FastifyInstance, headers:Record<string,string>) => {
+        const me=await server.inject({url:'/admin/me',headers}); expect(me.statusCode).toBe(403)
+        expect(me.json().message).toContain('已有管理员凭据'); await denied(server,headers,403)
+        const result=await server.inject({method:'POST',url:'/admin/members',headers,payload:{name:'不应创建',roleId:'super-admin'}})
+        expect(result.statusCode).toBe(403)
+        const local=await server.inject({method:'POST',url:'/auth/user',headers:gate,payload:{userId:'default',token:randomBytes(32).toString('hex')}})
+        expect(local.statusCode).toBe(403)
+        expect((await database.getDb().execute("SELECT 1 FROM users WHERE tenant_id='default'")).rows).toHaveLength(0)
+        await expectStatus(server,{...gate,'x-aether-admin-key':saved},'configured',false)
+      }
+      await runServer(false,instance,false,async server=>{
+        const {headers}=parent.open(); await expectStatus(server,headers,'configured',false)
+        const add=async(roleId:string)=>(await server.inject({method:'POST',url:'/admin/members',headers,payload:{name:'初始成员',roleId}})).json().data.id
+        const issue=(id:string)=>server.inject({method:'POST',url:`/admin/members/${id}/credentials`,headers,payload:{}})
+        expect((await issue(await add('viewer'))).statusCode).toBe(409)
+        const issued=await issue(await add('super-admin')); expect(issued.statusCode).toBe(200)
+        saved=issued.json().data.key; expect(typeof saved==='string').toBe(true)
+        await check(server,headers); await check(server,parent.open().headers)
+      },parent)
+      await runServer(false,instance,false,server=>check(server,parent.open().headers),parent)
+    })
+  }, 25_000)
+
+  it('honors a legacy default account without a CLI receipt; a new desktop window is not a backup administrator', async () => {
+    const parent=new TestParent()
+    await runServer(false,instance,false,async server=>{
+      const window=parent.open(); await denied(server,window.headers,403)
+      await expectStatus(server,owner,'configured',false)
+    },parent)
   })
+
+  it.each(['full','coordination-only'] as const)('allows first registration on a blank %s desktop only once and keeps the default key usable',async mode => {
+    const parent=new TestParent()
+    await onFreshDatabase(()=>runServer(false,instance,false,async server=>{
+      const {headers}=parent.open(), original=randomBytes(32).toString('base64url')
+      const add=(value:string)=>server.inject({method:'POST',url:'/auth/user',headers:gate,payload:{userId:'default',token:value}})
+      await expectStatus(server,headers,'configured',false); expect((await add(original)).statusCode).toBe(200)
+      await denied(server,headers,403); expect((await add(randomBytes(32).toString('hex'))).statusCode).toBe(403)
+      await expectStatus(server,{...gate,...apiKey(original)},'configured',false)
+    },parent),mode)
+  }, 20_000)
+
+  it('preserves verified default registration on an explicitly in-memory engine',async () => {
+    await onFreshDatabase(()=>runServer(true,instance,false,async server=>{
+      const value=randomBytes(32).toString('base64url'), auth={...gate,authorization:'Bearer '+await asRole(['admin'])}
+      expect((await server.inject({method:'POST',url:'/auth/user',headers:auth,payload:{userId:'default',token:value}})).statusCode).toBe(200)
+      await expectStatus(server,{...gate,...apiKey(value)},'configured',true)
+    }),'memory')
+  },20_000)
 
   it('keeps mandatory business authentication in force even when a desktop parent requests a window', async () => {
     const parent = new TestParent()

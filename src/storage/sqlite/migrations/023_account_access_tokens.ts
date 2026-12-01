@@ -1,6 +1,6 @@
 import type { Client } from '@libsql/client'
 
-export async function up(db: Client): Promise<void> {
+export async function up(db: Pick<Client, 'batch'>): Promise<void> {
   // Rotating refresh credentials must not invalidate requests already using an unexpired access token.
   await db.batch([
     `CREATE TABLE IF NOT EXISTS account_access_tokens (

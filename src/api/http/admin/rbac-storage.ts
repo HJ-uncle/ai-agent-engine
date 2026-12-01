@@ -3,6 +3,7 @@ import fs from 'node:fs'
 import path from 'node:path'
 import type { Client, Transaction } from '@libsql/client'
 import { LocalSqliteProcessClient } from '../../../storage/sqlite/local-process-client.js'
+import { bootstrapReceipts, hasDefaultTenant, installBootstrapReceipts, rememberBootstrap, tenantReceipt } from './bootstrap-state.js'
 import { ADMIN_KEY_PREFIX, ADMIN_PERMISSIONS, ALL_ADMIN_PERMISSIONS, AUDITOR_ROLE, OWNER_ROLE, VIEWER_ROLE, type AdminMe, type AdminPermission } from './rbac-contract.js'
 
 export class AdminHttpError extends Error {
@@ -24,7 +25,7 @@ export function managementDatabasePath(primaryPath: string): string {
 }
 export function publicActor({ id, name, roleId, roleName, permissions, recovery }: AdminActor): AdminMe { return { id, name, roleId, roleName, permissions, recovery } }
 export function recoveryActor(id: string): AdminActor { return { id, name: '默认租户恢复管理员', roleId: OWNER_ROLE, roleName: '主管理员', permissions: [...ALL_ADMIN_PERMISSIONS], recovery: true, credentialId: null } }
-export function desktopActor(proof: Extract<AdminProof, {kind:'desktop'}>): AdminActor {
+function desktopActor(proof: Extract<AdminProof, {kind:'desktop'}>): AdminActor {
   if (!proof.active()) throw new AdminHttpError(401, '本机管理窗口已关闭。', 'invalid_credential')
   return { ...recoveryActor(proof.id), name: '本机桌面管理员', recovery: false }
 }
@@ -61,7 +62,8 @@ const auditColumns = 'at,actor_id,actor_name,role_id,action,target_id,outcome,re
 async function insertAudit(tx: Transaction, actor: AdminActor | null, op: AdminOperation, outcome: 'success'|'denied'|'failed', reason: string|null, change?: AuditChange) {
   await tx.execute({sql:`INSERT INTO admin_audit(${auditColumns}) VALUES(?,?,?,?,?,?,?,?,?,?)`,args:auditValues(actor,op,outcome,reason,change)})
 }
-const activeOwner = async (tx: Transaction) => (await tx.execute({ sql: `SELECT 1 FROM admin_members m WHERE m.role_id=? AND m.enabled=1 AND EXISTS(SELECT 1 FROM admin_credentials c WHERE c.member_id=m.id AND c.revoked_at IS NULL) LIMIT 1`, args: [OWNER_ROLE] })).rows.length > 0
+export const activeOwnerKeys = `SELECT c.key_hash FROM admin_members m JOIN admin_credentials c ON c.member_id=m.id WHERE m.role_id=? AND m.enabled=1 AND c.revoked_at IS NULL`
+const activeOwner = async (tx: Transaction) => (await tx.execute({ sql: activeOwnerKeys+' LIMIT 1', args: [OWNER_ROLE] })).rows.length > 0
 export class AdminRbacStore {
   private readonly db: LocalSqliteProcessClient
   private initialization?: Promise<void>
@@ -83,7 +85,7 @@ export class AdminRbacStore {
   }
   ready(): Promise<void> {
     return this.initialization ??= this.transaction('write', async tx => {
-      await tx.batch(coreSchema); const now = nowIso()
+      await tx.batch(coreSchema); await installBootstrapReceipts(tx); const now = nowIso()
       const basic: AdminPermission[] = ['status.read','metrics.read','rules.read']
       for (const [id, name, list] of [[OWNER_ROLE,'主管理员',ALL_ADMIN_PERMISSIONS],[VIEWER_ROLE,'只读管理员',basic],[AUDITOR_ROLE,'审计管理员',[...basic,'members.read','roles.read','audit.read']]] as const) {
         await tx.execute({ sql: `INSERT INTO admin_roles(id,name,permissions,builtin,created_at,updated_at) VALUES(?,?,?,1,?,?) ON CONFLICT(id) DO UPDATE SET name=excluded.name,permissions=excluded.permissions,builtin=1,updated_at=excluded.updated_at WHERE admin_roles.name<>excluded.name OR admin_roles.permissions<>excluded.permissions OR admin_roles.builtin<>1`, args: [id,name,JSON.stringify(list),now,now] })
@@ -94,8 +96,63 @@ export class AdminRbacStore {
       }
     }).catch(err => { this.initialization = undefined; throw err })
   }
+  /** There is no unauthenticated recovery actor: an offline bootstrap audits issuance, not probes. */
+  async offlineBootstrap<T extends {state:'created'|'existing'|'blocked'}>(work: (tx: Transaction, record: (change: AuditChange) => void) => Promise<T>): Promise<T> {
+    await this.ready()
+    const actor: AdminActor = {id:'offline-bootstrap', name:'服务器首次初始化', roleId:OWNER_ROLE, roleName:'主管理员', permissions:[], recovery:false, credentialId:null}
+    const op = {action:'offline.setup', targetId:null, requestId:randomUUID()}
+    try {
+      return await this.transaction('write', async tx => {
+        let change: AuditChange | undefined
+        const result = await work(tx, value => { change=value })
+        if (result.state === 'created') await insertAudit(tx,actor,op,'success',null,change)
+        if (result.state === 'blocked') await insertAudit(tx,actor,op,'denied','bootstrap_closed')
+        return result
+      })
+    } catch (error) { await this.failed(actor,op,error,true); throw error }
+  }
+  /** Local maintenance only. No HTTP proof or online route can select this actor. Business-key
+   * changes record their audit in the same business transaction; the existing projector delivers it. */
+  async offlineReissue<T>(kind: 'admin' | 'default-tenant-admin', work: (tx: Transaction, audit: (target: string, business?: Transaction) => Promise<void>) => Promise<T>): Promise<T> {
+    await this.ready()
+    const actor: AdminActor = {id:'offline-operator',name:'服务器运维',roleId:OWNER_ROLE,roleName:'主管理员',permissions:[],recovery:false,credentialId:null}
+    const op = {action:kind==='admin' ? 'offline.owner.issue' : 'offline.tenant.issue',targetId:null,requestId:randomUUID()}
+    try {
+      return await this.transaction('write', tx => work(tx, async (targetId,business) => {
+        const change: AuditChange = {targetId,fields:['credential']}
+        if (business) await business.execute({sql:`INSERT INTO account_admin_audit_outbox(event_id,${auditColumns}) VALUES(?,?,?,?,?,?,?,?,?,?,?)`,args:[randomUUID(),...auditValues(actor,op,'success',null,change)]})
+        else await insertAudit(tx,actor,op,'success',null,change)
+      }))
+    } catch (error) { await this.failed(actor,op,error,true); throw error }
+  }
+  private async requireFreshDesktop(management: Pick<Transaction,'execute'>, primary: Pick<Transaction,'execute'>) {
+    if ((await bootstrapReceipts(management)).size || await hasDefaultTenant(primary)) {
+      throw new AdminHttpError(403, '此引擎已初始化。请在浏览器打开管理后台，使用已有管理员凭据登录。', 'bootstrap_closed')
+    }
+  }
+  /** The legacy default-key registration shares the same lock order and one-time seal as the CLI. */
+  async registerDefaultTenant<T>(firstOnly: boolean, work: (tx: Transaction) => Promise<T>): Promise<T> {
+    await this.ready(); const primary = this.primary
+    if (!primary) throw new Error('Missing primary database')
+    return this.transaction('write', async management => {
+      const tx = await primary.transaction('write')
+      try {
+        if (firstOnly) await this.requireFreshDesktop(management, tx)
+        const result = await work(tx)
+        await rememberBootstrap(management, tenantReceipt)
+        await tx.commit() // The default tenant row itself also seals bootstrap if the sidecar commit fails.
+        return result
+      } finally {
+        try { if (!tx.closed) await tx.rollback() } finally { tx.close() }
+      }
+    })
+  }
   private async actor(tx: Pick<Transaction,'execute'>, proof: AdminProof): Promise<AdminActor> {
-    if (proof.kind === 'desktop') return desktopActor(proof)
+    if (proof.kind === 'desktop') {
+      if (!this.primary) throw new Error('Missing primary database')
+      await this.requireFreshDesktop(tx, this.primary)
+      return desktopActor(proof)
+    }
     if (proof.kind === 'recovery') return recoveryActor(proof.id)
     const row = (await tx.execute({ sql: `SELECT c.id AS credential_id,m.id,m.name,m.role_id,r.name AS role_name,r.permissions FROM admin_credentials c JOIN admin_members m ON m.id=c.member_id JOIN admin_roles r ON r.id=m.role_id WHERE c.key_hash=? AND c.revoked_at IS NULL AND m.enabled=1`, args: [proof.digest] })).rows[0]
     if (!row) throw new AdminHttpError(401, '后台密钥无效或已撤销。', 'invalid_credential')
@@ -230,35 +287,17 @@ export class AdminRbacStore {
     } catch (error) { await this.failed(actor, op, error, write); throw error }
   }
 }
-/** Confirm this is an initialized engine database using schema metadata only. The management CLI never writes to it. */
-async function inspectOfflinePrimary(primary: string): Promise<void> {
+/** Validate an initialized engine using schema metadata only; do not create the file or migrate it. */
+export async function inspectOfflinePrimary(primary: string): Promise<'full' | 'coordination'> {
   const reader = new LocalSqliteProcessClient({url: 'file:' + encodeURIComponent(primary)}, {inspectOnly:true})
   try {
-    const columns = async (table: 'users' | 'conversations') => new Set((await reader.execute(`PRAGMA table_info(${table})`)).rows.map(row => row.name))
+    const columns = async (table: 'users' | 'conversations' | 'sessions' | 'tenant_configs') => new Set((await reader.execute(`PRAGMA table_info(${table})`)).rows.map(row => row.name))
     const users = await columns('users'), conversations = await columns('conversations')
-    if (!['id','tenant_id','api_key_hash'].every(k => users.has(k)) || !['tenant_id','session_id','role'].every(k => conversations.has(k))) throw new Error('请选择已初始化的引擎主数据库。')
+    if (['id','tenant_id','api_key_hash'].every(k => users.has(k)) && ['tenant_id','session_id','role'].every(k => conversations.has(k))) return 'full'
+    const sessions = await columns('sessions'), configs = await columns('tenant_configs')
+    if (['session_id','tenant_id','agent_id','metadata'].every(k => sessions.has(k)) && ['tenant_id','key','value','updated_at'].every(k => configs.has(k))) return 'coordination'
+    throw new Error('请选择已初始化的引擎主数据库。')
   } finally {
     if (!(await reader.closeWithReceipt()).healthy) throw new Error('未确认关闭主数据库读取连接。')
-  }
-}
-/** Offline recovery. Deliver to an exclusive private file; the caller removes its own file if the DB commit fails. */
-export async function provisionOfflineAdmin(primaryDatabasePath: string, name: string, deliverKey: (key: string) => void | Promise<void>): Promise<{ memberId: string; credentialId: string }> {
-  const displayName = memberName(name), primary = fs.realpathSync(path.resolve(primaryDatabasePath))
-  const filename = managementDatabasePath(primary)
-  await inspectOfflinePrimary(primary)
-  const store = new AdminRbacStore(filename), memberId = randomUUID(), credentialId = randomUUID()
-  let committed = false
-  try {
-    const result = await store.run({ kind: 'recovery', id: 'offline-recovery' }, { action: 'offline.recovery.create', targetId: memberId, requestId: randomUUID() }, true, async (tx, _actor, record) => {
-      const key = newAdminKey(), now = nowIso()
-      await tx.execute({ sql: 'INSERT INTO admin_members(id,name,role_id,enabled,created_at,updated_at) VALUES(?,?,?,1,?,?)', args: [memberId, displayName, OWNER_ROLE, now, now] })
-      await tx.execute({ sql: 'INSERT INTO admin_credentials(id,member_id,key_hash,created_at) VALUES(?,?,?,?)', args: [credentialId,memberId,digestAdminKey(key),now] })
-      await deliverKey(key); record({ after: { roleId: OWNER_ROLE, enabled: true } }); return { memberId, credentialId }
-    })
-    committed = true
-    return result
-  } finally {
-    // Once SQLite acknowledged COMMIT, a process-close failure must never invalidate the delivered key.
-    try { await store.close() } catch (error) { if (!committed) throw error }
   }
 }

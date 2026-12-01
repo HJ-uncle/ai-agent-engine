@@ -1,6 +1,6 @@
 import type { Client } from '@libsql/client'
 
-export async function up(db: Client): Promise<void> {
+export async function up(db: Pick<Client, 'batch'>): Promise<void> {
   await db.batch([
     `CREATE TABLE IF NOT EXISTS account_external_flows (
       id TEXT PRIMARY KEY, state_hash TEXT NOT NULL UNIQUE, poll_hash TEXT NOT NULL,

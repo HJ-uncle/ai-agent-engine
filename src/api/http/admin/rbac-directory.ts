@@ -1,5 +1,6 @@
 import type { Row, Transaction } from '@libsql/client'
 import { ADMIN_PERMISSIONS, ALL_ADMIN_PERMISSIONS, OWNER_ROLE, type AdminAuditEntry, type AdminCredential, type AdminMember, type AdminPage, type AdminPermission, type AdminRole } from './rbac-contract.js'
+import { ownerReceipt, rememberBootstrap } from './bootstrap-state.js'
 import { AdminHttpError, digestAdminKey, managementId, memberName, newAdminKey, nowIso, readPermissions, type AdminActor, type AuditChange } from './rbac-storage.js'
 
 export function fields(input: unknown, keys: readonly string[], partial = false): Record<string, unknown> {
@@ -40,7 +41,7 @@ export function pageQuery(value: unknown, directory: Directory): PageQuery {
     enabled: raw.enabled === undefined ? undefined : raw.enabled === 'true', builtIn: raw.builtIn === undefined ? undefined : raw.builtIn === 'true', outcome: raw.outcome as string | undefined}
 }
 const actionLabels: Record<string,string> = {
-  'admin.login':'后台登录','offline.recovery.create':'离线恢复主管理员','account.provision':'一键创建租户与初始管理员','member.create':'创建成员','member.update':'修改成员','member.delete':'删除成员',
+  'admin.login':'后台登录','offline.setup':'首次初始化管理员','offline.owner.issue':'服务器重签后台密钥','offline.tenant.issue':'服务器重签默认租户 API Key','offline.recovery.create':'离线恢复主管理员','account.provision':'一键创建租户与初始管理员','member.create':'创建成员','member.update':'修改成员','member.delete':'删除成员',
   'activation.issue':'签发主账号开通码','activation.revoke':'撤销主账号开通码','account.quota.update':'调整子账号配额', 'role.create':'创建角色','role.update':'修改角色','role.delete':'删除角色','credential.issue':'签发密钥','credential.revoke':'撤销密钥',
   'rule.create':'创建规则','rule.update':'更新规则','rule.delete':'删除规则','rule.restore':'恢复规则',
 }
@@ -91,6 +92,8 @@ export async function saveMember(tx: Transaction, actor: AdminActor, id: string,
   mayDelegate(actor,await role(tx,roleId)); const now=nowIso()
   if (create) await tx.execute({sql:'INSERT INTO admin_members(id,name,role_id,enabled,created_at,updated_at) VALUES(?,?,?,?,?,?)',args:[id,name,roleId,Number(enabled),now,now]})
   else await tx.execute({sql:'UPDATE admin_members SET name=?,role_id=?,enabled=?,updated_at=? WHERE id=?',args:[name,roleId,Number(enabled),now,id]})
+  // A fresh local window can finish the two steps (member, then first owner key).
+  if (create && actor.id !== 'desktop:local') await rememberBootstrap(tx, ownerReceipt)
   audit({ fields:Object.keys(data), before:previous ? {roleId:previous.roleId,enabled:previous.enabled}:undefined, after:{roleId,enabled} }); return member(tx,id)
 }
 export async function deleteMember(tx:Transaction,actor:AdminActor,id:string,audit:RecordAudit) {
@@ -120,6 +123,7 @@ export async function listCredentials(tx:Transaction,memberId:string): Promise<{
 export async function issueCredential(tx:Transaction,actor:AdminActor,memberId:string,keyId:string,body:unknown,audit:RecordAudit) {
   fields(body ?? {},[]); const target=await member(tx,memberId); mayDelegate(actor,await role(tx,target.roleId))
   if(!target.enabled)throw new AdminHttpError(409,'请先启用此成员，再签发后台密钥。','member_disabled')
+  if(actor.id==='desktop:local' && target.roleId!==OWNER_ROLE)throw new AdminHttpError(409,'首次签发请先选择一位已启用的主管理员。')
   const count=(await tx.execute({sql:'SELECT COUNT(*) AS n FROM admin_credentials WHERE member_id=? AND revoked_at IS NULL',args:[memberId]})).rows[0]
   if(Number(count.n)>=8)throw new AdminHttpError(409,'每位成员最多保留 8 把有效密钥，请先撤销不用的密钥。','credential_limit')
   const key=newAdminKey(); await tx.execute({sql:'INSERT INTO admin_credentials(id,member_id,key_hash,created_at) VALUES(?,?,?,?)',args:[keyId,memberId,digestAdminKey(key),nowIso()]})

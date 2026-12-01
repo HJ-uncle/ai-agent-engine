@@ -1,12 +1,10 @@
 import type { Client } from '@libsql/client'
+import { accountCapacityTrigger } from './033_account_families.js'
 
-/** Keep the account-family trigger in existing databases aligned with the service default. */
-export async function up(db: Client): Promise<void> {
-  await db.batch([
-    'DROP TRIGGER IF EXISTS guard_account_child_capacity',
-    `CREATE TRIGGER IF NOT EXISTS guard_account_child_capacity BEFORE INSERT ON account_children
-      WHEN (SELECT count(*) FROM account_children WHERE parent_id=NEW.parent_id) >=
-        COALESCE((SELECT child_limit FROM account_child_quotas WHERE parent_id=NEW.parent_id),5)
-      BEGIN SELECT RAISE(ABORT,'account child limit reached'); END`,
-  ], 'write')
+/** Upgrade older limits; do not rebuild a current trigger when setup or startup is repeated. */
+export async function up(db: Pick<Client, 'execute' | 'batch'>): Promise<void> {
+  const expected = `CREATE TRIGGER ${accountCapacityTrigger}`
+  const stored = await db.execute("SELECT sql FROM sqlite_master WHERE type='trigger' AND name='guard_account_child_capacity'")
+  if (stored.rows[0]?.sql === expected) return
+  await db.batch(['DROP TRIGGER IF EXISTS guard_account_child_capacity', expected], 'write')
 }

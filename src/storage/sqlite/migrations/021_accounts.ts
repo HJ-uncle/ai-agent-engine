@@ -1,6 +1,6 @@
 import type { Client } from '@libsql/client'
 
-export async function up(db: Client): Promise<void> {
+export async function up(db: Pick<Client, 'execute' | 'batch'>): Promise<void> {
   await db.batch([
     `CREATE TABLE IF NOT EXISTS account_profiles (
       user_id TEXT PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE,
