@@ -2,11 +2,12 @@ import { createCipheriv, createDecipheriv, createHash, randomBytes, randomUUID }
 import type { FastifyInstance, FastifyRequest, FastifyReply } from 'fastify'
 import { z } from 'zod'
 import { getDb } from '../../../storage/sqlite/db.js'
-import { AccountAuthError, completeExternalIdentity, requireAccountAuth, requireRecentAccountAuth, revalidateAccountAuth, requireIndependentAccount, reauthenticateExternalIdentity } from '../../../auth/accounts.js'
+import { AccountAuthError, completeExternalIdentity, getAccountOnboardingStatus, requireAccountAuth, requireRecentAccountAuth, revalidateAccountAuth, requireIndependentAccount, reauthenticateExternalIdentity } from '../../../auth/accounts.js'
 import { activationProof, type ActivationProof } from '../../../auth/account-activation.js'
 import type { AuthContext } from '../../../auth/types.js'
 import { beginAccountTransaction, executeAccountWrite } from '../../../auth/account-database.js'
 import { AccountProviderRegistry, assertAccountProviderUrl, type VerifiedExternalIdentity } from '../../../auth/account-providers.js'
+import { hasOwnedInstanceToken } from '../../../auth/instance-token.js'
 import { success, fail } from '../response.js'
 
 const BASE = '/auth/account'
@@ -22,8 +23,14 @@ const pollSchema = z.object({ flowId: z.string().uuid(), pollToken: z.string().r
 export function isExternalAccountCallback(method: string, pathname: string): boolean {
   return method === 'GET' && pathname === `${BASE}/external/callback`
 }
+/** Provider discovery is deliberately public metadata so a new desktop can explain
+ * whether it needs an instance token before the user tries to log in. It never
+ * returns provider secrets or an account credential. */
+export function isPublicAccountDiscoveryRoute(method: string, pathname: string): boolean {
+  return method === 'GET' && pathname === `${BASE}/providers`
+}
 export function isPublicExternalAccountRoute(method: string, pathname: string): boolean {
-  return (method === 'GET' && pathname === `${BASE}/providers`) || isExternalAccountCallback(method, pathname)
+  return isPublicAccountDiscoveryRoute(method, pathname) || isExternalAccountCallback(method, pathname)
     || (method === 'POST' && [`${BASE}/external/start`, `${BASE}/external/poll`, `${BASE}/external/credential`].includes(pathname))
 }
 function encryptionKey(): Buffer {
@@ -102,7 +109,17 @@ export async function externalAccountRoutes(app: FastifyInstance): Promise<void>
   const cleanup = setInterval(() => { void sweep().catch(() => {}) }, 60_000)
   cleanup.unref()
   app.addHook('onClose', async () => { clearInterval(cleanup) })
-  app.get(`${BASE}/providers`, async () => success({ providers: registry.listPublic(), childPasswordAvailable: true, activationCodeRequired: true, registrationEnabled: process.env.AETHER_ACCOUNT_REGISTRATION !== 'false' }))
+  app.get(`${BASE}/providers`, async (request) => {
+    const onboarding = await getAccountOnboardingStatus()
+    const instanceTokenAvailable = hasOwnedInstanceToken(request.headers)
+    return success({
+      providers: registry.listPublic(), childPasswordAvailable: true,
+      activationCodeRequired: true, registrationEnabled: process.env.AETHER_ACCOUNT_REGISTRATION !== 'false',
+      firstRun: onboarding.firstRun,
+      bootstrapAvailable: onboarding.firstRun && instanceTokenAvailable,
+      bootstrapRequiresInstanceToken: onboarding.firstRun && !instanceTokenAvailable,
+    })
+  })
   app.post(`${BASE}/external/start`, { bodyLimit: 4096, logLevel: 'silent' }, async (request, reply) => {
     try {
       const body = startSchema.parse(request.body)

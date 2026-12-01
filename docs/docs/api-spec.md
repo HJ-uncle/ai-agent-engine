@@ -1,6 +1,6 @@
 # HTTP API 使用约定
 
-源码核对：2026-11-17。这里说明地址、身份、响应与关键协议；每个方法和路径见[源码路由目录](http-routes.md)。[openapi.json](openapi.json) 是源码生成的路由目录，仅展开可静态解析的 Fastify schema，不能当成覆盖全部业务校验的客户端生成契约。
+源码核对：2026-11-30。这里说明地址、身份、响应与关键协议；每个方法和路径见[源码路由目录](http-routes.md)。[openapi.json](openapi.json) 是源码生成的路由目录，仅展开可静态解析的 Fastify schema，不能当成覆盖全部业务校验的客户端生成契约。
 
 ## 地址与协议
 
@@ -24,7 +24,7 @@
 
 X-Request-ID 与 X-Client-Version 可以提供，缺省时服务端补默认值，不是必须请求头。使用 JSON 请求体时才设置 Content-Type: application/json；空 GET/DELETE 不要附带一个虚假的空 JSON body。
 
-个人主账号首次开通（含第三方首次开户）需要所在实例后台签发的单次开通码；子账号只能由其主账号创建。账号入口、刷新单飞与第三方流程见[账号机制](../account-login.md)、[第三方登录](../account-external-login.md)。独立服务 `POST /auth/user` 需要已验证的同租户管理员；只有桌面自管回环实例可在带有效实例令牌时首次登记空的默认租户。 子账号可以使用主账号设置的登录名和密码独立登录，或用自己保存的一次性密码恢复码找回。
+服务器首次入住由持有实例令牌的部署方调用 `POST /auth/account/bootstrap` 完成；它只在服务还没有独立主账号时创建首个已开通主账号，并默认提供 5 个子账号名额。首次入住之后，额外主账号开通（含第三方首次开户）才需要所在实例后台签发的单次开通码；子账号只能由其主账号创建。账号入口、刷新单飞与第三方流程见[账号机制](../account-login.md)、[第三方登录](../account-external-login.md)。独立服务 `POST /auth/user` 需要已验证的同租户管理员；只有桌面自管回环实例可在带有效实例令牌时首次登记空的默认租户。子账号可以使用主账号设置的登录名和密码独立登录，或用自己保存的一次性密码恢复码找回。
 
 管理入口 `/admin/` 及其静态资源允许匿名 GET/HEAD；`/admin/me`、`/admin/status`、`/admin/monitor` 和其他管理数据即使在 `AUTH_ENABLED=false` 时也要验证管理身份及已配置的实例令牌。普通 HTTP 客户端使用后台专用密钥（`X-Aether-Admin-Key`）或恢复管理员凭据。成员列表、角色、密钥、审计和监控规则按后台角色的权限逐项检查。使用默认租户的 JWT 管理时，签名载荷须明确包含 `tenantId: "default"` 和 `admin` 角色。
 

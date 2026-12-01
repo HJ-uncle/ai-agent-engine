@@ -40,7 +40,7 @@ export function pageQuery(value: unknown, directory: Directory): PageQuery {
     enabled: raw.enabled === undefined ? undefined : raw.enabled === 'true', builtIn: raw.builtIn === undefined ? undefined : raw.builtIn === 'true', outcome: raw.outcome as string | undefined}
 }
 const actionLabels: Record<string,string> = {
-  'admin.login':'后台登录','offline.recovery.create':'离线恢复主管理员','member.create':'创建成员','member.update':'修改成员','member.delete':'删除成员',
+  'admin.login':'后台登录','offline.recovery.create':'离线恢复主管理员','account.provision':'一键创建租户与初始管理员','member.create':'创建成员','member.update':'修改成员','member.delete':'删除成员',
   'activation.issue':'签发主账号开通码','activation.revoke':'撤销主账号开通码','account.quota.update':'调整子账号配额', 'role.create':'创建角色','role.update':'修改角色','role.delete':'删除角色','credential.issue':'签发密钥','credential.revoke':'撤销密钥',
   'rule.create':'创建规则','rule.update':'更新规则','rule.delete':'删除规则','rule.restore':'恢复规则',
 }

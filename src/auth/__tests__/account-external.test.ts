@@ -76,9 +76,10 @@ async function poll(flow: Flow, token = flow.pollToken, account?: AccountLoginRe
 }
 
 describe('persistent browser and credential login flows', () => {
-  it('requires instance admission for initiation while allowing only state-protected callback without headers', async () => {
-    expect((await app.inject({ method: 'GET', url: '/auth/account/providers' })).statusCode).toBe(401)
-    const capabilities = (await app.inject({ method: 'GET', url: '/auth/account/providers', headers: gate })).json().data
+  it('allows provider discovery without admission while keeping account actions gated', async () => {
+    const capabilitiesResponse = await app.inject({ method: 'GET', url: '/auth/account/providers' })
+    expect(capabilitiesResponse.statusCode).toBe(200)
+    const capabilities = capabilitiesResponse.json().data
     expect(capabilities.providers).toHaveLength(2)
     expect(capabilities).toMatchObject({ registrationEnabled: true, activationCodeRequired: true })
     expect((await app.inject({ method: 'GET', url: '/auth/account/external/callback?state=bad&code=x' })).statusCode).toBe(400)

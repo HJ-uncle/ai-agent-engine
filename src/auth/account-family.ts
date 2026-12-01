@@ -5,7 +5,7 @@ import { beginAccountTransaction } from './account-database.js'
 import { AccountAuthError } from './account-error.js'
 import { issueSession, requireAccountAuth, type AccountLoginResult } from './accounts.js'
 import { CHILD_TENANT_PREFIX } from './account-scope.js'
-import { childDisplayName, type AccountFamily, type ChildAccount } from './account-family-types.js'
+import { childDisplayName, DEFAULT_CHILD_ACCOUNT_LIMIT, type AccountFamily, type ChildAccount } from './account-family-types.js'
 import type { AuthContext } from './types.js'
 
 const unavailable = () => new AccountAuthError(404, '没有可管理的子账号。')
@@ -27,7 +27,7 @@ async function asPrimary<T>(auth: AuthContext, write: boolean, work: (tx: Transa
   const tx = write ? await beginAccountTransaction() : await getDb().transaction('read')
   try {
     const now = Date.now(), sessionId = auth.sessionId!
-    const row = (await tx.execute({ sql: `SELECT s.expires_at, COALESCE(q.child_limit,3) AS quota,
+    const row = (await tx.execute({ sql: `SELECT s.expires_at, COALESCE(q.child_limit,${DEFAULT_CHILD_ACCOUNT_LIMIT}) AS quota,
       EXISTS(SELECT 1 FROM account_activation_codes a WHERE a.used_by=s.user_id) AS activated,
       EXISTS(SELECT 1 FROM account_children c WHERE c.child_id=s.user_id) AS child
       FROM account_sessions s JOIN users u ON u.id=s.user_id JOIN account_profiles p ON p.user_id=u.id

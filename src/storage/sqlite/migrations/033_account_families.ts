@@ -26,7 +26,7 @@ export async function up(db: Client): Promise<void> {
       BEGIN SELECT RAISE(ABORT,'immutable account family'); END`,
     `CREATE TRIGGER IF NOT EXISTS guard_account_child_capacity BEFORE INSERT ON account_children
       WHEN (SELECT count(*) FROM account_children WHERE parent_id=NEW.parent_id) >=
-        COALESCE((SELECT child_limit FROM account_child_quotas WHERE parent_id=NEW.parent_id),3)
+        COALESCE((SELECT child_limit FROM account_child_quotas WHERE parent_id=NEW.parent_id),5)
       BEGIN SELECT RAISE(ABORT,'account child limit reached'); END`,
     `CREATE TRIGGER IF NOT EXISTS guard_delegated_account_session BEFORE INSERT ON account_child_sessions
       WHEN NOT EXISTS(SELECT 1 FROM account_sessions c JOIN account_children f ON f.child_id=c.user_id

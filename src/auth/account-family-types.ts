@@ -1,5 +1,8 @@
 import { AccountAuthError } from './account-error.js'
 
+/** The service-level default for a newly activated primary account. */
+export const DEFAULT_CHILD_ACCOUNT_LIMIT = 5
+
 export interface ChildAccount { id: string; name: string; status: 'active' | 'disabled'; createdAt: string }
 export interface AccountFamily { limit: number; used: number; children: ChildAccount[] }
 

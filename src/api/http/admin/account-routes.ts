@@ -2,6 +2,8 @@ import type { FastifyInstance } from 'fastify'
 import type { Row, Transaction } from '@libsql/client'
 import { issueActivationCode, listActivationCodes, revokeActivationCode } from '../../../auth/account-activation.js'
 import { AccountAuthError } from '../../../auth/account-error.js'
+import { provisionPrimaryAccount } from '../../../auth/accounts.js'
+import { DEFAULT_CHILD_ACCOUNT_LIMIT } from '../../../auth/account-family-types.js'
 import { fields, pageQuery } from './rbac-directory.js'
 import { AdminHttpError, type AuditChange } from './rbac-storage.js'
 import { accountAdminOperation } from './rbac-access.js'
@@ -10,7 +12,7 @@ const options = { bodyLimit: 2048 }
 const uuid = /^[a-f\d]{8}-(?:[a-f\d]{4}-){3}[a-f\d]{12}$/i
 const parentId = (id: string) => { if (!uuid.test(id)) throw new AdminHttpError(400, '主账号标识无效。'); return id }
 const quota = (n: unknown): n is number => typeof n === 'number' && Number.isInteger(n) && n >= 0 && n <= 100
-const parentSelect = `SELECT u.id, u.name, COALESCE(q.child_limit,3) AS child_limit,
+const parentSelect = `SELECT u.id, u.name, COALESCE(q.child_limit,${DEFAULT_CHILD_ACCOUNT_LIMIT}) AS child_limit,
  (SELECT count(*) FROM account_children child WHERE child.parent_id=u.id) AS used
  FROM account_activation_codes a JOIN users u ON u.id=a.used_by JOIN account_profiles p ON p.user_id=u.id LEFT JOIN account_child_quotas q ON q.parent_id=u.id
  WHERE a.used_by IS NOT NULL AND a.used_at IS NOT NULL AND u.tenant_id <> 'default' AND NOT EXISTS(SELECT 1 FROM account_children c WHERE c.child_id=u.id)`
@@ -38,6 +40,12 @@ async function activation<T>(fn: () => Promise<T>) {
   try {return await fn()} catch(error) {if(error instanceof AccountAuthError) throw new AdminHttpError(error.statusCode,error.message,'activation_invalid'); throw error}
 }
 export function registerFamilyAdminRoutes(app: FastifyInstance) {
+  app.post('/admin/account-families',options,(req,reply)=>accountAdminOperation(req,reply,'accounts.provision','account.provision',null,true,async (tx,actor,record)=>{
+    const body=fields(req.body ?? {},['name','email','limit'])
+    const created=await provisionPrimaryAccount(tx,{name:body.name,email:body.email,limit:body.limit,issuedBy:actor.id})
+    record({targetId:created.id,fields:['name','limit'],after:{limit:created.limit}})
+    return created
+  }))
   app.get('/admin/account-families',(req,reply)=>accountAdminOperation(req,reply,'accounts.read','accounts.read',null,false,tx=>families(tx,req.query)))
   app.patch<{Params:{id:string}}>('/admin/account-families/:id/quota',options,(req,reply)=>accountAdminOperation(req,reply,'accounts.quota','account.quota.update',req.params.id,true,(tx,_actor,record)=>changeQuota(tx,req.params.id,req.body,record)))
   app.get('/admin/activation-codes',(req,reply)=>accountAdminOperation(req,reply,'accounts.activation','activation.read',null,false,tx=>{

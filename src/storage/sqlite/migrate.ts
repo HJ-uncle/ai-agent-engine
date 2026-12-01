@@ -7,6 +7,7 @@ import { up as up034 } from './migrations/034_account_activation.js'
 import { up as up035 } from './migrations/035_account_admin_audit.js'
 import { up as up036 } from './migrations/036_child_passwords.js'
 import { up as up037 } from './migrations/037_add_agent_runtime_fields.js'
+import { up as up038 } from './migrations/038_account_default_child_quota.js'
 import { up as up028 } from './migrations/028_task_plans.js'
 import { up as up027 } from './migrations/027_cron_timeout.js'
 import { getDb, closeDb } from './db.js'
@@ -229,6 +230,7 @@ async function migrate() {
     await up035(db)
     await up036(db)
     await up037(db)
+    await up038(db)
 
     // Seed built-in prompt templates
     for (const tpl of BUILTIN_TEMPLATES) {

@@ -51,28 +51,28 @@ afterAll(async () => {
 })
 
 describe('managed personal accounts', () => {
-  it('counts only direct children including disabled ones and commits exactly three concurrent creations',async () => {
+  it('counts only direct children including disabled ones and commits exactly five concurrent creations',async () => {
     const p = await primary(), initial = await db.getDb().execute('SELECT (SELECT count(*) FROM users) AS users,(SELECT count(*) FROM account_profiles) AS profiles')
-    expect((await http('GET',family,p)).json().data).toEqual({limit:3,used:0,children:[]})
+    expect((await http('GET',family,p)).json().data).toEqual({limit:5,used:0,children:[]})
     for (const body of [{name:' '},{name:'a'.repeat(81)},{name:'bad\u202e'},{name:'x',parentId:p.user.id},{name:'x',roles:['admin']}]) {
       expect((await http('POST',family,p,body)).statusCode).toBe(400)
     }
     const race = await Promise.all(Array.from({length:6},(_,i)=>http('POST',family,p,{name:`账号 ${i}`})))
-    expect(race.map(r=>r.statusCode).sort()).toEqual([200,200,200,409,409,409])
+    expect(race.map(r=>r.statusCode).sort()).toEqual([200,200,200,200,200,409])
     const list = await http('GET',family,p), overview = list.json().data as AccountFamily
-    expect(list.headers['cache-control']).toBe('no-store'); expect(overview).toMatchObject({limit:3,used:3})
-    expect(new Set(overview.children.map(c=>c.id)).size).toBe(3)
+    expect(list.headers['cache-control']).toBe('no-store'); expect(overview).toMatchObject({limit:5,used:5})
+    expect(new Set(overview.children.map(c=>c.id)).size).toBe(5)
     expect(overview.children.every(c=>Object.keys(c).sort().join() === 'createdAt,id,name,status' && c.id!==p.user.id && c.status==='active')).toBe(true)
     const counts=await db.getDb().execute('SELECT (SELECT count(*) FROM users) AS users,(SELECT count(*) FROM account_profiles) AS profiles')
-    expect(Number(counts.rows[0].users)-Number(initial.rows[0].users)).toBe(3)
-    expect(Number(counts.rows[0].profiles)-Number(initial.rows[0].profiles)).toBe(3)
+    expect(Number(counts.rows[0].users)-Number(initial.rows[0].users)).toBe(5)
+    expect(Number(counts.rows[0].profiles)-Number(initial.rows[0].profiles)).toBe(5)
     const id=overview.children[0].id
     expect((await status(p,id,'disabled')).statusCode).toBe(200)
     expect((await status(p,id,'disabled')).statusCode).toBe(200)
     expect((await http('POST',family,p,{name:'仍无名额'})).statusCode).toBe(409)
     expect((await http('POST',`${family}/${id}/enter`,p,{})).statusCode).toBe(409)
-    await db.getDb().execute({sql:'INSERT INTO account_child_quotas(parent_id,child_limit) VALUES(?,4)',args:[p.user.id]})
-    await create(p,'扩容后的子账号'); expect((await http('GET',family,p)).json().data).toMatchObject({limit:4,used:4})
+    await db.getDb().execute({sql:'INSERT INTO account_child_quotas(parent_id,child_limit) VALUES(?,6)',args:[p.user.id]})
+    await create(p,'扩容后的子账号'); expect((await http('GET',family,p)).json().data).toMatchObject({limit:6,used:6})
   })
 
   it('confines delegated and password logins to their own identity, tenant and workspace',async () => {
@@ -198,3 +198,9 @@ describe('managed personal accounts', () => {
     expect((await http('GET',me,d2)).statusCode).toBe(401); expect((await refresh(d2)).statusCode).toBe(401)
   })
 })
+
+
+
+
+
+

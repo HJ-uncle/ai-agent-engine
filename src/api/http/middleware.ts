@@ -2,7 +2,7 @@ import { revalidateAccountAuth } from '../../auth/accounts.js'
 import { configureDesktopOwnership, isOwnedDesktopRequest } from './desktop-ownership.js'
 export { isOwnedDesktopRequest } from './desktop-ownership.js'
 import { isPublicAccountRoute } from './routes/accounts.js'
-import { isPublicExternalAccountRoute, isExternalAccountCallback } from './routes/account-external.js'
+import { isPublicAccountDiscoveryRoute, isPublicExternalAccountRoute, isExternalAccountCallback } from './routes/account-external.js'
 import type { FastifyRequest, FastifyReply } from 'fastify'
 import { fail } from './response.js'
 import { ADMIN_HEADER, adminKeyInWorkloadHeaders } from '../../auth/admin-key-format.js'
@@ -134,8 +134,12 @@ export async function authMiddlewareHook(request: FastifyRequest, reply: Fastify
   // Browser redirects cannot carry the desktop instance header. The callback requires
   // its single-use state and only persists a pending identity; it never returns credentials.
   if (isExternalAccountCallback(request.method, pathname)) return
+  // Provider discovery is intentionally public metadata: it lets a new
+  // desktop explain that an instance token is still needed. All account
+  // mutations and engine data remain behind the instance gate below.
+  const publicAccountDiscovery = isPublicAccountDiscoveryRoute(request.method, pathname)
   // Check before the legacy whitelist and AUTH_ENABLED switch: neither can bypass an owned instance's token.
-  if (!isPublicInstanceProbe(request.method, request.url) && !hasValidInstanceToken(request.headers)) {
+  if (!isPublicInstanceProbe(request.method, request.url) && !publicAccountDiscovery && !hasValidInstanceToken(request.headers)) {
     if (admin) await auditAdminGateDenial(request,'instance_token_required')
     return reply.code(401).send(fail(40100, 'Invalid or missing instance token'))
   }
@@ -143,7 +147,7 @@ export async function authMiddlewareHook(request: FastifyRequest, reply: Fastify
     // A bad/disabled dedicated key never falls through to a privileged business credential.
     await requireAdminPermission(request, reply); return
   }
-  if (isPublicInstanceProbe(request.method, request.url)) return
+  if (isPublicInstanceProbe(request.method, request.url) || publicAccountDiscovery) return
   if (isPublicAccountRoute(request.method, pathname)) return
   // Link flows use these same endpoints and still need a verified current actor.
   if (isPublicExternalAccountRoute(request.method, pathname) && !request.headers.authorization && !request.headers['x-api-key']) return

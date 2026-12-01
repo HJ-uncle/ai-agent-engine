@@ -11,7 +11,7 @@
 * `AETHER_ACCOUNT_PUBLIC_URL`：浏览器可访问的引擎外部地址，例如 `https://aether.example.com`，可包含反向代理的路径前缀。
 * `ENCRYPTION_KEY`：稳定保存的随机 32 字节密钥，64 位十六进制。短期 OAuth 流程的 PKCE verifier 和待领取身份使用 AES-256-GCM 加密。不要使用开发示例密钥；丢失或轮换此密钥将使未完成的登录失效。
 
-在第三方控制台登记回调地址：`https://aether.example.com/auth/account/external/callback`。回调不需要实例令牌，依赖服务端一次性 state。其余接口仍受实例令牌配置约束。生产所有服务地址必须 HTTPS，仅 `localhost`、`127.0.0.1`、`[::1]` 开发环境允许 HTTP；不跟随第三方 HTTP 重定向。
+在第三方控制台登记回调地址：`https://aether.example.com/auth/account/external/callback`。`GET /auth/account/providers` 只返回公开的提供方元数据和首次入住能力，用于让新桌面显示下一步，不返回客户端密钥；它可在未带实例令牌时读取。第三方启动、轮询、凭证兑换和其余接口仍受实例令牌配置约束。回调不需要实例令牌，依赖服务端一次性 state。生产所有服务地址必须 HTTPS，仅 `localhost`、`127.0.0.1`、`[::1]` 开发环境允许 HTTP；不跟随第三方 HTTP 重定向。
 
 ### OIDC
 
@@ -79,7 +79,7 @@ OAuth2 必须显式指定稳定、不会随昵称/邮箱变化的 `mapping.subje
 
 ## 客户端协议
 
-* `GET /auth/account/providers` → `{providers:[{id,name,type}],registrationEnabled:boolean}`，不包含密钥或服务端认证配置。
+* `GET /auth/account/providers` → `{providers:[{id,name,type}],registrationEnabled:boolean,firstRun:boolean,bootstrapAvailable:boolean,bootstrapRequiresInstanceToken:boolean}`，不包含密钥或服务端认证配置。`bootstrapAvailable` 仅在服务尚无独立主账号且当前请求持有有效实例令牌时为 true。
 * `POST /auth/account/external/start {providerId,mode:"login"|"link"|"reauth",activationCode?}` → `{authorizationUrl,flowId,pollToken}`。
 * 在系统浏览器打开 authorizationUrl。回调只写入待领取身份，返回固定文本，不返回平台凭证、不依赖浏览器访问桌面 loopback。
 * `POST /auth/account/external/poll {flowId,pollToken}` → `{status:"pending"}` 或 `{status:"complete",result:...}`。建议每两秒轮询。五分钟过期；结果仅领取一次。
@@ -89,7 +89,7 @@ OAuth2 必须显式指定稳定、不会随昵称/邮箱变化的 `mapping.subje
 
 `mode:"reauth"` 用于当前账号的敏感操作验证。start/credential 必须携带有效账号 session，只接受已经绑定当前用户的精确 `(providerId,issuer,subject)`；不能创建账号、绑定新身份或切换账号。浏览器回调和领取时会重新检查原 session，poll 还必须携带发起时同一账号 session 的 Bearer。成功返回 `AccountUser`（poll 包在 complete.result 内），只更新该会话的 authenticatedAt，不返回新令牌对，也不延长总会话有效期。link 同样返回用户资料；只有 login 返回账号登录结果。刷新访问令牌不能代替重新验证。
 
-桌面未登录时显示服务器已配置的提供方；已有账号应先登录原账号，再在账号设置中绑定第三方。已有绑定登录原账号，不消耗开通码。首次创建独立主账号必须以 `mode:"login"` 提供本服务管理员签发的 `activationCode`；缺码不会创建账号。浏览器授权地址及发给提供方的数据不包含开通码；绑定/重新验证不接受开通码。敏感操作超出近期验证窗口时，桌面可引导使用恢复凭证或已绑定的第三方重新验证后继续原操作。服务端未配置提供方时不会凭空出现可用第三方入口。
+桌面未登录时显示服务器已配置的提供方；已有账号应先登录原账号，再在账号设置中绑定第三方。已有绑定登录原账号，不消耗开通码。服务器首次入住优先使用实例令牌调用 `/auth/account/bootstrap`；首次入住之后用第三方方式创建额外独立主账号时，仍必须以 `mode:"login"` 提供本服务管理员签发的 `activationCode`，缺码不会创建账号。浏览器授权地址及发给提供方的数据不包含开通码；绑定/重新验证不接受开通码。敏感操作超出近期验证窗口时，桌面可引导使用恢复凭证或已绑定的第三方重新验证后继续原操作。服务端未配置提供方时不会凭空出现可用第三方入口。
 
 新第三方身份直接登录会由账户模块自动创建本系统账号，再签发本系统 session；第三方凭证不会成为本系统长期访问密钥。外部身份以提供方 ID + issuer + 稳定 subject 唯一定位。不要随意修改已上线提供方的 ID/issuer；更改会被视为新的身份命名空间。
 

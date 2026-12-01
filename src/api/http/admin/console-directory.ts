@@ -2,7 +2,7 @@ import { ADMIN_PERMISSIONS } from './rbac-contract.js'
 
 export const ADMIN_DIRECTORY_JS = String.raw`
 const permissionLabels = ${JSON.stringify(ADMIN_PERMISSIONS)};
-const actionLabel = id=>({ 'admin.login':'连接后台','offline.recovery.create':'离线创建管理员','account.quota.update':'调整子账号配额','activation.issue':'签发主账号开通码','activation.revoke':'撤销主账号开通码','member.create':'创建成员','member.update':'修改成员','member.delete':'删除成员','role.create':'创建角色','role.update':'修改角色','role.delete':'删除角色','credential.issue':'签发密钥','credential.revoke':'撤销密钥','rule.create':'创建规则','rule.update':'更新规则','rule.delete':'删除规则','rule.restore':'恢复规则' }[id]||permissionLabels[id]||id||'—');
+const actionLabel = id=>({ 'admin.login':'连接后台','offline.recovery.create':'离线创建管理员','account.provision':'一键创建租户与初始管理员','account.quota.update':'调整子账号配额','activation.issue':'签发主账号开通码','activation.revoke':'撤销主账号开通码','member.create':'创建成员','member.update':'修改成员','member.delete':'删除成员','role.create':'创建角色','role.update':'修改角色','role.delete':'删除角色','credential.issue':'签发密钥','credential.revoke':'撤销密钥','rule.create':'创建规则','rule.update':'更新规则','rule.delete':'删除规则','rule.restore':'恢复规则' }[id]||permissionLabels[id]||id||'—');
 const outcomeText = k=>({success:'成功',denied:'被拒绝',failed:'失败'}[k]||'—');
 function task(ctx,fn){return async()=>{if(ctx.signal.aborted)return;try{await fn();}catch(e){if(!ctx.signal.aborted&&e.name!=='AbortError')ctx.announce(e.message||'操作失败，请重试。');}};}
 function labeledAction(ctx,text,fn,css='row-action') {return button(text,task(ctx,fn),css);}

@@ -7,6 +7,7 @@ import { up as up34 } from './migrations/034_account_activation.js'
 import { up as up35 } from './migrations/035_account_admin_audit.js'
 import { up as up36 } from './migrations/036_child_passwords.js'
 import { up as up37 } from './migrations/037_add_agent_runtime_fields.js'
+import { up as up38 } from './migrations/038_account_default_child_quota.js'
 import { up as up28 } from './migrations/028_task_plans.js'
 import { up as up27 } from './migrations/027_cron_timeout.js'
 import type { Client } from '@libsql/client'
@@ -187,6 +188,7 @@ async function initializeSchema(db: Client): Promise<void> {
   await up35(db)
   await up36(db)
   await up37(db)
+  await up38(db)
   // 兼容旧数据库：补充新列
   // 必须串行执行并单独捕获异常。SQLite 不支持 ALTER TABLE ADD COLUMN IF NOT EXISTS，
   // 若使用 batch 批量执行，当遇到已存在的列时会抛出异常，导致事务回滚并中断后续的列补充，引发严重的数据不一致隐患。

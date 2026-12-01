@@ -51,7 +51,21 @@
           "account-routes"
         ],
         "description": "参数、权限与响应以链接源码为准。JSON 接口需同时检查 HTTP 状态与业务 code；SSE、WebSocket、下载响应不是统一 JSON。",
-        "x-aether-source": "src/api/http/admin/account-routes.ts:41",
+        "x-aether-source": "src/api/http/admin/account-routes.ts:49",
+        "x-aether-schema-status": "handler-validated-see-source",
+        "responses": {
+          "default": {
+            "description": "由对应处理器定义，详情见源码。"
+          }
+        }
+      },
+      "post": {
+        "summary": "POST /admin/account-families",
+        "tags": [
+          "account-routes"
+        ],
+        "description": "参数、权限与响应以链接源码为准。JSON 接口需同时检查 HTTP 状态与业务 code；SSE、WebSocket、下载响应不是统一 JSON。",
+        "x-aether-source": "src/api/http/admin/account-routes.ts:43",
         "x-aether-schema-status": "handler-validated-see-source",
         "responses": {
           "default": {
@@ -67,7 +81,7 @@
           "account-routes"
         ],
         "description": "参数、权限与响应以链接源码为准。JSON 接口需同时检查 HTTP 状态与业务 code；SSE、WebSocket、下载响应不是统一 JSON。",
-        "x-aether-source": "src/api/http/admin/account-routes.ts:42",
+        "x-aether-source": "src/api/http/admin/account-routes.ts:50",
         "x-aether-schema-status": "handler-validated-see-source",
         "parameters": [
           {
@@ -93,7 +107,7 @@
           "account-routes"
         ],
         "description": "参数、权限与响应以链接源码为准。JSON 接口需同时检查 HTTP 状态与业务 code；SSE、WebSocket、下载响应不是统一 JSON。",
-        "x-aether-source": "src/api/http/admin/account-routes.ts:43",
+        "x-aether-source": "src/api/http/admin/account-routes.ts:51",
         "x-aether-schema-status": "handler-validated-see-source",
         "responses": {
           "default": {
@@ -107,7 +121,7 @@
           "account-routes"
         ],
         "description": "参数、权限与响应以链接源码为准。JSON 接口需同时检查 HTTP 状态与业务 code；SSE、WebSocket、下载响应不是统一 JSON。",
-        "x-aether-source": "src/api/http/admin/account-routes.ts:48",
+        "x-aether-source": "src/api/http/admin/account-routes.ts:56",
         "x-aether-schema-status": "handler-validated-see-source",
         "responses": {
           "default": {
@@ -123,7 +137,7 @@
           "account-routes"
         ],
         "description": "参数、权限与响应以链接源码为准。JSON 接口需同时检查 HTTP 状态与业务 code；SSE、WebSocket、下载响应不是统一 JSON。",
-        "x-aether-source": "src/api/http/admin/account-routes.ts:51",
+        "x-aether-source": "src/api/http/admin/account-routes.ts:59",
         "x-aether-schema-status": "handler-validated-see-source",
         "parameters": [
           {
@@ -1850,7 +1864,7 @@
           "chat"
         ],
         "description": "参数、权限与响应以链接源码为准。JSON 接口需同时检查 HTTP 状态与业务 code；SSE、WebSocket、下载响应不是统一 JSON。",
-        "x-aether-source": "src/api/http/routes/chat.ts:585",
+        "x-aether-source": "src/api/http/routes/chat.ts:588",
         "x-aether-schema-status": "static-fastify-schema",
         "responses": {
           "default": {
@@ -1944,6 +1958,12 @@
                     "items": {
                       "type": "string"
                     }
+                  },
+                  "workspaceRoot": {
+                    "type": "string"
+                  },
+                  "workspaceBindingEpoch": {
+                    "type": "string"
                   },
                   "ragTopK": {
                     "type": "number"
@@ -2163,7 +2183,7 @@
           "chat"
         ],
         "description": "参数、权限与响应以链接源码为准。JSON 接口需同时检查 HTTP 状态与业务 code；SSE、WebSocket、下载响应不是统一 JSON。",
-        "x-aether-source": "src/api/http/routes/chat.ts:531",
+        "x-aether-source": "src/api/http/routes/chat.ts:534",
         "x-aether-schema-status": "static-fastify-schema",
         "responses": {
           "default": {
@@ -2269,7 +2289,7 @@
           "chat"
         ],
         "description": "参数、权限与响应以链接源码为准。JSON 接口需同时检查 HTTP 状态与业务 code；SSE、WebSocket、下载响应不是统一 JSON。",
-        "x-aether-source": "src/api/http/routes/chat.ts:2222",
+        "x-aether-source": "src/api/http/routes/chat.ts:2240",
         "x-aether-schema-status": "handler-validated-see-source",
         "responses": {
           "default": {
@@ -2285,7 +2305,7 @@
           "chat"
         ],
         "description": "参数、权限与响应以链接源码为准。JSON 接口需同时检查 HTTP 状态与业务 code；SSE、WebSocket、下载响应不是统一 JSON。",
-        "x-aether-source": "src/api/http/routes/chat.ts:2036",
+        "x-aether-source": "src/api/http/routes/chat.ts:2054",
         "x-aether-schema-status": "handler-validated-see-source",
         "responses": {
           "default": {
@@ -2375,7 +2395,7 @@
           "chat"
         ],
         "description": "参数、权限与响应以链接源码为准。JSON 接口需同时检查 HTTP 状态与业务 code；SSE、WebSocket、下载响应不是统一 JSON。",
-        "x-aether-source": "src/api/http/routes/chat.ts:2259",
+        "x-aether-source": "src/api/http/routes/chat.ts:2277",
         "x-aether-schema-status": "static-fastify-schema",
         "parameters": [
           {
@@ -2420,7 +2440,7 @@
           "chat"
         ],
         "description": "参数、权限与响应以链接源码为准。JSON 接口需同时检查 HTTP 状态与业务 code；SSE、WebSocket、下载响应不是统一 JSON。",
-        "x-aether-source": "src/api/http/routes/chat.ts:2228",
+        "x-aether-source": "src/api/http/routes/chat.ts:2246",
         "x-aether-schema-status": "static-fastify-schema",
         "parameters": [
           {
@@ -2447,7 +2467,7 @@
           "chat"
         ],
         "description": "参数、权限与响应以链接源码为准。JSON 接口需同时检查 HTTP 状态与业务 code；SSE、WebSocket、下载响应不是统一 JSON。",
-        "x-aether-source": "src/api/http/routes/chat.ts:2290",
+        "x-aether-source": "src/api/http/routes/chat.ts:2308",
         "x-aether-schema-status": "static-fastify-schema",
         "parameters": [
           {
@@ -2840,6 +2860,38 @@
             }
           }
         ],
+        "responses": {
+          "default": {
+            "description": "由对应处理器定义，详情见源码。"
+          }
+        }
+      }
+    },
+    "/api/v1/config": {
+      "get": {
+        "summary": "GET /api/v1/config",
+        "tags": [
+          "config"
+        ],
+        "description": "参数、权限与响应以链接源码为准。JSON 接口需同时检查 HTTP 状态与业务 code；SSE、WebSocket、下载响应不是统一 JSON。",
+        "x-aether-source": "src/api/http/routes/config.ts:28",
+        "x-aether-schema-status": "handler-validated-see-source",
+        "responses": {
+          "default": {
+            "description": "由对应处理器定义，详情见源码。"
+          }
+        }
+      }
+    },
+    "/api/v1/config/schema": {
+      "get": {
+        "summary": "GET /api/v1/config/schema",
+        "tags": [
+          "config"
+        ],
+        "description": "参数、权限与响应以链接源码为准。JSON 接口需同时检查 HTTP 状态与业务 code；SSE、WebSocket、下载响应不是统一 JSON。",
+        "x-aether-source": "src/api/http/routes/config.ts:24",
+        "x-aether-schema-status": "handler-validated-see-source",
         "responses": {
           "default": {
             "description": "由对应处理器定义，详情见源码。"
@@ -3529,7 +3581,7 @@
           "tools"
         ],
         "description": "参数、权限与响应以链接源码为准。JSON 接口需同时检查 HTTP 状态与业务 code；SSE、WebSocket、下载响应不是统一 JSON。",
-        "x-aether-source": "src/api/http/routes/tools.ts:145",
+        "x-aether-source": "src/api/http/routes/tools.ts:146",
         "x-aether-schema-status": "handler-validated-see-source",
         "responses": {
           "default": {
@@ -3704,7 +3756,7 @@
           "git"
         ],
         "description": "参数、权限与响应以链接源码为准。JSON 接口需同时检查 HTTP 状态与业务 code；SSE、WebSocket、下载响应不是统一 JSON。",
-        "x-aether-source": "src/api/http/routes/git.ts:383",
+        "x-aether-source": "src/api/http/routes/git.ts:395",
         "x-aether-schema-status": "handler-validated-see-source",
         "parameters": [
           {
@@ -3730,7 +3782,7 @@
           "git"
         ],
         "description": "参数、权限与响应以链接源码为准。JSON 接口需同时检查 HTTP 状态与业务 code；SSE、WebSocket、下载响应不是统一 JSON。",
-        "x-aether-source": "src/api/http/routes/git.ts:344",
+        "x-aether-source": "src/api/http/routes/git.ts:355",
         "x-aether-schema-status": "handler-validated-see-source",
         "responses": {
           "default": {
@@ -4066,7 +4118,7 @@
           "mcp"
         ],
         "description": "参数、权限与响应以链接源码为准。JSON 接口需同时检查 HTTP 状态与业务 code；SSE、WebSocket、下载响应不是统一 JSON。",
-        "x-aether-source": "src/api/http/routes/mcp.ts:80",
+        "x-aether-source": "src/api/http/routes/mcp.ts:88",
         "x-aether-schema-status": "handler-validated-see-source",
         "responses": {
           "default": {
@@ -4082,7 +4134,7 @@
           "mcp"
         ],
         "description": "参数、权限与响应以链接源码为准。JSON 接口需同时检查 HTTP 状态与业务 code；SSE、WebSocket、下载响应不是统一 JSON。",
-        "x-aether-source": "src/api/http/routes/mcp.ts:85",
+        "x-aether-source": "src/api/http/routes/mcp.ts:96",
         "x-aether-schema-status": "handler-validated-see-source",
         "responses": {
           "default": {
@@ -4098,7 +4150,7 @@
           "mcp"
         ],
         "description": "参数、权限与响应以链接源码为准。JSON 接口需同时检查 HTTP 状态与业务 code；SSE、WebSocket、下载响应不是统一 JSON。",
-        "x-aether-source": "src/api/http/routes/mcp.ts:73",
+        "x-aether-source": "src/api/http/routes/mcp.ts:78",
         "x-aether-schema-status": "handler-validated-see-source",
         "responses": {
           "default": {
@@ -4112,7 +4164,7 @@
           "mcp"
         ],
         "description": "参数、权限与响应以链接源码为准。JSON 接口需同时检查 HTTP 状态与业务 code；SSE、WebSocket、下载响应不是统一 JSON。",
-        "x-aether-source": "src/api/http/routes/mcp.ts:99",
+        "x-aether-source": "src/api/http/routes/mcp.ts:112",
         "x-aether-schema-status": "handler-validated-see-source",
         "responses": {
           "default": {
@@ -4128,7 +4180,7 @@
           "mcp"
         ],
         "description": "参数、权限与响应以链接源码为准。JSON 接口需同时检查 HTTP 状态与业务 code；SSE、WebSocket、下载响应不是统一 JSON。",
-        "x-aether-source": "src/api/http/routes/mcp.ts:164",
+        "x-aether-source": "src/api/http/routes/mcp.ts:185",
         "x-aether-schema-status": "handler-validated-see-source",
         "parameters": [
           {
@@ -4152,7 +4204,7 @@
           "mcp"
         ],
         "description": "参数、权限与响应以链接源码为准。JSON 接口需同时检查 HTTP 状态与业务 code；SSE、WebSocket、下载响应不是统一 JSON。",
-        "x-aether-source": "src/api/http/routes/mcp.ts:115",
+        "x-aether-source": "src/api/http/routes/mcp.ts:130",
         "x-aether-schema-status": "handler-validated-see-source",
         "parameters": [
           {
@@ -4176,7 +4228,7 @@
           "mcp"
         ],
         "description": "参数、权限与响应以链接源码为准。JSON 接口需同时检查 HTTP 状态与业务 code；SSE、WebSocket、下载响应不是统一 JSON。",
-        "x-aether-source": "src/api/http/routes/mcp.ts:144",
+        "x-aether-source": "src/api/http/routes/mcp.ts:163",
         "x-aether-schema-status": "handler-validated-see-source",
         "parameters": [
           {
@@ -4200,7 +4252,7 @@
           "mcp"
         ],
         "description": "参数、权限与响应以链接源码为准。JSON 接口需同时检查 HTTP 状态与业务 code；SSE、WebSocket、下载响应不是统一 JSON。",
-        "x-aether-source": "src/api/http/routes/mcp.ts:124",
+        "x-aether-source": "src/api/http/routes/mcp.ts:141",
         "x-aether-schema-status": "handler-validated-see-source",
         "parameters": [
           {
@@ -4226,7 +4278,7 @@
           "mcp"
         ],
         "description": "参数、权限与响应以链接源码为准。JSON 接口需同时检查 HTTP 状态与业务 code；SSE、WebSocket、下载响应不是统一 JSON。",
-        "x-aether-source": "src/api/http/routes/mcp.ts:183",
+        "x-aether-source": "src/api/http/routes/mcp.ts:208",
         "x-aether-schema-status": "handler-validated-see-source",
         "parameters": [
           {
@@ -4252,7 +4304,7 @@
           "mcp"
         ],
         "description": "参数、权限与响应以链接源码为准。JSON 接口需同时检查 HTTP 状态与业务 code；SSE、WebSocket、下载响应不是统一 JSON。",
-        "x-aether-source": "src/api/http/routes/mcp.ts:174",
+        "x-aether-source": "src/api/http/routes/mcp.ts:197",
         "x-aether-schema-status": "handler-validated-see-source",
         "parameters": [
           {
@@ -4278,7 +4330,7 @@
           "mcp"
         ],
         "description": "参数、权限与响应以链接源码为准。JSON 接口需同时检查 HTTP 状态与业务 code；SSE、WebSocket、下载响应不是统一 JSON。",
-        "x-aether-source": "src/api/http/routes/mcp.ts:192",
+        "x-aether-source": "src/api/http/routes/mcp.ts:219",
         "x-aether-schema-status": "handler-validated-see-source",
         "parameters": [
           {
@@ -4586,7 +4638,7 @@
           "messages"
         ],
         "description": "参数、权限与响应以链接源码为准。JSON 接口需同时检查 HTTP 状态与业务 code；SSE、WebSocket、下载响应不是统一 JSON。",
-        "x-aether-source": "src/api/http/routes/messages.ts:84",
+        "x-aether-source": "src/api/http/routes/messages.ts:98",
         "x-aether-schema-status": "handler-validated-see-source",
         "parameters": [
           {
@@ -4610,7 +4662,7 @@
           "messages"
         ],
         "description": "参数、权限与响应以链接源码为准。JSON 接口需同时检查 HTTP 状态与业务 code；SSE、WebSocket、下载响应不是统一 JSON。",
-        "x-aether-source": "src/api/http/routes/messages.ts:381",
+        "x-aether-source": "src/api/http/routes/messages.ts:411",
         "x-aether-schema-status": "handler-validated-see-source",
         "parameters": [
           {
@@ -4636,7 +4688,7 @@
           "messages"
         ],
         "description": "参数、权限与响应以链接源码为准。JSON 接口需同时检查 HTTP 状态与业务 code；SSE、WebSocket、下载响应不是统一 JSON。",
-        "x-aether-source": "src/api/http/routes/messages.ts:428",
+        "x-aether-source": "src/api/http/routes/messages.ts:464",
         "x-aether-schema-status": "handler-validated-see-source",
         "parameters": [
           {
@@ -4662,7 +4714,7 @@
           "messages"
         ],
         "description": "参数、权限与响应以链接源码为准。JSON 接口需同时检查 HTTP 状态与业务 code；SSE、WebSocket、下载响应不是统一 JSON。",
-        "x-aether-source": "src/api/http/routes/messages.ts:57",
+        "x-aether-source": "src/api/http/routes/messages.ts:71",
         "x-aether-schema-status": "handler-validated-see-source",
         "parameters": [
           {
@@ -4688,7 +4740,7 @@
           "models"
         ],
         "description": "参数、权限与响应以链接源码为准。JSON 接口需同时检查 HTTP 状态与业务 code；SSE、WebSocket、下载响应不是统一 JSON。",
-        "x-aether-source": "src/api/http/routes/models.ts:95",
+        "x-aether-source": "src/api/http/routes/models.ts:79",
         "x-aether-schema-status": "handler-validated-see-source",
         "responses": {
           "default": {
@@ -4702,7 +4754,7 @@
           "models"
         ],
         "description": "参数、权限与响应以链接源码为准。JSON 接口需同时检查 HTTP 状态与业务 code；SSE、WebSocket、下载响应不是统一 JSON。",
-        "x-aether-source": "src/api/http/routes/models.ts:105",
+        "x-aether-source": "src/api/http/routes/models.ts:89",
         "x-aether-schema-status": "handler-validated-see-source",
         "responses": {
           "default": {
@@ -4718,7 +4770,7 @@
           "models"
         ],
         "description": "参数、权限与响应以链接源码为准。JSON 接口需同时检查 HTTP 状态与业务 code；SSE、WebSocket、下载响应不是统一 JSON。",
-        "x-aether-source": "src/api/http/routes/models.ts:196",
+        "x-aether-source": "src/api/http/routes/models.ts:180",
         "x-aether-schema-status": "handler-validated-see-source",
         "parameters": [
           {
@@ -4742,7 +4794,7 @@
           "models"
         ],
         "description": "参数、权限与响应以链接源码为准。JSON 接口需同时检查 HTTP 状态与业务 code；SSE、WebSocket、下载响应不是统一 JSON。",
-        "x-aether-source": "src/api/http/routes/models.ts:153",
+        "x-aether-source": "src/api/http/routes/models.ts:137",
         "x-aether-schema-status": "handler-validated-see-source",
         "parameters": [
           {
@@ -4768,7 +4820,7 @@
           "models"
         ],
         "description": "参数、权限与响应以链接源码为准。JSON 接口需同时检查 HTTP 状态与业务 code；SSE、WebSocket、下载响应不是统一 JSON。",
-        "x-aether-source": "src/api/http/routes/models.ts:210",
+        "x-aether-source": "src/api/http/routes/models.ts:194",
         "x-aether-schema-status": "handler-validated-see-source",
         "parameters": [
           {
@@ -4794,7 +4846,7 @@
           "models"
         ],
         "description": "参数、权限与响应以链接源码为准。JSON 接口需同时检查 HTTP 状态与业务 code；SSE、WebSocket、下载响应不是统一 JSON。",
-        "x-aether-source": "src/api/http/routes/models.ts:286",
+        "x-aether-source": "src/api/http/routes/models.ts:270",
         "x-aether-schema-status": "handler-validated-see-source",
         "responses": {
           "default": {
@@ -4810,7 +4862,7 @@
           "models"
         ],
         "description": "参数、权限与响应以链接源码为准。JSON 接口需同时检查 HTTP 状态与业务 code；SSE、WebSocket、下载响应不是统一 JSON。",
-        "x-aether-source": "src/api/http/routes/models.ts:268",
+        "x-aether-source": "src/api/http/routes/models.ts:252",
         "x-aether-schema-status": "handler-validated-see-source",
         "responses": {
           "default": {
@@ -4826,7 +4878,7 @@
           "models"
         ],
         "description": "参数、权限与响应以链接源码为准。JSON 接口需同时检查 HTTP 状态与业务 code；SSE、WebSocket、下载响应不是统一 JSON。",
-        "x-aether-source": "src/api/http/routes/models.ts:89",
+        "x-aether-source": "src/api/http/routes/models.ts:73",
         "x-aether-schema-status": "handler-validated-see-source",
         "responses": {
           "default": {
@@ -5830,7 +5882,7 @@
           "security"
         ],
         "description": "参数、权限与响应以链接源码为准。JSON 接口需同时检查 HTTP 状态与业务 code；SSE、WebSocket、下载响应不是统一 JSON。",
-        "x-aether-source": "src/api/http/routes/security.ts:85",
+        "x-aether-source": "src/api/http/routes/security.ts:114",
         "x-aether-schema-status": "handler-validated-see-source",
         "responses": {
           "default": {
@@ -5844,7 +5896,7 @@
           "security"
         ],
         "description": "参数、权限与响应以链接源码为准。JSON 接口需同时检查 HTTP 状态与业务 code；SSE、WebSocket、下载响应不是统一 JSON。",
-        "x-aether-source": "src/api/http/routes/security.ts:58",
+        "x-aether-source": "src/api/http/routes/security.ts:87",
         "x-aether-schema-status": "handler-validated-see-source",
         "responses": {
           "default": {
@@ -5860,7 +5912,7 @@
           "security"
         ],
         "description": "参数、权限与响应以链接源码为准。JSON 接口需同时检查 HTTP 状态与业务 code；SSE、WebSocket、下载响应不是统一 JSON。",
-        "x-aether-source": "src/api/http/routes/security.ts:95",
+        "x-aether-source": "src/api/http/routes/security.ts:124",
         "x-aether-schema-status": "handler-validated-see-source",
         "responses": {
           "default": {
@@ -5876,7 +5928,7 @@
           "security"
         ],
         "description": "参数、权限与响应以链接源码为准。JSON 接口需同时检查 HTTP 状态与业务 code；SSE、WebSocket、下载响应不是统一 JSON。",
-        "x-aether-source": "src/api/http/routes/security.ts:101",
+        "x-aether-source": "src/api/http/routes/security.ts:130",
         "x-aether-schema-status": "handler-validated-see-source",
         "parameters": [
           {
@@ -5902,7 +5954,7 @@
           "security"
         ],
         "description": "参数、权限与响应以链接源码为准。JSON 接口需同时检查 HTTP 状态与业务 code；SSE、WebSocket、下载响应不是统一 JSON。",
-        "x-aether-source": "src/api/http/routes/security.ts:135",
+        "x-aether-source": "src/api/http/routes/security.ts:164",
         "x-aether-schema-status": "handler-validated-see-source",
         "responses": {
           "default": {
@@ -5916,7 +5968,7 @@
           "security"
         ],
         "description": "参数、权限与响应以链接源码为准。JSON 接口需同时检查 HTTP 状态与业务 code；SSE、WebSocket、下载响应不是统一 JSON。",
-        "x-aether-source": "src/api/http/routes/security.ts:143",
+        "x-aether-source": "src/api/http/routes/security.ts:172",
         "x-aether-schema-status": "handler-validated-see-source",
         "responses": {
           "default": {
@@ -5932,7 +5984,7 @@
           "security"
         ],
         "description": "参数、权限与响应以链接源码为准。JSON 接口需同时检查 HTTP 状态与业务 code；SSE、WebSocket、下载响应不是统一 JSON。",
-        "x-aether-source": "src/api/http/routes/security.ts:109",
+        "x-aether-source": "src/api/http/routes/security.ts:138",
         "x-aether-schema-status": "handler-validated-see-source",
         "responses": {
           "default": {
@@ -5946,7 +5998,7 @@
           "security"
         ],
         "description": "参数、权限与响应以链接源码为准。JSON 接口需同时检查 HTTP 状态与业务 code；SSE、WebSocket、下载响应不是统一 JSON。",
-        "x-aether-source": "src/api/http/routes/security.ts:114",
+        "x-aether-source": "src/api/http/routes/security.ts:143",
         "x-aether-schema-status": "handler-validated-see-source",
         "responses": {
           "default": {
@@ -5962,7 +6014,7 @@
           "security"
         ],
         "description": "参数、权限与响应以链接源码为准。JSON 接口需同时检查 HTTP 状态与业务 code；SSE、WebSocket、下载响应不是统一 JSON。",
-        "x-aether-source": "src/api/http/routes/security.ts:127",
+        "x-aether-source": "src/api/http/routes/security.ts:156",
         "x-aether-schema-status": "handler-validated-see-source",
         "responses": {
           "default": {
@@ -5978,7 +6030,7 @@
           "security"
         ],
         "description": "参数、权限与响应以链接源码为准。JSON 接口需同时检查 HTTP 状态与业务 code；SSE、WebSocket、下载响应不是统一 JSON。",
-        "x-aether-source": "src/api/http/routes/security.ts:16",
+        "x-aether-source": "src/api/http/routes/security.ts:17",
         "x-aether-schema-status": "handler-validated-see-source",
         "responses": {
           "default": {
@@ -5992,7 +6044,7 @@
           "security"
         ],
         "description": "参数、权限与响应以链接源码为准。JSON 接口需同时检查 HTTP 状态与业务 code；SSE、WebSocket、下载响应不是统一 JSON。",
-        "x-aether-source": "src/api/http/routes/security.ts:24",
+        "x-aether-source": "src/api/http/routes/security.ts:25",
         "x-aether-schema-status": "handler-validated-see-source",
         "responses": {
           "default": {
@@ -6008,7 +6060,7 @@
           "security"
         ],
         "description": "参数、权限与响应以链接源码为准。JSON 接口需同时检查 HTTP 状态与业务 code；SSE、WebSocket、下载响应不是统一 JSON。",
-        "x-aether-source": "src/api/http/routes/security.ts:44",
+        "x-aether-source": "src/api/http/routes/security.ts:45",
         "x-aether-schema-status": "handler-validated-see-source",
         "parameters": [
           {
@@ -6032,7 +6084,7 @@
           "security"
         ],
         "description": "参数、权限与响应以链接源码为准。JSON 接口需同时检查 HTTP 状态与业务 code；SSE、WebSocket、下载响应不是统一 JSON。",
-        "x-aether-source": "src/api/http/routes/security.ts:29",
+        "x-aether-source": "src/api/http/routes/security.ts:30",
         "x-aether-schema-status": "handler-validated-see-source",
         "parameters": [
           {
@@ -6058,7 +6110,23 @@
           "security"
         ],
         "description": "参数、权限与响应以链接源码为准。JSON 接口需同时检查 HTTP 状态与业务 code；SSE、WebSocket、下载响应不是统一 JSON。",
-        "x-aether-source": "src/api/http/routes/security.ts:52",
+        "x-aether-source": "src/api/http/routes/security.ts:53",
+        "x-aether-schema-status": "handler-validated-see-source",
+        "responses": {
+          "default": {
+            "description": "由对应处理器定义，详情见源码。"
+          }
+        }
+      }
+    },
+    "/api/v1/security/policy/check": {
+      "post": {
+        "summary": "POST /api/v1/security/policy/check",
+        "tags": [
+          "security"
+        ],
+        "description": "参数、权限与响应以链接源码为准。JSON 接口需同时检查 HTTP 状态与业务 code；SSE、WebSocket、下载响应不是统一 JSON。",
+        "x-aether-source": "src/api/http/routes/security.ts:61",
         "x-aether-schema-status": "handler-validated-see-source",
         "responses": {
           "default": {
@@ -6126,7 +6194,7 @@
           "messages"
         ],
         "description": "参数、权限与响应以链接源码为准。JSON 接口需同时检查 HTTP 状态与业务 code；SSE、WebSocket、下载响应不是统一 JSON。",
-        "x-aether-source": "src/api/http/routes/messages.ts:71",
+        "x-aether-source": "src/api/http/routes/messages.ts:85",
         "x-aether-schema-status": "handler-validated-see-source",
         "parameters": [
           {
@@ -6192,7 +6260,7 @@
           "settings"
         ],
         "description": "参数、权限与响应以链接源码为准。JSON 接口需同时检查 HTTP 状态与业务 code；SSE、WebSocket、下载响应不是统一 JSON。",
-        "x-aether-source": "src/api/http/routes/settings.ts:181",
+        "x-aether-source": "src/api/http/routes/settings.ts:182",
         "x-aether-schema-status": "handler-validated-see-source",
         "responses": {
           "default": {
@@ -6208,7 +6276,7 @@
           "skill-imports"
         ],
         "description": "参数、权限与响应以链接源码为准。JSON 接口需同时检查 HTTP 状态与业务 code；SSE、WebSocket、下载响应不是统一 JSON。",
-        "x-aether-source": "src/api/http/routes/skill-imports.ts:256",
+        "x-aether-source": "src/api/http/routes/skill-imports.ts:280",
         "x-aether-schema-status": "handler-validated-see-source",
         "responses": {
           "default": {
@@ -6222,7 +6290,7 @@
           "skill-imports"
         ],
         "description": "参数、权限与响应以链接源码为准。JSON 接口需同时检查 HTTP 状态与业务 code；SSE、WebSocket、下载响应不是统一 JSON。",
-        "x-aether-source": "src/api/http/routes/skill-imports.ts:445",
+        "x-aether-source": "src/api/http/routes/skill-imports.ts:493",
         "x-aether-schema-status": "handler-validated-see-source",
         "responses": {
           "default": {
@@ -6238,7 +6306,7 @@
           "skill-imports"
         ],
         "description": "参数、权限与响应以链接源码为准。JSON 接口需同时检查 HTTP 状态与业务 code；SSE、WebSocket、下载响应不是统一 JSON。",
-        "x-aether-source": "src/api/http/routes/skill-imports.ts:361",
+        "x-aether-source": "src/api/http/routes/skill-imports.ts:397",
         "x-aether-schema-status": "handler-validated-see-source",
         "parameters": [
           {
@@ -6262,7 +6330,7 @@
           "skill-imports"
         ],
         "description": "参数、权限与响应以链接源码为准。JSON 接口需同时检查 HTTP 状态与业务 code；SSE、WebSocket、下载响应不是统一 JSON。",
-        "x-aether-source": "src/api/http/routes/skill-imports.ts:293",
+        "x-aether-source": "src/api/http/routes/skill-imports.ts:319",
         "x-aether-schema-status": "handler-validated-see-source",
         "parameters": [
           {
@@ -6286,7 +6354,7 @@
           "skill-imports"
         ],
         "description": "参数、权限与响应以链接源码为准。JSON 接口需同时检查 HTTP 状态与业务 code；SSE、WebSocket、下载响应不是统一 JSON。",
-        "x-aether-source": "src/api/http/routes/skill-imports.ts:408",
+        "x-aether-source": "src/api/http/routes/skill-imports.ts:450",
         "x-aether-schema-status": "handler-validated-see-source",
         "parameters": [
           {
@@ -6310,7 +6378,7 @@
           "skill-imports"
         ],
         "description": "参数、权限与响应以链接源码为准。JSON 接口需同时检查 HTTP 状态与业务 code；SSE、WebSocket、下载响应不是统一 JSON。",
-        "x-aether-source": "src/api/http/routes/skill-imports.ts:347",
+        "x-aether-source": "src/api/http/routes/skill-imports.ts:379",
         "x-aether-schema-status": "handler-validated-see-source",
         "parameters": [
           {
@@ -6336,7 +6404,7 @@
           "skill-imports"
         ],
         "description": "参数、权限与响应以链接源码为准。JSON 接口需同时检查 HTTP 状态与业务 code；SSE、WebSocket、下载响应不是统一 JSON。",
-        "x-aether-source": "src/api/http/routes/skill-imports.ts:681",
+        "x-aether-source": "src/api/http/routes/skill-imports.ts:774",
         "x-aether-schema-status": "handler-validated-see-source",
         "responses": {
           "default": {
@@ -6350,7 +6418,7 @@
           "skill-imports"
         ],
         "description": "参数、权限与响应以链接源码为准。JSON 接口需同时检查 HTTP 状态与业务 code；SSE、WebSocket、下载响应不是统一 JSON。",
-        "x-aether-source": "src/api/http/routes/skill-imports.ts:468",
+        "x-aether-source": "src/api/http/routes/skill-imports.ts:520",
         "x-aether-schema-status": "handler-validated-see-source",
         "responses": {
           "default": {
@@ -6366,7 +6434,7 @@
           "skill-imports"
         ],
         "description": "参数、权限与响应以链接源码为准。JSON 接口需同时检查 HTTP 状态与业务 code；SSE、WebSocket、下载响应不是统一 JSON。",
-        "x-aether-source": "src/api/http/routes/skill-imports.ts:692",
+        "x-aether-source": "src/api/http/routes/skill-imports.ts:786",
         "x-aether-schema-status": "handler-validated-see-source",
         "parameters": [
           {
@@ -6390,7 +6458,7 @@
           "skill-imports"
         ],
         "description": "参数、权限与响应以链接源码为准。JSON 接口需同时检查 HTTP 状态与业务 code；SSE、WebSocket、下载响应不是统一 JSON。",
-        "x-aether-source": "src/api/http/routes/skill-imports.ts:673",
+        "x-aether-source": "src/api/http/routes/skill-imports.ts:754",
         "x-aether-schema-status": "handler-validated-see-source",
         "parameters": [
           {
@@ -6416,7 +6484,7 @@
           "skill-imports"
         ],
         "description": "参数、权限与响应以链接源码为准。JSON 接口需同时检查 HTTP 状态与业务 code；SSE、WebSocket、下载响应不是统一 JSON。",
-        "x-aether-source": "src/api/http/routes/skill-imports.ts:583",
+        "x-aether-source": "src/api/http/routes/skill-imports.ts:648",
         "x-aether-schema-status": "handler-validated-see-source",
         "responses": {
           "default": {
@@ -6430,7 +6498,7 @@
           "skill-imports"
         ],
         "description": "参数、权限与响应以链接源码为准。JSON 接口需同时检查 HTTP 状态与业务 code；SSE、WebSocket、下载响应不是统一 JSON。",
-        "x-aether-source": "src/api/http/routes/skill-imports.ts:502",
+        "x-aether-source": "src/api/http/routes/skill-imports.ts:558",
         "x-aether-schema-status": "handler-validated-see-source",
         "responses": {
           "default": {
@@ -6446,7 +6514,7 @@
           "skill-imports"
         ],
         "description": "参数、权限与响应以链接源码为准。JSON 接口需同时检查 HTTP 状态与业务 code；SSE、WebSocket、下载响应不是统一 JSON。",
-        "x-aether-source": "src/api/http/routes/skill-imports.ts:614",
+        "x-aether-source": "src/api/http/routes/skill-imports.ts:688",
         "x-aether-schema-status": "handler-validated-see-source",
         "responses": {
           "default": {
@@ -6462,7 +6530,7 @@
           "chat"
         ],
         "description": "参数、权限与响应以链接源码为准。JSON 接口需同时检查 HTTP 状态与业务 code；SSE、WebSocket、下载响应不是统一 JSON。",
-        "x-aether-source": "src/api/http/routes/chat.ts:562",
+        "x-aether-source": "src/api/http/routes/chat.ts:565",
         "x-aether-schema-status": "static-fastify-schema",
         "responses": {
           "default": {
@@ -6713,7 +6781,7 @@
           "tools"
         ],
         "description": "参数、权限与响应以链接源码为准。JSON 接口需同时检查 HTTP 状态与业务 code；SSE、WebSocket、下载响应不是统一 JSON。",
-        "x-aether-source": "src/api/http/routes/tools.ts:104",
+        "x-aether-source": "src/api/http/routes/tools.ts:103",
         "x-aether-schema-status": "handler-validated-see-source",
         "responses": {
           "default": {
@@ -6853,7 +6921,7 @@
           "terminal"
         ],
         "description": "参数、权限与响应以链接源码为准。JSON 接口需同时检查 HTTP 状态与业务 code；SSE、WebSocket、下载响应不是统一 JSON。",
-        "x-aether-source": "src/api/http/routes/terminal.ts:221",
+        "x-aether-source": "src/api/http/routes/terminal.ts:243",
         "x-aether-schema-status": "handler-validated-see-source",
         "parameters": [
           {
@@ -6924,7 +6992,7 @@
           "terminal"
         ],
         "description": "参数、权限与响应以链接源码为准。JSON 接口需同时检查 HTTP 状态与业务 code；SSE、WebSocket、下载响应不是统一 JSON。",
-        "x-aether-source": "src/api/http/routes/terminal.ts:92",
+        "x-aether-source": "src/api/http/routes/terminal.ts:97",
         "x-aether-schema-status": "handler-validated-see-source",
         "x-aether-websocket": true,
         "parameters": [
@@ -7031,7 +7099,7 @@
           "tools"
         ],
         "description": "参数、权限与响应以链接源码为准。JSON 接口需同时检查 HTTP 状态与业务 code；SSE、WebSocket、下载响应不是统一 JSON。",
-        "x-aether-source": "src/api/http/routes/tools.ts:34",
+        "x-aether-source": "src/api/http/routes/tools.ts:30",
         "x-aether-schema-status": "handler-validated-see-source",
         "responses": {
           "default": {
@@ -7047,7 +7115,7 @@
           "tools"
         ],
         "description": "参数、权限与响应以链接源码为准。JSON 接口需同时检查 HTTP 状态与业务 code；SSE、WebSocket、下载响应不是统一 JSON。",
-        "x-aether-source": "src/api/http/routes/tools.ts:67",
+        "x-aether-source": "src/api/http/routes/tools.ts:64",
         "x-aether-schema-status": "handler-validated-see-source",
         "responses": {
           "default": {
@@ -7228,7 +7296,23 @@
           "workspace"
         ],
         "description": "参数、权限与响应以链接源码为准。JSON 接口需同时检查 HTTP 状态与业务 code；SSE、WebSocket、下载响应不是统一 JSON。",
-        "x-aether-source": "src/api/http/routes/workspace.ts:56",
+        "x-aether-source": "src/api/http/routes/workspace.ts:99",
+        "x-aether-schema-status": "handler-validated-see-source",
+        "responses": {
+          "default": {
+            "description": "由对应处理器定义，详情见源码。"
+          }
+        }
+      }
+    },
+    "/api/v1/workspace/current": {
+      "get": {
+        "summary": "GET /api/v1/workspace/current",
+        "tags": [
+          "workspace"
+        ],
+        "description": "参数、权限与响应以链接源码为准。JSON 接口需同时检查 HTTP 状态与业务 code；SSE、WebSocket、下载响应不是统一 JSON。",
+        "x-aether-source": "src/api/http/routes/workspace.ts:142",
         "x-aether-schema-status": "handler-validated-see-source",
         "responses": {
           "default": {
@@ -7244,7 +7328,7 @@
           "workspace"
         ],
         "description": "参数、权限与响应以链接源码为准。JSON 接口需同时检查 HTTP 状态与业务 code；SSE、WebSocket、下载响应不是统一 JSON。",
-        "x-aether-source": "src/api/http/routes/workspace.ts:90",
+        "x-aether-source": "src/api/http/routes/workspace.ts:164",
         "x-aether-schema-status": "handler-validated-see-source",
         "responses": {
           "default": {
@@ -7260,7 +7344,7 @@
           "workspace"
         ],
         "description": "参数、权限与响应以链接源码为准。JSON 接口需同时检查 HTTP 状态与业务 code；SSE、WebSocket、下载响应不是统一 JSON。",
-        "x-aether-source": "src/api/http/routes/workspace.ts:358",
+        "x-aether-source": "src/api/http/routes/workspace.ts:467",
         "x-aether-schema-status": "handler-validated-see-source",
         "responses": {
           "default": {
@@ -7276,7 +7360,7 @@
           "workspace"
         ],
         "description": "参数、权限与响应以链接源码为准。JSON 接口需同时检查 HTTP 状态与业务 code；SSE、WebSocket、下载响应不是统一 JSON。",
-        "x-aether-source": "src/api/http/routes/workspace.ts:222",
+        "x-aether-source": "src/api/http/routes/workspace.ts:320",
         "x-aether-schema-status": "handler-validated-see-source",
         "responses": {
           "default": {
@@ -7292,7 +7376,7 @@
           "workspace"
         ],
         "description": "参数、权限与响应以链接源码为准。JSON 接口需同时检查 HTTP 状态与业务 code；SSE、WebSocket、下载响应不是统一 JSON。",
-        "x-aether-source": "src/api/http/routes/workspace.ts:380",
+        "x-aether-source": "src/api/http/routes/workspace.ts:493",
         "x-aether-schema-status": "handler-validated-see-source",
         "responses": {
           "default": {
@@ -7308,7 +7392,7 @@
           "workspace"
         ],
         "description": "参数、权限与响应以链接源码为准。JSON 接口需同时检查 HTTP 状态与业务 code；SSE、WebSocket、下载响应不是统一 JSON。",
-        "x-aether-source": "src/api/http/routes/workspace.ts:432",
+        "x-aether-source": "src/api/http/routes/workspace.ts:557",
         "x-aether-schema-status": "handler-validated-see-source",
         "responses": {
           "default": {
@@ -7324,7 +7408,7 @@
           "workspace"
         ],
         "description": "参数、权限与响应以链接源码为准。JSON 接口需同时检查 HTTP 状态与业务 code；SSE、WebSocket、下载响应不是统一 JSON。",
-        "x-aether-source": "src/api/http/routes/workspace.ts:545",
+        "x-aether-source": "src/api/http/routes/workspace.ts:698",
         "x-aether-schema-status": "handler-validated-see-source",
         "responses": {
           "default": {
@@ -7340,7 +7424,7 @@
           "workspace"
         ],
         "description": "参数、权限与响应以链接源码为准。JSON 接口需同时检查 HTTP 状态与业务 code；SSE、WebSocket、下载响应不是统一 JSON。",
-        "x-aether-source": "src/api/http/routes/workspace.ts:515",
+        "x-aether-source": "src/api/http/routes/workspace.ts:664",
         "x-aether-schema-status": "handler-validated-see-source",
         "responses": {
           "default": {
@@ -7356,7 +7440,7 @@
           "workspace"
         ],
         "description": "参数、权限与响应以链接源码为准。JSON 接口需同时检查 HTTP 状态与业务 code；SSE、WebSocket、下载响应不是统一 JSON。",
-        "x-aether-source": "src/api/http/routes/workspace.ts:191",
+        "x-aether-source": "src/api/http/routes/workspace.ts:285",
         "x-aether-schema-status": "handler-validated-see-source",
         "responses": {
           "default": {
@@ -7372,7 +7456,7 @@
           "workspace"
         ],
         "description": "参数、权限与响应以链接源码为准。JSON 接口需同时检查 HTTP 状态与业务 code；SSE、WebSocket、下载响应不是统一 JSON。",
-        "x-aether-source": "src/api/http/routes/workspace.ts:494",
+        "x-aether-source": "src/api/http/routes/workspace.ts:638",
         "x-aether-schema-status": "handler-validated-see-source",
         "responses": {
           "default": {
@@ -7388,7 +7472,7 @@
           "workspace"
         ],
         "description": "参数、权限与响应以链接源码为准。JSON 接口需同时检查 HTTP 状态与业务 code；SSE、WebSocket、下载响应不是统一 JSON。",
-        "x-aether-source": "src/api/http/routes/workspace.ts:568",
+        "x-aether-source": "src/api/http/routes/workspace.ts:723",
         "x-aether-schema-status": "handler-validated-see-source",
         "responses": {
           "default": {
@@ -7404,7 +7488,7 @@
           "workspace"
         ],
         "description": "参数、权限与响应以链接源码为准。JSON 接口需同时检查 HTTP 状态与业务 code；SSE、WebSocket、下载响应不是统一 JSON。",
-        "x-aether-source": "src/api/http/routes/workspace.ts:470",
+        "x-aether-source": "src/api/http/routes/workspace.ts:605",
         "x-aether-schema-status": "handler-validated-see-source",
         "responses": {
           "default": {
@@ -7420,7 +7504,7 @@
           "workspace"
         ],
         "description": "参数、权限与响应以链接源码为准。JSON 接口需同时检查 HTTP 状态与业务 code；SSE、WebSocket、下载响应不是统一 JSON。",
-        "x-aether-source": "src/api/http/routes/workspace.ts:131",
+        "x-aether-source": "src/api/http/routes/workspace.ts:205",
         "x-aether-schema-status": "handler-validated-see-source",
         "responses": {
           "default": {
@@ -7436,7 +7520,7 @@
           "workspace"
         ],
         "description": "参数、权限与响应以链接源码为准。JSON 接口需同时检查 HTTP 状态与业务 code；SSE、WebSocket、下载响应不是统一 JSON。",
-        "x-aether-source": "src/api/http/routes/workspace.ts:455",
+        "x-aether-source": "src/api/http/routes/workspace.ts:584",
         "x-aether-schema-status": "handler-validated-see-source",
         "responses": {
           "default": {
@@ -7452,7 +7536,7 @@
           "workspace"
         ],
         "description": "参数、权限与响应以链接源码为准。JSON 接口需同时检查 HTTP 状态与业务 code；SSE、WebSocket、下载响应不是统一 JSON。",
-        "x-aether-source": "src/api/http/routes/workspace.ts:292",
+        "x-aether-source": "src/api/http/routes/workspace.ts:386",
         "x-aether-schema-status": "handler-validated-see-source",
         "responses": {
           "default": {
@@ -7468,7 +7552,7 @@
           "workspace"
         ],
         "description": "参数、权限与响应以链接源码为准。JSON 接口需同时检查 HTTP 状态与业务 code；SSE、WebSocket、下载响应不是统一 JSON。",
-        "x-aether-source": "src/api/http/routes/workspace.ts:162",
+        "x-aether-source": "src/api/http/routes/workspace.ts:241",
         "x-aether-schema-status": "handler-validated-see-source",
         "responses": {
           "default": {
@@ -7484,7 +7568,7 @@
           "workspace"
         ],
         "description": "参数、权限与响应以链接源码为准。JSON 接口需同时检查 HTTP 状态与业务 code；SSE、WebSocket、下载响应不是统一 JSON。",
-        "x-aether-source": "src/api/http/routes/workspace.ts:316",
+        "x-aether-source": "src/api/http/routes/workspace.ts:412",
         "x-aether-schema-status": "handler-validated-see-source",
         "parameters": [
           {
@@ -7510,7 +7594,7 @@
           "workspace"
         ],
         "description": "参数、权限与响应以链接源码为准。JSON 接口需同时检查 HTTP 状态与业务 code；SSE、WebSocket、下载响应不是统一 JSON。",
-        "x-aether-source": "src/api/http/routes/workspace.ts:331",
+        "x-aether-source": "src/api/http/routes/workspace.ts:432",
         "x-aether-schema-status": "handler-validated-see-source",
         "responses": {
           "default": {
@@ -7669,7 +7753,7 @@
           "workspace"
         ],
         "description": "参数、权限与响应以链接源码为准。JSON 接口需同时检查 HTTP 状态与业务 code；SSE、WebSocket、下载响应不是统一 JSON。",
-        "x-aether-source": "src/api/http/routes/workspace.ts:398",
+        "x-aether-source": "src/api/http/routes/workspace.ts:517",
         "x-aether-schema-status": "handler-validated-see-source",
         "responses": {
           "default": {
@@ -7685,7 +7769,23 @@
           "accounts"
         ],
         "description": "参数、权限与响应以链接源码为准。JSON 接口需同时检查 HTTP 状态与业务 code；SSE、WebSocket、下载响应不是统一 JSON。",
-        "x-aether-source": "src/api/http/routes/accounts.ts:54",
+        "x-aether-source": "src/api/http/routes/accounts.ts:70",
+        "x-aether-schema-status": "handler-validated-see-source",
+        "responses": {
+          "default": {
+            "description": "由对应处理器定义，详情见源码。"
+          }
+        }
+      }
+    },
+    "/auth/account/bootstrap": {
+      "post": {
+        "summary": "POST /auth/account/bootstrap",
+        "tags": [
+          "accounts"
+        ],
+        "description": "参数、权限与响应以链接源码为准。JSON 接口需同时检查 HTTP 状态与业务 code；SSE、WebSocket、下载响应不是统一 JSON。",
+        "x-aether-source": "src/api/http/routes/accounts.ts:64",
         "x-aether-schema-status": "handler-validated-see-source",
         "responses": {
           "default": {
@@ -7911,7 +8011,7 @@
           "account-external"
         ],
         "description": "参数、权限与响应以链接源码为准。JSON 接口需同时检查 HTTP 状态与业务 code；SSE、WebSocket、下载响应不是统一 JSON。",
-        "x-aether-source": "src/api/http/routes/account-external.ts:129",
+        "x-aether-source": "src/api/http/routes/account-external.ts:146",
         "x-aether-schema-status": "handler-validated-see-source",
         "responses": {
           "default": {
@@ -7927,7 +8027,7 @@
           "account-external"
         ],
         "description": "参数、权限与响应以链接源码为准。JSON 接口需同时检查 HTTP 状态与业务 code；SSE、WebSocket、下载响应不是统一 JSON。",
-        "x-aether-source": "src/api/http/routes/account-external.ts:182",
+        "x-aether-source": "src/api/http/routes/account-external.ts:199",
         "x-aether-schema-status": "handler-validated-see-source",
         "responses": {
           "default": {
@@ -7943,7 +8043,7 @@
           "account-external"
         ],
         "description": "参数、权限与响应以链接源码为准。JSON 接口需同时检查 HTTP 状态与业务 code；SSE、WebSocket、下载响应不是统一 JSON。",
-        "x-aether-source": "src/api/http/routes/account-external.ts:158",
+        "x-aether-source": "src/api/http/routes/account-external.ts:175",
         "x-aether-schema-status": "handler-validated-see-source",
         "responses": {
           "default": {
@@ -7959,7 +8059,7 @@
           "account-external"
         ],
         "description": "参数、权限与响应以链接源码为准。JSON 接口需同时检查 HTTP 状态与业务 code；SSE、WebSocket、下载响应不是统一 JSON。",
-        "x-aether-source": "src/api/http/routes/account-external.ts:106",
+        "x-aether-source": "src/api/http/routes/account-external.ts:123",
         "x-aether-schema-status": "handler-validated-see-source",
         "responses": {
           "default": {
@@ -7975,7 +8075,7 @@
           "accounts"
         ],
         "description": "参数、权限与响应以链接源码为准。JSON 接口需同时检查 HTTP 状态与业务 code；SSE、WebSocket、下载响应不是统一 JSON。",
-        "x-aether-source": "src/api/http/routes/accounts.ts:84",
+        "x-aether-source": "src/api/http/routes/accounts.ts:100",
         "x-aether-schema-status": "handler-validated-see-source",
         "parameters": [
           {
@@ -8001,7 +8101,7 @@
           "accounts"
         ],
         "description": "参数、权限与响应以链接源码为准。JSON 接口需同时检查 HTTP 状态与业务 code；SSE、WebSocket、下载响应不是统一 JSON。",
-        "x-aether-source": "src/api/http/routes/accounts.ts:58",
+        "x-aether-source": "src/api/http/routes/accounts.ts:74",
         "x-aether-schema-status": "handler-validated-see-source",
         "responses": {
           "default": {
@@ -8017,7 +8117,7 @@
           "accounts"
         ],
         "description": "参数、权限与响应以链接源码为准。JSON 接口需同时检查 HTTP 状态与业务 code；SSE、WebSocket、下载响应不是统一 JSON。",
-        "x-aether-source": "src/api/http/routes/accounts.ts:77",
+        "x-aether-source": "src/api/http/routes/accounts.ts:93",
         "x-aether-schema-status": "handler-validated-see-source",
         "responses": {
           "default": {
@@ -8033,7 +8133,7 @@
           "accounts"
         ],
         "description": "参数、权限与响应以链接源码为准。JSON 接口需同时检查 HTTP 状态与业务 code；SSE、WebSocket、下载响应不是统一 JSON。",
-        "x-aether-source": "src/api/http/routes/accounts.ts:67",
+        "x-aether-source": "src/api/http/routes/accounts.ts:83",
         "x-aether-schema-status": "handler-validated-see-source",
         "responses": {
           "default": {
@@ -8049,7 +8149,7 @@
           "accounts"
         ],
         "description": "参数、权限与响应以链接源码为准。JSON 接口需同时检查 HTTP 状态与业务 code；SSE、WebSocket、下载响应不是统一 JSON。",
-        "x-aether-source": "src/api/http/routes/accounts.ts:75",
+        "x-aether-source": "src/api/http/routes/accounts.ts:91",
         "x-aether-schema-status": "handler-validated-see-source",
         "responses": {
           "default": {
@@ -8065,7 +8165,7 @@
           "account-external"
         ],
         "description": "参数、权限与响应以链接源码为准。JSON 接口需同时检查 HTTP 状态与业务 code；SSE、WebSocket、下载响应不是统一 JSON。",
-        "x-aether-source": "src/api/http/routes/account-external.ts:105",
+        "x-aether-source": "src/api/http/routes/account-external.ts:112",
         "x-aether-schema-status": "handler-validated-see-source",
         "responses": {
           "default": {
@@ -8081,7 +8181,7 @@
           "accounts"
         ],
         "description": "参数、权限与响应以链接源码为准。JSON 接口需同时检查 HTTP 状态与业务 code；SSE、WebSocket、下载响应不是统一 JSON。",
-        "x-aether-source": "src/api/http/routes/accounts.ts:70",
+        "x-aether-source": "src/api/http/routes/accounts.ts:86",
         "x-aether-schema-status": "handler-validated-see-source",
         "responses": {
           "default": {
@@ -8097,7 +8197,7 @@
           "accounts"
         ],
         "description": "参数、权限与响应以链接源码为准。JSON 接口需同时检查 HTTP 状态与业务 code；SSE、WebSocket、下载响应不是统一 JSON。",
-        "x-aether-source": "src/api/http/routes/accounts.ts:83",
+        "x-aether-source": "src/api/http/routes/accounts.ts:99",
         "x-aether-schema-status": "handler-validated-see-source",
         "responses": {
           "default": {
@@ -8113,7 +8213,7 @@
           "accounts"
         ],
         "description": "参数、权限与响应以链接源码为准。JSON 接口需同时检查 HTTP 状态与业务 code；SSE、WebSocket、下载响应不是统一 JSON。",
-        "x-aether-source": "src/api/http/routes/accounts.ts:61",
+        "x-aether-source": "src/api/http/routes/accounts.ts:77",
         "x-aether-schema-status": "handler-validated-see-source",
         "responses": {
           "default": {
@@ -8129,7 +8229,7 @@
           "accounts"
         ],
         "description": "参数、权限与响应以链接源码为准。JSON 接口需同时检查 HTTP 状态与业务 code；SSE、WebSocket、下载响应不是统一 JSON。",
-        "x-aether-source": "src/api/http/routes/accounts.ts:49",
+        "x-aether-source": "src/api/http/routes/accounts.ts:59",
         "x-aether-schema-status": "handler-validated-see-source",
         "responses": {
           "default": {
@@ -8145,7 +8245,7 @@
           "accounts"
         ],
         "description": "参数、权限与响应以链接源码为准。JSON 接口需同时检查 HTTP 状态与业务 code；SSE、WebSocket、下载响应不是统一 JSON。",
-        "x-aether-source": "src/api/http/routes/accounts.ts:76",
+        "x-aether-source": "src/api/http/routes/accounts.ts:92",
         "x-aether-schema-status": "handler-validated-see-source",
         "responses": {
           "default": {
@@ -8161,7 +8261,7 @@
           "accounts"
         ],
         "description": "参数、权限与响应以链接源码为准。JSON 接口需同时检查 HTTP 状态与业务 code；SSE、WebSocket、下载响应不是统一 JSON。",
-        "x-aether-source": "src/api/http/routes/accounts.ts:80",
+        "x-aether-source": "src/api/http/routes/accounts.ts:96",
         "x-aether-schema-status": "handler-validated-see-source",
         "parameters": [
           {
@@ -8231,7 +8331,7 @@
           "metrics"
         ],
         "description": "参数、权限与响应以链接源码为准。JSON 接口需同时检查 HTTP 状态与业务 code；SSE、WebSocket、下载响应不是统一 JSON。",
-        "x-aether-source": "src/api/http/routes/metrics.ts:9",
+        "x-aether-source": "src/api/http/routes/metrics.ts:10",
         "x-aether-schema-status": "handler-validated-see-source",
         "responses": {
           "default": {
@@ -8247,7 +8347,7 @@
           "metrics"
         ],
         "description": "参数、权限与响应以链接源码为准。JSON 接口需同时检查 HTTP 状态与业务 code；SSE、WebSocket、下载响应不是统一 JSON。",
-        "x-aether-source": "src/api/http/routes/metrics.ts:15",
+        "x-aether-source": "src/api/http/routes/metrics.ts:16",
         "x-aether-schema-status": "handler-validated-see-source",
         "responses": {
           "default": {
@@ -8263,7 +8363,7 @@
           "metrics"
         ],
         "description": "参数、权限与响应以链接源码为准。JSON 接口需同时检查 HTTP 状态与业务 code；SSE、WebSocket、下载响应不是统一 JSON。",
-        "x-aether-source": "src/api/http/routes/metrics.ts:19",
+        "x-aether-source": "src/api/http/routes/metrics.ts:29",
         "x-aether-schema-status": "handler-validated-see-source",
         "responses": {
           "default": {
@@ -8279,7 +8379,7 @@
           "metrics"
         ],
         "description": "参数、权限与响应以链接源码为准。JSON 接口需同时检查 HTTP 状态与业务 code；SSE、WebSocket、下载响应不是统一 JSON。",
-        "x-aether-source": "src/api/http/routes/metrics.ts:26",
+        "x-aether-source": "src/api/http/routes/metrics.ts:36",
         "x-aether-schema-status": "handler-validated-see-source",
         "responses": {
           "default": {

@@ -3,7 +3,7 @@ export const ADMIN_CORE_JS = String.raw`
 const pages = new Map(), pageState = new Map();
 const pageInfo = {
   overview:['服务器概览','连接状态与最近一次采样。'], members:['后台成员','管理谁可以登录这个后台，以及他们使用的密钥。'],
-  accounts:['个人账号','签发主账号开通码，调整每个主账号可使用的子账号名额。'],
+  accounts:['租户与账号','一键创建租户和初始管理员，或管理主账号开通与子账号额度。'],
   roles:['角色与权限','为成员分配完成工作所需的权限。'], audit:['审计日志','查看后台操作的执行人、目标和结果。'],
   rules:['监控规则','管理监控条件，并用最近一次采样检查越限情况。'], settings:['实例设置与连接','配对客户端，并查看服务端启动设置。'],
   none:['暂无可访问的页面','此身份已经连接，但尚未获得可查看的管理权限。请联系管理员。'] };
@@ -14,7 +14,7 @@ function node(tag,text,className) { const n=document.createElement(tag);if(text!
 function button(label,handler,cls='secondary') { const b=node('button',label,cls);b.type='button';b.addEventListener('click',handler);return b; }
 function announce(message) { consoleNote.textContent=message||'';consoleNote.hidden=!message; }
 function can(what) { return !!profile && profile.permissions.includes(what); }
-function allowedPage(which) { if(which==='accounts')return can('accounts.read')||can('accounts.activation')||can('accounts.quota'); if(which==='overview')return can('status.read')||can('metrics.read');if(which==='settings')return can('status.read');if(which==='members')return can('members.read')||can('members.write')||can('credentials.write');if(which==='roles')return can('roles.read')||can('roles.write');if(which==='rules')return can('rules.read')||can('rules.manage');return can(which+'.read'); }
+function allowedPage(which) { if(which==='accounts')return can('accounts.read')||can('accounts.provision')||can('accounts.activation')||can('accounts.quota'); if(which==='overview')return can('status.read')||can('metrics.read');if(which==='settings')return can('status.read');if(which==='members')return can('members.read')||can('members.write')||can('credentials.write');if(which==='roles')return can('roles.read')||can('roles.write');if(which==='rules')return can('rules.read')||can('rules.manage');return can(which+'.read'); }
 function registerAdminPage(id,render) { pages.set(id,render); }
 function currentState(id,create) { if(!pageState.has(id))pageState.set(id,create());return pageState.get(id); }
 function abortError() {return new DOMException('请求已取消','AbortError');}

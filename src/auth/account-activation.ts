@@ -19,6 +19,23 @@ export async function consumeActivation(db: Transaction, proof: ActivationProof 
     WHERE code_hash=? AND used_at IS NULL AND revoked_at IS NULL AND expires_at>?`, args: [userId, now, proof.digest, now] })
   if (consumed.rowsAffected !== 1) throw new AccountAuthError(403, '开通码无效或已失效，请联系管理员领取新的开通码。')
 }
+/**
+ * Mark an administrator-provisioned primary account as activated without
+ * manufacturing a code that somebody could accidentally redeem later.
+ *
+ * The activation row is still required by the account-family invariants: it
+ * is the durable proof that this account is allowed to own child accounts.
+ * Only the digest is stored and the generated value is intentionally never
+ * returned or logged.
+ */
+export async function recordProvisionedActivation(db: Pick<Transaction, 'execute'>, userId: string, issuedBy: string): Promise<void> {
+  const now = Date.now()
+  const internalValue = 'aether_internal_activation_' + randomBytes(32).toString('base64url')
+  await db.execute({
+    sql: 'INSERT INTO account_activation_codes(id,code_hash,issued_by,created_at,expires_at,used_at,used_by) VALUES(?,?,?,?,?,?,?)',
+    args: [randomUUID(), digest(internalValue), issuedBy, now, now + lifetime, now, userId],
+  })
+}
 export async function issueActivationCode(db: Transaction, actorId: string) {
   const id=randomUUID(), code='aether_activate_'+randomBytes(32).toString('base64url'), now=Date.now(), expires=now+lifetime
   await db.execute({sql:'INSERT INTO account_activation_codes(id,code_hash,issued_by,created_at,expires_at) VALUES(?,?,?,?,?)',args:[id,digest(code),actorId,now,expires]})

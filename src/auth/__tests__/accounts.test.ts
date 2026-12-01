@@ -118,7 +118,7 @@ describe('account lifecycle with enabled authentication and owned-instance gate'
     const accepted = await redeem(first)
     expect(accepted.statusCode).toBe(200)
     expect(accepted.json().data).toMatchObject({ id, tenantId: tenant, sessionId: old.user.sessionId, name: '保留原资料', mainAccountActivated: true })
-    expect((await children()).json().data).toMatchObject({ limit: 3, used: 0, children: [] })
+    expect((await children()).json().data).toMatchObject({ limit: 5, used: 0, children: [] })
     expect((await redeem(spare)).statusCode).toBe(409)
     expect((await db.execute({ sql: 'SELECT used_at FROM account_activation_codes WHERE code_hash=?', args: [digest(spare)] })).rows[0].used_at).toBeNull()
     expect((await db.execute({ sql: 'SELECT value FROM memories WHERE tenant_id=? AND key=?', args: [tenant, 'sentinel'] })).rows[0].value).toBe('preserved')
@@ -520,3 +520,4 @@ describe('existing account database migration', () => {
     } finally { db.close() }
   })
 })
+

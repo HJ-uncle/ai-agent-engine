@@ -271,6 +271,29 @@ describe('personal account administration, quota ordering and durable audit deli
     for (const query of ['?limit=0','?cursor=nonsense','?q=unsupported']) expect((await call('GET','/admin/activation-codes'+query,issuer)).statusCode).toBe(400)
   },15000)
 
+  it('provisions an activated tenant and initial administrator in one step, returning recovery only once', async () => {
+    const provisioner=await operator('租户创建员',['accounts.provision']), reader=await operator('租户目录读者',['accounts.read'])
+    const name='一键租户 '+randomUUID().slice(0,8)
+    expect((await call('POST','/admin/account-families',reader,{name})).statusCode).toBe(403)
+    const created=await ok<{id:string;tenantId:string;name:string;email:null;limit:number;used:number;recoveryKey:string}>(call('POST','/admin/account-families',provisioner,{name}))
+    expect(created).toMatchObject({name,email:null,limit:5,used:0})
+    expect(/^aether_recovery_[A-Za-z0-9_-]{43}$/.test(created.recoveryKey)).toBe(true)
+    const listed=await ok<AdminPage<Family>>(call('GET','/admin/account-families',reader))
+    expect(listed.items).toContainEqual(expect.objectContaining({id:created.id,name,limit:5,used:0}))
+    const stored=(await database.getDb().execute({sql:'SELECT recovery_hash FROM account_profiles WHERE user_id=?',args:[created.id]})).rows[0]
+    expect(stored.recovery_hash).not.toBe(created.recoveryKey)
+    const logs=(await audit('?q=account.provision&outcome=success')).items
+    expect(logs).toContainEqual(expect.objectContaining({action:'account.provision',targetId:created.id,outcome:'success'}))
+    expect(JSON.stringify([listed,logs])).not.toContain(created.recoveryKey)
+
+    const { loginAccount }=await import('../accounts.js')
+    const login=await loginAccount(created.recoveryKey)
+    expect(login.user).toMatchObject({id:created.id,tenantId:created.tenantId,name,mainAccountActivated:true,roles:['tenant-admin']})
+    const accountHeaders={authorization:'Bearer '+login.accessToken}
+    for(let i=0;i<5;i++) expect((await call('POST','/auth/account/children',accountHeaders,{name:'子账号 '+(i+1)})).statusCode).toBe(200)
+    expect((await call('POST','/auth/account/children',accountHeaders,{name:'第六个子账号'})).statusCode).toBe(409)
+  },15000)
+
   it('lists only activated parents, counts disabled children, and rejects stale or conflicting quota writes atomically', async () => {
     const { registerAccount } = await import('../accounts.js'), {user:parent}=await registerAccount((await issueCode()).code)
     const quota=await operator('配额调整员',['accounts.quota']), reader=await operator('只查配额',['accounts.read'])
@@ -281,24 +304,24 @@ describe('personal account administration, quota ordering and durable audit deli
       {sql:'INSERT INTO account_profiles(user_id,updated_at) VALUES(?,?)',args:[id,now]},
     ])), ...[child,disabled].map(id=>({sql:'INSERT INTO account_children(child_id,parent_id,created_at,disabled_at) VALUES(?,?,?,?)',args:[id,parent.id,now,id===disabled?now:null]}))], 'write')
     const directory=await ok<AdminPage<Family>>(call('GET','/admin/account-families',reader))
-    expect(directory.items).toEqual([{id:parent.id,name:parent.name,limit:3,used:2}])
-    for (const id of [legacy,child,disabled]) expect((await call('PATCH',quotaPath(id),quota,{limit:4,expectedLimit:3})).statusCode).toBe(404)
-    for (const h of [reader,await jwt({tenantId:parent.tenantId,sub:parent.id,roles:['tenant-admin']})]) expect((await call('PATCH',quotaPath(parent.id),h,{limit:4,expectedLimit:3})).statusCode).toBe(403)
-    for (const bad of [-1,101,4.5,'4',null]) expect((await call('PATCH',quotaPath(parent.id),quota,{limit:bad,expectedLimit:3})).statusCode).toBe(400)
-    expect((await call('PATCH',quotaPath(parent.id),quota,{limit:1,expectedLimit:3})).statusCode).toBe(409)
-    const results=await Promise.all([4,7].map(limit=>call('PATCH',quotaPath(parent.id),quota,{limit,expectedLimit:3})))
+    expect(directory.items).toEqual([{id:parent.id,name:parent.name,limit:5,used:2}])
+    for (const id of [legacy,child,disabled]) expect((await call('PATCH',quotaPath(id),quota,{limit:4,expectedLimit:5})).statusCode).toBe(404)
+    for (const h of [reader,await jwt({tenantId:parent.tenantId,sub:parent.id,roles:['tenant-admin']})]) expect((await call('PATCH',quotaPath(parent.id),h,{limit:4,expectedLimit:5})).statusCode).toBe(403)
+    for (const bad of [-1,101,4.5,'4',null]) expect((await call('PATCH',quotaPath(parent.id),quota,{limit:bad,expectedLimit:5})).statusCode).toBe(400)
+    expect((await call('PATCH',quotaPath(parent.id),quota,{limit:1,expectedLimit:5})).statusCode).toBe(409)
+    const results=await Promise.all([4,7].map(limit=>call('PATCH',quotaPath(parent.id),quota,{limit,expectedLimit:5})))
     expect(results.map(r=>r.statusCode).sort()).toEqual([200,409])
     const current=results.find(r=>r.statusCode===200)!.json().data as Family
     expect((await ok<AdminPage<Family>>(call('GET','/admin/account-families',reader))).items).toEqual([current])
     const entries=(await audit('?q=account.quota.update&outcome=success')).items
-    expect(entries).toHaveLength(1); expect(entries[0]).toMatchObject({targetId:parent.id,changes:{fields:['limit'],before:{limit:3},after:{limit:current.limit}}})
+    expect(entries).toHaveLength(1); expect(entries[0]).toMatchObject({targetId:parent.id,changes:{fields:['limit'],before:{limit:5},after:{limit:current.limit}}})
     expect(await ok<Family>(call('PATCH',quotaPath(parent.id),quota,{limit:2,expectedLimit:current.limit}))).toMatchObject({limit:2,used:2})
   },15000)
 
   it('orders a parent creating a child against an administrator reducing the last free slot', async () => {
     const { registerAccount }=await import('../accounts.js'), parent=await registerAccount((await issueCode()).code)
     const h={authorization:'Bearer '+parent.accessToken}, path=quotaPath(parent.user.id)
-    await ok(call('PATCH',path,root,{limit:1,expectedLimit:3}))
+    await ok(call('PATCH',path,root,{limit:1,expectedLimit:5}))
     const [create,reduce]=await Promise.all([
       call('POST','/auth/account/children',h,{name:'最后一个名额'}),
       call('PATCH',path,root,{limit:0,expectedLimit:1}),
@@ -358,3 +381,4 @@ describe('personal account administration, quota ordering and durable audit deli
     } finally { expect((await management.closeWithReceipt()).healthy).toBe(true) }
   },20000)
 })
+

@@ -1,7 +1,7 @@
 import { AccountAuthError } from './account-error.js'
-import { childDisplayName } from './account-family-types.js'
+import { childDisplayName, DEFAULT_CHILD_ACCOUNT_LIMIT } from './account-family-types.js'
 import { familySessionAllowed } from './account-session-policy.js'
-import { activationProof, consumeActivation, type ActivationProof } from './account-activation.js'
+import { activationProof, consumeActivation, recordProvisionedActivation, type ActivationProof } from './account-activation.js'
 import { beginAccountTransaction, executeAccountWrite } from './account-database.js'
 import { createCipheriv, createDecipheriv, createHash, randomBytes, randomUUID } from 'node:crypto'
 import type { Client, Row, Transaction } from '@libsql/client'
@@ -120,13 +120,87 @@ export async function getAccountUser(userId: string, sessionId?: string, db: Dat
     })), ...(sessionId ? { sessionId } : {}),
   }
 }
-async function createUser(db: Database, profile?: ExternalIdentity): Promise<{ id: string; recoveryKey: string }> {
+async function createUser(db: Database, profile?: ExternalIdentity): Promise<{ id: string; tenantId: string; name: string; email: string | null; createdAt: number; recoveryKey: string }> {
   const id = randomUUID(), tenantId = `account_${randomUUID()}`, now = Date.now()
   const recoveryKey = secret('aether_recovery_')
-  await db.execute({ sql: 'INSERT INTO users(id,tenant_id,name,email,created_at) VALUES(?,?,?,?,?)', args: [id, tenantId, text(profile?.name, 100) ?? randomName(), text(profile?.email, 320), Math.floor(now / 1000)] })
+  const name = text(profile?.name, 100) ?? randomName(), email = text(profile?.email, 320)
+  await db.execute({ sql: 'INSERT INTO users(id,tenant_id,name,email,created_at) VALUES(?,?,?,?,?)', args: [id, tenantId, name, email, Math.floor(now / 1000)] })
   await db.execute({ sql: 'INSERT INTO account_profiles(user_id,recovery_hash,avatar_url,user_data,roles,updated_at) VALUES(?,?,?,?,?,?)', args: [id, hash(recoveryKey), avatar(profile?.avatarUrl), JSON.stringify(sanitizeData(profile?.userData)), JSON.stringify(NEW_ROLES), now] })
   await audit(db, id, 'account.created')
-  return { id, recoveryKey }
+  return { id, tenantId, name, email, createdAt: now, recoveryKey }
+}
+
+export interface ProvisionedPrimaryAccount {
+  id: string
+  tenantId: string
+  name: string
+  email: string | null
+  createdAt: string
+  limit: number
+  used: 0
+  recoveryKey: string
+}
+
+export interface AccountOnboardingStatus {
+  /** True until the first independent primary account has been created. */
+  firstRun: boolean
+}
+
+/**
+ * The default tenant/API-key administrator is not an end-user account. A
+ * deployment is considered occupied only after an independent account (or a
+ * provisioned primary) exists. Child accounts are deliberately excluded so a
+ * partially migrated family can never make a new server look initialized.
+ */
+export async function getAccountOnboardingStatus(db: Database = getDb()): Promise<AccountOnboardingStatus> {
+  const result = await db.execute(`SELECT COUNT(*) AS count FROM users u
+    WHERE NOT EXISTS (SELECT 1 FROM account_children c WHERE c.child_id=u.id)
+      AND substr(u.tenant_id, 1, 8) = 'account_'`)
+  return { firstRun: Number(result.rows[0]?.count ?? 0) === 0 }
+}
+
+function childLimit(value: unknown): number {
+  if (value === undefined) return DEFAULT_CHILD_ACCOUNT_LIMIT
+  if (typeof value !== 'number' || !Number.isInteger(value) || value < 0 || value > 100) {
+    throw new AccountAuthError(400, '子账号额度必须为零至一百之间的整数。')
+  }
+  return value
+}
+
+/** Create an activated primary account from the service administration plane. */
+export async function provisionPrimaryAccount(db: Database, input: { name: unknown; email?: unknown; limit?: unknown; issuedBy: string }): Promise<ProvisionedPrimaryAccount> {
+  const name = text(input.name, 100)
+  if (!name) throw new AccountAuthError(400, '请输入租户名称或初始管理员名称。')
+  const limit = childLimit(input.limit)
+  const created = await createUser(db, { providerId: 'aether-admin', subject: 'provisioned', name, email: text(input.email, 320) ?? undefined })
+  await recordProvisionedActivation(db, created.id, input.issuedBy)
+  await db.execute({ sql: 'INSERT INTO account_child_quotas(parent_id,child_limit) VALUES(?,?)', args: [created.id, limit] })
+  await audit(db, created.id, 'account.primary.provisioned')
+  return { id: created.id, tenantId: created.tenantId, name: created.name, email: created.email, createdAt: iso(created.createdAt), limit, used: 0, recoveryKey: created.recoveryKey }
+}
+
+/**
+ * Complete the first-run path for a deployment holder. This is intentionally
+ * separate from public registration: possession of the deployment's instance
+ * token is the authorization, the account is activated immediately, and no
+ * activation code has to be copied between the admin and desktop surfaces.
+ */
+export async function bootstrapAccount(input: { name?: unknown; email?: unknown } = {}): Promise<AccountLoginResult> {
+  const tx = await beginAccountTransaction()
+  try {
+    const status = await getAccountOnboardingStatus(tx)
+    if (!status.firstRun) throw new AccountAuthError(409, '此服务已经完成首次入住，请登录已有账号或使用管理员签发的开通码。')
+    const created = await createUser(tx, {
+      providerId: 'aether-bootstrap', subject: randomUUID(),
+      name: text(input.name, 100) ?? '服务管理员', email: text(input.email, 320) ?? undefined,
+    })
+    await recordProvisionedActivation(tx, created.id, 'instance-bootstrap')
+    await tx.execute({ sql: 'INSERT INTO account_child_quotas(parent_id,child_limit) VALUES(?,?)', args: [created.id, DEFAULT_CHILD_ACCOUNT_LIMIT] })
+    await audit(tx, created.id, 'account.bootstrap.completed')
+    const result = await issueSession(tx, created.id)
+    await tx.commit()
+    return { ...result, recoveryKey: created.recoveryKey }
+  } finally { tx.close() }
 }
 export async function issueSession(db: Database, userId: string, expiresNoLaterThan = Infinity): Promise<AccountLoginResult> {
   const now = Date.now(), id = randomUUID(), accessToken = secret('aether_session_'), refreshToken = secret('aether_refresh_')
@@ -388,7 +462,7 @@ export async function unlinkAccountIdentity(auth: AuthContext, providerId: strin
 }
 /** Durable counters avoid clearing brute-force throttles simply by restarting the process. */
 export async function checkAccountRateLimit(ip: string, operation: string): Promise<void> {
-  const now = Date.now(), windowStart = now - 60_000, limit = (operation.startsWith('child-password-') || ['register', 'reauth'].includes(operation)) ? 10 : 60
+  const now = Date.now(), windowStart = now - 60_000, limit = (operation.startsWith('child-password-') || ['register', 'bootstrap', 'reauth'].includes(operation)) ? 10 : 60
   const result = await executeAccountWrite({
     sql: `INSERT INTO account_auth_attempts(bucket,window_start,attempts) VALUES(?,?,1)
       ON CONFLICT(bucket) DO UPDATE SET attempts=CASE WHEN window_start<? THEN 1 ELSE attempts+1 END,

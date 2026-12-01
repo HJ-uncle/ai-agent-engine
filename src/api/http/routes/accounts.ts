@@ -1,16 +1,17 @@
 import type { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify'
 import type { AuthContext } from '../../../auth/types.js'
 import { success, fail } from '../response.js'
+import { hasOwnedInstanceToken } from '../../../auth/instance-token.js'
 import { accountFamilyRoutes } from './account-family.js'
 import { childPasswordRoutes, isPublicChildPasswordPath } from './child-password.js'
 import {
-  AccountAuthError, checkAccountRateLimit, registerAccount, activateExistingPrimary, loginAccount, refreshAccountSession,
+  AccountAuthError, checkAccountRateLimit, registerAccount, bootstrapAccount, activateExistingPrimary, loginAccount, refreshAccountSession,
   getAccountUser, requireAccountAuth, updateAccountProfile, listAccountSessions,
   revokeAccountSession, rotateAccountRecovery, unlinkAccountIdentity, reauthenticateAccount,
 } from '../../../auth/accounts.js'
 
 export function isPublicAccountRoute(method: string, pathname: string): boolean {
-  return method === 'POST' && (isPublicChildPasswordPath(pathname) || ['/auth/account/register', '/auth/account/login', '/auth/account/refresh'].includes(pathname))
+  return method === 'POST' && (isPublicChildPasswordPath(pathname) || ['/auth/account/register', '/auth/account/bootstrap', '/auth/account/login', '/auth/account/refresh'].includes(pathname))
 }
 function context(request: FastifyRequest): AuthContext {
   const auth = (request as FastifyRequest & { authContext?: AuthContext }).authContext
@@ -27,6 +28,15 @@ function enrollmentInput(request: FastifyRequest): string | undefined {
     throw new AccountAuthError(400, '开通时只接受管理员签发的主账号开通码。')
   }
   return input.activationCode as string | undefined
+}
+function bootstrapInput(request: FastifyRequest): { name?: unknown; email?: unknown } {
+  const input = body(request)
+  if (Object.keys(input).some(key => key !== 'name' && key !== 'email')
+    || (input.name !== undefined && typeof input.name !== 'string')
+    || (input.email !== undefined && typeof input.email !== 'string')) {
+    throw new AccountAuthError(400, '首次入住只接受可选的姓名和邮箱。')
+  }
+  return { name: input.name, email: input.email }
 }
 function requiredString(request: FastifyRequest, key: string): string {
   const value = body(request)[key]
@@ -50,6 +60,12 @@ export async function accountRoutes(app: FastifyInstance): Promise<void> {
     await checkAccountRateLimit(request.ip, 'register')
     if (request.headers.authorization?.startsWith('Bearer aether_session_')) throw new AccountAuthError(403, '请先退出当前账号，再开通独立的主账号。')
     return registerAccount(enrollmentInput(request))
+  }))
+  app.post('/auth/account/bootstrap', { ...options, logLevel: 'silent' }, (request, reply) => run(reply, async () => {
+    await checkAccountRateLimit(request.ip, 'bootstrap')
+    if (!hasOwnedInstanceToken(request.headers)) throw new AccountAuthError(403, '首次入住需要部署方提供的实例令牌，请先在服务端配置并在引擎管理中填写。')
+    if (request.headers.authorization?.startsWith('Bearer aether_session_')) throw new AccountAuthError(403, '请先退出当前账号，再初始化此服务。')
+    return bootstrapAccount(bootstrapInput(request))
   }))
   app.post('/auth/account/activation', { ...options, logLevel: 'silent' }, (request, reply) => run(reply, async () => {
     const auth=context(request); await checkAccountRateLimit(auth.userId!, 'primary-activation')
