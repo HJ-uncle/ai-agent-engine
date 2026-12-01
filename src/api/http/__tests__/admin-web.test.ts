@@ -148,6 +148,39 @@ describe('built-in engine administration web', () => {
     })
   })
 
+  it('shows copyable zero-argument provisioning commands without placeholder inputs', async () => {
+    await runServer(true, instance, false, async server => {
+      const page = await server.inject({ url: '/admin/' }), script = await server.inject({ url: '/admin/app.js' })
+      const { JSDOM } = createRequire(import.meta.url)('jsdom') as {
+        JSDOM: new (html: string, options: { url: string; runScripts: 'outside-only' }) => { window: ConsoleWindow }
+      }
+      const { window } = new JSDOM(page.body, { url: 'http://127.0.0.1/admin/', runScripts: 'outside-only' })
+      try {
+        const writeText = vi.fn<(value: string) => Promise<void>>().mockResolvedValue(undefined)
+        Object.defineProperty(window.navigator, 'clipboard', { value: { writeText } })
+        window.eval(script.body)
+        const doc = window.document, guide = doc.querySelector<HTMLDetailsElement>('#configuration-guide > details')!
+        expect(guide.open).toBe(true)
+        expect(guide.querySelector<HTMLDetailsElement>('details')!.open).toBe(false)
+        expect(page.body).not.toContain('&lt;实际主库&gt;')
+        expect(page.body).not.toContain('&lt;新私有文件&gt;')
+        for (const [id, command] of [['create', 'node dist/admin-cli.js admin create'], ['default-admin', 'node scripts/provision-default-admin.mjs']]) {
+          const copy = doc.querySelector<HTMLButtonElement>('#admin-command-copy-' + id)!
+          expect(copy.closest('details')).toBe(guide)
+          expect(doc.getElementById('admin-command-' + id)?.textContent).toBe(command)
+          copy.click()
+          await vi.waitFor(() => expect(copy.textContent).toBe('已复制'))
+          expect(writeText).toHaveBeenLastCalledWith(command)
+        }
+        writeText.mockRejectedValueOnce(new Error('clipboard unavailable'))
+        const tenantCopy = doc.querySelector<HTMLButtonElement>('#admin-command-copy-default-admin')!
+        tenantCopy.click()
+        await vi.waitFor(() => expect(tenantCopy.textContent).toBe('已选中'))
+        expect(window.getSelection()?.toString()).toBe('node scripts/provision-default-admin.mjs')
+        expect(doc.getElementById('command-copy-note')?.textContent).toContain('Ctrl+C')
+      } finally { window.close() }
+    })
+  })
   it('binds desktop owner authority to a single live parent window, with independent instance and account checks', async () => {
     const parent = new TestParent()
     await runServer(false, instance, false, async server => {

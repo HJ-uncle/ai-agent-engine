@@ -1,5 +1,5 @@
 import { spawnSync } from 'node:child_process'
-import { existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs'
+import { existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, writeFileSync } from 'node:fs'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from 'vitest'
@@ -28,7 +28,7 @@ function command(args: string[], extra: NodeJS.ProcessEnv = {}) {
     cwd, env, encoding: 'utf8', timeout: 10_000, windowsHide: true,
   })
   if (result.error) throw new Error(`CLI did not finish: ${(result.error as NodeJS.ErrnoException).code}`)
-  expect(existsSync(env.DATA_DIR!)).toBe(false)
+  if (!extra.DATA_DIR) expect(existsSync(env.DATA_DIR!)).toBe(false)
   return { code: result.status, out: result.stdout, err: result.stderr }
 }
 /** Inspect the file's actual OS ACL rather than checking that the CLI ran a permissions command. */
@@ -147,5 +147,23 @@ describe('offline management administrator CLI', () => {
     expect(after.dev === fileId.dev && after.ino === fileId.ino && readFileSync(output,'utf8') === original).toBe(true)
     // Boolean assertions prevent even a failing test from displaying the generated key in the test report.
     expect([first.out,first.err,retry.out,retry.err].every(text => !text.includes(original.trim()) && !/aether_admin_[A-Za-z0-9_-]{43}/.test(text))).toBe(true)
+  },25_000)
+
+  it('uses the engine startup database and a private ~/.aether key path when paths are omitted', async () => {
+    const primary = path.join(cwd, 'default engine.db')
+    const { LocalSqliteProcessClient } = await import('../storage/sqlite/local-process-client.js')
+    const { up } = await import('../storage/sqlite/migrations/001_initial.js')
+    const db = new LocalSqliteProcessClient({url:'file:' + encodeURIComponent(primary)}, {cacheKb:1024,mmapBytes:0})
+    try { await up(db) } finally { expect((await db.closeWithReceipt()).healthy).toBe(true) }
+
+    const first = command(['admin','create'], { DATA_DIR: primary })
+    const firstOutput = path.join(globalDir, 'secrets', 'admin.key')
+    expect(first.code).toBe(0); expect(first.err).toBe(''); expect(first.out).toContain('密钥文件：')
+    expectPrivateFile(firstOutput)
+    const second = command(['admin','create'], { DATA_DIR: primary })
+    expect(second.code).toBe(0); expect(second.err).toBe('')
+    const outputs = readdirSync(path.join(globalDir, 'secrets')).filter(file => file.endsWith('.key'))
+    expect(outputs).toHaveLength(2)
+    expect(outputs.every(file => !first.out.includes(readFileSync(path.join(globalDir, 'secrets', file), 'utf8').trim()))).toBe(true)
   },25_000)
 })

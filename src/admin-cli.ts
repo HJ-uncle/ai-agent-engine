@@ -4,7 +4,9 @@ import { pathToFileURL } from 'node:url'
 import { instanceTokenState } from './auth/instance-token.js'
 
 const usage = `用法：node dist/admin-cli.js token <status|show|generate>
-  或：node dist/admin-cli.js admin create --data <主数据库> --out <新私有文件> [--name <姓名>]
+  或：node dist/admin-cli.js admin create
+  高级：node dist/admin-cli.js admin create [--data <主数据库>] [--out <新私有文件>] [--name <姓名>]
+  admin create 不填写参数时自动读取当前引擎配置，并将后台密钥保存到 ~/.aether/secrets/。
   status    输出 not-set（未设）、empty（设置为空）或 configured（已配置），不显示值。
   show      明文输出本次独立启动配置中的实例令牌。
   generate  输出一个 32 字节随机候选值，不读取配置、不保存、不轮换。
@@ -28,7 +30,7 @@ async function readStartupToken(): Promise<{ desktop: true } | { desktop: false;
 }
 
 export async function runAdminCli(args: readonly string[]): Promise<number> {
-  if ((args.length === 1 || (args.length === 2 && args[0] === 'token')) && ['-h', '--help', 'help'].includes(args.at(-1)!)) {
+  if ((args.length === 1 || (args.length === 2 && args[0] === 'token') || (args.length === 3 && args[0] === 'admin' && args[1] === 'create')) && ['-h', '--help', 'help'].includes(args.at(-1)!)) {
     process.stdout.write(usage)
     return 0
   }

@@ -63,14 +63,39 @@ export const ADMIN_HTML = `<!doctype html>
       </div>
     </details></div><div id="metrics-block" aria-label="服务器与引擎指标"></div>
   </section>${ADMIN_VIEW}</div></div>
-  <div id="guide-home"><aside class="guide" id="configuration-guide" aria-labelledby="guide-title"><details><summary id="guide-title">部署与恢复说明（管理员）</summary>
-    <p>在服务所在电脑打开终端。以下示例假设从安装目录启动；若启动目录不同，请保留服务的工作目录和环境，改用脚本的完整路径。启动日志也会给出查看令牌的命令。</p>
-    <dl class="commands"><div><dt>创建后台管理员</dt><dd><code>node dist/admin-cli.js admin create --data &lt;实际主库&gt; --out &lt;新私有文件&gt;</code></dd></div><div><dt>初始化默认租户管理员</dt><dd><code>node scripts/provision-default-admin.mjs --out &lt;私有目录中的新文件&gt;</code></dd></div>
-      <div><dt>查看配置状态</dt><dd><code>node dist/admin-cli.js token status</code></dd></div>
-      <div><dt>查看完整令牌</dt><dd><code>node dist/admin-cli.js token show</code></dd></div>
-      <div><dt>生成候选令牌</dt><dd><code>node dist/admin-cli.js token generate</code></dd></div></dl>
-    <p>建议优先创建独立后台管理员并将后台密钥写入只有自己能读取的新文件。默认租户的业务管理员 API Key 或受信任的管理员 JWT 也能用来恢复后台。服务使用自定义数据库时，在初始化命令后加上 <code>--data &lt;服务实际数据库文件&gt;</code>；脚本不会自动读取 <code>.env</code>。</p><p><code>show</code> 会在当前终端显示明文。<code>generate</code> 只生成候选值；首次未配置时不会自动创建。要启用令牌，须在服务端启动配置中设置 <code>AETHER_INSTANCE_TOKEN</code> 并重启引擎。</p>
-  </details></aside></div>
+  <div id="guide-home"><aside class="deployment-guide" id="configuration-guide" aria-labelledby="guide-title">
+    <details open>
+      <summary id="guide-title"><h2>创建或恢复管理员</h2></summary>
+      <p class="guide-intro">在服务器的引擎安装目录打开终端，按需复制一条命令执行，无需修改参数。</p>
+      <ul class="command-cards" aria-label="初始化命令">
+        <li class="command-card">
+          <div class="command-title"><h3>创建后台管理员</h3><span class="command-tag recommended">推荐</span></div>
+          <p>创建独立的后台账号。按终端提示打开私有密钥文件，登录时将整行密钥填入「管理员密钥」。</p>
+          <div class="command-line">
+            <code id="admin-command-create">node dist/admin-cli.js admin create</code>
+            <button type="button" class="secondary command-copy" id="admin-command-copy-create" data-copy-target="admin-command-create" aria-describedby="admin-command-create">复制命令</button>
+          </div>
+        </li>
+        <li class="command-card">
+          <div class="command-title"><h3>初始化默认租户管理员</h3><span class="command-tag">仅首次</span></div>
+          <p>为默认租户创建首个管理员，并将密钥保存到私有文件。已有账号和密钥不会被覆盖。</p>
+          <div class="command-line">
+            <code id="admin-command-default-admin">node scripts/provision-default-admin.mjs</code>
+            <button type="button" class="secondary command-copy" id="admin-command-copy-default-admin" data-copy-target="admin-command-default-admin" aria-describedby="admin-command-default-admin">复制命令</button>
+          </div>
+        </li>
+      </ul>
+      <p id="command-copy-note" class="footnote" role="status" aria-live="polite" hidden></p>
+      <details class="advanced-commands"><summary>其他诊断命令（可选）</summary>
+        <dl class="diagnostic-list">
+          <div><dt>查看配置状态</dt><dd class="command-line"><code id="admin-command-token-status">node dist/admin-cli.js token status</code><button type="button" class="secondary command-copy" data-copy-target="admin-command-token-status" aria-describedby="admin-command-token-status">复制命令</button></dd></div>
+          <div><dt>查看完整令牌</dt><dd class="command-line"><code id="admin-command-token-show">node dist/admin-cli.js token show</code><button type="button" class="secondary command-copy" data-copy-target="admin-command-token-show" aria-describedby="admin-command-token-show">复制命令</button></dd></div>
+          <div><dt>生成候选令牌</dt><dd class="command-line"><code id="admin-command-token-generate">node dist/admin-cli.js token generate</code><button type="button" class="secondary command-copy" data-copy-target="admin-command-token-generate" aria-describedby="admin-command-token-generate">复制命令</button></dd></div>
+        </dl>
+        <p><code>show</code> 会在当前终端显示实例令牌明文，请勿粘贴到聊天或日志。要启用实例令牌，须在服务端启动配置中设置 <code>AETHER_INSTANCE_TOKEN</code> 并重启引擎。</p>
+      </details>
+    </details>
+  </aside></div>
 ${ADMIN_DIALOG}</main></body></html>`
 
 // Both variants are inert public shells; no account or credential enters the HTML.
@@ -83,9 +108,33 @@ export const ADMIN_CSS = `
 html[data-current-session] #access,html[data-current-session] #guide-home{display:none}.brand img{display:block;object-fit:contain}.bar{border-bottom:1px solid var(--line);background:var(--panel)}.bar-content,main{max-width:732px;margin-inline:auto;padding-inline:26px}.bar-content{height:54px;display:flex;align-items:center;justify-content:space-between;gap:12px}.brand,.connection,.tools{display:flex;align-items:center}.brand{gap:7px;font-size:16px;line-height:1;font-weight:650;letter-spacing:-.035em}.connection{gap:7px;color:var(--sub);font-size:12px}.connection i{width:7px;height:7px;background:currentColor;border-radius:50%;flex:none}.connection.online i{color:var(--good)}
 main{padding-top:clamp(28px,6vh,56px);padding-bottom:48px}h1,h2,p,dl,dd{margin:0}h1{font-size:clamp(27px,6vw,36px);line-height:1.16;font-weight:650;letter-spacing:-.055em}.intro{color:var(--sub);margin:8px 0 30px}h2{font-size:15px;font-weight:650;line-height:1.5;letter-spacing:-.015em}section>h2,.section-head{margin:0 3px 9px}.section-head,.actions{display:flex;align-items:center;justify-content:space-between;gap:12px}.tools{gap:6px}.card{background:var(--panel);border:1px solid var(--line);border-radius:12px;overflow:clip}.row{display:grid;grid-template-columns:minmax(0,1fr) minmax(165px,47%);gap:10px 22px;align-items:center;min-height:52px;padding:11px 16px}.row+.row,.options,.actions{border-top:1px solid var(--rule)}.caption{min-width:0}.caption>label,.row>label,dt{font-size:14px;font-weight:550}.caption p,.optional,.footnote,.guide p{color:var(--sub);font-size:12px;line-height:1.5}.caption p{margin-top:2px}.optional{margin-left:4px;font-weight:400}.actions{justify-content:flex-end;padding:10px 16px}fieldset{margin:0;padding:0;border:0;min-inline-size:0}
 input,select{min-width:0;width:100%;min-height:34px;border:1px solid var(--line);border-radius:7px;background:var(--bg);color:var(--ink);padding:5px 9px}input::placeholder{color:var(--sub)}input[aria-invalid=true]{border-color:var(--warning)}select{width:auto;max-width:100%;justify-self:end}button{min-height:32px;border:1px solid transparent;border-radius:7px;background:transparent;color:var(--ink);padding:4px 10px;font-size:13px;line-height:1.4;font-weight:550}.primary{min-width:74px;background:var(--primary);color:white}.primary:hover:enabled{background:var(--primary-hover)}.icon{width:32px;padding:0;display:grid;place-items:center}.subtle,.icon{color:var(--accent)}.subtle:hover:enabled,.icon:hover:enabled{background:var(--panel-hover)}
-summary{width:fit-content;max-width:100%;color:var(--sub);font-size:13px;padding:9px 0}summary::marker{font-size:10px}summary:hover{color:var(--ink)}.options>summary{margin-left:16px}.options .row{padding-top:0;min-height:40px}.readings .row{min-height:45px}.readings dd{text-align:right;overflow-wrap:anywhere;font-size:14px;font-variant-numeric:tabular-nums}.footnote{margin:8px 3px 0}.guide{margin:24px 2px 0}.guide summary{font-weight:550}.guide p{margin:4px 0 10px}.commands{display:grid;gap:8px;margin:10px 0}.commands div{display:grid;grid-template-columns:7.5rem minmax(0,1fr);align-items:baseline;gap:4px 10px}.commands dt{font-size:12px;color:var(--sub);font-weight:500}.commands dd{min-width:0}code{display:inline-block;max-width:100%;padding:3px 7px;border:1px solid var(--line);border-radius:5px;color:var(--ink);background:var(--panel);font:12px/1.45 ui-monospace,SFMono-Regular,Consolas,monospace;user-select:all;overflow-wrap:anywhere}.message{margin:0 0 16px;padding:10px 13px;border:1px solid var(--line);border-inline-start:3px solid var(--warning);border-radius:8px;background:var(--warn-bg);color:var(--ink);font-size:13px}.sr-only{position:absolute;width:1px;height:1px;padding:0;margin:-1px;overflow:hidden;clip-path:inset(50%);white-space:nowrap;border:0}
+summary{width:fit-content;max-width:100%;color:var(--sub);font-size:13px;padding:9px 0}summary::marker{font-size:10px}summary:hover{color:var(--ink)}.options>summary{margin-left:16px}.options .row{padding-top:0;min-height:40px}.readings .row{min-height:45px}.readings dd{text-align:right;overflow-wrap:anywhere;font-size:14px;font-variant-numeric:tabular-nums}.footnote{margin:8px 3px 0}.guide{margin:24px 2px 0}.guide summary{font-weight:550}.guide p{margin:4px 0 10px}code{display:inline-block;max-width:100%;padding:3px 7px;border:1px solid var(--line);border-radius:5px;color:var(--ink);background:var(--panel);font:12px/1.45 ui-monospace,SFMono-Regular,Consolas,monospace;user-select:all;overflow-wrap:anywhere}.message{margin:0 0 16px;padding:10px 13px;border:1px solid var(--line);border-inline-start:3px solid var(--warning);border-radius:8px;background:var(--warn-bg);color:var(--ink);font-size:13px}.sr-only{position:absolute;width:1px;height:1px;padding:0;margin:-1px;overflow:hidden;clip-path:inset(50%);white-space:nowrap;border:0}
 .setup{margin-top:18px;border-top:1px solid var(--line)}.setup>summary{font-weight:550}.setup-body{display:grid;gap:8px;justify-items:start;padding:0 3px 8px}.setup-body p{font-size:13px;color:var(--sub)}.secondary{border-color:var(--line);background:var(--panel);color:var(--accent);white-space:nowrap}.secondary:hover:enabled{background:var(--panel-hover)}#candidate-result{width:100%}#candidate-result label{font-weight:550;font-size:13px}.candidate-output{display:flex;align-items:center;gap:8px;margin-top:4px}.candidate-output input{flex:1;font:13px/1.45 ui-monospace,SFMono-Regular,Consolas,monospace}.candidate-output button{flex:none}#candidate-note{font-size:12px}
-@media(max-width:500px){.bar-content,main{padding-inline:17px}.bar-content{height:48px}.intro{margin-bottom:22px}#access .row{grid-template-columns:minmax(0,1fr);gap:7px;padding-inline:13px}#access .options .row{grid-template-columns:minmax(0,1fr) auto;align-items:center}.readings .row{padding-inline:13px;grid-template-columns:minmax(70px,40%) minmax(0,1fr)}.actions{padding-inline:13px}.tools{gap:0}.guide{margin-top:17px}.commands div{grid-template-columns:minmax(0,1fr);gap:3px}}
+@media(max-width:500px){.bar-content,main{padding-inline:17px}.bar-content{height:48px}.intro{margin-bottom:22px}#access .row{grid-template-columns:minmax(0,1fr);gap:7px;padding-inline:13px}#access .options .row{grid-template-columns:minmax(0,1fr) auto;align-items:center}.readings .row{padding-inline:13px;grid-template-columns:minmax(70px,40%) minmax(0,1fr)}.actions{padding-inline:13px}.tools{gap:0}.guide{margin-top:17px}}
+
+.deployment-guide{margin-top:24px;border-top:1px solid var(--line)}
+.deployment-guide>details>summary{display:flex;align-items:center;justify-content:space-between;gap:12px;width:100%;padding:12px 3px;color:var(--ink);list-style:none}
+.deployment-guide>details>summary:hover{color:var(--accent)}
+.deployment-guide>details>summary::-webkit-details-marker{display:none}
+.deployment-guide>details>summary::after{content:"";width:7px;height:7px;margin-inline-end:4px;border:solid var(--sub);border-width:0 1.5px 1.5px 0;transform:rotate(-45deg)}
+.deployment-guide>details[open]>summary::after{transform:rotate(45deg)}
+.deployment-guide p{color:var(--sub);font-size:13px;line-height:1.55}
+.guide-intro{margin:0 3px 12px}
+.command-cards{list-style:none;margin:0;padding:0;display:grid;gap:10px}
+.command-card{display:grid;min-width:0;gap:8px;padding:14px 16px;border:1px solid var(--line);border-radius:12px;background:var(--panel)}
+.command-title{display:flex;align-items:center;flex-wrap:wrap;gap:4px 8px}
+.command-title h3{margin:0;font-size:15px;line-height:1.5;font-weight:650}
+.command-tag{padding:1px 7px;border-radius:5px;background:var(--nav);color:var(--sub);font-size:12px;font-weight:550}
+.command-tag.recommended{background:var(--accent-wash);color:var(--accent)}
+.command-line{display:flex;align-items:center;flex-wrap:wrap;gap:6px 10px;min-width:0;padding:5px 6px 5px 12px;border:1px solid var(--rule);border-radius:8px;background:var(--bg)}
+.command-line code{flex:1 1 40ch;min-width:0;border:0;border-radius:0;padding:0;background:transparent;font-size:13px;line-height:1.5}
+.command-line .command-copy{flex:none;min-inline-size:6em;margin-inline-start:auto}
+.advanced-commands{margin-top:12px;border-top:1px solid var(--rule)}
+.advanced-commands>summary{font-weight:550}
+.diagnostic-list{display:grid;gap:8px;margin:2px 0 10px}
+.diagnostic-list>div{display:flex;align-items:center;flex-wrap:wrap;gap:4px 12px}
+.diagnostic-list dt{flex:0 0 7rem;color:var(--sub);font-size:13px;font-weight:500}
+.diagnostic-list dd{flex:1 1 27rem}
 ${ADMIN_CONSOLE_CSS}
 ${ADMIN_RULES_CSS}
 `
@@ -104,6 +153,24 @@ export const ADMIN_JS = String.raw`(() => {
     (host === 'localhost' || host === '[::1]' || /^127(?:\.\d{1,3}){3}$/.test(host)));
   const outputIds = ['version', 'token-status', 'auth-status', 'started-at', 'uptime', 'updated'];
   const labels = { configured: '已配置', 'not-set': '未配置', empty: '配置为空（需在服务端修正）' };
+  const commandCopyNote = el('command-copy-note');
+  const commandCopyTimers = new WeakMap();
+  function commandNotice(text) { if (!commandCopyNote) return; commandCopyNote.textContent = text; commandCopyNote.hidden = !text; }
+  function selectCommand(target) {
+    const selection = window.getSelection(); if (!selection) return;
+    const range = document.createRange(); range.selectNodeContents(target); selection.removeAllRanges(); selection.addRange(range);
+  }
+  function commandCopyResult(button, fallback = false) {
+    const previous = commandCopyTimers.get(button); if (previous) clearTimeout(previous);
+    button.textContent = fallback ? '已选中' : '已复制';
+    commandNotice(fallback ? '剪贴板不可用，命令已选中，请按 Ctrl+C（macOS 按 ⌘C）复制。' : '命令已复制，可直接粘贴到服务器终端执行。');
+    const timer = setTimeout(() => { if (button.isConnected) button.textContent = '复制命令'; }, 3000); commandCopyTimers.set(button, timer);
+  }
+  document.querySelectorAll('.command-copy').forEach(button => button.addEventListener('click', async () => {
+    const target = el(button.dataset.copyTarget || ''), text = target?.textContent?.trim(); if (!target || !text) return;
+    try { if (!navigator.clipboard?.writeText) throw new Error('clipboard unavailable'); await navigator.clipboard.writeText(text); commandCopyResult(button); }
+    catch (_) { selectCommand(target); commandCopyResult(button, true); }
+  }));
   const date = new Intl.DateTimeFormat('zh-CN', { year: 'numeric', month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit', second: '2-digit', hour12: false });
   const clock = new Intl.DateTimeFormat('zh-CN', { hour: '2-digit', minute: '2-digit', second: '2-digit', hour12: false });
   let session = null, active = null;
