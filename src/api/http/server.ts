@@ -25,6 +25,7 @@ import { terminalRoutes } from './routes/terminal.js'
 import { terminalManager } from '../../terminal/index.js'
 import { settingsRoutes } from './routes/settings.js'
 import { modelsRoutes } from './routes/models.js'
+import { modelGatewayRoutes } from './routes/model-gateways.js'
 import { todoRoutes } from './routes/todos.js'
 import { changeRoutes } from './routes/changes.js'
 import { cronRoutes } from './routes/cron.js'
@@ -167,6 +168,7 @@ export async function buildServer(startup: RequestAuthenticationStartup = {}, pa
   await fastify.register(adminRoutes)
   await fastify.register(metricsRoutes)
   await fastify.register(modelsRoutes)
+  await fastify.register(modelGatewayRoutes)
   // Auth routes at root level (no /api/v1 prefix, whitelisted)
   await fastify.register(authRoutes)
   await fastify.register(accountRoutes)

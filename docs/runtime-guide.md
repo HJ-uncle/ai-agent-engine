@@ -46,7 +46,7 @@ OSM 表仍保留旧倍率 helper；不能由此推导“所有任务预算自动
 
 CLI、本地直接启动 Engine、Aether 桌面内置 Engine 使用同一套启动解析：
 
-1. `WORKSPACE_ROOT` 是当前请求/会话的工作区根目录；桌面 Engine 从运行时 state 目录启动时，也必须由启动器显式传入实际工作区。
+1. 桌面内置引擎将未绑定会话的临时文件保存在 `<userData>/engine/state/workspace`，由启动器通过 `WORKSPACE_ROOT` 传入。启动时单独读取上次所选项目的 `.env` 和 `.ae/aether.json`；每个会话的实际工作目录以显式绑定为准。更换项目或引擎版本不会移动私有文件或已有绑定。
 2. 用户级配置固定在 `~/.aether/`（可用 `AETHER_GLOBAL_DIR` 或 CLI `--global-dir` 做受管部署/隔离测试覆盖）；项目级配置固定在 `<workspace>/.ae/`。
 3. 稳定配置按字段区分 `managed requirement` 与 `managed default`：前者不可由显式 CLI/env 降级，后者允许显式 CLI/env 覆盖；普通值再按 `explicit CLI/env > trusted project > selected user profile > user base > defaults` 解析。`--config-profile` 只选择 `~/.aether/profiles/<name>.json` 的差异字段。`AETHER_PROJECT_CONFIG_MODE=instructions-only|disabled` 可阻止项目 `aether.json` 参与启动解析，但不会阻止 `AE.md`/`AGENTS.md` 指令加载。
 4. 默认 profile 是 `cli-lite`，默认模型存储是文件，默认历史是 JSONL；`full` 和持久 SQLite 只能由显式环境变量、配置文件或 CLI 参数选择。桌面启动器不得再把 `<userData>/engine/config` 当成另一套用户配置入口。关联库 schema 通过 `AETHER_SQLITE_SCHEMA=coordination-only|full` 明确选择；`cli-lite` 默认只创建协调表。

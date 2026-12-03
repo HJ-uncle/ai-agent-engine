@@ -231,8 +231,18 @@ export async function messagesRoutes(fastify: FastifyInstance) {
 
     const { ModelsStore } = await import('../../../storage/sqlite/models.js')
     const modelsStore = new ModelsStore()
-    const availableModels = await modelsStore.getModels(tenantId)
-    const modelInfo = availableModels.find(m => m.modelId === currentModelName)
+    const { findModelForUse } = await import('../../../storage/models/credential-view.js')
+    let modelInfo: Awaited<ReturnType<typeof findModelForUse>>
+    try { modelInfo = await findModelForUse(modelsStore, tenantId, currentModelName) }
+    catch (error) {
+      const { ModelCredentialError } = await import('../../../utils/encryption.js')
+      if (error instanceof ModelCredentialError) {
+        reqLogger.warn({ code: error.code }, 'Selected model credential is unavailable')
+        reply.code(503).send(fail(50301, error.message, { reason: error.code }))
+        return
+      }
+      throw error
+    }
     const whitelists = await modelsStore.getWhitelists()
     const whitelistInfo = whitelists.find(m => m.modelId === currentModelName)
 

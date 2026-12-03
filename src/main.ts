@@ -32,8 +32,8 @@ import { logger, observeShutdownStage } from './observability/index.js'
 import { skillsRegistry } from './skills/index.js'
 import { initDb, closeDb, getDb } from './storage/sqlite/db.js'
 import { initMemoryDb, closeMemoryDb, MEMORY_SCHEMA, MemoryConsolidator } from './storage/memory/index.js'
-import { systemConfigStore, TRUSTED_STARTUP_KEYS } from './storage/sqlite/system-config.js'
-import { applyManagedRuntimeEnvironment, resolveRuntimeLaunchConfig, resolveRuntimeWorkspaceRoot } from './core/runtime-profile.js'
+import { systemConfigStore, isTrustedStartupSetting } from './storage/sqlite/system-config.js'
+import { applyManagedRuntimeEnvironment, resolveRuntimeLaunchConfig, resolveRuntimeWorkspaceRoot, resolveStartupProjectConfigRoot } from './core/runtime-profile.js'
 import { networkInterfaces } from 'node:os'
 import { isAbsolute, relative, sep } from 'node:path'
 import { fileURLToPath } from 'node:url'
@@ -64,7 +64,8 @@ async function main() {
     // 0. Resolve the same launch contract used by the CLI child and desktop
     // Engine. The static env import already bootstrapped once; this pass is
     // important for embedded launchers whose cwd is not the selected project.
-    const launch = resolveRuntimeLaunchConfig({ workspaceRoot: resolveRuntimeWorkspaceRoot() })
+    const workspaceRoot = resolveRuntimeWorkspaceRoot()
+    const launch = resolveRuntimeLaunchConfig({ workspaceRoot, projectConfigRoot: resolveStartupProjectConfigRoot(workspaceRoot) })
     // The immutable launch contract has already loaded ~/.aether and the
     // selected workspace's .ae/ before static stores are imported. Do not
     // re-parse those files through a second aether-config seam.
@@ -95,7 +96,7 @@ async function main() {
       // Authentication and instance identity are deployment trust settings.
       // A mutable UI/database value must not silently replace the process
       // startup contract (or turn a running server into an anonymous one).
-      if (TRUSTED_STARTUP_KEYS.has(key)) continue
+      if (isTrustedStartupSetting(key)) continue
       if (value !== null && value !== '') {
         process.env[key] = value
       }

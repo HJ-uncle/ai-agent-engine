@@ -81,15 +81,8 @@ export async function utilityRoutes(fastify: FastifyInstance) {
     try {
       const requested = model?.trim() || undefined
       const tenantId = getTenantId(req)
-      let resolvedModel
-      try {
-        // Keep utility calls on the same tenant-aware model/capability resolution path
-        // as the main chat. This also avoids passing an empty model override below.
-        resolvedModel = await resolveModelConfig({ tenantId, model: requested })
-      } catch (err) {
-        logger.warn({ err, model: requested, tenantId }, '[utility/chat] 模型解析失败，回退默认配置')
-        resolvedModel = await resolveModelConfig({ tenantId })
-      }
+      // A selected model with unusable credentials must not send this prompt through a different account.
+      const resolvedModel = await resolveModelConfig({ tenantId, model: requested })
       const adapter = createAdapterFromResolved(resolvedModel)
       const utilityThinking = utilityThinkingConfig(resolvedModel.model, resolvedModel.provider, resolvedModel.baseUrl, resolvedModel.apiFormat)
       const isReasoningModel = Boolean(resolvedModel.capabilities?.thinking)

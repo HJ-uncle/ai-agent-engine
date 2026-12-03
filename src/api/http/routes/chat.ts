@@ -18,6 +18,7 @@ import { SQLiteConversationHistory } from '../../../storage/conversation/index.j
 import { createConversationHistory } from '../../../storage/conversation/factory.js'
 import { createLLMAdapterWithDbConfig } from '../../../core/llm-adapter/index.js'
 import { resolveModelConfig, createAdapterFromResolved } from '../../../core/llm-adapter/resolve-model.js'
+import { ModelCredentialError } from '../../../utils/encryption.js'
 import type { ApiFormat } from '../../../core/llm-adapter/protocol.js'
 import { RequestBudget } from '../../../core/subagent/budget.js'
 import { logRequestDispatch } from '../../../core/llm-adapter/dispatch-diagnostics.js'
@@ -72,6 +73,8 @@ import { tenantConfigStore } from '../../../storage/sqlite/tenant-config.js'
 import { estimateTokens } from '../../../core/utils/tokens.js'
 import { searchChunks } from '../../../storage/knowledge/kb-repo.js'
 import { ModelsStore } from '../../../storage/sqlite/models.js'
+import { findModelForUse } from '../../../storage/models/credential-view.js'
+import { ModelGatewayStore, resolveModelGatewayCredential } from '../../../storage/models/model-gateways.js'
 import { resolveCapabilities, loadDbCapabilityOverrides } from '../../../core/model-capabilities/index.js'
 import { extractAndStoreMemories, reserveMemoryExtraction, buildMemoryRecallBlock, maintainMemoryEmbeddings } from '../../../middleware/memory/index.js'
 import { getSessionMemorySettings, setSessionMemoryScope, type MemoryMode } from '../../../storage/memory/settings.js'
@@ -124,6 +127,8 @@ interface ChatBody {
    * 用于桌面客户端等需要按会话即时切换模型的场景。
    */
   model?: string
+  /** Exact gateway model configuration; never replaces legacy model/modelId. */
+  modelRef?: string
   /**
    * 子代理专用模型（可选）：subagent 工具未显式指定 model 时优先用它，
    * 再回退到主会话模型。用于「主对话强模型 + 子任务便宜模型」的省钱组合。
@@ -609,6 +614,7 @@ export async function chatRoutes(fastify: FastifyInstance, options: ChatRouteOpt
           workspaceBindingEpoch: { type: 'string' },
           ragTopK: { type: 'number' },
           model: { type: 'string' },
+          modelRef: { type: 'string' },
           subagentModel: { type: 'string' },
           utilityModel: { type: 'string' },
           modelApiKey: { type: 'string' },
@@ -818,6 +824,7 @@ export async function chatRoutes(fastify: FastifyInstance, options: ChatRouteOpt
       attachments, 
       ragTopK = 3, 
       model: requestedModel,
+      modelRef: requestedModelRef,
       subagentModel: requestedSubagentModel,
       utilityModel: requestedUtilityModel,
       modelApiKey: requestedApiKey,
@@ -1252,7 +1259,9 @@ export async function chatRoutes(fastify: FastifyInstance, options: ChatRouteOpt
     const plainTextQuery = knowledgeSearchQuery(extractPlainText(message))
 
     const currentModelName = effectiveModel ?? process.env.LLM_PRIMARY_MODEL ?? process.env.LLM_MODEL ?? '当前配置 of AI'
-    
+    const gatewayStore = new ModelGatewayStore()
+    const gatewayModel = requestedModelRef ? await gatewayStore.getModelById(requestedModelRef, tenantId) : null
+    if (requestedModelRef && (!gatewayModel || !gatewayModel.isEnabled)) return reply.code(409).send(fail(40900, '所选网关模型已不可用，请重新选择模型。'))
     // Check thinking mode support
     let finalThinkingConfig: Record<string, unknown> | null = null
     let finalResponseThinkingField: string | null = null
@@ -1260,33 +1269,37 @@ export async function chatRoutes(fastify: FastifyInstance, options: ChatRouteOpt
     let modelBaseUrl: string | undefined = undefined
     let modelProvider: string | undefined = undefined
     let modelApiFormat: ApiFormat | undefined
-    // 实际传给 LLM adapter 的 model 名（当 DB 配置不可用时，回退到 env 的 primaryModel）
+    // An explicit gateway stays bound to its configuration ID until adapter resolution.
     let resolvedModel: string | undefined = effectiveModel
 
     const modelsStore = new ModelsStore()
-    const availableModels = await modelsStore.getModels(tenantId)
-    const modelInfo = availableModels.find(m => m.modelId === currentModelName)
+    let modelInfo: Awaited<ReturnType<typeof findModelForUse>>
+    let gatewayCredential: Awaited<ReturnType<typeof resolveModelGatewayCredential>> | undefined
+    try {
+      if (gatewayModel) gatewayCredential = await resolveModelGatewayCredential(gatewayStore.store, gatewayModel)
+      else modelInfo = await findModelForUse(modelsStore, tenantId, currentModelName)
+    } catch (error) {
+      if (error instanceof ModelCredentialError) {
+        reqLogger.warn({ code: error.code }, 'Selected model credential is unavailable')
+        return reply.code(503).send(fail(50301, error.message, { reason: error.code }))
+      }
+      throw error
+    }
     const whitelists = await modelsStore.getWhitelists()
     const whitelistInfo = whitelists.find(m => m.modelId === currentModelName)
 
-    if (modelInfo) {
-      if (modelInfo.apiKey) {
-        // apiKey 正常 → 使用 DB 完整配置（agent model 优先级最高）
-        modelApiKey = modelInfo.apiKey
-        if (modelInfo.baseUrl) modelBaseUrl = modelInfo.baseUrl
-        if (modelInfo.provider) modelProvider = modelInfo.provider
-        modelApiFormat = modelInfo.apiFormat
-        reqLogger.info({ model: currentModelName, provider: modelInfo.provider, hasApiKey: true, baseUrl: modelInfo.baseUrl }, 'Using model config from DB (agent model takes priority)')
-      } else {
-        // apiKey 解密失败 → DB 配置不可用，model 名也一起回退到 env primaryModel
-        // 避免 agent model 名 + env endpoint 不匹配（如 qwen3.5-plus 发到 fp8 endpoint → 404）
-        const envPrimaryModel = process.env.LLM_PRIMARY_MODEL ?? process.env.LLM_MODEL
-        resolvedModel = envPrimaryModel  // 回退到 env 的 model 名
-        reqLogger.warn(
-          { agentModel: currentModelName, fallbackModel: envPrimaryModel, baseUrl: modelInfo.baseUrl },
-          'Model found in DB but apiKey is empty (decryption failed or key not set). Falling back to env model+config. Please re-enter the API Key in Models management page.'
-        )
-      }
+    if (gatewayModel) {
+      modelApiKey = gatewayCredential?.apiKey
+      modelBaseUrl = gatewayModel.baseUrl
+      modelProvider = gatewayModel.provider
+      modelApiFormat = gatewayModel.apiFormat
+      resolvedModel = gatewayModel.id
+    } else if (modelInfo) {
+      modelApiKey = modelInfo.apiKey
+      modelBaseUrl = modelInfo.baseUrl
+      modelProvider = modelInfo.provider
+      modelApiFormat = modelInfo.apiFormat
+      reqLogger.info({ model: currentModelName, provider: modelInfo.provider }, 'Using selected model configuration')
     } else {
       reqLogger.warn(
         { model: currentModelName, fallbackBaseUrl: process.env.OPENAI_BASE_URL ? 'env:OPENAI_BASE_URL' : 'none' },
@@ -1298,17 +1311,17 @@ export async function chatRoutes(fastify: FastifyInstance, options: ChatRouteOpt
     // 客户端把自己 UI 上选中的 (apiKey/baseUrl/provider) 直接随
     // 请求下发，agent-engine 以请求级凭证完全覆盖 DB / env，避免后端配置漂移导致 401。
     // 仅当传入字段为非空字符串时覆盖；任何字段缺失则保留 DB / env 的回退。
-    if (typeof requestedApiKey === 'string' && requestedApiKey.trim()) {
+    if (typeof requestedApiKey === 'string' && requestedApiKey.trim() && !gatewayModel) {
       modelApiKey = requestedApiKey.trim()
     }
-    if (typeof requestedBaseUrl === 'string' && requestedBaseUrl.trim()) {
+    if (typeof requestedBaseUrl === 'string' && requestedBaseUrl.trim() && !gatewayModel) {
       modelBaseUrl = requestedBaseUrl.trim()
     }
-    if (typeof requestedProvider === 'string' && requestedProvider.trim()) {
+    if (typeof requestedProvider === 'string' && requestedProvider.trim() && !gatewayModel) {
       modelProvider = requestedProvider.trim()
     }
     // 当客户端显式传 model 且与 DB resolved 不同时，确保我们用客户端版本调用 LLM
-    if (typeof requestedModel === 'string' && requestedModel.trim()) {
+    if (typeof requestedModel === 'string' && requestedModel.trim() && !gatewayModel) {
       resolvedModel = requestedModel.trim()
     }
     if (
@@ -1349,7 +1362,7 @@ export async function chatRoutes(fastify: FastifyInstance, options: ChatRouteOpt
 
     // ── 统一能力检测（vision/thinking/toolCalling/...） ────────────────────
     // 优先级：request.capabilities > db (models 表 capabilities 列 + system_config) > 内置规则
-    const dbCapOverrides = modelInfo?.capabilities ?? await loadDbCapabilityOverrides(currentModelName)
+    const dbCapOverrides = gatewayModel?.capabilities ?? modelInfo?.capabilities ?? await loadDbCapabilityOverrides(currentModelName)
     const modelCaps = resolveCapabilities({
       model: currentModelName,
       baseUrl: effectiveBaseUrl,
@@ -1769,7 +1782,7 @@ export async function chatRoutes(fastify: FastifyInstance, options: ChatRouteOpt
 
         ctx.resolvedModel = await resolveModelConfig({ tenantId, model: resolvedModel, overrides: {
           apiKey: modelApiKey, baseUrl: modelBaseUrl, provider: modelProvider, apiFormat: modelApiFormat,
-          capabilities: modelCaps, extraHeaders: requestedExtraHeaders,
+          capabilities: modelCaps, extraHeaders: gatewayModel ? undefined : requestedExtraHeaders,
           thinkingEnabled, reasoningEffort: effectiveReasoningEffort, thinkingConfig: finalThinkingConfig, responseThinkingField: finalResponseThinkingField,
         } })
         const llm = createAdapterFromResolved(ctx.resolvedModel)

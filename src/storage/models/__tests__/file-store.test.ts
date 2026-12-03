@@ -48,6 +48,43 @@ describe('FileModelsStore', () => {
     expect(await store.getModelById(created.id, 'default')).toMatchObject({ modelId: 'file-model', apiKey: 'synthetic-file-model-key-1234' })
   })
 
+  it('reopens the persisted model credential with the same engine key', async () => {
+    const created = await new FileModelsStore(root).createModel(model())
+    const restartedStore = new FileModelsStore(root)
+    await expect(restartedStore.getModelById(created.id, 'default')).resolves.toMatchObject({
+      id: created.id,
+      apiKey: 'synthetic-file-model-key-1234',
+    })
+  })
+
+  it('reports an unreadable saved credential instead of treating it as absent', async () => {
+    const created = await new FileModelsStore(root).createModel(model())
+    const secretsFile = path.join(root, 'secrets', 'models.json')
+    const document = JSON.parse(fs.readFileSync(secretsFile, 'utf8'))
+    const saved = document.values[`model/${created.id}/api-key`]
+    const [iv, authTag, ciphertext] = saved.split(':')
+    const tamperedTag = `${authTag[0] === '0' ? '1' : '0'}${authTag.slice(1)}`
+    expect(iv).toMatch(/^[0-9a-f]{24}$/)
+    expect(ciphertext).toMatch(/^[0-9a-f]+$/)
+    document.values[`model/${created.id}/api-key`] = `${iv}:${tamperedTag}:${ciphertext}`
+    fs.writeFileSync(secretsFile, JSON.stringify(document))
+
+    await expect(new FileModelsStore(root).getModels('default')).rejects.toMatchObject({
+      code: 'MODEL_CREDENTIAL_UNREADABLE',
+      message: expect.stringContaining('配置仍然保留'),
+    })
+    expect(fs.readFileSync(secretsFile, 'utf8')).toContain(tamperedTag)
+  })
+
+  it('does not describe an absent or legacy plaintext credential as a decryption failure', async () => {
+    const created = await new FileModelsStore(root).createModel(model())
+    const secretsFile = path.join(root, 'secrets', 'models.json')
+    const document = JSON.parse(fs.readFileSync(secretsFile, 'utf8'))
+    delete document.values[`model/${created.id}/api-key`]
+    fs.writeFileSync(secretsFile, JSON.stringify(document))
+    await expect(new FileModelsStore(root).getModels('default')).resolves.toMatchObject([{ apiKey: '' }])
+  })
+
   it('supports update, soft delete, and restore without losing the identity', async () => {
     const store = new FileModelsStore(root)
     const created = await store.createModel(model())

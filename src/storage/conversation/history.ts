@@ -119,6 +119,8 @@ function rowToMessage(row: Row): Message & { conversationId?: string } {
       /* ignore malformed JSON */
     }
   }
+  const thoughtSignature = msg.metadata?.providerToolSignature
+  if (typeof thoughtSignature === 'string') delete msg.metadata.providerToolSignature
   restoreModelInputContent(msg)
   // Controller bodies are submitted as text, including literal JSON. Their
   // separate provider snapshot must not turn display text into content blocks.
@@ -139,6 +141,7 @@ function rowToMessage(row: Row): Message & { conversationId?: string } {
           id: tool_call_id ?? '',
           name: resolvedName,
           args: parsed,
+          ...(typeof thoughtSignature === 'string' && thoughtSignature ? { thoughtSignature } : {}),
         }
       }
     } catch {
@@ -256,7 +259,7 @@ export class SQLiteConversationHistory implements ConversationHistory {
         message.tokens ?? 0,
         message.usage ? JSON.stringify(message.usage) : null,
         message.modelId ?? null,
-        serializeMessageMetadata(message),
+        serializeMessageMetadata(message.toolCall?.thoughtSignature ? { ...message, metadata: { ...message.metadata, providerToolSignature: message.toolCall.thoughtSignature } } : message),
         createdAt,
         ctx.tenantId, ctx.sessionId, messageId,
         ctx.tenantId, ctx.sessionId, messageId,

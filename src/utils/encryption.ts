@@ -33,6 +33,26 @@ export function encrypt(text: string): string {
   return `${iv.toString('hex')}:${authTag}:${encrypted}`
 }
 
+export class ModelCredentialError extends Error {
+  constructor(readonly code: 'MODEL_CREDENTIAL_UNREADABLE' | 'MODEL_CREDENTIAL_MISSING', message: string) {
+    super(message)
+  }
+}
+
+export class ModelCredentialMissingError extends ModelCredentialError {
+  constructor() {
+    super('MODEL_CREDENTIAL_MISSING', '这个模型的 API Key 未配置。请在模型设置中填写，或选择其他模型。')
+    this.name = 'ModelCredentialMissingError'
+  }
+}
+
+export class ModelCredentialDecryptionError extends ModelCredentialError {
+  constructor() {
+    super('MODEL_CREDENTIAL_UNREADABLE', '已保存的模型 API Key 无法解密。模型配置仍然保留，请确认引擎使用了原来的加密密钥；若密钥已变更，请在模型设置中重新填写 API Key。')
+    this.name = 'ModelCredentialDecryptionError'
+  }
+}
+
 export function decrypt(encryptedData: string): string {
   const parts = encryptedData.split(':')
   if (parts.length !== 3) {

@@ -1,0 +1,194 @@
+export const MODEL_GATEWAY_FILE_LIMIT_BYTES = 512 * 1024
+export const MODEL_GATEWAY_LIMIT = 32
+export const MODELS_PER_GATEWAY_LIMIT = 200
+export const IMPORTED_MODELS_LIMIT = 1000
+export const MODEL_GATEWAY_SCHEMA_VERSION = 1
+
+export type ModelGatewayApiFormat = 'openai-responses' | 'openai' | 'anthropic'
+export type ModelGatewayAuthType = 'bearer' | 'api-key' | 'none'
+
+export interface ModelGatewayDocument {
+  kind: 'aether-model-gateways'
+  schemaVersion: 1
+  gateways: ModelGatewayInput[]
+}
+
+export interface ModelGatewayInput {
+  key: string
+  name: string
+  apiFormat: ModelGatewayApiFormat
+  baseUrl: string
+  /** Explicit, per-connection consent for a trusted desktop-owned engine. */
+  allowInsecureHttp?: boolean
+  auth: {
+    type: ModelGatewayAuthType
+    requiredHeaders?: string[]
+  }
+  models: Array<{
+    modelId: string
+    displayName?: string
+  }>
+}
+
+export interface ModelGatewaySecrets {
+  apiKey?: string
+  extraHeaders?: Record<string, string>
+}
+
+export interface ModelGateway extends Omit<ModelGatewayInput, 'models'> {
+  id: string
+  tenantId: string
+  revision: number
+  hasApiKey: boolean
+  configuredHeaders: string[]
+}
+
+export interface ModelGatewayImportSummary {
+  gatewayId: string
+  gatewayKey: string
+  revision: number
+  created: Array<{ id: string; modelId: string }>
+  existing: Array<{ id: string; modelId: string }>
+  tombstoned: Array<{ id: string; modelId: string }>
+}
+
+export class ModelGatewayError extends Error {
+  constructor(readonly code: 'INVALID_GATEWAY_CONFIG' | 'DUPLICATE_GATEWAY_KEY' | 'MODEL_GATEWAY_KEY_CONFLICT' | 'MODEL_GATEWAY_UNSUPPORTED' | 'MODEL_GATEWAY_NOT_FOUND', message: string, readonly path?: string) {
+    super(path ? `${path}：${message}` : message)
+    this.name = 'ModelGatewayError'
+  }
+}
+
+const formats = new Set<ModelGatewayApiFormat>(['openai-responses', 'openai', 'anthropic'])
+const authTypes = new Set<ModelGatewayAuthType>(['bearer', 'api-key', 'none'])
+const objectKeys = {
+  root: ['kind', 'schemaVersion', 'gateways'],
+  gateway: ['key', 'name', 'apiFormat', 'baseUrl', 'allowInsecureHttp', 'auth', 'models'],
+  auth: ['type', 'requiredHeaders'],
+  model: ['modelId', 'displayName'],
+}
+
+function object(value: unknown, allowed: string[], path: string): Record<string, unknown> {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) throw new ModelGatewayError('INVALID_GATEWAY_CONFIG', '必须是对象。', path)
+  const source = value as Record<string, unknown>
+  for (const key of Object.keys(source)) {
+    if (!allowed.includes(key)) throw new ModelGatewayError('INVALID_GATEWAY_CONFIG', `不支持字段「${key}」，请检查配置版本或拼写。`, path)
+  }
+  return source
+}
+
+function text(value: unknown, path: string, limit: number): string {
+  if (typeof value !== 'string' || !value.trim() || value.trim().length > limit || /[\u0000-\u001f\u007f]/.test(value)) {
+    throw new ModelGatewayError('INVALID_GATEWAY_CONFIG', `必须是 1–${limit} 个字符，不能包含控制字符。`, path)
+  }
+  return value.trim()
+}
+
+export function normalizeGatewayBaseUrl(value: unknown, path = 'baseUrl', allowInsecureHttp = false): string {
+  if (typeof value !== 'string' || !value.trim() || value.length > 2048) throw new ModelGatewayError('INVALID_GATEWAY_CONFIG', '必须是 HTTPS API 前缀，最长 2048 字符。', path)
+  let url: URL
+  try { url = new URL(value) } catch { throw new ModelGatewayError('INVALID_GATEWAY_CONFIG', '必须是有效的 HTTPS 地址。', path) }
+  if (url.protocol !== 'https:' && !(allowInsecureHttp && url.protocol === 'http:')) {
+    throw new ModelGatewayError('INVALID_GATEWAY_CONFIG', '必须使用 HTTPS；可信本机引擎接入内网网关时，请显式设置 allowInsecureHttp 并确认内网地址。', path)
+  }
+  if (!url.hostname || url.username || url.password || url.search || url.hash) throw new ModelGatewayError('INVALID_GATEWAY_CONFIG', '不能包含用户名、密码、查询或片段。', path)
+  if (!/^[a-z0-9.-]+$/i.test(url.hostname) || url.pathname.includes('//') || /(?:^|\/)\.{1,2}(?:\/|$)/.test(url.pathname) || url.pathname.includes('\\')) {
+    throw new ModelGatewayError('INVALID_GATEWAY_CONFIG', '地址或路径格式无效。', path)
+  }
+  if (/(?:^|\/)responses\/?$/i.test(url.pathname)) throw new ModelGatewayError('INVALID_GATEWAY_CONFIG', '请填写 API 前缀，不要填写完整的 /responses 调用端点。', path)
+  url.pathname = url.pathname.replace(/\/+$/, '')
+  return url.toString().replace(/\/$/, '')
+}
+
+export function normalizeGateway(value: unknown, index = 0): ModelGatewayInput {
+  const path = `gateways[${index}]`
+  const source = object(value, objectKeys.gateway, path)
+  if (typeof source.key !== 'string' || !/^[a-z0-9]+(?:-[a-z0-9]+)*$/.test(source.key) || source.key.length > 64) {
+    throw new ModelGatewayError('INVALID_GATEWAY_CONFIG', '网关标识须为 1–64 个小写字母、数字或单连字符，不能以连字符开头或结尾。', `${path}.key`)
+  }
+  const name = text(source.name, `${path}.name`, 64)
+  if (source.allowInsecureHttp !== undefined && source.allowInsecureHttp !== true) throw new ModelGatewayError('INVALID_GATEWAY_CONFIG', '明文内网连接须显式设置 allowInsecureHttp: true。', `${path}.allowInsecureHttp`)
+  if (typeof source.apiFormat !== 'string' || !formats.has(source.apiFormat as ModelGatewayApiFormat)) throw new ModelGatewayError('INVALID_GATEWAY_CONFIG', '协议须明确选择 openai-responses、openai 或 anthropic，不能自动切换。', `${path}.apiFormat`)
+  const auth = object(source.auth, objectKeys.auth, `${path}.auth`)
+  if (typeof auth.type !== 'string' || !authTypes.has(auth.type as ModelGatewayAuthType)) throw new ModelGatewayError('INVALID_GATEWAY_CONFIG', '鉴权方式须为 bearer、api-key 或 none。', `${path}.auth.type`)
+  if (auth.type === 'api-key' && source.apiFormat !== 'anthropic') throw new ModelGatewayError('INVALID_GATEWAY_CONFIG', 'api-key 鉴权只适用于 anthropic 协议。', `${path}.auth.type`)
+  if (auth.type !== 'api-key' && source.apiFormat === 'anthropic') throw new ModelGatewayError('INVALID_GATEWAY_CONFIG', 'anthropic 协议请使用 api-key 鉴权。', `${path}.auth.type`)
+  if (source.apiFormat === 'openai-responses' && auth.type !== 'bearer') throw new ModelGatewayError('INVALID_GATEWAY_CONFIG', 'openai-responses 首版使用 bearer 鉴权。', `${path}.auth.type`)
+  const headers = auth.requiredHeaders ?? []
+  if (!Array.isArray(headers) || headers.length > 16) throw new ModelGatewayError('INVALID_GATEWAY_CONFIG', '最多声明 16 个请求头名称。', `${path}.auth.requiredHeaders`)
+  const headerSet = new Set<string>()
+  for (const header of headers) {
+    if (typeof header !== 'string' || !/^[A-Za-z0-9][A-Za-z0-9-]{0,63}$/.test(header)) throw new ModelGatewayError('INVALID_GATEWAY_CONFIG', '请求头名称只能包含英文字母、数字和连字符，最长 64 字符。', `${path}.auth.requiredHeaders`)
+    const normalized = header.toLowerCase()
+    if (['authorization', 'x-api-key', 'cookie', 'host', 'content-length', 'transfer-encoding', 'connection', 'proxy-authorization'].includes(normalized)
+      || normalized.startsWith('forwarded') || normalized.startsWith('x-forwarded-') || normalized.startsWith('x-aether-')) {
+      throw new ModelGatewayError('INVALID_GATEWAY_CONFIG', `请求头「${header}」不能在导入配置中覆盖。`, `${path}.auth.requiredHeaders`)
+    }
+    if (headerSet.has(normalized)) throw new ModelGatewayError('INVALID_GATEWAY_CONFIG', `请求头「${header}」重复声明。`, `${path}.auth.requiredHeaders`)
+    headerSet.add(normalized)
+  }
+  if (auth.type === 'none' && headerSet.size) throw new ModelGatewayError('INVALID_GATEWAY_CONFIG', '无鉴权网关不能声明请求头。', `${path}.auth.requiredHeaders`)
+  if (!Array.isArray(source.models) || source.models.length > MODELS_PER_GATEWAY_LIMIT) throw new ModelGatewayError('INVALID_GATEWAY_CONFIG', `必须是包含最多 ${MODELS_PER_GATEWAY_LIMIT} 个模型的数组。`, `${path}.models`)
+  const modelSet = new Set<string>()
+  const models = source.models.map((entry, modelIndex) => {
+    const model = object(entry, objectKeys.model, `${path}.models[${modelIndex}]`)
+    const modelId = text(model.modelId, `${path}.models[${modelIndex}].modelId`, 256)
+    if (/\s/.test(modelId)) throw new ModelGatewayError('INVALID_GATEWAY_CONFIG', '模型 ID 不能包含空白字符。', `${path}.models[${modelIndex}].modelId`)
+    if (modelSet.has(modelId)) throw new ModelGatewayError('INVALID_GATEWAY_CONFIG', '与同一网关下其他模型重复。', `${path}.models[${modelIndex}].modelId`)
+    modelSet.add(modelId)
+    if (model.displayName !== undefined && (typeof model.displayName !== 'string' || !model.displayName.trim() || model.displayName.trim().length > 128 || /[\u0000-\u001f\u007f]/.test(model.displayName))) {
+      throw new ModelGatewayError('INVALID_GATEWAY_CONFIG', '填写时须为 1–128 个字符，不能包含控制字符。', `${path}.models[${modelIndex}].displayName`)
+    }
+    return { modelId, ...(model.displayName !== undefined ? { displayName: model.displayName.trim() } : {}) }
+  })
+  return { key: source.key, name, apiFormat: source.apiFormat as ModelGatewayApiFormat, baseUrl: normalizeGatewayBaseUrl(source.baseUrl, `${path}.baseUrl`, source.allowInsecureHttp === true),
+    ...(source.allowInsecureHttp ? { allowInsecureHttp: true } : {}),
+    auth: { type: auth.type as ModelGatewayAuthType, ...(headers.length ? { requiredHeaders: [...headerSet].sort() } : {}) }, models }
+}
+
+export function parseModelGatewayDocument(value: unknown): ModelGatewayDocument {
+  const root = object(value, objectKeys.root, '配置文件')
+  if (root.kind !== 'aether-model-gateways') throw new ModelGatewayError('INVALID_GATEWAY_CONFIG', 'kind 必须是 aether-model-gateways。CC Switch 目录请使用模型目录导入入口。', 'kind')
+  if (root.schemaVersion !== 1 || !Number.isInteger(root.schemaVersion)) throw new ModelGatewayError('INVALID_GATEWAY_CONFIG', `仅支持版本 ${MODEL_GATEWAY_SCHEMA_VERSION}，请升级客户端或使用对应版本的配置。`, 'schemaVersion')
+  if (!Array.isArray(root.gateways) || !root.gateways.length || root.gateways.length > MODEL_GATEWAY_LIMIT) throw new ModelGatewayError('INVALID_GATEWAY_CONFIG', `须包含 1–${MODEL_GATEWAY_LIMIT} 个网关。`, 'gateways')
+  const gateways = root.gateways.map((entry, index) => normalizeGateway(entry, index))
+  if (gateways.reduce((count, gateway) => count + gateway.models.length, 0) > IMPORTED_MODELS_LIMIT) throw new ModelGatewayError('INVALID_GATEWAY_CONFIG', `最多包含 ${IMPORTED_MODELS_LIMIT} 个模型。`, 'gateways')
+  const seen = new Map<string, number>()
+  gateways.forEach((gateway, index) => {
+    const previous = seen.get(gateway.key)
+    if (previous !== undefined) throw new ModelGatewayError('DUPLICATE_GATEWAY_KEY', `网关标识 ${gateway.key} 在第 ${previous + 1} 和第 ${index + 1} 项重复。请合并这两条配置，或为其中一条使用不同标识。`, 'gateways')
+    seen.set(gateway.key, index)
+  })
+  return { kind: 'aether-model-gateways', schemaVersion: 1, gateways }
+}
+
+/** A matching key may add models, but can never redirect an existing credential. */
+export function assertMatchingGateway(previous: ModelGatewayInput, next: ModelGatewayInput): void {
+  const normalizedPrevious = normalizeGateway(previous)
+  if (normalizedPrevious.baseUrl !== next.baseUrl || normalizedPrevious.apiFormat !== next.apiFormat || normalizedPrevious.auth.type !== next.auth.type
+    || Boolean(normalizedPrevious.allowInsecureHttp) !== Boolean(next.allowInsecureHttp)
+    || JSON.stringify(normalizedPrevious.auth.requiredHeaders ?? []) !== JSON.stringify(next.auth.requiredHeaders ?? [])) {
+    throw new ModelGatewayError('MODEL_GATEWAY_KEY_CONFLICT', `网关标识 ${next.key} 已存在，但 API 地址、协议或鉴权方式与已保存配置不同。原配置未更改，已有凭据不会发往新地址。若要接入新网关，请使用不同的 key；若要补充原网关的模型，请保持连接配置一致。`, 'gateways.key')
+  }
+}
+
+export function validateGatewaySecrets(input: ModelGatewayInput, secrets?: ModelGatewaySecrets): ModelGatewaySecrets {
+  const result: ModelGatewaySecrets = {}
+  if (secrets?.apiKey !== undefined) {
+    if (typeof secrets.apiKey !== 'string' || !secrets.apiKey.trim() || secrets.apiKey.trim().length > 4096 || /[\r\n\u0000]/.test(secrets.apiKey)) throw new ModelGatewayError('INVALID_GATEWAY_CONFIG', 'API Key 须为 1–4096 个字符，不能含换行。', 'credentials.apiKey')
+    if (input.auth.type === 'none') throw new ModelGatewayError('INVALID_GATEWAY_CONFIG', '无鉴权网关不需要 API Key。', 'credentials.apiKey')
+    result.apiKey = secrets.apiKey.trim()
+  }
+  if (secrets?.extraHeaders !== undefined) {
+    if (!secrets.extraHeaders || typeof secrets.extraHeaders !== 'object' || Array.isArray(secrets.extraHeaders)) throw new ModelGatewayError('INVALID_GATEWAY_CONFIG', '附加请求头格式无效。', 'credentials.extraHeaders')
+    const expected = new Set(input.auth.requiredHeaders ?? [])
+    const headers: Record<string, string> = {}
+    for (const [name, value] of Object.entries(secrets.extraHeaders)) {
+      if (!expected.has(name.toLowerCase())) throw new ModelGatewayError('INVALID_GATEWAY_CONFIG', `附加头 ${name} 未在配置中声明。`, 'credentials.extraHeaders')
+      if (typeof value !== 'string' || !value.trim() || value.length > 4096 || /[\r\n\u0000-\u001f\u007f]/.test(value)) throw new ModelGatewayError('INVALID_GATEWAY_CONFIG', `附加头 ${name} 的值无效。`, 'credentials.extraHeaders')
+      headers[name.toLowerCase()] = value
+    }
+    if (Object.keys(headers).length) result.extraHeaders = headers
+  }
+  return result
+}

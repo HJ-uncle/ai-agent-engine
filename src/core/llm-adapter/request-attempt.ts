@@ -5,13 +5,21 @@ import type { LLMAdapterOptions, RequestAttemptUsage } from './types.js'
 import { isAbortError, throwIfAborted } from '../utils/abort.js'
 import { estimateProviderRequestInput } from '../utils/multimodal-context.js'
 
+function finalWireObservation(request: { model?: unknown; messages?: unknown; tools?: unknown; system?: unknown; input?: unknown; instructions?: unknown }) {
+  if (!('input' in request) && !('instructions' in request)) return request
+  // Request-budget accounting expects a message-shaped diagnostic, not a second
+  // provider-specific serializer. Serialize only for counting/hashing locally.
+  return { model: request.model, tools: request.tools, system: request.instructions,
+    messages: [{ role: 'user', content: JSON.stringify(request.input ?? '') }] }
+}
+
 /** Use the same final wire estimate for admission, output capacity and observation. */
 export function prepareRequestContext(options: LLMAdapterOptions | undefined,
-  request: { model?: unknown; messages?: unknown; tools?: unknown; system?: unknown }, wireMaxTokens?: number): LLMAdapterOptions {
-  const requestInputTokenEstimate = Math.max(options?.requestInputTokenEstimate ?? 0, estimateProviderRequestInput(request))
+  request: { model?: unknown; messages?: unknown; tools?: unknown; system?: unknown; input?: unknown; instructions?: unknown }, wireMaxTokens?: number): LLMAdapterOptions {
+  const requestInputTokenEstimate = Math.max(options?.requestInputTokenEstimate ?? 0, estimateProviderRequestInput(finalWireObservation(request)))
   const contextWindow = options?.contextWindow
   const result = { ...options, model: String(request.model ?? options?.model ?? ''), requestInputTokenEstimate,
-    requestDispatchDiagnostic: requestDispatchDiagnostic(request, options?.requestStage, options?.requestContext) }
+    requestDispatchDiagnostic: requestDispatchDiagnostic(finalWireObservation(request), options?.requestStage, options?.requestContext) }
   if (typeof contextWindow === 'number' && Number.isFinite(contextWindow) && contextWindow > 0) {
     const remaining = Math.floor(contextWindow - requestInputTokenEstimate)
     if (remaining < 1) throw Object.assign(new Error('Provider request input exceeds its configured context window'),

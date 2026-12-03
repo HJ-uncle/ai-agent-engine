@@ -1,8 +1,10 @@
 import { ModelsStore } from '../../storage/sqlite/models.js'
+import { findModelForUse } from '../../storage/models/credential-view.js'
 import { loadDbCapabilityOverrides, resolveCapabilities, type ModelCapabilities } from '../model-capabilities/index.js'
 import { createLLMAdapter, resolveAdapterOptionsWithDbConfig, type CreateAdapterOptions } from './factory.js'
 import type { LLMAdapter } from './types.js'
 import { resolveThinkingFamily } from './thinking-family.js'
+import { ModelGatewayStore, resolveModelGatewayCredential } from '../../storage/models/model-gateways.js'
 
 /** This object holds credentials by memory reference. Never put it in history, events or logs. */
 export interface ResolvedModelConfig extends CreateAdapterOptions {
@@ -32,19 +34,30 @@ export async function resolveModelConfig({tenantId, model, parent, overrides}: R
   if (parent && (!requested || requested === parent.model) && !overrides) return parent
   // A changed model gets its own connection/capability resolution, never the parent's credentials.
   const store = new ModelsStore()
-  const records = await store.getModels(tenantId)
-  const record = requested ? records.find(value => value.isEnabled && (value.modelId === requested || value.id === requested)) : undefined
-  const resolved = await resolveAdapterOptionsWithDbConfig({
-    ...(record ? {model: record.modelId, provider: record.provider, apiKey: record.apiKey || undefined, baseUrl: record.baseUrl || undefined, apiFormat: record.apiFormat} : {model: requested}),
+  // Gateway models require an exact config ID. A bare upstream name never
+  // resolves to a gateway, so legacy conversations cannot switch targets.
+  const gatewayStore = new ModelGatewayStore()
+  const gatewayRecord = requested ? await gatewayStore.getModelById(requested, tenantId) : null
+  if (gatewayRecord && !gatewayRecord.isEnabled) throw new Error('该网关模型未启用，请先启用后重试。')
+  const record = gatewayRecord ? undefined : await findModelForUse(store, tenantId, requested, true)
+  const credential = gatewayRecord ? await resolveModelGatewayCredential(gatewayStore.store, gatewayRecord) : undefined
+  const resolved = gatewayRecord ? {
+    model: gatewayRecord.modelId, provider: gatewayRecord.provider, apiKey: credential?.apiKey, baseUrl: gatewayRecord.baseUrl,
+    apiFormat: gatewayRecord.apiFormat, capabilities: overrides?.capabilities, extraHeaders: credential?.extraHeaders,
+  } : await resolveAdapterOptionsWithDbConfig({
+    model: record?.modelId ?? requested,
     ...overrides,
-    // Callers assembling optional connection fields must not erase a saved format.
+    // Optional request fields must not erase a saved connection and fall through to another provider.
+    provider: overrides?.provider ?? record?.provider,
+    apiKey: overrides?.apiKey ?? record?.apiKey,
+    baseUrl: overrides?.baseUrl ?? record?.baseUrl,
     apiFormat: overrides?.apiFormat ?? record?.apiFormat,
   })
   const resolvedModel = resolved.model ?? requested ?? 'gpt-4o-mini'
   const provider = resolved.provider ?? 'openai'
   const capabilities = resolveCapabilities({
     model: resolvedModel, provider, baseUrl: resolved.baseUrl, apiFormat: resolved.apiFormat,
-    dbOverrides: record?.capabilities ?? await loadDbCapabilityOverrides(resolvedModel),
+    dbOverrides: gatewayRecord?.capabilities ?? record?.capabilities ?? await loadDbCapabilityOverrides(resolvedModel),
     overrides: overrides?.capabilities,
   })
   // Preserve intent across model changes without copying another provider's wire parameters.

@@ -81,7 +81,7 @@ export function projectReadonlyHistory(messages: Message[], executionMode: (call
         || metadata?.error || metadata?.change || metadata?.outputTruncated || metadata?.__aetherMicroCompactArchive) return false
       return !waitingOnActiveWork(call, { success: true, status: 'succeeded', output, metadata })
     })
-    if (!safeBatch) {
+    if (!safeBatch || assistants.some(at => messages[at].toolCall?.thoughtSignature)) {
       recent.clear()
       continue
     }

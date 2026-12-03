@@ -1,7 +1,7 @@
 import { FastifyInstance, FastifyRequest } from 'fastify'
 import { success, fail } from '../response.js'
 import { loadSecurityConfig, saveSecurityConfig, WebFetchConfig } from '../../../tools/web-fetch/security-config.js'
-import { systemConfigStore, SECRET_KEYS, BOOT_PATH_KEYS, TRUSTED_STARTUP_KEYS } from '../../../storage/sqlite/system-config.js'
+import { systemConfigStore, SECRET_KEYS, BOOT_PATH_KEYS, isTrustedStartupSetting } from '../../../storage/sqlite/system-config.js'
 import { requireRoles, hasRoleAccess } from '../../../auth/guards.js'
 import type { AuthContext } from '../../../auth/types.js'
 import { setGlobalToolPoolLimit } from '../../../core/utils/concurrency-pool.js'
@@ -98,7 +98,7 @@ export async function settingsRoutes(fastify: FastifyInstance) {
       MAX_FILE_SIZE_BYTES: parseInt(getStr('MAX_FILE_SIZE_BYTES', String(MAX_FILE_SIZE)), 10),
       WEB_SEARCH_SERVER:   getStr('WEB_SEARCH_SERVER', 'http://127.0.0.1:8923'),
       // ── Workspace ────────────────────────────────────────────────────────
-      WORKSPACE_ROOT: getStr('WORKSPACE_ROOT', './workspace'),
+      WORKSPACE_ROOT: isTrustedStartupSetting('WORKSPACE_ROOT') ? process.env.WORKSPACE_ROOT ?? './workspace' : getStr('WORKSPACE_ROOT', './workspace'),
       // 空默认 = 自动探测 .aether/mcp.json（双层合并：项目级覆盖全局级）
       MCP_CONFIG_PATH: getStr('MCP_CONFIG_PATH', ''),
       // ── Observability ────────────────────────────────────────────────────
@@ -209,7 +209,7 @@ export async function settingsRoutes(fastify: FastifyInstance) {
       } catch { return reply.code(400).send(fail(400, 'EMBEDDING_BASE_URL must be an HTTP(S) service URL without credentials, query or fragment')) }
     }
 
-    const protectedKeys = Object.keys(updates).filter((key) => TRUSTED_STARTUP_KEYS.has(key))
+    const protectedKeys = Object.keys(updates).filter((key) => isTrustedStartupSetting(key))
     if (protectedKeys.length > 0) {
       return reply.code(400).send(fail(400, `启动信任配置只能由引擎启动环境设置: ${protectedKeys.join(', ')}`))
     }

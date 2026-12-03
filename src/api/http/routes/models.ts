@@ -1,15 +1,23 @@
+import OpenAI from 'openai'
 import type { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify'
 import { ModelIdentityConflictError, ModelsStore, type ModelConfig } from '../../../storage/sqlite/models.js'
+import { ModelCredentialError, ModelCredentialMissingError } from '../../../utils/encryption.js'
+import type { ModelCatalogEntry } from '../../../storage/models/credential-view.js'
 import { success, fail } from '../response.js'
 import { createLLMAdapter } from '../../../core/llm-adapter/factory.js'
 import { resolveCapabilities, type ModelCapabilities } from '../../../core/model-capabilities/index.js'
 import { capabilityPatchFromInput, mergeCapabilityOverrides, type CapabilityOverridePatch } from '../../../core/model-capabilities/overrides.js'
 import { effectiveContextWindow } from '../../../core/context-budget.js'
-import { normalizeApiFormat, type ApiFormat } from '../../../core/llm-adapter/protocol.js'
+import { normalizeApiFormat, usesNativeOllama, type ApiFormat } from '../../../core/llm-adapter/protocol.js'
+import { ModelGatewayStore, resolveModelGatewayCredential } from '../../../storage/models/model-gateways.js'
 
 type ApiFormatInput = ApiFormat | null | ''
 
-function presentModel(model: ModelConfig) {
+function presentModel({ apiKey, ...metadata }: ModelConfig) {
+  return presentCatalogModel({ ...metadata, apiKeyHint: apiKey ? '...' + apiKey.slice(-4) : '' })
+}
+
+function presentCatalogModel({ apiKeyHint, ...model }: ModelCatalogEntry) {
   const resolvedCapabilities = resolveCapabilities({
     model: model.modelId, baseUrl: model.baseUrl, provider: model.provider, apiFormat: model.apiFormat,
     dbOverrides: model.capabilities,
@@ -23,14 +31,24 @@ function presentModel(model: ModelConfig) {
     effectiveContextWindow: effectiveContextWindow(resolvedCapabilities.contextWindow),
     // Read alias for existing chat consumers; never write resolved values back as overrides.
     capabilities: resolvedCapabilities,
-    apiKey: model.apiKey ? `...${model.apiKey.slice(-4)}` : '',
+    apiKey: apiKeyHint,
   }
 }
 
 // ── Helpers ──────────────────────────────────────────────────────────────────
 const getTenantId = (req: FastifyRequest) => (req as any).authContext?.tenantId ?? 'default'
 
+function modelReadFailure(error: unknown, request: FastifyRequest, reply: FastifyReply) {
+  if (error instanceof ModelCredentialError) {
+    request.log.warn({ code: error.code }, 'Selected model credential is unavailable')
+    return reply.code(503).send(fail(50301, error.message, { reason: error.code }))
+  }
+  request.log.error('Model configuration read failed')
+  return reply.code(500).send(fail(50000, '模型配置读取失败，请稍后重试。'))
+}
+
 function modelWriteFailure(error: unknown, request: FastifyRequest, reply: FastifyReply) {
+  if (error instanceof ModelCredentialError) return modelReadFailure(error, request, reply)
   if (error instanceof ModelIdentityConflictError) {
     return reply.code(409).send(fail(40901, error.message, {
       reason: error.code,
@@ -78,11 +96,10 @@ export async function modelsRoutes(fastify: FastifyInstance) {
   // 2. GET /api/v1/models
   fastify.get('/api/v1/models', async (request, reply) => {
     const tenantId = getTenantId(request)
-    const models = await store.getModels(tenantId)
-    // Mask API keys；capabilities 与内置规则合并后再返回——DB 里存的是创建时的
-    // 快照（可能缺 contextWindow 等后加字段），纯直出会让读取方永远拿不到新字段。
-    const safeModels = models.map(presentModel)
-    return reply.code(200).send(success(safeModels))
+    try {
+      const [saved, gateways] = await Promise.all([store.getModelCatalog(tenantId), new ModelGatewayStore().getModels(tenantId)])
+      return reply.send(success([...saved.map(presentCatalogModel), ...gateways.map(presentModel)]))
+    } catch (error) { return modelReadFailure(error, request, reply) }
   })
 
   // 3. POST /api/v1/models
@@ -195,19 +212,40 @@ export async function modelsRoutes(fastify: FastifyInstance) {
     const tenantId = (request as any).authContext?.tenantId ?? 'default'
     const { id } = request.params
     
-    // Allows testing before saving by passing temporary key/url
-    let model = await store.getModelById(id, tenantId)
-    if (!model && id !== 'new') {
-      return reply.code(404).send(fail(40400, 'Model not found.'))
+    // A replacement key can be tested without decrypting or overwriting the damaged original.
+    const candidate = request.body?.apiKey?.trim()
+    const replacementKey = candidate && !candidate.startsWith('...') ? candidate : undefined
+    let model: ModelConfig | null = null
+    try {
+      if (id !== 'new' && replacementKey) {
+        const entry = (await store.getModelCatalog(tenantId, { reference: id })).find(row => row.id === id)
+        if (entry) {
+          const { apiKeyHint: _hint, credentialStatus: _status, ...metadata } = entry
+          model = { ...metadata, apiKey: replacementKey }
+        }
+      } else if (id !== 'new') model = await store.getModelById(id, tenantId)
+    } catch (error) { return modelReadFailure(error, request, reply) }
+    const gatewayStore = new ModelGatewayStore()
+    let gatewayModel: ModelConfig | null = null
+    if (!model) {
+      try { gatewayModel = await gatewayStore.getModelById(id, tenantId) }
+      catch (error) { return modelReadFailure(error, request, reply) }
+      if (!gatewayModel && id !== 'new') return reply.code(404).send(fail(40400, 'Model not found.'))
+      if (gatewayModel && Object.keys(request.body ?? {}).some(key => ['provider', 'modelId', 'apiKey', 'baseUrl', 'apiFormat'].includes(key))) {
+        return reply.code(400).send(fail(40001, '网关模型的连接配置由所属网关统一管理，不能在模型测试中覆盖。'))
+      }
     }
 
-    let apiKey = request.body?.apiKey || model?.apiKey || ''
-    let baseUrl = request.body?.baseUrl || model?.baseUrl || ''
-    let provider = request.body?.provider || model?.provider || 'openai' // default to openai adapter for custom testing
-    let modelId = request.body?.modelId || model?.modelId || 'test'
+    let gatewayCredential: Awaited<ReturnType<typeof resolveModelGatewayCredential>> | undefined
+    try { if (gatewayModel) gatewayCredential = await resolveModelGatewayCredential(gatewayStore.store, gatewayModel) }
+    catch (error) { return modelReadFailure(error, request, reply) }
+    const apiKey = gatewayModel ? gatewayCredential?.apiKey : replacementKey ?? model?.apiKey
+    let baseUrl = gatewayModel?.baseUrl || request.body?.baseUrl || model?.baseUrl || ''
+    let provider = gatewayModel?.provider || request.body?.provider || model?.provider || 'openai' // default to openai adapter for custom testing
+    let modelId = gatewayModel?.modelId || request.body?.modelId || model?.modelId || 'test'
     let apiFormat: ApiFormat
     try {
-      apiFormat = normalizeApiFormat(request.body?.apiFormat !== undefined ? request.body.apiFormat : model?.apiFormat)
+      apiFormat = normalizeApiFormat(gatewayModel?.apiFormat ?? (request.body?.apiFormat !== undefined ? request.body.apiFormat : model?.apiFormat))
     } catch (error) {
       return reply.code(400).send(fail(40001, error instanceof Error ? error.message : 'Invalid API format'))
     }
@@ -217,21 +255,21 @@ export async function modelsRoutes(fastify: FastifyInstance) {
       return reply.code(400).send(fail(40001, 'Invalid base URL. Use an http(s) URL without credentials or a fragment.'))
     }
 
+    if (model && !apiKey && !usesNativeOllama(provider, baseUrl, apiFormat)) return modelReadFailure(new ModelCredentialMissingError(), request, reply)
+
     // Use a short timeout for test
     try {
       const start = Date.now()
-      const adapter = createLLMAdapter({
+      const response = await createLLMAdapter({
         provider,
         model: modelId,
         apiKey,
         baseUrl,
         apiFormat,
-      })
-      
-      const response = await adapter.complete([
-        { role: 'user', content: 'Say "hello" and nothing else.' }
-      ])
-      
+        extraHeaders: gatewayCredential?.extraHeaders,
+      }).complete([{ role: 'user', content: 'Say "hello" and nothing else.' }])
+      if (!response.content?.trim() && !response.toolCalls?.length) throw new Error('模型返回了空响应，无法确认连接可用。')
+
       const latency = Date.now() - start
       
       return reply.code(200).send(success({
@@ -242,7 +280,9 @@ export async function modelsRoutes(fastify: FastifyInstance) {
     } catch (err: any) {
       return reply.code(200).send(success({
         success: false,
-        error: err.message
+        error: err instanceof OpenAI.APIConnectionError && err.cause instanceof Error
+          ? `无法连接模型服务：${err.cause.message}`
+          : err.message
       }))
     }
   })

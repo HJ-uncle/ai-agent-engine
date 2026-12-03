@@ -87,6 +87,17 @@ it('SQLite matches the first-user orphan filter and never selects payload column
   expect(await store.getActiveToolCallAnchor(ctx, key)).toEqual(key)
 })
 
+it.each(['sqlite', 'jsonl'] as const)('retains the provider tool signature on a cold %s reader', async backend => {
+  const store = backend === 'sqlite' ? new SQLiteConversationHistory() : new JSONLConversationHistory()
+  await store.append({ ...dispatch, toolCall: { ...dispatch.toolCall!, thoughtSignature: 'opaque-signature' } }, ctx)
+  if (backend === 'sqlite') {
+    const stored = await db.execute("SELECT metadata FROM conversations WHERE message_id='dispatch'")
+    expect(stored.rows[0]?.metadata).toContain('opaque-signature')
+  }
+  expect((await (backend === 'sqlite' ? new SQLiteConversationHistory() : new JSONLConversationHistory()).getFullHistory(ctx))[0]?.toolCall)
+    .toMatchObject({ id: key.toolCallId, thoughtSignature: 'opaque-signature' })
+})
+
 it('SQLite persists millisecond message and conditional tool-result times without rounding their order', async () => {
   const store = new SQLiteConversationHistory()
   await store.append({ id: 'precise-user', role: 'user', content: 'Start', createdAt: 2_000_000_000_101 }, ctx)

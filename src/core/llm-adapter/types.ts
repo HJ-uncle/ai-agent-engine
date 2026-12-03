@@ -7,6 +7,7 @@ export interface LLMResponse {
     id: string
     name: string
     args: Record<string, unknown>
+    thoughtSignature?: string
   }>
   promptTokens: number
   completionTokens: number
@@ -43,6 +44,7 @@ export interface LLMStreamChunk {
     name?: string
     args?: string
     index?: number
+    thoughtSignature?: string
   }>
   done: boolean
   finishReason?: 'stop' | 'tool_calls' | 'length' | 'error'

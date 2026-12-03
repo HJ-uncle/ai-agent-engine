@@ -8,6 +8,7 @@ import OpenAI from 'openai'
 import type { Headers as SdkHeaders } from 'openai/core'
 import { inspectionBody, inspectionPayload } from './data-inspection.js'
 import { preserveProviderStreamErrors } from './anthropic-stream-error.js'
+import { mergeThoughtSignature, readThoughtSignature, SKIP_THOUGHT_SIGNATURE, thoughtSignatureRoute, toolThoughtSignature } from './thought-signature.js'
 
 // OpenAI SDK 4 discards a top-level JSON error code unless it is nested under `error`.
 class GatewayOpenAI extends OpenAI {
@@ -317,6 +318,7 @@ function messagesToOpenAI(
   messages: Message[],
   supportsVision: boolean = true,
   ensureReasoning: boolean = false,
+  preserveThoughtSignatures = false,
 ): OpenAI.Chat.ChatCompletionMessageParam[] {
   messages = messages.map(message => ({ ...message, content: modelMessageContent(message) }))
   // First pass: collect all valid tool_call IDs (with non-empty id & name)
@@ -385,12 +387,46 @@ function messagesToOpenAI(
       : parts
   }
   
+  const signedCallIds = new Set<string>()
   for (const msg of messages) {
+    if (preserveThoughtSignatures && msg.role === 'assistant' && msg.toolCall && toolThoughtSignature(msg)) signedCallIds.add(msg.toolCall.id)
+  }
+  const pendingSignedCalls: Message[] = []
+  const emitToolResult = (msg: Message): void => {
+    const previous = result.length
+    convertMessage({ ...msg, role: 'tool' })
+    pendingSignedCalls.push(...result.splice(previous).map((item): Message => ({ role: 'tool', content: (item as {content?: string}).content ?? '', toolCallId: (item as {tool_call_id?: string}).tool_call_id })))
+  }
+  const flushSignedCalls = (): void => {
+    const first = pendingSignedCalls[0]
+    if (!first?.toolCall || !preserveThoughtSignatures) return
+    const calls = pendingSignedCalls.filter(msg => msg.role === 'assistant' && msg.toolCall)
+    const results = pendingSignedCalls.filter(msg => msg.role === 'tool')
+    result.push({
+      role: 'assistant',
+      content: contentToString(first.content ?? null),
+      ...buildReasoningField(first.reasoningContent, ensureReasoning),
+      tool_calls: calls.map(msg => ({
+        id: msg.toolCall!.id,
+        type: 'function',
+        function: { name: msg.toolCall!.name, arguments: JSON.stringify(msg.toolCall!.args) },
+        extra_content: { google: { thought_signature: toolThoughtSignature(msg) ?? SKIP_THOUGHT_SIGNATURE } },
+      })),
+    } as OpenAI.Chat.ChatCompletionMessageParam)
+    for (const msg of results) {
+      if (msg.role === 'tool') result.push({ role: 'tool', tool_call_id: msg.toolCallId!, content: contentToString(msg.content) })
+      else result.push({ role: 'user', content: (msg as Message).content } as OpenAI.Chat.ChatCompletionMessageParam)
+    }
+    pendingSignedCalls.length = 0
+    pendingSignedHasResults = false
+  }
+  let pendingSignedHasResults = false
+  const convertMessage = (msg: Message): void => {
     if (msg.role === 'tool') {
       const tcId = msg.toolCallId ?? ''
       // Drop orphaned tool results (no matching assistant tool_call)
       if (tcId && !validToolCallIds.has(tcId)) {
-        continue
+        return
       }
 
       const rawToolContent = typeof msg.content === 'string' ? msg.content : JSON.stringify(msg.content)
@@ -454,8 +490,17 @@ function messagesToOpenAI(
           content: contentToString(msg.content),
         })
       }
-      continue
+      return
     }
+    if (pendingSignedHasResults) flushSignedCalls()
+    if (preserveThoughtSignatures && (signedCallIds.has(msg.toolCall?.id ?? '')
+      || (pendingSignedCalls.length > 0 && msg.role === 'assistant' && msg.toolCall && !pendingSignedHasResults))) {
+      if (msg.role === 'assistant' && msg.toolCall && validToolResultIds.has(msg.toolCall.id)) {
+        pendingSignedCalls.push(msg)
+        return
+      }
+      flushSignedCalls()
+    } else flushSignedCalls()
     if (msg.role === 'assistant' && msg.toolCall) {
       const id = msg.toolCall.id || ''
       const name = msg.toolCall.name || ''
@@ -474,7 +519,7 @@ function messagesToOpenAI(
           content: fallbackContent || '(no content)',
           ...((msg as any).reasoningContent != null ? { reasoning_content: (msg as any).reasoningContent } : {})
         })
-        continue
+        return
       }
       result.push({
         role: 'assistant',
@@ -487,10 +532,22 @@ function messagesToOpenAI(
             name,
             arguments: JSON.stringify(msg.toolCall.args),
           },
+          ...(preserveThoughtSignatures ? { extra_content: { google: {
+            thought_signature: toolThoughtSignature(msg) ?? SKIP_THOUGHT_SIGNATURE,
+          } } } : {}),
         }],
       })
-      continue
+      return
     }
+    if (pendingSignedHasResults) flushSignedCalls()
+    if (preserveThoughtSignatures && (signedCallIds.has(msg.toolCall?.id ?? '')
+      || (pendingSignedCalls.length > 0 && msg.role === 'assistant' && msg.toolCall && !pendingSignedHasResults))) {
+      if (msg.role === 'assistant' && msg.toolCall && validToolResultIds.has(msg.toolCall.id)) {
+        pendingSignedCalls.push(msg)
+        return
+      }
+      flushSignedCalls()
+    } else flushSignedCalls()
 
     // user/assistant/system 消息：支持多模态数组（image_url / workspace_image）
     const finalContent = contentToMultimodal(msg.content, supportsVision)
@@ -512,6 +569,14 @@ function messagesToOpenAI(
       })
     }
   }
+  for (const msg of messages) {
+    if (preserveThoughtSignatures && msg.role === 'tool' && pendingSignedCalls.length && !pendingSignedHasResults) {
+      emitToolResult(msg)
+      continue
+    }
+    convertMessage(msg)
+  }
+  flushSignedCalls()
   return result
 }
 
@@ -633,10 +698,12 @@ export class OpenAIAdapter implements LLMAdapter {
   private client: OpenAI
   /** 真实有效的 apiKey（不含占位符），用于调用前校验 */
   private readonly resolvedApiKey: string | undefined
+  private readonly thoughtSignatureRoute: string | undefined
 
   constructor(readonly model: string = 'gpt-4o-mini', apiKey?: string, baseURL?: string, supportsVision?: boolean, defaultHeaders?: Record<string, string>) {
     const rawBaseURL = baseURL || process.env.OPENAI_BASE_URL
     this.resolvedApiKey = apiKey || process.env.OPENAI_API_KEY || undefined
+    this.thoughtSignatureRoute = thoughtSignatureRoute(this.provider, model, rawBaseURL)
 
     const hasTokenAuth = defaultHeaders && 'X-Access-Token' in defaultHeaders
     this.client = new GatewayOpenAI({
@@ -664,7 +731,7 @@ export class OpenAIAdapter implements LLMAdapter {
   private assertApiKey(): void {
     if (!this.resolvedApiKey) {
       throw new Error(
-        'OpenAI API Key 未配置。请在设置页面填写 API Key，或联系管理员在 system_config 中设置 OPENAI_API_KEY。'
+        '当前模型没有可用的 API Key。请在模型设置中检查该模型的 API Key，或联系管理员在 system_config 中设置 OPENAI_API_KEY。OpenAI 兼容模型也使用此设置。'
       )
     }
   }
@@ -690,7 +757,8 @@ export class OpenAIAdapter implements LLMAdapter {
   async complete(messages: Message[], options?: LLMAdapterOptions): Promise<LLMResponse> {
     this.assertApiKey()
     options = applyThinkingPreference(options, this.provider, options?.model ?? this.model, this.client.baseURL)
-    const oaiMessages = messagesToOpenAI(requestContextMessages(messages, options?.requestContext), this.supportsVision, isThinkingMode(options))
+    const preserveThoughtSignatures = Boolean(this.thoughtSignatureRoute && thoughtSignatureRoute(this.provider, options?.model ?? this.model, this.client.baseURL) === this.thoughtSignatureRoute)
+    const oaiMessages = messagesToOpenAI(requestContextMessages(messages, options?.requestContext), this.supportsVision, isThinkingMode(options), preserveThoughtSignatures)
     if (options?.systemPrompt) {
       oaiMessages.unshift({ role: 'system', content: options.systemPrompt })
     }
@@ -749,6 +817,7 @@ export class OpenAIAdapter implements LLMAdapter {
       id: tc.id,
       name: tc.function.name,
       args: JSON.parse(repairJson(tc.function.arguments)) as Record<string, unknown>,
+      ...(readThoughtSignature(tc) ? { thoughtSignature: readThoughtSignature(tc) } : {}),
     }))
 
     // Fallback: Qwen/vLLM may embed tool calls as <tool_call> XML in content
@@ -790,7 +859,8 @@ export class OpenAIAdapter implements LLMAdapter {
   async *stream(messages: Message[], options?: LLMAdapterOptions): AsyncIterable<LLMStreamChunk> {
     this.assertApiKey()
     options = applyThinkingPreference(options, this.provider, options?.model ?? this.model, this.client.baseURL)
-    const oaiMessages = messagesToOpenAI(requestContextMessages(messages, options?.requestContext), this.supportsVision, isThinkingMode(options))
+    const preserveThoughtSignatures = Boolean(this.thoughtSignatureRoute && thoughtSignatureRoute(this.provider, options?.model ?? this.model, this.client.baseURL) === this.thoughtSignatureRoute)
+    const oaiMessages = messagesToOpenAI(requestContextMessages(messages, options?.requestContext), this.supportsVision, isThinkingMode(options), preserveThoughtSignatures)
     if (options?.systemPrompt) {
       oaiMessages.unshift({ role: 'system', content: options.systemPrompt })
     }
@@ -903,11 +973,17 @@ export class OpenAIAdapter implements LLMAdapter {
           yield {
             content: text.content,
             reasoningContent,
-            toolCalls: delta.tool_calls?.map((tc: any) => ({
+            toolCalls: preserveThoughtSignatures && delta.tool_calls ? delta.tool_calls.map((tc: any) => ({
               id: tc.id,
               // 某些第三方 GPT 兼容 API 返回不完整 chunk，tc.function 可能是 undefined
               name: tc.function?.name,
               args: tc.function?.arguments, // string delta（流式增量字符串）
+              index: tc.index ?? 0,
+              thoughtSignature: readThoughtSignature(tc),
+            })).filter((tc: any) => tc.name !== undefined || tc.id !== undefined || tc.args !== undefined || tc.thoughtSignature !== undefined) : delta.tool_calls?.map((tc: any) => ({
+              id: tc.id,
+              name: tc.function?.name,
+              args: tc.function?.arguments,
               index: tc.index ?? 0,
             })).filter((tc: any) => tc.name !== undefined || tc.id !== undefined || tc.args !== undefined),
             done: false,

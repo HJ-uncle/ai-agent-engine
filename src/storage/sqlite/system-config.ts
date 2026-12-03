@@ -24,10 +24,16 @@ export const TRUSTED_STARTUP_KEYS = new Set([
   'ENABLE_LONG_TERM_MEMORY', 'AETHER_CRON_ENABLED', 'AUDIT_MAINTENANCE_ENABLED',
   'HISTORY_MAINTENANCE_ENABLED', 'AETHER_PROJECT_DOC_MAX_BYTES', 'AETHER_PROJECT_DOC_FALLBACK_FILENAMES', 'AETHER_GLOBAL_DIR', 'AETHER_ASSOCIATED_DB',
   'AETHER_HISTORY_DATA_DIR', 'AETHER_ROLLBACK_JOURNAL_FILE', 'AUTH_ENABLED',
-  'AETHER_INSTANCE_TOKEN', 'AETHER_DESKTOP_OWNED', 'JWT_SECRET',
+  'AETHER_INSTANCE_TOKEN', 'AETHER_DESKTOP_OWNED', 'AETHER_DESKTOP_PROJECT_CONFIG_ROOT', 'JWT_SECRET',
   'AETHER_ACCOUNT_REGISTRATION', 'AETHER_ACCOUNT_PROVIDERS_JSON',
   'AETHER_ACCOUNT_PUBLIC_URL', 'ENCRYPTION_KEY',
 ])
+
+/** The desktop, unlike a standalone engine, owns the private directory behind its picker. */
+export function isTrustedStartupSetting(key: string, env: NodeJS.ProcessEnv = process.env): boolean {
+  const normalized = key.toUpperCase()
+  return TRUSTED_STARTUP_KEYS.has(normalized) || (normalized === 'WORKSPACE_ROOT' && env.AETHER_DESKTOP_OWNED === '1')
+}
 
 function useFileStore(): boolean {
   const configured = (process.env.AETHER_CONFIG_STORE ?? '').trim().toLowerCase()

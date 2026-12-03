@@ -1,5 +1,6 @@
 import { inspectionFailure } from '../llm-adapter/data-inspection.js'
 import { isThinkingDisabled } from '../llm-adapter/thinking.js'
+import { mergeThoughtSignature } from '../llm-adapter/thought-signature.js'
 import type { LoopStrategy } from './strategy.js'
 import type { AgentContext } from '../agent-context/index.js'
 import type { LLMAdapter, LLMAdapterOptions } from '../llm-adapter/index.js'
@@ -1117,7 +1118,7 @@ export class ReActStrategy implements LoopStrategy {
       let failureReason = 'incomplete'
       let promptUsageReported = false
       let completionUsageReported = false
-      const toolCallsMap = new Map<number, { id?: string; providerId?: string; name?: string; args: string; started: boolean; publishedArgs: number }>()
+      const toolCallsMap = new Map<number, { id?: string; providerId?: string; name?: string; args: string; started: boolean; publishedArgs: number; thoughtSignature?: string }>()
       const invocationPromptTokens = () => promptUsageReported ? response.promptTokens : requestInputTokenEstimate
       const invocationCompletionTokens = () => completionUsageReported ? response.completionTokens
         : estimateTokens(response.content + response.reasoningContent
@@ -1190,7 +1191,7 @@ export class ReActStrategy implements LoopStrategy {
             let parseError: string | undefined
             try { JSON.parse(call.args || '{}') }
             catch (error) { parseError = error instanceof Error ? error.message : String(error) }
-            return { id: call.id!, name: call.name!, args: {}, _rawArgs: call.args, _parseError: parseError, _providerId: call.providerId }
+            return { id: call.id!, name: call.name!, args: {}, ...(call.thoughtSignature ? { thoughtSignature: call.thoughtSignature } : {}), _rawArgs: call.args, _parseError: parseError, _providerId: call.providerId }
           })
         const settlement = this.settleUnstarted(announced, ctx, 'Model request ended before this tool could execute')
         const frames: string[] = []
@@ -1273,7 +1274,7 @@ export class ReActStrategy implements LoopStrategy {
               const idx = (tc as any).index ?? 0
               let existing = toolCallsMap.get(idx)
               if (!existing) {
-                existing = { args: '', started: false, publishedArgs: 0 }
+                existing = { args: '', started: false, publishedArgs: 0, thoughtSignature: undefined }
                 toolCallsMap.set(idx, existing)
               }
               if (tc.id) {
@@ -1289,6 +1290,10 @@ export class ReActStrategy implements LoopStrategy {
               }
               if (tc.name) existing.name = tc.name
               if (tc.args) existing.args += tc.args
+              if (tc.thoughtSignature) {
+                existing.thoughtSignature = mergeThoughtSignature(existing.thoughtSignature, tc.thoughtSignature)
+                if (!existing.thoughtSignature) ctx.logger.warn({ toolCallId: existing.id }, 'Conflicting provider tool signatures; replay will use the compatibility token')
+              }
               
               if (!finalizationReason && !existing.started && existing.id && existing.name) {
                 existing.started = true
@@ -1338,6 +1343,7 @@ export class ReActStrategy implements LoopStrategy {
              _providerId: tc.providerId,
              name: tc.name || '',
              args: parsedArgs,
+             ...(tc.thoughtSignature ? { thoughtSignature: tc.thoughtSignature } : {}),
              _rawArgs: tc.args,
              _parseError: parseError,
            }

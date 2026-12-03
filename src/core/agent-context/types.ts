@@ -26,6 +26,8 @@ export interface ToolCall {
   id: string
   name: string
   args: Record<string, unknown>
+  /** Provider replay token; intentionally absent from public tool-call events. */
+  thoughtSignature?: string
 }
 
 export interface Message {

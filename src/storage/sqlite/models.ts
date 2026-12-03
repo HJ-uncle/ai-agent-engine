@@ -1,6 +1,7 @@
 import { getDb } from './db.js'
 import { v4 as uuidv4 } from 'uuid'
-import { encrypt, decrypt } from '../../utils/encryption.js'
+import { encrypt } from '../../utils/encryption.js'
+import { keyForModelUse, modelCatalogEntry, storedModelKey, type ModelCatalogEntry, type ModelLookup, type ModelMetadata } from '../models/credential-view.js'
 import type { Row } from '@libsql/client'
 import type { ModelCapabilities } from '../../core/model-capabilities/index.js'
 import { capabilityPatchFromInput, type CapabilityOverridePatch } from '../../core/model-capabilities/overrides.js'
@@ -33,6 +34,9 @@ export interface ModelConfig {
   version?: string
   /** 模型能力 override（JSON 持久化） */
   capabilities?: ModelCapabilities | null
+  /** Imported gateway models retain this identity across both storage backends. */
+  gatewayId?: string
+  gatewayKey?: string
   createdAt: number
   updatedAt: number
 }
@@ -46,16 +50,7 @@ export interface ModelWhitelist {
   responseThinkingField: string | null
 }
 
-function mapModelRow(row: Row): ModelConfig {
-  let apiKey = ''
-  try {
-    apiKey = decrypt(row['api_key'] as string)
-  } catch {
-    // Decryption failed - likely due to ENCRYPTION_KEY change.
-    // Return empty string; user must re-enter the API key.
-    apiKey = ''
-  }
-
+function modelMetadata(row: Row): ModelMetadata {
   let capabilities: ModelCapabilities | null = null
   const capsRaw = row['capabilities']
   if (capsRaw && typeof capsRaw === 'string') {
@@ -71,7 +66,6 @@ function mapModelRow(row: Row): ModelConfig {
     tenantId: row['tenant_id'] as string,
     provider: row['provider'] as string,
     modelId: row['model_id'] as string,
-    apiKey,
     baseUrl: row['base_url'] as string,
     apiFormat: normalizeApiFormat(row['api_format']),
     displayName: row['display_name'] as string | undefined,
@@ -81,6 +75,11 @@ function mapModelRow(row: Row): ModelConfig {
     createdAt: row['created_at'] as number,
     updatedAt: row['updated_at'] as number
   }
+}
+
+function mapModelRow(row: Row, forUse = false): ModelConfig {
+  const model = modelMetadata(row)
+  return { ...model, apiKey: forUse ? keyForModelUse(model, row['api_key']) : storedModelKey(row['api_key']) }
 }
 
 export class SqliteModelsStore {
@@ -97,13 +96,23 @@ export class SqliteModelsStore {
     }))
   }
 
-  async getModels(tenantId: string): Promise<ModelConfig[]> {
-    const db = getDb()
-    const result = await db.execute({
-      sql: 'SELECT * FROM models WHERE tenant_id = ? AND deleted_at IS NULL ORDER BY created_at DESC',
-      args: [tenantId]
+  private async rows(tenantId: string, lookup?: ModelLookup): Promise<Row[]> {
+    const result = await getDb().execute(lookup ? {
+      sql: 'SELECT * FROM models WHERE tenant_id = ? AND deleted_at IS NULL AND (id = ? OR model_id = ?) AND (? = 0 OR is_enabled = 1) ORDER BY (id = ?) DESC, created_at DESC, id LIMIT 1',
+      args: [tenantId, lookup.reference, lookup.reference, lookup.enabledOnly ? 1 : 0, lookup.reference],
+    } : {
+      sql: 'SELECT * FROM models WHERE tenant_id = ? AND deleted_at IS NULL ORDER BY created_at DESC, id',
+      args: [tenantId],
     })
-    return result.rows.map(mapModelRow)
+    return result.rows
+  }
+
+  async getModels(tenantId: string, lookup?: ModelLookup): Promise<ModelConfig[]> {
+    return (await this.rows(tenantId, lookup)).map(row => mapModelRow(row, Boolean(lookup)))
+  }
+
+  async getModelCatalog(tenantId: string, lookup?: ModelLookup): Promise<ModelCatalogEntry[]> {
+    return (await this.rows(tenantId, lookup)).map(row => modelCatalogEntry(modelMetadata(row), row['api_key']))
   }
 
   async getModelById(id: string, tenantId: string): Promise<ModelConfig | null> {
@@ -262,8 +271,12 @@ export class ModelsStore {
     return this.sqlite.getWhitelists()
   }
 
-  async getModels(tenantId: string): Promise<ModelConfig[]> {
-    return (await this.useFileForReads() ? (await this.fileStore()).getModels(tenantId) : this.sqlite.getModels(tenantId))
+  async getModels(tenantId: string, lookup?: ModelLookup): Promise<ModelConfig[]> {
+    return (await this.useFileForReads() ? (await this.fileStore()).getModels(tenantId, lookup) : this.sqlite.getModels(tenantId, lookup))
+  }
+
+  async getModelCatalog(tenantId: string, lookup?: ModelLookup): Promise<ModelCatalogEntry[]> {
+    return (await this.useFileForReads() ? (await this.fileStore()).getModelCatalog(tenantId, lookup) : this.sqlite.getModelCatalog(tenantId, lookup))
   }
 
   async getModelById(id: string, tenantId: string): Promise<ModelConfig | null> {

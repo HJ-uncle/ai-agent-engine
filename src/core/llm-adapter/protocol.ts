@@ -1,10 +1,10 @@
-export type ApiFormat = 'auto' | 'openai' | 'anthropic'
+export type ApiFormat = 'auto' | 'openai' | 'anthropic' | 'openai-responses'
 
 /** Empty values explicitly restore inference; unknown protocols must not be silently guessed. */
 export function normalizeApiFormat(value: unknown): ApiFormat {
   if (value == null || value === '' || value === 'auto') return 'auto'
-  if (value === 'openai' || value === 'anthropic') return value
-  throw new Error('API format must be auto, openai, or anthropic.')
+  if (value === 'openai' || value === 'anthropic' || value === 'openai-responses') return value
+  throw new Error('API format must be auto, openai, anthropic, or openai-responses.')
 }
 
 /** An endpoint path can declare a protocol when no manual format is selected. */

@@ -95,7 +95,7 @@ export function projectCompletedWriteHistory(messages: Message[], options: Compl
   let projectedCalls = 0, omittedCharacters = 0
   const projected = messages.map((message, index) => {
     const call = message.role === 'assistant' ? message.toolCall : undefined
-    if (!call || !identity(call.id) || !identity(message.id) || messageIds.get(message.id) !== 1
+    if (!call || call.thoughtSignature || !identity(call.id) || !identity(message.id) || messageIds.get(message.id) !== 1
       || (batches.get(index) ?? batch) > batch - KEEP_RECENT_BATCHES
       || calls.get(call.id)?.length !== 1 || results.get(call.id)?.length !== 1
       || message.metadata?.partial || !options.canProject(call)) return message

@@ -1004,14 +1004,17 @@ function resolveRuntimeEnvironmentSummary(
  * from opening a persistent SQLite file before main() can read ~/.aether/.
  */
 export function bootstrapRuntimeEnvironment(
-  projectRoot = process.cwd(),
+  workspaceRoot = process.cwd(),
   env: NodeJS.ProcessEnv = process.env,
+  projectConfigRoot = workspaceRoot,
 ): RuntimeProfile {
-  const resolvedProjectRoot = path.resolve(projectRoot)
-  // Normalize the workspace contract once so every static consumer (workspace
-  // manager, skills discovery, terminal and request factories) sees the same
-  // root regardless of whether the launcher supplied a relative path.
-  markDerived(env, 'WORKSPACE_ROOT', resolvedProjectRoot)
+  const resolvedProjectRoot = path.resolve(projectConfigRoot)
+  const resolvedWorkspaceRoot = path.resolve(workspaceRoot)
+  // A desktop-owned scratch path is explicit host state. A subsequent resolver
+  // (e.g. /metrics) must not clear it alongside defaults derived from files.
+  if (env.AETHER_DESKTOP_OWNED !== '1' || env.WORKSPACE_ROOT !== resolvedWorkspaceRoot) {
+    markDerived(env, 'WORKSPACE_ROOT', resolvedWorkspaceRoot)
+  }
   const userDir = env.AETHER_GLOBAL_DIR?.trim() ? path.resolve(env.AETHER_GLOBAL_DIR) : path.join(os.homedir(), '.aether')
   // Managed settings are the operator boundary and must be applied before any
   // static module can observe the profile. This mirrors resolveRuntimeLaunchConfig
@@ -1095,16 +1098,17 @@ export function readRuntimeProfile(env: NodeJS.ProcessEnv = process.env): Runtim
 
 /** Resolve the same launch profile for CLI, direct Engine, and embedded hosts. */
 export function resolveRuntimeProfile(
-  projectRoot = process.cwd(),
+  workspaceRoot = process.cwd(),
   explicit?: RuntimeProfile,
   env: NodeJS.ProcessEnv = process.env,
+  projectConfigRoot = workspaceRoot,
 ): RuntimeProfile {
   clearDerivedRuntimeEnvironment(env)
   // Seed the explicit launcher choice before bootstrap so profile defaults are
   // computed for the requested profile. Managed settings are re-applied by
   // bootstrap and remain the final operator authority.
   if (explicit) env.AETHER_RUNTIME_PROFILE = explicit
-  return bootstrapRuntimeEnvironment(projectRoot, env)
+  return bootstrapRuntimeEnvironment(workspaceRoot, env, projectConfigRoot)
 }
 
 /**
@@ -1143,6 +1147,12 @@ export function resolveRuntimeWorkspaceRoot(
   return path.resolve(configured || fallback)
 }
 
+/** A desktop-selected project's settings apply at startup, without granting or relocating session storage. */
+export function resolveStartupProjectConfigRoot(workspaceRoot: string, env: NodeJS.ProcessEnv = process.env): string {
+  const project = env.AETHER_DESKTOP_PROJECT_CONFIG_ROOT?.trim()
+  return env.AETHER_DESKTOP_OWNED === '1' && project && path.isAbsolute(project) ? path.resolve(project) : workspaceRoot
+}
+
 /** Resolve model storage without letting each launcher invent its own default. */
 export function resolveRuntimeModelStore(
   profile: RuntimeProfile,
@@ -1174,6 +1184,8 @@ export function applyManagedRuntimeEnvironment(
 
 export function resolveRuntimeLaunchConfig(options: {
   workspaceRoot?: string
+  /** Startup only; an explicit per-session workspace resolves its own project settings. */
+  projectConfigRoot?: string
   profile?: RuntimeProfile
   modelStore?: RuntimeModelStore
   configProfile?: string
@@ -1194,27 +1206,21 @@ export function resolveRuntimeLaunchConfig(options: {
   // authority for launch-critical fields across direct, CLI and Desktop hosts.
   // This is deliberately limited to non-path contract keys; a managed file
   // cannot redirect the directory from which it was loaded.
-  const preflightWorkspace = options.workspaceRoot !== undefined
-    ? path.resolve(options.workspaceRoot)
-    : resolveRuntimeWorkspaceRoot(process.cwd(), env)
-  const preflightGlobalDir = env.AETHER_GLOBAL_DIR?.trim()
-    ? path.resolve(env.AETHER_GLOBAL_DIR)
-    : path.join(os.homedir(), '.aether')
-  const managed = readJson(resolveRuntimeConfigFiles(preflightWorkspace, preflightGlobalDir, env).managed)
-  if (managed) applyManagedLaunchOverrides(managed, env)
-  // An explicit launcher argument is authoritative over an inherited
-  // WORKSPACE_ROOT. This matters when a long-lived CLI switches projects.
   const workspaceRoot = options.workspaceRoot !== undefined
     ? path.resolve(options.workspaceRoot)
     : resolveRuntimeWorkspaceRoot(process.cwd(), env)
+  const projectConfigRoot = options.projectConfigRoot !== undefined ? path.resolve(options.projectConfigRoot)
+    : options.workspaceRoot !== undefined ? workspaceRoot : resolveStartupProjectConfigRoot(workspaceRoot, env)
   const globalDir = env.AETHER_GLOBAL_DIR?.trim()
     ? path.resolve(env.AETHER_GLOBAL_DIR)
     : path.join(os.homedir(), '.aether')
+  const managed = readJson(resolveRuntimeConfigFiles(projectConfigRoot, globalDir, env).managed)
+  if (managed) applyManagedLaunchOverrides(managed, env)
   // First apply launcher arguments so the shared bootstrap can discover the
   // requested profile. Managed launch fields are then re-applied as the final
   // authority, making CLI and Desktop resolve the same contract as direct
   // Engine startup.
-  const launcherProfile = resolveRuntimeProfile(workspaceRoot, options.profile, env)
+  const launcherProfile = resolveRuntimeProfile(workspaceRoot, options.profile, env, projectConfigRoot)
   const launcherModelStore = resolveRuntimeModelStore(launcherProfile, options.modelStore, env)
   if (options.modelStore) markDerived(env, 'AETHER_MODEL_STORE', launcherModelStore)
   if (managed) applyManagedLaunchOverrides(managed, env)
@@ -1222,7 +1228,7 @@ export function resolveRuntimeLaunchConfig(options: {
   const modelStore = resolveRuntimeModelStore(profile, undefined, env)
   const features = applyRuntimeProfileToEnv(profile, env)
   const configProfile = configProfileName(env.AETHER_CONFIG_PROFILE)
-  const configFiles = resolveRuntimeConfigFiles(workspaceRoot, globalDir, env)
+  const configFiles = resolveRuntimeConfigFiles(projectConfigRoot, globalDir, env)
   const associatedDb = env.AETHER_ASSOCIATED_DB?.trim()
     || (profile === 'cli-lite'
       ? path.join(globalDir, 'state', 'associations.db')

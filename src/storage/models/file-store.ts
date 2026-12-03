@@ -4,7 +4,8 @@ import { v4 as uuidv4 } from 'uuid'
 import { getUserAetherDir } from '../../core/aether-config.js'
 import { capabilityPatchFromInput, mergeCapabilityOverrides } from '../../core/model-capabilities/overrides.js'
 import { normalizeApiFormat, type ApiFormat } from '../../core/llm-adapter/protocol.js'
-import { encrypt, decrypt } from '../../utils/encryption.js'
+import { encrypt } from '../../utils/encryption.js'
+import { keyForModelUse, modelCatalogEntry, storedModelKey, type ModelCatalogEntry, type ModelLookup, type ModelMetadata } from './credential-view.js'
 import { ModelIdentityConflictError, type ModelConfig, type ModelUpdate, type ModelWhitelist } from '../sqlite/models.js'
 
 const FILE_VERSION = 1
@@ -62,14 +63,14 @@ function now(): number {
   return Math.floor(Date.now() / 1000)
 }
 
-function runSerialized<T>(operation: () => T | Promise<T>): Promise<T> {
+export function runSerialized<T>(operation: () => T | Promise<T>): Promise<T> {
   let release!: () => void
   const predecessor = mutationQueue
   mutationQueue = new Promise<void>(resolve => { release = resolve })
   return predecessor.catch(() => undefined).then(operation).finally(release)
 }
 
-function writeJsonAtomic(file: string, value: unknown): void {
+export function writeJsonAtomic(file: string, value: unknown): void {
   fs.mkdirSync(path.dirname(file), { recursive: true })
   const temporary = `${file}.${process.pid}.${Date.now()}.tmp`
   try {
@@ -150,18 +151,12 @@ function readSecretsDocument(file: string): SecretsDocument {
   }
 }
 
-function materializeModel(stored: StoredModel, secrets: SecretsDocument): ModelConfig {
-  let apiKey = ''
-  const encrypted = stored.secretRef ? secrets.values[stored.secretRef] : undefined
-  if (encrypted) {
-    try { apiKey = decrypt(encrypted) } catch { apiKey = '' }
-  }
+function modelMetadata(stored: StoredModel): ModelMetadata {
   return {
     id: stored.id,
     tenantId: stored.tenantId,
     provider: stored.provider,
     modelId: stored.modelId,
-    apiKey,
     baseUrl: stored.baseUrl,
     apiFormat: stored.apiFormat ? normalizeApiFormat(stored.apiFormat) : undefined,
     displayName: stored.displayName,
@@ -171,6 +166,16 @@ function materializeModel(stored: StoredModel, secrets: SecretsDocument): ModelC
     createdAt: stored.createdAt,
     updatedAt: stored.updatedAt,
   }
+}
+
+function referencedKey(stored: StoredModel, secrets: SecretsDocument): string | undefined {
+  return stored.secretRef ? secrets.values[stored.secretRef] : undefined
+}
+
+function materializeModel(stored: StoredModel, secrets: SecretsDocument, forUse = false): ModelConfig {
+  const model = modelMetadata(stored)
+  const encrypted = referencedKey(stored, secrets)
+  return { ...model, apiKey: forUse ? keyForModelUse(model, encrypted) : storedModelKey(encrypted) }
 }
 
 function storedModel(data: Omit<ModelConfig, 'id' | 'createdAt' | 'updatedAt'>, id: string, timestamp: number, secretRef: string): StoredModel {
@@ -240,13 +245,27 @@ export class FileModelsStore {
     return readCatalogDocument(this.catalogFile).whitelists
   }
 
-  async getModels(tenantId: string): Promise<ModelConfig[]> {
+  private activeModels(tenantId: string, lookup?: ModelLookup): StoredModel[] {
     const { document } = readModelsDocument(this.modelsFile)
+    const rows = document.models.filter(m => m.tenantId === tenantId && !m.deletedAt && (!lookup ||
+      ((m.id === lookup.reference || m.modelId === lookup.reference) && (!lookup.enabledOnly || m.isEnabled))))
+    rows.sort((a, b) => Number(b.id === lookup?.reference) - Number(a.id === lookup?.reference)
+      || b.createdAt - a.createdAt || a.id.localeCompare(b.id))
+    return lookup ? rows.slice(0, 1) : rows
+  }
+
+  async getModels(tenantId: string, lookup?: ModelLookup): Promise<ModelConfig[]> {
+    const rows = this.activeModels(tenantId, lookup)
+    if (!rows.length) return []
     const secrets = readSecretsDocument(this.secretsFile)
-    return document.models
-      .filter(model => model.tenantId === tenantId && !model.deletedAt)
-      .sort((a, b) => b.createdAt - a.createdAt)
-      .map(model => materializeModel(model, secrets))
+    return rows.map(model => materializeModel(model, secrets, Boolean(lookup)))
+  }
+
+  async getModelCatalog(tenantId: string, lookup?: ModelLookup): Promise<ModelCatalogEntry[]> {
+    const rows = this.activeModels(tenantId, lookup)
+    if (!rows.length) return []
+    const secrets = readSecretsDocument(this.secretsFile)
+    return rows.map(model => modelCatalogEntry(modelMetadata(model), referencedKey(model, secrets)))
   }
 
   async getModelById(id: string, tenantId: string): Promise<ModelConfig | null> {

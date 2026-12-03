@@ -1,4 +1,5 @@
 import { OpenAIAdapter } from './openai.js'
+import { OpenAIResponsesAdapter } from './openai-responses.js'
 import { AnthropicAdapter } from './anthropic.js'
 import { OllamaAdapter } from './ollama.js'
 import { DeepSeekAdapter, type DeepSeekAdapterOptions } from './deepseek.js'
@@ -57,6 +58,9 @@ function shouldUseQwen(provider: string, model: string, baseUrl?: string): boole
  */
 function createBaseAdapter(provider: string, model: string, options?: CreateAdapterOptions): LLMAdapter {
   const eh = options?.extraHeaders
+  if (options?.apiFormat === 'openai-responses') {
+    return new OpenAIResponsesAdapter(model, options.apiKey, options.baseUrl, options.capabilities?.vision, eh)
+  }
   // Manual formats must also override provider/family-specific adapters.
   if (options?.apiFormat === 'openai') {
     return new OpenAIAdapter(model, options.apiKey, options.baseUrl, options.capabilities?.vision, eh)
@@ -168,14 +172,15 @@ export async function resolveAdapterOptionsWithDbConfig(overrides?: CreateAdapte
   // ── Anthropic 协议端点（baseUrl 显式声明）优先：凭证与路由都按 Anthropic 走 ──
   const effectiveBaseUrl = overrides?.baseUrl ?? dbBaseUrl ?? process.env.OPENAI_BASE_URL
   const manualOpenAI = overrides?.apiFormat === 'openai'
+  const manualResponses = overrides?.apiFormat === 'openai-responses'
   const isAnthropicEndpoint = usesAnthropicProtocol(provider, effectiveBaseUrl, overrides?.apiFormat)
   const isOllama = usesNativeOllama(provider, effectiveBaseUrl, overrides?.apiFormat)
   // ── DeepSeek 通道自动检测 + 专有凭据优先 ─────────────────────────────────
-  const isDs = !manualOpenAI && !isAnthropicEndpoint && !isOllama && shouldUseDeepSeek(provider, model, effectiveBaseUrl)
+  const isDs = !manualOpenAI && !manualResponses && !isAnthropicEndpoint && !isOllama && shouldUseDeepSeek(provider, model, effectiveBaseUrl)
   // ── Qwen 通道自动检测 ─────────────────────────────────────────────────────
-  const isQwen = !manualOpenAI && !isAnthropicEndpoint && !isOllama && !isDs && shouldUseQwen(provider, model, effectiveBaseUrl)
+  const isQwen = !manualOpenAI && !manualResponses && !isAnthropicEndpoint && !isOllama && !isDs && shouldUseQwen(provider, model, effectiveBaseUrl)
   // ── Anthropic 通道检测 ────────────────────────────────────────────────────
-  const isAnthropic = isAnthropicEndpoint || (!manualOpenAI && !isOllama && !isDs && !isQwen && /claude/i.test(model))
+  const isAnthropic = isAnthropicEndpoint || (!manualOpenAI && !manualResponses && !isOllama && !isDs && !isQwen && /claude/i.test(model))
 
   const apiKey = overrides?.apiKey
     ?? (isDs   ? (dsApiKey   ?? process.env.DEEPSEEK_API_KEY)  : null)
@@ -208,7 +213,7 @@ export async function resolveAdapterOptionsWithDbConfig(overrides?: CreateAdapte
     ...(overrides?.qwen ?? {}),
   }
 
-  return { provider, model, apiKey, baseUrl, apiFormat: overrides?.apiFormat, capabilities: overrides?.capabilities, deepseek: deepseekOptions, qwen: qwenOptions, extraHeaders: overrides?.extraHeaders }
+  return { provider, model, ...(manualResponses ? { apiKey: overrides?.apiKey, baseUrl: overrides?.baseUrl } : { apiKey, baseUrl }), apiFormat: overrides?.apiFormat, capabilities: overrides?.capabilities, deepseek: deepseekOptions, qwen: qwenOptions, extraHeaders: overrides?.extraHeaders }
 }
 
 export async function createLLMAdapterWithDbConfig(overrides?: CreateAdapterOptions): Promise<LLMAdapter> {
