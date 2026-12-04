@@ -1,4 +1,5 @@
 import { createHash, randomUUID } from 'node:crypto'
+import { IMAGE_TURN_CANNOT_CONTINUE } from '../../core/model-kind.js'
 import type { Client, Transaction } from '@libsql/client'
 import type { RootRun } from '../root-runs/index.js'
 import type { ControllerSubject } from '../../core/collaboration/controller-origin.js'
@@ -134,6 +135,7 @@ export async function validateContinuationTarget(tx: Query, tenantId: string, in
   if (previous.runId !== input.predecessor.runId || previous.attemptId !== input.predecessor.attemptId
     || previous.version !== input.predecessor.version || previous.turnId !== input.turnId) admissionError('CONTINUATION_PREDECESSOR_CHANGED')
   await assertRootContinuationSubject(tx, tenantId, previous, actor)
+  if (previous.request.modelKind === 'image') admissionError(IMAGE_TURN_CANNOT_CONTINUE)
   if (!['failed', 'interrupted', 'cancelled', ...(input.childRunId ? ['succeeded'] : [])].includes(previous.status)) admissionError('CONTINUATION_NOT_RESUMABLE')
   if (previous.pending.some(item => item.status === 'pending')) admissionError('CONTINUATION_REQUIRES_PENDING_RESPONSE')
   if (readPluginRootProvenance(previous.request) || previous.serverAdmissionReceipt?.provenance.kind === 'plugin-agent'

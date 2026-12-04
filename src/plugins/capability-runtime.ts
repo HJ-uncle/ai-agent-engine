@@ -4,6 +4,7 @@ import { z } from 'zod'
 import { PluginError, type PluginManifest, type PluginRunResult } from './types.js'
 import { pluginCapabilityIdSchema, type PluginCapabilityId } from './capabilities.js'
 import { PluginService } from './service.js'
+import { modelKindOf } from '../core/model-kind.js'
 import { ModelsStore } from '../storage/sqlite/models.js'
 import { resolveModelConfig, createAdapterFromResolved } from '../core/llm-adapter/resolve-model.js'
 import { loadDbCapabilityOverrides, resolveCapabilities } from '../core/model-capabilities/index.js'
@@ -199,7 +200,7 @@ async function dispatch(access: CapabilityAccess, tenantId: string, call: Capabi
       return (await import('./agent-capability.js')).invokeAgentCapability(access, tenantId, call, signal, execution)
     case 'models.read:list': {
       capabilityMethods['models.read'].list.parse(args)
-      const models = (await new ModelsStore().getModels(tenantId)).filter(model => model.isEnabled)
+      const models = (await new ModelsStore().getModels(tenantId)).filter(model => model.isEnabled && modelKindOf(model) === 'chat')
       return { models: await Promise.all(models.map(async model => {
         const capabilities = resolveCapabilities({ model: model.modelId, provider: model.provider, baseUrl: model.baseUrl,
           apiFormat: model.apiFormat, dbOverrides: model.capabilities ?? await loadDbCapabilityOverrides(model.modelId) })
@@ -215,6 +216,7 @@ async function dispatch(access: CapabilityAccess, tenantId: string, call: Capabi
       }
       const model = (await new ModelsStore().getModels(tenantId)).find(model => model.isEnabled && (model.id === input.modelId || model.modelId === input.modelId))
       if (!model) throw new PluginError('PLUGIN_MODEL', '所选模型未配置或未启用', 404)
+      if (modelKindOf(model) === 'image') throw new PluginError('PLUGIN_MODEL', '此接口需要对话模型。要生成图片，请在工作台选择图像生成模型。', 400)
       const messages: Message[] = [...input.messages ?? [], ...(input.prompt ? [{ role: 'user' as const, content: input.prompt }] : [])]
       if (!messages.length) throw new PluginError('PLUGIN_ARGUMENTS', '请提供 prompt 或 messages')
       let result: LLMResponse

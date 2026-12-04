@@ -1,3 +1,4 @@
+import { checkedImageHostModel, checkedModelKind, type ModelKind } from '../../core/model-kind.js'
 import { getDb } from './db.js'
 import { v4 as uuidv4 } from 'uuid'
 import { encrypt } from '../../utils/encryption.js'
@@ -26,6 +27,8 @@ export interface ModelConfig {
   tenantId: string
   provider: string
   modelId: string
+  modelKind?: ModelKind
+  imageHostModel?: string | null
   apiKey: string
   baseUrl: string
   apiFormat?: ApiFormat
@@ -68,6 +71,8 @@ function modelMetadata(row: Row): ModelMetadata {
     modelId: row['model_id'] as string,
     baseUrl: row['base_url'] as string,
     apiFormat: normalizeApiFormat(row['api_format']),
+    modelKind: checkedModelKind(row['model_kind']),
+    imageHostModel: checkedImageHostModel({ modelId: row['model_id'] as string, modelKind: row['model_kind'] }, row['image_host_model']),
     displayName: row['display_name'] as string | undefined,
     isEnabled: Boolean(row['is_enabled']),
     version: row['version'] as string | undefined,
@@ -134,12 +139,12 @@ export class SqliteModelsStore {
     // atomically; a live identity must never become an implicit overwrite,
     // including when two callers create or restore it at the same time.
     const result = await db.execute({
-      sql: `INSERT INTO models (id, tenant_id, provider, model_id, api_key, base_url, display_name, is_enabled, version, capabilities, api_format)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      sql: `INSERT INTO models (id, tenant_id, provider, model_id, api_key, base_url, display_name, is_enabled, version, capabilities, api_format, model_kind, image_host_model)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             ON CONFLICT(tenant_id, provider, model_id) DO UPDATE SET
               api_key = excluded.api_key, base_url = excluded.base_url,
               display_name = excluded.display_name, is_enabled = excluded.is_enabled,
-              version = excluded.version, capabilities = excluded.capabilities, api_format = excluded.api_format,
+              version = excluded.version, capabilities = excluded.capabilities, api_format = excluded.api_format, model_kind = excluded.model_kind, image_host_model = excluded.image_host_model,
               deleted_at = NULL, updated_at = unixepoch()
             WHERE models.deleted_at IS NOT NULL
             RETURNING *`,
@@ -147,7 +152,7 @@ export class SqliteModelsStore {
         id, data.tenantId, data.provider, data.modelId, encryptedKey, data.baseUrl,
         data.displayName || null, data.isEnabled ? 1 : 0, data.version || null,
         data.capabilities ? JSON.stringify(data.capabilities) : null,
-        normalizeApiFormat(data.apiFormat),
+        normalizeApiFormat(data.apiFormat), checkedModelKind(data.modelKind) ?? null, checkedImageHostModel(data, data.imageHostModel) ?? null,
       ]
     })
 
@@ -175,6 +180,18 @@ export class SqliteModelsStore {
     if (data.baseUrl) {
       updates.push('base_url = ?')
       args.push(data.baseUrl)
+    }
+    if (data.modelKind !== undefined) {
+      updates.push('model_kind = ?')
+      args.push(checkedModelKind(data.modelKind) ?? null)
+    }
+    if (data.imageHostModel !== undefined || data.modelKind === 'chat') {
+      // Validate without reading a key (the user may be repairing an unreadable credential).
+      const current = (await this.rows(tenantId, { reference: id }))[0]
+      if (!current || current.id !== id) return null
+      const kind = data.modelKind ?? current.model_kind
+      const host = checkedImageHostModel({ modelId: String(current.model_id), modelKind: kind }, data.imageHostModel ?? null)
+      updates.push('image_host_model = ?'); args.push(host ?? null)
     }
     if (data.apiFormat !== undefined) {
       updates.push('api_format = ?')

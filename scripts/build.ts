@@ -1,7 +1,7 @@
 import { spawnSync } from 'node:child_process'
 import { copyFileSync, cpSync, existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs'
 import path from 'node:path'
-import { fileURLToPath } from 'node:url'
+import { fileURLToPath, pathToFileURL } from 'node:url'
 import { createBuildManifest } from '../src/runtime/build-identity.js'
 import { captureBuildSource, verifySourceSnapshot } from '../src/runtime/source-change-protocol.js'
 
@@ -21,6 +21,11 @@ const result = spawnSync(process.execPath, [path.join(root, 'node_modules/typesc
 })
 if (result.error) throw result.error
 if (result.status !== 0) process.exit(result.status ?? 1)
+// Fail before certifying the build if optional native dependencies were omitted on this host.
+if (existsSync(path.join(root, 'src/core/image-generation'))) {
+  const decoder = await import(pathToFileURL(path.join(root, 'dist/core/image-generation/verified-output.js')).href)
+  await decoder.verifyImageDecoderRuntime()
+}
 // tsc does not emit .mjs assets. TerminalManager launches this file beside
 // dist/terminal/index.js, so plain engine builds must ship it as well as SDK builds.
 const shellAsset = path.join(root, 'dist/terminal/workspace-shell.mjs')

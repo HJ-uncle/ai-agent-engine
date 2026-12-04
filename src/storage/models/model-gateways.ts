@@ -1,4 +1,5 @@
 import fs from 'node:fs'
+import { checkedImageHostModel, checkedModelKind, modelKindOf } from '../../core/model-kind.js'
 import path from 'node:path'
 import { v4 as uuidv4 } from 'uuid'
 import { getUserAetherDir } from '../../core/aether-config.js'
@@ -50,10 +51,15 @@ function emptySummary(gateway: ModelGateway): ModelGatewayImportSummary {
   return { gatewayId: gateway.id, gatewayKey: gateway.key, revision: gateway.revision, created: [], existing: [], tombstoned: [] }
 }
 
+function reimportImageHost(model: { modelId: string; modelKind?: unknown }, source: ModelGatewayInput['models'][number]): string | null | undefined {
+  try { return checkedImageHostModel(model, source.imageHostModel) }
+  catch (error) { throw new ModelGatewayError('INVALID_GATEWAY_CONFIG', error instanceof Error ? error.message : '网关图像调用模型无效。') }
+}
+
 function modelFromGateway(gateway: StoredModelGateway, input: ModelGatewayInput['models'][number], tenantId: string, id = uuidv4()): ModelConfig {
   const now = timestamp()
   return {
-    id, tenantId, provider: gatewayProvider(gateway.key), modelId: input.modelId,
+    id, tenantId, provider: gatewayProvider(gateway.key), modelId: input.modelId, modelKind: input.modelKind, imageHostModel: checkedImageHostModel(input, input.imageHostModel),
     apiKey: '', baseUrl: gateway.baseUrl, apiFormat: gateway.apiFormat,
     displayName: input.displayName ?? input.modelId, isEnabled: true,
     capabilities: null, gatewayId: gateway.id, gatewayKey: gateway.key,
@@ -142,8 +148,13 @@ export class FileModelGatewaysStore implements ModelGatewaysStore {
             summary.tombstoned.push({ id: model.id, modelId: model.modelId })
             continue
           }
-          if (model) summary.existing.push({ id: model.id, modelId: model.modelId })
-          else {
+          if (model) {
+            // A later catalog may declare what an existing alias produces. Fill only missing metadata.
+            if (model.modelKind == null && source.modelKind) { model.modelKind = source.modelKind; model.updatedAt = timestamp() }
+            const host = reimportImageHost(model, source)
+            if (host !== undefined && host !== model.imageHostModel) { model.imageHostModel = host; model.updatedAt = timestamp() }
+            summary.existing.push({ id: model.id, modelId: model.modelId })
+          } else {
             model = modelFromGateway(gateway, source, tenantId)
             models.push(model)
             summary.created.push({ id: model.id, modelId: model.modelId })
@@ -172,7 +183,7 @@ export class SqliteModelGatewaysStore implements ModelGatewaysStore {
   private ready?: Promise<void>
 
   private async ensure(): Promise<void> {
-    this.ready ??= import('../sqlite/migrations/039_model_gateways.js').then(({ up }) => up(getDb())).catch(error => { this.ready = undefined; throw error })
+    this.ready ??= import('../sqlite/migrations/039_model_gateways.js').then(({ up }) => up(getDb())).then(async () => (await import('../sqlite/migrations/040_model_kind.js')).up(getDb())).then(async () => (await import('../sqlite/migrations/041_image_host_model.js')).up(getDb())).catch(error => { this.ready = undefined; throw error })
     return this.ready
   }
 
@@ -227,10 +238,19 @@ export class SqliteModelGatewaysStore implements ModelGatewaysStore {
           const result = await db.execute({ sql: 'SELECT * FROM model_gateway_models WHERE tenant_id = ? AND gateway_id = ? AND model_id = ?', args: [tenantId, gatewayId, source.modelId] })
           const previous = result.rows[0]
           if (previous?.deleted_at) summary.tombstoned.push({ id: previous.id as string, modelId: source.modelId })
-          else if (previous) summary.existing.push({ id: previous.id as string, modelId: source.modelId })
-          else {
+          else if (previous) {
+            if (previous.model_kind == null && source.modelKind) await db.execute({
+              sql: 'UPDATE model_gateway_models SET model_kind = ?, updated_at = unixepoch() WHERE id = ? AND model_kind IS NULL',
+              args: [source.modelKind, previous.id],
+            })
+            const host = reimportImageHost({ modelId: source.modelId, modelKind: previous.model_kind ?? source.modelKind }, source)
+            if (host !== undefined && previous.image_host_model !== host) await db.execute({
+              sql: 'UPDATE model_gateway_models SET image_host_model = ?, updated_at = unixepoch() WHERE id = ?', args: [host, previous.id],
+            })
+            summary.existing.push({ id: previous.id as string, modelId: source.modelId })
+          } else {
             const model = modelFromGateway({ ...input, id: gatewayId, tenantId, revision: 1, hasApiKey: false, configuredHeaders: [] }, source, tenantId)
-            await db.execute({ sql: `INSERT INTO model_gateway_models (id, tenant_id, gateway_id, model_id, display_name, is_enabled, capabilities, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, NULL, ?, ?)`, args: [model.id, tenantId, gatewayId, model.modelId, model.displayName ?? model.modelId, 1, model.createdAt, model.updatedAt] })
+            await db.execute({ sql: `INSERT INTO model_gateway_models (id, tenant_id, gateway_id, model_id, display_name, is_enabled, capabilities, created_at, updated_at, model_kind, image_host_model) VALUES (?, ?, ?, ?, ?, ?, NULL, ?, ?, ?, ?)`, args: [model.id, tenantId, gatewayId, model.modelId, model.displayName ?? model.modelId, 1, model.createdAt, model.updatedAt, model.modelKind ?? null, model.imageHostModel ?? null] })
             summary.created.push({ id: model.id, modelId: model.modelId })
           }
         }
@@ -258,7 +278,7 @@ export class SqliteModelGatewaysStore implements ModelGatewaysStore {
 function mapGatewayModel(row: Record<string, unknown>): ModelConfig {
   return {
     id: row.id as string, tenantId: row.tenant_id as string, provider: gatewayProvider(row.gateway_key as string),
-    modelId: row.model_id as string, apiKey: '', baseUrl: row.base_url as string,
+    modelId: row.model_id as string, modelKind: checkedModelKind(row.model_kind), imageHostModel: checkedImageHostModel({ modelId: row.model_id as string, modelKind: row.model_kind }, row.image_host_model), apiKey: '', baseUrl: row.base_url as string,
     apiFormat: row.api_format as ModelConfig['apiFormat'], displayName: row.display_name as string,
     isEnabled: Boolean(row.is_enabled), capabilities: row.capabilities ? JSON.parse(row.capabilities as string) : null,
     gatewayId: row.gateway_id as string, gatewayKey: row.gateway_key as string,
@@ -268,7 +288,7 @@ function mapGatewayModel(row: Record<string, unknown>): ModelConfig {
 
 export function presentGatewayModel(model: ModelConfig) {
   return {
-    id: model.id, modelId: model.modelId, displayName: model.displayName,
+    id: model.id, modelId: model.modelId, modelKind: modelKindOf(model), imageHostModel: model.imageHostModel, displayName: model.displayName,
     provider: model.provider, baseUrl: model.baseUrl, apiFormat: model.apiFormat,
     isEnabled: model.isEnabled, createdAt: model.createdAt, updatedAt: model.updatedAt,
     ...(model.gatewayId ? { gatewayId: model.gatewayId, gatewayKey: model.gatewayKey } : {}),

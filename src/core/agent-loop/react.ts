@@ -1,3 +1,4 @@
+import { appendRunHistory } from './append-run-history.js'
 import { inspectionFailure } from '../llm-adapter/data-inspection.js'
 import { isThinkingDisabled } from '../llm-adapter/thinking.js'
 import { mergeThoughtSignature } from '../llm-adapter/thought-signature.js'
@@ -57,28 +58,6 @@ const TOOL_OUTPUT_RECOVERY_PROMPT = 'The previous model response reached its sin
 const EMPTY_OUTPUT_RECOVERY_PROMPT = 'The previous model response ended normally without a public answer or any tool call. Continue the same user task from the retained history and completed tool evidence. Provide the next necessary complete tool call or a concise public answer. Do not repeat completed work or replay tools that already executed. Task scope, permissions, model configuration and budgets remain unchanged.'
 
 const EXECUTION_CONTINUATION_PROMPT = 'The user explicitly resumed this same task after its previous execution ended. Continue from the retained conversation, partial output, task plan and confirmed tool results; do not restart the task or repeat text already emitted. This is execution control, not a new user request. Tools with confirmed successful receipts already ran: reuse their results. A tool with an interrupted or missing receipt may have performed some work; verify its actual file, command or external operation state before deciding whether to retry. Never execute an unfinished tool-argument fragment. Discover and reuse existing child sessions and completed results instead of recreating the team; resume only the children needed for the remaining work, and respect individually stopped children. Pending questions, approval decisions, workspace restrictions and current permissions remain in force. Finish and deliver the remaining work under the original requirements and any later user supplements.'
-
-/** Keep the original history object so authenticated collaboration origins remain intact. */
-function appendRunHistory(message: Message, ctx: AgentContext): ReturnType<AgentContext['history']['append']> {
-  const metadata = { ...message.metadata }
-  // This display identity is minted by the runtime, never by tool/provider metadata.
-  delete metadata.subagentRunId
-  if (ctx.runId && ctx.parentSessionId && ctx.sessionId !== ctx.parentSessionId) metadata.subagentRunId = ctx.runId
-  delete metadata.executionAttemptId
-  delete metadata.attemptId
-  delete metadata.assistantSegmentId
-  delete metadata.executionContinuation
-  const attemptId = ctx.executionContinuation?.attemptId ?? ctx.executionAttemptId
-  if (attemptId) {
-    metadata.attemptId = attemptId
-    metadata.executionAttemptId = attemptId
-    if (ctx.assistantMessageId) metadata.assistantSegmentId = ctx.assistantMessageId
-  }
-  if (ctx.executionContinuation) {
-    metadata.executionContinuation = { ...ctx.executionContinuation }
-  }
-  return ctx.history.append({ ...message, metadata }, ctx)
-}
 
 /**
  * Truncate tool output that is too long.

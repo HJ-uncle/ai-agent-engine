@@ -1,3 +1,6 @@
+import { IMAGE_TURN_CANNOT_CONTINUE, modelKindOf } from '../../../core/model-kind.js'
+import { ImageGenerationError } from '../../../core/image-generation/client.js'
+import { runImageTurn } from '../../../core/image-generation/turn.js'
 import { isManagedChildTenant } from '../../../auth/account-scope.js'
 import { attachmentDescription, attachmentHistoryMetadata, type ChatAttachmentInput } from '../../../core/attachment-input.js'
 // TODO: LLM response caching is not implemented for streaming (SSE) endpoints.
@@ -129,6 +132,9 @@ interface ChatBody {
   model?: string
   /** Exact gateway model configuration; never replaces legacy model/modelId. */
   modelRef?: string
+  /** Reject a changed connection before invoking any provider; client intent cannot make a chat model image-capable. */
+  requiredModelKind?: 'image'
+  requiredImageHostModel?: string
   /**
    * 子代理专用模型（可选）：subagent 工具未显式指定 model 时优先用它，
    * 再回退到主会话模型。用于「主对话强模型 + 子任务便宜模型」的省钱组合。
@@ -615,6 +621,8 @@ export async function chatRoutes(fastify: FastifyInstance, options: ChatRouteOpt
           ragTopK: { type: 'number' },
           model: { type: 'string' },
           modelRef: { type: 'string' },
+          requiredModelKind: { type: 'string', enum: ['image'] },
+          requiredImageHostModel: { type: 'string', minLength: 1, maxLength: 256, pattern: '^[^\\s\\u0000-\\u001f\\u007f]+$' },
           subagentModel: { type: 'string' },
           utilityModel: { type: 'string' },
           modelApiKey: { type: 'string' },
@@ -1285,7 +1293,27 @@ export async function chatRoutes(fastify: FastifyInstance, options: ChatRouteOpt
       }
       throw error
     }
-    const whitelists = await modelsStore.getWhitelists()
+    const selectedRecord = gatewayModel ?? modelInfo
+    const imageModel = selectedRecord && modelKindOf(selectedRecord) === 'image' ? selectedRecord : undefined
+    // The catalog can change after the client's final check. Confirm the exact selected connection in this request.
+    if (request.body.requiredModelKind === 'image' && (!imageModel || imageModel.id !== (requestedModelRef ?? requestedModel) ||
+      (requestedModelRef && imageModel.modelId !== requestedModel))) {
+      return reply.code(409).send(fail(40900, '所选连接已变化或不再用于出图。请重新选择图像模型，未发送生成请求。'))
+    }
+    if (request.body.requiredImageHostModel !== undefined && (request.body.requiredModelKind !== 'image' || !imageModel ||
+      request.body.requiredImageHostModel !== imageModel.imageHostModel || request.body.requiredImageHostModel === imageModel.modelId)) {
+      return reply.code(409).send(fail(40900, '出图接口或调用模型已变化。请重新选择图像模型，未发送生成请求。'))
+    }
+    // Explicit selection never sends image IDs or prompts to a fallback text provider.
+    if (!selectedRecord && effectiveModel && modelKindOf({ modelId: effectiveModel }) === 'image') return reply.code(409).send(fail(40900, '找不到所选图像模型，请在设置中添加或重新选择。'))
+    if (imageModel) {
+      if (!imageModel.isEnabled) return reply.code(409).send(fail(40900, '所选图像模型未启用，请在设置中启用或重新选择。'))
+      if (continuation || toolResponse) return reply.code(409).send(fail(40900, IMAGE_TURN_CANNOT_CONTINUE))
+      if (attachments?.length || Array.isArray(message) && message.some(part => !part || part.type !== 'text') || request.body.collaborators?.length || requestedMetadata?.mentions?.length) return reply.code(400).send(fail(40001, '此模型目前支持文字生成图片，请移除附件和引用，或切换对话模型。'))
+      const prompt = extractPlainText(message).trim()
+      if (!prompt || prompt.length > 32000) return reply.code(400).send(fail(40001, '请提供 1 至 32000 字的图片描述。'))
+    }
+    const whitelists = imageModel ? [] : await modelsStore.getWhitelists()
     const whitelistInfo = whitelists.find(m => m.modelId === currentModelName)
 
     if (gatewayModel) {
@@ -1443,9 +1471,10 @@ export async function chatRoutes(fastify: FastifyInstance, options: ChatRouteOpt
     }
 
     // 并行执行 RAG 和 记忆检索
-    const enableMemory = effectiveMemoryScopes.length > 0
+    const enableMemory = !imageModel && effectiveMemoryScopes.length > 0
     const [ragChunks, memoryRecallBlock] = await Promise.all([
       (async () => {
+        if (imageModel) return []
         return await searchChunks(tenantId, plainTextQuery, ragTopK, boundKnowledgeBases ?? (toolProfile === 'code' ? [] : undefined))
       })(),
       enableMemory ? buildMemoryRecallBlock(tenantId, plainTextQuery, {
@@ -1528,6 +1557,8 @@ export async function chatRoutes(fastify: FastifyInstance, options: ChatRouteOpt
       admission = await (async () => {
       try {
         preparingWorkspace.assertCurrent()
+        // A future resume must use this turn's server-resolved kind, not a flag from the client or a changed catalog.
+        const admittedRequest = { ...request.body, modelKind: imageModel ? 'image' : undefined, workspacePaths: admittedWorkspacePaths, toolProfile, toolkits: selectedToolkits }
         if (continuation) {
           const accepted = await rootRunStore.continue(tenantId, continuation, continuationSubject, abortController.signal, registerRootPreparation)
           rootRun = accepted.run
@@ -1543,12 +1574,12 @@ export async function chatRoutes(fastify: FastifyInstance, options: ChatRouteOpt
           }
         } else if (keyedAdmission) {
           const accepted = await rootRunStore.createUserAdmission(tenantId, resolvedModel ?? ctx.modelName ?? '', admittedWorkspacePaths,
-            { ...request.body, workspacePaths: admittedWorkspacePaths, toolProfile, toolkits: selectedToolkits } as unknown as Record<string, unknown>, keyedAdmission, abortController.signal, registerRootPreparation, controllerSubjectFromRequest(request))
+            admittedRequest, keyedAdmission, abortController.signal, registerRootPreparation, controllerSubjectFromRequest(request))
           rootRun = accepted.run
           if (accepted.duplicate) return 'receipt' as const
         } else {
           rootRun = await rootRunStore.create(tenantId, sessionId, resolvedModel ?? ctx.modelName ?? '', admittedWorkspacePaths,
-            { ...request.body, workspacePaths: admittedWorkspacePaths, toolProfile, toolkits: selectedToolkits } as unknown as Record<string, unknown>,
+            admittedRequest,
             request.body.automationRunId ? { runId: request.body.automationRunId, dispatchRequest: automationDispatchRequest,
               effectiveAgentId: effectiveAgentId ?? undefined, effectiveAgentName } : undefined, abortController.signal, registerRootPreparation, controllerSubjectFromRequest(request))
         }
@@ -1758,6 +1789,15 @@ export async function chatRoutes(fastify: FastifyInstance, options: ChatRouteOpt
       try {
         // 提取消息中的纯文本部分（message 可能是数组格式）
         const messageText = extractPlainText(message)
+        if (imageModel) {
+          // A generation is one durable user turn with no ReAct loop or secondary model/utility call.
+          await publishRun(await rootRunStore.update(tenantId, rootRun.runId, { actualModelId: imageModel.modelId }, attemptId))
+          const connection = { model: imageModel.modelId, imageHostModel: imageModel.imageHostModel, baseUrl: imageModel.baseUrl, apiFormat: imageModel.apiFormat,
+            apiKey: gatewayModel ? gatewayCredential?.apiKey : imageModel.apiKey, extraHeaders: gatewayModel ? gatewayCredential?.extraHeaders : undefined }
+          yield* runImageTurn(ctx, messageText.trim(), connection, admittedInputContent ?? (keyedAdmission ? keyedAdmission.userContent : message) ?? messageText,
+            requestedMetadata, preparingWorkspace.snapshot)
+          return
+        }
 
         // 视觉能力来自统一注册表（已在前面解析过）
         const isVisionModel = modelCaps.vision === true
@@ -1967,12 +2007,16 @@ export async function chatRoutes(fastify: FastifyInstance, options: ChatRouteOpt
         }
       } catch (err: any) {
         const cancelled = abortController.signal.aborted
+        const imageError = !cancelled && imageModel ? err instanceof ImageGenerationError ? err : new ImageGenerationError(
+          /workspace binding|binding changed|workspace.*mismatch/i.test(err instanceof Error ? err.message : '')
+            ? '生成期间工作区已切换，本次图片没有交付。请在目标工作区重新生成。'
+            : '未能将图片保存为会话成果，请检查工作区目录和写入权限。') : undefined
         if (cancelled) reqLogger.info({ agentId, runId: rootRun.runId }, 'Agent execution cancelled')
         else reqLogger.error({ err, agentId }, 'Agent execution error')
         try {
           await publishRun(await finishRoot(cancelled
             ? { status: 'cancelled', stopReason: abortController.signal.reason instanceof Error ? abortController.signal.reason.message : 'Execution cancelled' }
-            : { status: 'failed', error: { code: 'CHAT_FAILED', message: err.message || String(err), retryable: false } }))
+            : { status: 'failed', error: { code: imageError?.code ?? 'CHAT_FAILED', message: imageError?.message ?? (err.message || String(err)), retryable: false } }))
         } catch (persistenceError) {
           reqLogger.error({ err, persistenceError, runId: rootRun.runId }, 'Agent failure could not be persisted')
           throw new AggregateError([err, persistenceError], 'Agent failure could not be persisted')
@@ -1981,6 +2025,7 @@ export async function chatRoutes(fastify: FastifyInstance, options: ChatRouteOpt
         // cancellation. Expected stops must not become assistant error text.
         if (cancelled) return
         // DeepSeek 特有错误：附加 errorType 以便前端分级处理
+        if (imageError) { yield imageError.message; return }
         const dsErrorType: string | null =
           err?.constructor?.name?.startsWith('DeepSeek') ? err.constructor.name : null
         const errPayload = dsErrorType

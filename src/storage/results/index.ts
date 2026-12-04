@@ -21,7 +21,7 @@ const schemas = new WeakMap<Client, Promise<void>>()
 
 export type ChildArtifactFileInput = { path: string; name?: string; expectedHash?: string }
 export type ChildArtifactInput = { childSessionId: string; runId: string; artifactId: string; name?: string }
-export type ResultFileInput = { path: string; name?: string } | { toolCallId: string; imageIndex?: number; name?: string } | ChildArtifactInput
+export type ResultFileInput = ChildArtifactFileInput | { toolCallId: string; imageIndex?: number; name?: string } | ChildArtifactInput
 export interface ChildArtifactManifest { childSessionId: string; runId: string; items: FinalResultItem[] }
 export const TOOL_RESULT_IMAGE_ASSETS = '__aetherResultImageAssets'
 export class StaleFinalDeliveryError extends Error {
@@ -466,7 +466,7 @@ export class FinalResultStore {
   }
 
   /** This is a candidate until both the assistant archive and root success are durable. */
-  async prepare(ctx: AgentContext, text: string, assistantMessageId: string): Promise<FinalResult | undefined> {
+  async prepare(ctx: AgentContext, text: string, assistantMessageId: string, presentation?: FinalResult['presentation']): Promise<FinalResult | undefined> {
     if (!ctx.rootRunId || !ctx.turnId || ctx.parentSessionId || !ctx.executionOwner) return undefined
     const scope = ownedScope(ctx), db = this.db
     await ready(db)
@@ -483,13 +483,32 @@ export class FinalResultStore {
       if (changed.length) throw new StaleFinalDeliveryError(changed)
       for (const item of items) await this.readBytes(scope.tenantId, item)
       ownedScope(ctx)
-      const result: FinalResult = { schemaVersion: 1, sessionId: scope.sessionId, turnId: scope.turnId, runId: scope.runId, assistantMessageId, text, items, publishedAt: Date.now() }
+      if (presentation === 'generated-image' && (items.length !== 1 || items[0].kind !== 'image')) throw new Error('出图结果必须包含一张已保存的图片。')
+      const result: FinalResult = { schemaVersion: 1, ...(presentation ? { presentation } : {}), sessionId: scope.sessionId, turnId: scope.turnId, runId: scope.runId, assistantMessageId, text, items, publishedAt: Date.now() }
       await db.execute({ sql: `INSERT INTO final_result_manifests(tenant_id,session_id,run_id,turn_id,attempt_id,items,final_result)
         VALUES(?,?,?,?,?,?,?) ON CONFLICT(tenant_id,session_id,run_id) DO UPDATE SET
         turn_id=excluded.turn_id,attempt_id=excluded.attempt_id,items=excluded.items,final_result=excluded.final_result`,
         args: [scope.tenantId, scope.sessionId, scope.runId, scope.turnId, scope.attemptId, JSON.stringify(items), JSON.stringify(result)] })
       ownedScope(ctx)
       return result
+    })
+  }
+
+  /** A failed generation may have staged immutable bytes. Revoke only this attempt's unpublished manifest;
+   * SHA-addressed bytes may still be in use by other completed turns and are never unlinked here. */
+  async discardUnpublishedImage(ctx: Pick<AgentContext, 'tenantId' | 'sessionId'>, runId: string, attemptId: string): Promise<boolean> {
+    const db = this.db
+    await ready(db)
+    return withHistoryLock(ctx.tenantId, async () => {
+      const run = await rootRunStore.get(ctx.tenantId, runId)
+      if (!run || run.sessionId !== ctx.sessionId || run.attemptId !== attemptId || run.status === 'succeeded') return false
+      const args = [ctx.tenantId, ctx.sessionId, runId, attemptId]
+      const where = 'tenant_id=? AND session_id=? AND run_id=? AND attempt_id=?'
+      await db.batch([
+        { sql: `DELETE FROM result_asset_sources WHERE tenant_id=? AND session_id=? AND asset_id IN (SELECT json_extract(item.value, '$.assetId') FROM final_result_manifests f, json_each(f.items) item WHERE f.tenant_id=? AND f.session_id=? AND f.run_id=? AND f.attempt_id=?)`, args: [ctx.tenantId, ctx.sessionId, ...args] },
+        { sql: `DELETE FROM final_result_manifests WHERE ${where}`, args },
+      ], 'write')
+      return true
     })
   }
 

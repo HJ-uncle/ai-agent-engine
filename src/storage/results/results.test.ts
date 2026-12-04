@@ -650,3 +650,83 @@ it('withholds the final frame and asset when cancellation wins the final assista
   expect(frames.filter(frame => frame.startsWith('\x00__final_result__'))).toEqual([])
   await expect(store.readAsset(tenant, ctx.sessionId, root.runId, item.assetId, history)).rejects.toThrow('not available')
 })
+
+/** A generation that has already returned bytes is still a draft until its owner publishes the result. */
+async function startImageCase() {
+  const image = await import('../../core/image-generation/client.js')
+  const { runImageTurn } = await import('../../core/image-generation/turn.js')
+  ctx.userMessageId = root.userMessageId
+  ctx.executionAttemptId = (await roots.get(tenant, root.runId))!.attemptId
+  const provider = vi.spyOn(image, 'generateImage').mockResolvedValue({ bytes: PNG, extension: 'png' })
+  // Use the per-case workspace manager: the production singleton captured its allowed roots before this fixture existed.
+  vi.spyOn(workspaceManager, 'getBindingSnapshot').mockImplementation(context => manager.getBindingSnapshot(context))
+  vi.spyOn(workspaceManager, 'withBindingLease').mockImplementation(manager.withBindingLease.bind(manager))
+  vi.spyOn(workspaceManager, 'resolveSafePathForSnapshot').mockImplementation(manager.resolveSafePathForSnapshot.bind(manager))
+  const guard = manager.getBindingSnapshot(ctx)
+  const stream = runImageTurn(ctx, '画一朵黄花', { model: 'local-image', baseUrl: 'http://127.0.0.1/unused' }, '画一朵黄花', undefined, guard)
+  return { stream, provider }
+}
+
+it('独立出图：收到了原图但结果归档失败，撤回这次文件及其清单，保留其他成果', async () => {
+  const { stream, provider } = await startImageCase()
+  expect((await stream.next()).value).toContain('__user_msg_id__')
+  expect((await stream.next()).value).toContain('__file_change__')
+  const directory = path.join(workspace, '生成图片'), [name] = fs.readdirSync(directory)
+  expect(fs.readFileSync(path.join(directory, name))).toEqual(PNG)
+  const previous = write('已有成果.txt', 'keep original')
+  vi.spyOn(FinalResultStore.prototype, 'prepare').mockRejectedValueOnce(new Error('injected manifest failure'))
+  await expect(stream.next()).rejects.toThrow('injected manifest failure')
+  expect(fs.existsSync(path.join(directory, name))).toBe(false)
+  expect(fs.readFileSync(previous, 'utf8')).toBe('keep original')
+  expect((await db.execute({ sql: 'SELECT 1 FROM final_result_manifests WHERE run_id=?', args: [root.runId] })).rows).toHaveLength(0)
+  expect((await new ChangeStore().list(tenant, ctx.sessionId)).map(change => change.status)).toEqual(['reverted'])
+  expect(provider).toHaveBeenCalledTimes(1)
+})
+
+it('独立出图：交付前文件被用户修改，仅作失败处理且不覆盖新内容', async () => {
+  const { stream } = await startImageCase()
+  await stream.next(); await stream.next()
+  const directory = path.join(workspace, '生成图片'), [name] = fs.readdirSync(directory)
+  const file = path.join(directory, name); fs.writeFileSync(file, '用户保存的另一个版本')
+  await expect(stream.next()).rejects.toThrow('changed')
+  expect(fs.readFileSync(file, 'utf8')).toBe('用户保存的另一个版本')
+  expect((await history.getFullHistory(ctx)).filter(m => m.metadata?.finalResult)).toHaveLength(0)
+})
+
+it('独立出图：等待时工作区绑定变化，原目录和新目录都不写入', async () => {
+  const { stream, provider } = await startImageCase()
+  const other = path.join(workspace, '另一项目'); fs.mkdirSync(other)
+  provider.mockImplementationOnce(async () => { manager.bind(ctx, other); return { bytes: PNG, extension: 'png' } })
+  await stream.next()
+  await expect(stream.next()).rejects.toThrow(/binding changed/i)
+  expect(fs.readdirSync(other)).toEqual([])
+  expect(fs.existsSync(path.join(workspace, '生成图片'))).toBe(false)
+})
+
+it('独立出图：无项目时把原图交付到会话自己的工作区，历史可按原字节重开', async () => {
+  manager.clearBinding(ctx)
+  ctx.workspacePaths = []; ctx.cwd = ctx.projectRoot = ctx.scratchDir
+  const { stream, provider } = await startImageCase()
+  ctx.runObserver = { onOutcome: async outcome => { expect(outcome.status).toBe('succeeded'); await roots.finishOwned(owner, { status: 'succeeded' }) } }
+  const frames: string[] = []
+  for await (const frame of stream) frames.push(frame)
+  const result = (await history.getFullHistory(ctx)).find(message => message.role === 'assistant')?.metadata?.finalResult as FinalResult
+  expect(result.presentation).toBe('generated-image')
+  expect(result.items).toHaveLength(1)
+  const [item] = result.items
+  expect(path.dirname(item.path)).toBe(path.join(ctx.scratchDir!, '生成图片'))
+  expect(fs.readFileSync(item.path)).toEqual(PNG)
+  expect((await store.readAsset(tenant, ctx.sessionId, result.runId, item.assetId, history)).content).toBe(PNG.toString('base64'))
+  expect(frames.some(frame => frame.startsWith('\x00__final_result__'))).toBe(true)
+  expect(provider).toHaveBeenCalledTimes(1)
+})
+
+it('独立出图：工作区文件写入后用户停止，回收本轮文件且不发布成功', async () => {
+  const { stream, provider } = await startImageCase()
+  await stream.next(); await stream.next()
+  controller.abort(new Error('User stopped'))
+  await expect(stream.next()).rejects.toThrow('User stopped')
+  expect(fs.existsSync(path.join(workspace, '生成图片'))).toBe(false)
+  expect((await history.getFullHistory(ctx)).filter(m => m.metadata?.finalResult)).toHaveLength(0)
+  expect(provider).toHaveBeenCalledTimes(1)
+})

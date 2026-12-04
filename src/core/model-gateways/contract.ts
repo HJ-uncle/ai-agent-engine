@@ -1,3 +1,5 @@
+import { checkedImageHostModel, type ModelKind } from '../model-kind.js'
+
 export const MODEL_GATEWAY_FILE_LIMIT_BYTES = 512 * 1024
 export const MODEL_GATEWAY_LIMIT = 32
 export const MODELS_PER_GATEWAY_LIMIT = 200
@@ -26,6 +28,8 @@ export interface ModelGatewayInput {
   }
   models: Array<{
     modelId: string
+    modelKind?: ModelKind
+    imageHostModel?: string | null
     displayName?: string
   }>
 }
@@ -65,7 +69,7 @@ const objectKeys = {
   root: ['kind', 'schemaVersion', 'gateways'],
   gateway: ['key', 'name', 'apiFormat', 'baseUrl', 'allowInsecureHttp', 'auth', 'models'],
   auth: ['type', 'requiredHeaders'],
-  model: ['modelId', 'displayName'],
+  model: ['modelId', 'displayName', 'modelKind', 'imageHostModel'],
 }
 
 function object(value: unknown, allowed: string[], path: string): Record<string, unknown> {
@@ -130,7 +134,7 @@ export function normalizeGateway(value: unknown, index = 0): ModelGatewayInput {
   if (auth.type === 'none' && headerSet.size) throw new ModelGatewayError('INVALID_GATEWAY_CONFIG', '无鉴权网关不能声明请求头。', `${path}.auth.requiredHeaders`)
   if (!Array.isArray(source.models) || source.models.length > MODELS_PER_GATEWAY_LIMIT) throw new ModelGatewayError('INVALID_GATEWAY_CONFIG', `必须是包含最多 ${MODELS_PER_GATEWAY_LIMIT} 个模型的数组。`, `${path}.models`)
   const modelSet = new Set<string>()
-  const models = source.models.map((entry, modelIndex) => {
+  const models = source.models.map((entry, modelIndex): ModelGatewayInput['models'][number] => {
     const model = object(entry, objectKeys.model, `${path}.models[${modelIndex}]`)
     const modelId = text(model.modelId, `${path}.models[${modelIndex}].modelId`, 256)
     if (/\s/.test(modelId)) throw new ModelGatewayError('INVALID_GATEWAY_CONFIG', '模型 ID 不能包含空白字符。', `${path}.models[${modelIndex}].modelId`)
@@ -139,7 +143,11 @@ export function normalizeGateway(value: unknown, index = 0): ModelGatewayInput {
     if (model.displayName !== undefined && (typeof model.displayName !== 'string' || !model.displayName.trim() || model.displayName.trim().length > 128 || /[\u0000-\u001f\u007f]/.test(model.displayName))) {
       throw new ModelGatewayError('INVALID_GATEWAY_CONFIG', '填写时须为 1–128 个字符，不能包含控制字符。', `${path}.models[${modelIndex}].displayName`)
     }
-    return { modelId, ...(model.displayName !== undefined ? { displayName: model.displayName.trim() } : {}) }
+    if (model.modelKind !== undefined && model.modelKind !== 'image' && model.modelKind !== 'chat') throw new ModelGatewayError('INVALID_GATEWAY_CONFIG', '模型用途必须是 chat 或 image。', `${path}.models[${modelIndex}].modelKind`)
+    let imageHostModel: string | null | undefined
+    try { imageHostModel = checkedImageHostModel({ modelId, modelKind: model.modelKind }, model.imageHostModel) }
+    catch (error) { throw new ModelGatewayError('INVALID_GATEWAY_CONFIG', error instanceof Error ? error.message : '调用模型无效。', `${path}.models[${modelIndex}].imageHostModel`) }
+    return { modelId, ...(imageHostModel !== undefined ? { imageHostModel } : {}), ...(model.modelKind ? { modelKind: model.modelKind } : {}), ...(model.displayName !== undefined ? { displayName: model.displayName.trim() } : {}) }
   })
   return { key: source.key, name, apiFormat: source.apiFormat as ModelGatewayApiFormat, baseUrl: normalizeGatewayBaseUrl(source.baseUrl, `${path}.baseUrl`, source.allowInsecureHttp === true),
     ...(source.allowInsecureHttp ? { allowInsecureHttp: true } : {}),

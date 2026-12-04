@@ -1,0 +1,133 @@
+import { checkedImageHostModel, ImageHostModelError } from '../model-kind.js'
+import { ImageResponsesError, readResponsesImageStream, responsesJsonImage } from './responses.js'
+import { MAX_RESULT_ASSET_BYTES } from '../final-result.js'
+import { readReturnedImage, ReturnedImageError } from './returned-file.js'
+import { verifyGeneratedImage, ImageOutputVerificationError } from './verified-output.js'
+
+export interface ImageConnection {
+  model: string
+  imageHostModel?: string | null
+  baseUrl: string
+  apiKey?: string
+  apiFormat?: string
+  extraHeaders?: Record<string, string>
+}
+export interface GeneratedImage { bytes: Buffer; extension: 'png' | 'jpg' | 'webp' }
+
+export class ImageGenerationError extends Error { readonly code = 'IMAGE_GENERATION_FAILED' }
+export class ImageMetadataUnavailableError extends Error {}
+const fail = (message: string): never => { throw new ImageGenerationError(message) }
+const MAX_BASE64 = 4 * Math.ceil(MAX_RESULT_ASSET_BYTES / 3)
+const MAX_RESPONSE = MAX_BASE64 + 256 * 1024
+
+function prefix(connection: ImageConnection): string {
+  let url: URL
+  try { url = new URL(connection.baseUrl) } catch { return fail('出图服务地址无效，请在模型设置中检查 API 地址。') }
+  if (!['https:', 'http:'].includes(url.protocol) || !url.hostname || url.username || url.password || url.search || url.hash) return fail('请填写不含账号、密码或查询参数的出图 API 地址。')
+  // Preserve custom proxy prefixes exactly; a gateway without /v1 is intentional.
+  url.pathname = url.pathname.replace(/\/+$/, '').replace(/\/(?:images\/generations|responses|chat\/completions)$/, '')
+  return url.toString().replace(/\/+$/, '')
+}
+function headers(connection: ImageConnection): Record<string, string> {
+  const auth: Record<string, string> = {}
+  if (connection.apiKey) {
+    if (connection.apiFormat === 'anthropic') auth['x-api-key'] = connection.apiKey
+    else auth.authorization = `Bearer ${connection.apiKey}`
+  }
+  return { ...connection.extraHeaders, ...auth, 'content-type': 'application/json' }
+}
+async function boundedJson(response: Response, limit: number): Promise<unknown> {
+  if (!response.body || Number(response.headers.get('content-length') ?? 0) > limit) {
+    await response.body?.cancel(); return fail('出图服务返回的数据过大或为空。')
+  }
+  const reader = response.body.getReader(), chunks: Buffer[] = []; let total = 0
+  try {
+    for (;;) {
+      const next = await reader.read(); if (next.done) break
+      total += next.value.byteLength
+      if (total > limit) { await reader.cancel(); return fail('出图服务返回的数据超过大小上限。') }
+      chunks.push(Buffer.from(next.value))
+    }
+  } finally { reader.releaseLock() }
+  try { return JSON.parse(Buffer.concat(chunks, total).toString('utf8')) } catch { return fail('出图服务返回的不是有效的 JSON 图像响应。') }
+}
+const record = (v: unknown): v is Record<string, unknown> => !!v && typeof v === 'object' && !Array.isArray(v)
+function imageExtension(bytes: Buffer): GeneratedImage['extension'] | undefined {
+  // Only select the decoder here. It validates the complete original before publication.
+  if (bytes.subarray(0, 8).equals(Buffer.from('89504e470d0a1a0a', 'hex'))) return 'png'
+  if (bytes[0] === 0xff && bytes[1] === 0xd8) return 'jpg'
+  if (bytes.toString('ascii', 0, 4) === 'RIFF' && bytes.toString('ascii', 8, 12) === 'WEBP') return 'webp'
+}
+function decodeOriginal(value: unknown): Buffer {
+  if (typeof value !== 'string' || !value || value.length > MAX_BASE64 || value.length % 4 !== 0) return fail('返回的图片数据不完整或超过 32 MiB。')
+  const bytes = Buffer.from(value, 'base64')
+  if (!bytes.length || bytes.length > MAX_RESULT_ASSET_BYTES || bytes.toString('base64') !== value) return fail('返回的图片数据无效或超过 32 MiB。')
+  return bytes
+}
+
+function upstreamFailure(status: number, responses = false): never {
+  if (status === 401 || status === 403) return fail('出图服务拒绝了身份验证，请检查该模型的密钥和图像权限。')
+  if (status === 404 || status === 405 || status === 501) return fail(responses
+    ? '网关没有提供这个 Responses 出图工具或模型，请核对调用模型、图像模型、网关地址和工具权限。'
+    : '网关未提供该图像模型或 /images/generations 接口。若仅支持 Responses，请在模型设置或再次导入时选择「Responses 出图工具」并填写调用模型。')
+  if (status === 429) return fail('出图服务的额度已用完或请求过多，请稍后再试。')
+  if (responses && status >= 400 && status < 500) return fail(`Responses 出图请求未被接受（HTTP ${status}），请核对调用模型、图像模型和网关的出图工具权限。`)
+  if (status >= 400 && status < 500) return fail(`出图请求被网关拒绝（HTTP ${status}），请检查描述和该网关支持的图像模型。`)
+  return fail(`出图服务暂时不可用（HTTP ${status}）。`)
+}
+
+/** One model-bound request. A retry after an ambiguous upstream result may bill twice. */
+export async function generateImage(connection: ImageConnection, prompt: string, signal?: AbortSignal): Promise<GeneratedImage> {
+  if (!prompt.trim() || prompt.length > 32000) return fail('请提供 1 至 32000 字的图片描述。')
+  let host: string | null | undefined
+  try { host = checkedImageHostModel({ modelId: connection.model, modelKind: 'image' }, connection.imageHostModel) }
+  catch (error) { return fail(error instanceof ImageHostModelError ? error.message : 'Responses 调用模型无效。') }
+  const target = prefix(connection) + (host ? '/responses' : '/images/generations')
+  const timeout = AbortSignal.timeout(5 * 60_000)
+  const deadline = signal ? AbortSignal.any([signal, timeout]) : timeout
+  try {
+    const body = host ? {
+      model: host, instructions: 'Use the selected image generation tool to generate one image from the user description.',
+      input: [{ role: 'user', content: [{ type: 'input_text', text: prompt }] }],
+      tools: [{ type: 'image_generation', model: connection.model }], tool_choice: { type: 'image_generation' }, store: false, stream: true,
+    } : { model: connection.model, prompt, n: 1, ...(/^dall-e-(2|3)$/i.test(connection.model) ? { response_format: 'b64_json' } : {}) }
+    const response = await fetch(target, { method: 'POST', headers: headers(connection), redirect: 'error', signal: deadline, body: JSON.stringify(body) })
+    if (!response.ok) { await response.body?.cancel(); return upstreamFailure(response.status, !!host) }
+    let bytes: Buffer
+    if (host) {
+      const stream = /^text\/event-stream(?:\s*;|$)/i.test(response.headers.get('content-type') ?? '')
+      bytes = decodeOriginal(stream ? await readResponsesImageStream(response) : responsesJsonImage(await boundedJson(response, MAX_RESPONSE)))
+    } else {
+      const data = await boundedJson(response, MAX_RESPONSE)
+      if (!record(data) || !Array.isArray(data.data) || data.data.length !== 1 || !record(data.data[0])) return fail('出图服务没有返回一张图片，请检查网关的 Images API 配置。')
+      const original = data.data[0]
+      bytes = original.b64_json != null ? decodeOriginal(original.b64_json)
+        : original.url ? await readReturnedImage(original.url, target, deadline, MAX_RESULT_ASSET_BYTES) : fail('出图服务没有返回图片数据。')
+    }
+    const extension = imageExtension(bytes)
+    if (!extension) return fail('出图服务返回的文件不是受支持的 PNG、JPEG 或 WebP 图片。')
+    await verifyGeneratedImage(bytes, extension)
+    deadline.throwIfAborted()
+    return { bytes, extension }
+  } catch (error) {
+    if (signal?.aborted) throw signal.reason
+    if (error instanceof ImageGenerationError) throw error
+    if (error instanceof ReturnedImageError || error instanceof ImageOutputVerificationError || error instanceof ImageResponsesError) return fail(error.message)
+    return fail(timeout.aborted ? '等待出图服务超时，未自动重复生成。' : '连接出图服务失败，请检查网关地址与网络。')
+  }
+}
+
+/** An ordinary connection check must not start a billable image generation. */
+export async function probeImageConnection(connection: ImageConnection): Promise<void> {
+  const target = prefix(connection) + '/models/' + encodeURIComponent(connection.model)
+  let response: Response
+  try { response = await fetch(target, { headers: headers(connection), redirect: 'error', signal: AbortSignal.timeout(12_000) }) }
+  catch { return fail('无法连接出图网关，请检查 API 地址与网络。') }
+  if (response.status === 404 || response.status === 405 || response.status === 501) {
+    await response.body?.cancel()
+    throw new ImageMetadataUnavailableError('模型查询未返回资料，无法通过连接测试验证。请核对模型 ID，或在 Work 中尝试生成一张图片。')
+  }
+  if (!response.ok) { await response.body?.cancel(); return upstreamFailure(response.status) }
+  const metadata = await boundedJson(response, 256 * 1024)
+  if (!record(metadata) || metadata.id !== connection.model) return fail('网关没有返回所选图像模型的资料，请检查模型 ID。')
+}

@@ -6,6 +6,7 @@ import { capabilityPatchFromInput, mergeCapabilityOverrides } from '../../core/m
 import { normalizeApiFormat, type ApiFormat } from '../../core/llm-adapter/protocol.js'
 import { encrypt } from '../../utils/encryption.js'
 import { keyForModelUse, modelCatalogEntry, storedModelKey, type ModelCatalogEntry, type ModelLookup, type ModelMetadata } from './credential-view.js'
+import { checkedImageHostModel, checkedModelKind } from '../../core/model-kind.js'
 import { ModelIdentityConflictError, type ModelConfig, type ModelUpdate, type ModelWhitelist } from '../sqlite/models.js'
 
 const FILE_VERSION = 1
@@ -157,6 +158,8 @@ function modelMetadata(stored: StoredModel): ModelMetadata {
     tenantId: stored.tenantId,
     provider: stored.provider,
     modelId: stored.modelId,
+    modelKind: checkedModelKind(stored.modelKind),
+    imageHostModel: checkedImageHostModel(stored, stored.imageHostModel),
     baseUrl: stored.baseUrl,
     apiFormat: stored.apiFormat ? normalizeApiFormat(stored.apiFormat) : undefined,
     displayName: stored.displayName,
@@ -184,6 +187,8 @@ function storedModel(data: Omit<ModelConfig, 'id' | 'createdAt' | 'updatedAt'>, 
     tenantId: data.tenantId,
     provider: data.provider,
     modelId: data.modelId,
+    modelKind: checkedModelKind(data.modelKind),
+    imageHostModel: checkedImageHostModel(data, data.imageHostModel),
     baseUrl: data.baseUrl,
     apiFormat: normalizeApiFormat(data.apiFormat),
     displayName: data.displayName,
@@ -202,6 +207,8 @@ function importedStoredModel(data: ModelConfig, secretRef: string): StoredModel 
     tenantId: data.tenantId,
     provider: data.provider,
     modelId: data.modelId,
+    modelKind: checkedModelKind(data.modelKind),
+    imageHostModel: checkedImageHostModel(data, data.imageHostModel),
     baseUrl: data.baseUrl,
     apiFormat: normalizeApiFormat(data.apiFormat),
     displayName: data.displayName,
@@ -314,6 +321,8 @@ export class FileModelsStore {
         secretsChanged = true
       }
       if (data.baseUrl) next.baseUrl = data.baseUrl
+      if (data.modelKind !== undefined) next.modelKind = checkedModelKind(data.modelKind)
+      if (data.imageHostModel !== undefined || data.modelKind === 'chat') next.imageHostModel = checkedImageHostModel(next, data.imageHostModel ?? null)
       if (data.apiFormat !== undefined) next.apiFormat = normalizeApiFormat(data.apiFormat)
       if (data.displayName !== undefined) next.displayName = data.displayName
       if (data.isEnabled !== undefined) next.isEnabled = data.isEnabled

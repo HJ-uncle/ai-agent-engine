@@ -59,6 +59,8 @@ export interface RootPending {
 }
 /** Public composer settings only; inline definitions and connection secrets stay private. */
 export interface RootRunRequestConfig {
+  /** A standalone generation has no resumable tool loop, even if the model is later reconfigured. */
+  modelKind?: 'image'
   automationRunId?: string
   cronJobId?: string
   cronTimeoutSeconds?: number
@@ -121,11 +123,13 @@ export function resumableRequest(request: Record<string, unknown>): Record<strin
   }
   const owner = markedPluginRootProvenance(request)
   return { ...Object.fromEntries(allowed.filter(key => request[key] !== undefined).map(key => [key, clean(request[key])])),
+    ...(request.modelKind === 'image' ? { modelKind: 'image' } : {}),
     ...(owner ? { pluginAgentOwner: { ...owner } } : {}) }
 }
 
 export function publicRequestConfig(request: Record<string, unknown>): RootRunRequestConfig {
   const config: RootRunRequestConfig = {}
+  if (request.modelKind === 'image') config.modelKind = 'image'
   for (const key of ['automationRunId', 'cronJobId', 'agentId', 'subagentModel', 'utilityModel'] as const) {
     if (typeof request[key] === 'string') config[key] = request[key]
   }

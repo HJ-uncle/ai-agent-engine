@@ -16,6 +16,7 @@ export interface FinalResultItem {
 
 export interface FinalResult {
   schemaVersion: 1
+  presentation?: 'generated-image'
   sessionId: string
   turnId: string
   runId: string

@@ -1,4 +1,6 @@
 import OpenAI from 'openai'
+import { checkedImageHostModel, checkedModelKind, ImageHostModelError, modelKindOf, type ModelKind } from '../../../core/model-kind.js'
+import { ImageMetadataUnavailableError, probeImageConnection } from '../../../core/image-generation/client.js'
 import type { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify'
 import { ModelIdentityConflictError, ModelsStore, type ModelConfig } from '../../../storage/sqlite/models.js'
 import { ModelCredentialError, ModelCredentialMissingError } from '../../../utils/encryption.js'
@@ -24,6 +26,7 @@ function presentCatalogModel({ apiKeyHint, ...model }: ModelCatalogEntry) {
   })
   return {
     ...model,
+    modelKind: modelKindOf(model),
     capabilityOverrides: model.capabilities ?? null,
     resolvedCapabilities,
     // Runtime policy is independent of a provider's true capability and must
@@ -48,6 +51,7 @@ function modelReadFailure(error: unknown, request: FastifyRequest, reply: Fastif
 }
 
 function modelWriteFailure(error: unknown, request: FastifyRequest, reply: FastifyReply) {
+  if (error instanceof ImageHostModelError) return reply.code(400).send(fail(40001, error.message))
   if (error instanceof ModelCredentialError) return modelReadFailure(error, request, reply)
   if (error instanceof ModelIdentityConflictError) {
     return reply.code(409).send(fail(40901, error.message, {
@@ -103,7 +107,7 @@ export async function modelsRoutes(fastify: FastifyInstance) {
   })
 
   // 3. POST /api/v1/models
-  fastify.post<{ Body: { provider: string; modelId: string; apiKey: string; baseUrl: string; apiFormat?: ApiFormatInput; displayName?: string; version?: string; capabilities?: CapabilityOverridePatch | null; capabilityOverrides?: CapabilityOverridePatch | null } }>(
+  fastify.post<{ Body: { provider: string; modelId: string; modelKind?: ModelKind; imageHostModel?: string | null; apiKey: string; baseUrl: string; apiFormat?: ApiFormatInput; displayName?: string; version?: string; capabilities?: CapabilityOverridePatch | null; capabilityOverrides?: CapabilityOverridePatch | null } }>(
     '/api/v1/models',
     async (request, reply) => {
       const authContext = (request as any).authContext
@@ -112,10 +116,13 @@ export async function modelsRoutes(fastify: FastifyInstance) {
       }
       const tenantId = getTenantId(request)
       const { provider, modelId, apiKey, baseUrl, displayName, version } = request.body
+      let modelKind: ModelKind | undefined
       let capabilities: ModelCapabilities | null
       let apiFormat: ApiFormat
       try {
         apiFormat = normalizeApiFormat(request.body.apiFormat)
+        modelKind = checkedModelKind(request.body.modelKind)
+        checkedImageHostModel({ modelId, modelKind }, request.body.imageHostModel)
         capabilities = mergeCapabilityOverrides(null, capabilityPatchFromInput(request.body))
       } catch (error) {
         return reply.code(400).send(fail(40001, error instanceof Error ? error.message : 'Invalid capability overrides'))
@@ -135,11 +142,14 @@ export async function modelsRoutes(fastify: FastifyInstance) {
           tenantId,
           provider,
           modelId,
+          modelKind,
+          imageHostModel: request.body.imageHostModel,
           apiKey,
           baseUrl,
           apiFormat,
           displayName,
-          isEnabled: false,
+          // Saving a drawing connection makes it usable immediately, in the same write as its credentials.
+          isEnabled: modelKindOf({ modelId, modelKind }) === 'image',
           version,
           capabilities: capabilities ?? null,
         })
@@ -151,7 +161,7 @@ export async function modelsRoutes(fastify: FastifyInstance) {
   )
 
   // 4. PUT /api/v1/models/:id
-  fastify.put<{ Params: { id: string }, Body: { isEnabled?: boolean; apiKey?: string; baseUrl?: string; apiFormat?: ApiFormatInput; displayName?: string; version?: string; capabilities?: CapabilityOverridePatch | null; capabilityOverrides?: CapabilityOverridePatch | null } }>(
+  fastify.put<{ Params: { id: string }, Body: { isEnabled?: boolean; modelKind?: ModelKind; imageHostModel?: string | null; apiKey?: string; baseUrl?: string; apiFormat?: ApiFormatInput; displayName?: string; version?: string; capabilities?: CapabilityOverridePatch | null; capabilityOverrides?: CapabilityOverridePatch | null } }>(
     '/api/v1/models/:id',
     async (request, reply) => {
       const authContext = (request as any).authContext
@@ -161,7 +171,9 @@ export async function modelsRoutes(fastify: FastifyInstance) {
       const tenantId = getTenantId(request)
       const { id } = request.params
       const data = request.body
+      let modelKind: ModelKind | undefined
       try {
+        modelKind = checkedModelKind(data.modelKind)
         capabilityPatchFromInput(data)
         normalizeApiFormat(data.apiFormat)
       } catch (error) {
@@ -176,7 +188,7 @@ export async function modelsRoutes(fastify: FastifyInstance) {
       }
 
       // If masked key is sent, ignore it
-      const updateData = { ...data }
+      const updateData = { ...data, modelKind }
       if (updateData.apiKey?.startsWith('...')) {
         delete updateData.apiKey
       }
@@ -208,7 +220,7 @@ export async function modelsRoutes(fastify: FastifyInstance) {
   })
 
   // 6. POST /api/v1/models/{id}/test
-  fastify.post<{ Params: { id: string }, Body?: { provider?: string, modelId?: string, apiKey?: string, baseUrl?: string, apiFormat?: ApiFormatInput } }>('/api/v1/models/:id/test', async (request, reply) => {
+  fastify.post<{ Params: { id: string }, Body?: { provider?: string, modelId?: string, modelKind?: ModelKind, imageHostModel?: string | null, apiKey?: string, baseUrl?: string, apiFormat?: ApiFormatInput } }>('/api/v1/models/:id/test', async (request, reply) => {
     const tenantId = (request as any).authContext?.tenantId ?? 'default'
     const { id } = request.params
     
@@ -231,7 +243,7 @@ export async function modelsRoutes(fastify: FastifyInstance) {
       try { gatewayModel = await gatewayStore.getModelById(id, tenantId) }
       catch (error) { return modelReadFailure(error, request, reply) }
       if (!gatewayModel && id !== 'new') return reply.code(404).send(fail(40400, 'Model not found.'))
-      if (gatewayModel && Object.keys(request.body ?? {}).some(key => ['provider', 'modelId', 'apiKey', 'baseUrl', 'apiFormat'].includes(key))) {
+      if (gatewayModel && Object.keys(request.body ?? {}).some(key => ['provider', 'modelId', 'modelKind', 'imageHostModel', 'apiKey', 'baseUrl', 'apiFormat'].includes(key))) {
         return reply.code(400).send(fail(40001, '网关模型的连接配置由所属网关统一管理，不能在模型测试中覆盖。'))
       }
     }
@@ -240,11 +252,15 @@ export async function modelsRoutes(fastify: FastifyInstance) {
     try { if (gatewayModel) gatewayCredential = await resolveModelGatewayCredential(gatewayStore.store, gatewayModel) }
     catch (error) { return modelReadFailure(error, request, reply) }
     const apiKey = gatewayModel ? gatewayCredential?.apiKey : replacementKey ?? model?.apiKey
-    let baseUrl = gatewayModel?.baseUrl || request.body?.baseUrl || model?.baseUrl || ''
-    let provider = gatewayModel?.provider || request.body?.provider || model?.provider || 'openai' // default to openai adapter for custom testing
-    let modelId = gatewayModel?.modelId || request.body?.modelId || model?.modelId || 'test'
+    const baseUrl = gatewayModel?.baseUrl || request.body?.baseUrl || model?.baseUrl || ''
+    const provider = gatewayModel?.provider || request.body?.provider || model?.provider || 'openai' // default to openai adapter for custom testing
+    const modelId = gatewayModel?.modelId || request.body?.modelId || model?.modelId || 'test'
+    let modelKind: ModelKind
+    let imageHostModel: string | null | undefined
     let apiFormat: ApiFormat
     try {
+      modelKind = modelKindOf({ modelId, modelKind: gatewayModel?.modelKind ?? checkedModelKind(request.body?.modelKind) ?? model?.modelKind })
+      imageHostModel = checkedImageHostModel({ modelId, modelKind }, gatewayModel ? gatewayModel.imageHostModel : request.body?.imageHostModel !== undefined ? request.body.imageHostModel : modelKind === 'image' ? model?.imageHostModel : undefined)
       apiFormat = normalizeApiFormat(gatewayModel?.apiFormat ?? (request.body?.apiFormat !== undefined ? request.body.apiFormat : model?.apiFormat))
     } catch (error) {
       return reply.code(400).send(fail(40001, error instanceof Error ? error.message : 'Invalid API format'))
@@ -260,6 +276,10 @@ export async function modelsRoutes(fastify: FastifyInstance) {
     // Use a short timeout for test
     try {
       const start = Date.now()
+      if (modelKind === 'image') {
+        await probeImageConnection({ model: modelId, imageHostModel, apiKey, baseUrl, apiFormat, extraHeaders: gatewayCredential?.extraHeaders })
+        return reply.code(200).send(success({ latency: Date.now() - start, success: true, verification: 'image-metadata' }))
+      }
       const response = await createLLMAdapter({
         provider,
         model: modelId,
@@ -278,6 +298,7 @@ export async function modelsRoutes(fastify: FastifyInstance) {
         success: true
       }))
     } catch (err: any) {
+      if (err instanceof ImageMetadataUnavailableError) return reply.code(200).send(success({ success: false, verification: 'unverified', error: err.message }))
       return reply.code(200).send(success({
         success: false,
         error: err instanceof OpenAI.APIConnectionError && err.cause instanceof Error

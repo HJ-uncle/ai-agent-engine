@@ -11,6 +11,7 @@ import { ReActStrategy } from '../core/agent-loop/react.js'
 import { getSubagentRunner } from '../core/subagent/runner.js'
 import { isTerminalRun, type SubagentRunView } from '../core/subagent/types.js'
 import { resolveModelConfig, createAdapterFromResolved } from '../core/llm-adapter/resolve-model.js'
+import { modelKindOf } from '../core/model-kind.js'
 import { ModelsStore } from '../storage/sqlite/models.js'
 import { logger } from '../observability/index.js'
 import { clearSecurityMode, getSecurityMode, setSecurityMode } from '../security/policy-engine.js'
@@ -184,6 +185,7 @@ async function invokeAgentOperation(access: CapabilityAccess, tenantId: string, 
   await liveAccess(); signal?.throwIfAborted()
   const model = (await new ModelsStore().getModels(tenantId)).find(model => model.isEnabled && (model.id === args.modelId || model.modelId === args.modelId))
   if (!model) throw new PluginError('PLUGIN_MODEL', '所选模型未配置或未启用', 404)
+  if (modelKindOf(model) === 'image') throw new PluginError('PLUGIN_MODEL', '此接口需要对话模型。要生成图片，请在工作台选择图像生成模型。', 400)
   const previous = args.resumeRunId ? await owned(args.resumeRunId) : undefined
   if (previous && !isTerminalRun(previous.status)) throw new PluginError('PLUGIN_AGENT_BUSY', '此 Agent 仍在运行，请完成或取消后继续', 409)
   const priorHeader = previous ? await runner.store.getRunHeader(tenantId, previous.runId, true) : undefined

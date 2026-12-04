@@ -82,7 +82,7 @@ export async function modelGatewayRoutes(fastify: FastifyInstance) {
   const store = new ModelGatewayStore()
 
   fastify.get('/api/v1/model-gateways/capabilities', async (_request, reply) => {
-    return reply.send(success({ supported: true, formats: ['openai-responses'] }))
+    return reply.send(success({ supported: true, formats: ['openai-responses'], standaloneImageGeneration: true, responsesImageGeneration: true }))
   })
 
   fastify.get('/api/v1/model-gateways/models', async (request, reply) => {
