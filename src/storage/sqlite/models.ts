@@ -2,14 +2,19 @@ import { checkedImageHostModel, checkedModelKind, type ModelKind } from '../../c
 import { getDb } from './db.js'
 import { v4 as uuidv4 } from 'uuid'
 import { encrypt } from '../../utils/encryption.js'
-import { keyForModelUse, modelCatalogEntry, storedModelKey, type ModelCatalogEntry, type ModelLookup, type ModelMetadata } from '../models/credential-view.js'
-import type { Row } from '@libsql/client'
+import { encryptImageHeaders, keyForModelUse, modelCatalogEntry, storedImageHeaders, storedModelKey, updateEncryptedImageHeaders, type ModelCatalogEntry, type ModelLookup, type ModelMetadata } from '../models/credential-view.js'
+import type { ImageHeaderPatch } from '../../core/image-generation/request-headers.js'
+import type { Client, InValue, Row } from '@libsql/client'
 import type { ModelCapabilities } from '../../core/model-capabilities/index.js'
 import { capabilityPatchFromInput, type CapabilityOverridePatch } from '../../core/model-capabilities/overrides.js'
 import { normalizeApiFormat, type ApiFormat } from '../../core/llm-adapter/protocol.js'
 
-export type ModelUpdate = Omit<Partial<ModelConfig>, 'capabilities' | 'apiFormat'> & {
+export type ModelForUse = ModelConfig & { extraHeaders?: Record<string, string> }
+export type CreateModel = Omit<ModelForUse, 'id' | 'createdAt' | 'updatedAt'>
+export type ModelUpdate = Omit<Partial<ModelConfig>, 'apiKey' | 'capabilities' | 'apiFormat'> & {
+  apiKey?: string | null
   apiFormat?: ApiFormat | null | ''
+  extraHeaders?: ImageHeaderPatch
   capabilities?: CapabilityOverridePatch | null
   capabilityOverrides?: CapabilityOverridePatch | null
 }
@@ -82,9 +87,11 @@ function modelMetadata(row: Row): ModelMetadata {
   }
 }
 
-function mapModelRow(row: Row, forUse = false): ModelConfig {
+function mapModelRow(row: Row, forUse = false, includeHeaders = forUse, replacementKey?: string): ModelForUse {
   const model = modelMetadata(row)
-  return { ...model, apiKey: forUse ? keyForModelUse(model, row['api_key']) : storedModelKey(row['api_key']) }
+  const extraHeaders = includeHeaders ? storedImageHeaders(model, row.image_headers) : undefined
+  const apiKey = replacementKey ?? (forUse ? keyForModelUse(model, row.api_key, extraHeaders) : storedModelKey(row.api_key))
+  return { ...model, apiKey, ...(extraHeaders ? { extraHeaders } : {}) }
 }
 
 export class SqliteModelsStore {
@@ -112,51 +119,53 @@ export class SqliteModelsStore {
     return result.rows
   }
 
-  async getModels(tenantId: string, lookup?: ModelLookup): Promise<ModelConfig[]> {
+  async getModels(tenantId: string, lookup?: ModelLookup): Promise<ModelForUse[]> {
     return (await this.rows(tenantId, lookup)).map(row => mapModelRow(row, Boolean(lookup)))
   }
 
   async getModelCatalog(tenantId: string, lookup?: ModelLookup): Promise<ModelCatalogEntry[]> {
-    return (await this.rows(tenantId, lookup)).map(row => modelCatalogEntry(modelMetadata(row), row['api_key']))
+    return (await this.rows(tenantId, lookup)).map(row => modelCatalogEntry(modelMetadata(row), row.api_key, row.image_headers))
   }
 
-  async getModelById(id: string, tenantId: string): Promise<ModelConfig | null> {
+  async getModelById(id: string, tenantId: string, replacementKey?: string): Promise<ModelForUse | null> {
     const db = getDb()
     const result = await db.execute({
       sql: 'SELECT * FROM models WHERE id = ? AND tenant_id = ? AND deleted_at IS NULL',
       args: [id, tenantId]
     })
     if (result.rows.length === 0) return null
-    return mapModelRow(result.rows[0])
+    return mapModelRow(result.rows[0], false, true, replacementKey)
   }
 
-  async createModel(data: Omit<ModelConfig, 'id' | 'createdAt' | 'updatedAt'>): Promise<ModelConfig> {
+  async createModel(data: CreateModel): Promise<ModelForUse> {
     const db = getDb()
     const id = uuidv4()
     const encryptedKey = encrypt(data.apiKey)
+    const encryptedHeaders = encryptImageHeaders(data.baseUrl, data.extraHeaders ?? {})
 
     // The identity constraint includes tombstones. Restore only a deleted row
     // atomically; a live identity must never become an implicit overwrite,
     // including when two callers create or restore it at the same time.
     const result = await db.execute({
-      sql: `INSERT INTO models (id, tenant_id, provider, model_id, api_key, base_url, display_name, is_enabled, version, capabilities, api_format, model_kind, image_host_model)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      sql: `INSERT INTO models (id, tenant_id, provider, model_id, api_key, base_url, display_name, is_enabled, version, capabilities, api_format, model_kind, image_host_model, image_headers)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             ON CONFLICT(tenant_id, provider, model_id) DO UPDATE SET
               api_key = excluded.api_key, base_url = excluded.base_url,
               display_name = excluded.display_name, is_enabled = excluded.is_enabled,
               version = excluded.version, capabilities = excluded.capabilities, api_format = excluded.api_format, model_kind = excluded.model_kind, image_host_model = excluded.image_host_model,
-              deleted_at = NULL, updated_at = unixepoch()
+              image_headers = excluded.image_headers, deleted_at = NULL, updated_at = unixepoch()
             WHERE models.deleted_at IS NOT NULL
             RETURNING *`,
       args: [
         id, data.tenantId, data.provider, data.modelId, encryptedKey, data.baseUrl,
         data.displayName || null, data.isEnabled ? 1 : 0, data.version || null,
         data.capabilities ? JSON.stringify(data.capabilities) : null,
-        normalizeApiFormat(data.apiFormat), checkedModelKind(data.modelKind) ?? null, checkedImageHostModel(data, data.imageHostModel) ?? null,
+        normalizeApiFormat(data.apiFormat), checkedModelKind(data.modelKind) ?? null,
+        checkedImageHostModel(data, data.imageHostModel) ?? null, encryptedHeaders,
       ]
     })
 
-    if (result.rows.length) return mapModelRow(result.rows[0])
+    if (result.rows.length) return mapModelRow(result.rows[0], false, true)
     // Only a no-op on this exact conflict target is a business duplicate.
     // I/O failures and unrelated constraints remain genuine storage errors.
     const existing = await db.execute({
@@ -166,16 +175,44 @@ export class SqliteModelsStore {
     throw new ModelIdentityConflictError(existing.rows[0]?.id as string | undefined)
   }
 
-  async updateModel(id: string, tenantId: string, data: ModelUpdate): Promise<ModelConfig | null> {
+  async updateModel(id: string, tenantId: string, data: ModelUpdate): Promise<ModelForUse | null> {
     const db = getDb()
+    const readsConnection = Boolean(data.baseUrl || data.extraHeaders !== undefined || data.apiKey === null || data.modelKind !== undefined || data.imageHostModel !== undefined)
+    if (!readsConnection) return this.writeModelUpdate(db, id, tenantId, data)
+    const tx = await db.transaction('write')
+    try {
+      const updated = await this.writeModelUpdate(tx, id, tenantId, data)
+      await tx.commit()
+      return updated
+    } catch (error) {
+      await tx.rollback().catch(() => undefined)
+      throw error
+    } finally {
+      tx.close()
+    }
+  }
+
+  private async writeModelUpdate(db: Pick<Client, 'execute'>, id: string, tenantId: string, data: ModelUpdate): Promise<ModelForUse | null> {
     const capabilityPatch = capabilityPatchFromInput(data)
-
     const updates: string[] = []
-    const args: any[] = []
-
-    if (data.apiKey) {
+    const args: InValue[] = []
+    const connectionChanged = Boolean(data.baseUrl || data.extraHeaders !== undefined || data.apiKey === null || data.modelKind !== undefined || data.imageHostModel !== undefined)
+    if (connectionChanged) {
+      const { rows } = await db.execute('SELECT * FROM models WHERE id = ? AND tenant_id = ? AND deleted_at IS NULL', [id, tenantId])
+      const row = rows[0]
+      if (!row) return null
+      const current = modelMetadata(row)
+      const next = { ...current, baseUrl: data.baseUrl || current.baseUrl, modelKind: data.modelKind ?? current.modelKind }
+      if (data.imageHostModel !== undefined || data.modelKind === 'chat') {
+        next.imageHostModel = checkedImageHostModel(next, data.imageHostModel ?? null)
+        updates.push('image_host_model = ?'); args.push(next.imageHostModel ?? null)
+      }
+      const headers = updateEncryptedImageHeaders(current, next, row.api_key, row.image_headers, data)
+      if (headers !== undefined) { updates.push('image_headers = ?'); args.push(headers) }
+    }
+    if (data.apiKey || data.apiKey === null) {
       updates.push('api_key = ?')
-      args.push(encrypt(data.apiKey))
+      args.push(encrypt(data.apiKey ?? ''))
     }
     if (data.baseUrl) {
       updates.push('base_url = ?')
@@ -184,14 +221,6 @@ export class SqliteModelsStore {
     if (data.modelKind !== undefined) {
       updates.push('model_kind = ?')
       args.push(checkedModelKind(data.modelKind) ?? null)
-    }
-    if (data.imageHostModel !== undefined || data.modelKind === 'chat') {
-      // Validate without reading a key (the user may be repairing an unreadable credential).
-      const current = (await this.rows(tenantId, { reference: id }))[0]
-      if (!current || current.id !== id) return null
-      const kind = data.modelKind ?? current.model_kind
-      const host = checkedImageHostModel({ modelId: String(current.model_id), modelKind: kind }, data.imageHostModel ?? null)
-      updates.push('image_host_model = ?'); args.push(host ?? null)
     }
     if (data.apiFormat !== undefined) {
       updates.push('api_format = ?')
@@ -220,17 +249,14 @@ export class SqliteModelsStore {
       }
     }
 
-    if (updates.length === 0) return this.getModelById(id, tenantId)
-
+    if (!updates.length) return this.getModelById(id, tenantId)
     updates.push('updated_at = (unixepoch())')
     args.push(id, tenantId)
-
-    await db.execute({
-      sql: `UPDATE models SET ${updates.join(', ')} WHERE id = ? AND tenant_id = ? AND deleted_at IS NULL`,
-      args
+    const { rows } = await db.execute({
+      sql: `UPDATE models SET ${updates.join(', ')} WHERE id = ? AND tenant_id = ? AND deleted_at IS NULL RETURNING *`,
+      args,
     })
-
-    return this.getModelById(id, tenantId)
+    return rows[0] ? mapModelRow(rows[0], false, true) : null
   }
 
   async deleteModel(id: string, tenantId: string): Promise<void> {
@@ -288,7 +314,7 @@ export class ModelsStore {
     return this.sqlite.getWhitelists()
   }
 
-  async getModels(tenantId: string, lookup?: ModelLookup): Promise<ModelConfig[]> {
+  async getModels(tenantId: string, lookup?: ModelLookup): Promise<ModelForUse[]> {
     return (await this.useFileForReads() ? (await this.fileStore()).getModels(tenantId, lookup) : this.sqlite.getModels(tenantId, lookup))
   }
 
@@ -296,15 +322,15 @@ export class ModelsStore {
     return (await this.useFileForReads() ? (await this.fileStore()).getModelCatalog(tenantId, lookup) : this.sqlite.getModelCatalog(tenantId, lookup))
   }
 
-  async getModelById(id: string, tenantId: string): Promise<ModelConfig | null> {
-    return (await this.useFileForReads() ? (await this.fileStore()).getModelById(id, tenantId) : this.sqlite.getModelById(id, tenantId))
+  async getModelById(id: string, tenantId: string, replacementKey?: string): Promise<ModelForUse | null> {
+    return (await this.useFileForReads() ? (await this.fileStore()).getModelById(id, tenantId, replacementKey) : this.sqlite.getModelById(id, tenantId, replacementKey))
   }
 
-  async createModel(data: Omit<ModelConfig, 'id' | 'createdAt' | 'updatedAt'>): Promise<ModelConfig> {
+  async createModel(data: CreateModel): Promise<ModelForUse> {
     return this.backend === 'sqlite' ? this.sqlite.createModel(data) : (await this.fileStore()).createModel(data)
   }
 
-  async updateModel(id: string, tenantId: string, data: ModelUpdate): Promise<ModelConfig | null> {
+  async updateModel(id: string, tenantId: string, data: ModelUpdate): Promise<ModelForUse | null> {
     return this.backend === 'sqlite' ? this.sqlite.updateModel(id, tenantId, data) : (await this.fileStore()).updateModel(id, tenantId, data)
   }
 

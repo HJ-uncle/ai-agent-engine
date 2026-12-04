@@ -8,6 +8,10 @@ export interface FinalResultItem {
   sha256: string
   assetId: string
   kind: 'image' | 'file'
+  sourceImage?: { runId: string; assetId: string }
+  sourceAttachment?: { messageId: string; attachmentId: string }
+  /** The exact prompt sent for this output, and only the immutable inputs consumed by it. Indices are 1-based. */
+  imageFrame?: { index: number; prompt: string; inputAssetIds: string[] }
   /** Produced from a stored child receipt, never supplied as a display-only claim. */
   producerChildSessionId?: string
   producerRunId?: string
@@ -23,6 +27,7 @@ export interface FinalResult {
   assistantMessageId: string
   text: string
   items: FinalResultItem[]
+  imageInputs?: FinalResultItem[]
   publishedAt: number
 }
 

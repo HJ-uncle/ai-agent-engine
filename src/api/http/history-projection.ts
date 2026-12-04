@@ -14,6 +14,6 @@ export function publicHistoryMessages(messages: Message[]): Message[] {
 }
 
 /** Rollback revokes attachments independently of whether all history could be truncated. */
-export async function publicSessionHistoryMessages(tenantId: string, messages: Message[]): Promise<Message[]> {
-  return publicHistoryMessages(await finalResults.projectHistory(tenantId, messages))
+export async function publicSessionHistoryMessages(tenantId: string, messages: Message[], checkpointSessionId?: string): Promise<Message[]> {
+  return publicHistoryMessages(await finalResults.projectHistory(tenantId, messages, checkpointSessionId))
 }

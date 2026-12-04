@@ -1,4 +1,5 @@
 export interface ChatAttachmentInput {
+  sourceImage?: { runId: string; assetId: string }
   name: string
   type?: string
   content?: string
@@ -11,7 +12,8 @@ export interface ChatAttachmentInput {
 
 /** Persist only replay metadata, never inline file bytes. Older clients need no new fields. */
 export function attachmentHistoryMetadata(file: ChatAttachmentInput): Omit<ChatAttachmentInput, 'content' | 'encoding'> {
-  return { name: file.name, ...(typeof file.type === 'string' ? { type: file.type } : {}),
+  const source = file.sourceImage
+  return { name: file.name, ...(source && [source.runId, source.assetId].every(id => typeof id === 'string' && id.length > 0 && id.length <= 512) ? { sourceImage: { runId: source.runId, assetId: source.assetId } } : {}), ...(typeof file.type === 'string' ? { type: file.type } : {}),
     ...(typeof file.attachmentId === 'string' && file.attachmentId && file.attachmentId.length <= 4096 ? { attachmentId: file.attachmentId } : {}),
     ...(typeof file.referenceLabel === 'string' && file.referenceLabel && file.referenceLabel.length <= 512 ? { referenceLabel: file.referenceLabel } : {}),
     ...(typeof file.displayName === 'string' && file.displayName.length <= 512 ? { displayName: file.displayName } : {}),

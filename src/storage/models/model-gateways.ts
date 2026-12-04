@@ -11,6 +11,7 @@ import {
   type ModelGatewayInput,
   type ModelGatewaySecrets,
 } from '../../core/model-gateways/contract.js'
+import { imageHeaderLimit } from '../../core/image-generation/request-headers.js'
 import { decrypt, encrypt, ModelCredentialDecryptionError } from '../../utils/encryption.js'
 import { getDb } from '../sqlite/db.js'
 import type { ModelConfig } from '../sqlite/models.js'
@@ -38,6 +39,27 @@ export interface StoredModelGateway extends ModelGateway {
 }
 
 function timestamp(): number { return Math.floor(Date.now() / 1000) }
+
+function mergedGatewayAuth(input: ModelGatewayInput, previousNames: string[] = []): ModelGatewayInput['auth'] {
+  const names = [...new Set([...previousNames, ...(input.auth.requiredHeaders ?? [])])].sort()
+  if (names.length > imageHeaderLimit) throw new ModelGatewayError('INVALID_GATEWAY_CONFIG', '最多配置 16 个自定义请求头。', 'auth.requiredHeaders')
+  return { type: input.auth.type, ...(names.length ? { requiredHeaders: names } : {}) }
+}
+
+function nextGatewayCredential(input: ModelGatewayInput, auth: ModelGatewayInput['auth'], previous: { apiKey: string; extraHeaders: Record<string, string> }, update?: ModelGatewaySecrets) {
+  const next = {
+    apiKey: update?.apiKey ?? previous.apiKey,
+    extraHeaders: { ...previous.extraHeaders, ...update?.extraHeaders },
+  }
+  if (input.auth.type !== 'none' && !next.apiKey) {
+    throw new ModelGatewayError('INVALID_GATEWAY_CONFIG', '新建网关必须提供凭据。', `credentials.${input.key}.apiKey`)
+  }
+  const names = auth.requiredHeaders ?? []
+  if ((auth.type === 'none' && !names.length) || names.some(name => !Object.hasOwn(next.extraHeaders, name))) {
+    throw new ModelGatewayError('INVALID_GATEWAY_CONFIG', '请填写网关所需的自定义请求头；仅用自定义头时至少需要一个。', `credentials.${input.key}.extraHeaders`)
+  }
+  return next
+}
 
 function readGatewayCredential(encrypted: string | undefined): { apiKey: string; extraHeaders: Record<string, string> } {
   if (!encrypted) return { apiKey: '', extraHeaders: {} }
@@ -136,10 +158,13 @@ export class FileModelGatewaysStore implements ModelGatewaysStore {
         if (gateway) assertMatchingGateway({ key: gateway.key, name: gateway.name, apiFormat: gateway.apiFormat,
           baseUrl: gateway.baseUrl, allowInsecureHttp: gateway.allowInsecureHttp, auth: gateway.auth, models: [] }, input)
         else {
-          if (input.auth.type !== 'none' && !entry.secrets?.apiKey) throw new ModelGatewayError('INVALID_GATEWAY_CONFIG', '新建网关必须提供凭据。', `credentials.${input.key}.apiKey`)
           gateway = { ...input, id: uuidv4(), tenantId, revision: 1, hasApiKey: false, configuredHeaders: [], secretRef: `gateway/${uuidv4()}` }
           gateways.push(gateway)
         }
+        const auth = mergedGatewayAuth(input, gateway.auth.requiredHeaders)
+        const authChanged = JSON.stringify(auth.requiredHeaders ?? []) !== JSON.stringify(gateway.auth.requiredHeaders ?? [])
+        const previous = gateway.secretRef ? readGatewayCredential(values[gateway.secretRef]) : { apiKey: '', extraHeaders: {} }
+        const next = nextGatewayCredential(input, auth, previous, entry.secrets)
         const summary = emptySummary(gateway)
         for (const source of input.models) {
           if (!selected.has(source.modelId)) continue
@@ -160,16 +185,15 @@ export class FileModelGatewaysStore implements ModelGatewaysStore {
             summary.created.push({ id: model.id, modelId: model.modelId })
           }
         }
-        if (entry.secrets?.apiKey || entry.secrets?.extraHeaders) {
-          const previous = gateway.hasApiKey || gateway.configuredHeaders.length ? await this.getCredential({ gatewayId: gateway.id, tenantId } as ModelConfig) : { apiKey: '', extraHeaders: {} }
-          const next = { apiKey: entry.secrets.apiKey ?? previous.apiKey, extraHeaders: entry.secrets.extraHeaders ?? previous.extraHeaders }
-          if (next.apiKey !== previous.apiKey || JSON.stringify(next.extraHeaders) !== JSON.stringify(previous.extraHeaders)) {
-            values[gateway.secretRef!] = encrypt(JSON.stringify(next))
-            gateway.hasApiKey = Boolean(next.apiKey)
-            gateway.configuredHeaders = Object.keys(next.extraHeaders).sort()
-            gateway.revision += 1
-          }
+        const credentialChanged = next.apiKey !== previous.apiKey || JSON.stringify(next.extraHeaders) !== JSON.stringify(previous.extraHeaders)
+        if (credentialChanged) {
+          gateway.secretRef ??= `gateway/${uuidv4()}`
+          values[gateway.secretRef] = encrypt(JSON.stringify(next))
+          gateway.hasApiKey = Boolean(next.apiKey)
+          gateway.configuredHeaders = Object.keys(next.extraHeaders).sort()
         }
+        gateway.auth = auth
+        if (credentialChanged || authChanged) gateway.revision += 1
         summary.revision = gateway.revision
         summaries.push(summary)
       }
@@ -219,6 +243,7 @@ export class SqliteModelGatewaysStore implements ModelGatewaysStore {
         const selected = new Set(entry.modelIds ?? input.models.map(model => model.modelId))
         const existingResult = await db.execute({ sql: 'SELECT * FROM model_gateways WHERE tenant_id = ? AND gateway_key = ?', args: [tenantId, input.key] })
         const existing = existingResult.rows[0]
+        const previousNames = existing ? JSON.parse(existing.required_headers as string) as string[] : []
         if (existing) {
           const baseUrl = existing.base_url as string
           // Older databases did not record the checkbox. Validate the original connection identity
@@ -227,11 +252,15 @@ export class SqliteModelGatewaysStore implements ModelGatewaysStore {
           const allowed = needsPolicy ? baseUrl.startsWith('http://') || input.allowInsecureHttp === true : Number(existing.allow_insecure_http) === 1
           assertMatchingGateway({ key: existing.gateway_key as string, name: existing.name as string,
             apiFormat: existing.api_format as ModelGatewayInput['apiFormat'], baseUrl, allowInsecureHttp: allowed || undefined,
-            auth: { type: existing.auth_type as ModelGatewayInput['auth']['type'], requiredHeaders: JSON.parse(existing.required_headers as string) }, models: [] }, input)
+            auth: { type: existing.auth_type as ModelGatewayInput['auth']['type'], requiredHeaders: previousNames }, models: [] }, input)
           if (needsPolicy) await db.execute({ sql: 'UPDATE model_gateways SET allow_insecure_http = ? WHERE id = ?', args: [input.allowInsecureHttp === true ? 1 : 0, existing.id] })
-        } else if (input.auth.type !== 'none' && !entry.secrets?.apiKey) throw new ModelGatewayError('INVALID_GATEWAY_CONFIG', '新建网关必须提供凭据。', `credentials.${input.key}.apiKey`)
+        }
+        const auth = mergedGatewayAuth(input, previousNames)
+        const requiredHeaders = JSON.stringify(auth.requiredHeaders ?? [])
+        const previousCredential = readGatewayCredential(existing?.credentials as string | undefined)
+        const nextCredential = nextGatewayCredential(input, auth, previousCredential, entry.secrets)
         const gatewayId = (existing?.id as string | undefined) ?? uuidv4()
-        if (!existing) await db.execute({ sql: `INSERT INTO model_gateways (id, tenant_id, gateway_key, name, api_format, base_url, allow_insecure_http, auth_type, required_headers, revision, credentials) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 1, NULL)`, args: [gatewayId, tenantId, input.key, input.name, input.apiFormat, input.baseUrl, input.allowInsecureHttp === true ? 1 : 0, input.auth.type, JSON.stringify(input.auth.requiredHeaders ?? [])] })
+        if (!existing) await db.execute({ sql: `INSERT INTO model_gateways (id, tenant_id, gateway_key, name, api_format, base_url, allow_insecure_http, auth_type, required_headers, revision, credentials) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 1, NULL)`, args: [gatewayId, tenantId, input.key, input.name, input.apiFormat, input.baseUrl, input.allowInsecureHttp === true ? 1 : 0, auth.type, requiredHeaders] })
         const summary = emptySummary({ ...input, id: gatewayId, tenantId, revision: Number(existing?.revision ?? 1), hasApiKey: false, configuredHeaders: [] })
         for (const source of input.models) {
           if (!selected.has(source.modelId)) continue
@@ -254,13 +283,10 @@ export class SqliteModelGatewaysStore implements ModelGatewaysStore {
             summary.created.push({ id: model.id, modelId: model.modelId })
           }
         }
-        if (entry.secrets?.apiKey || entry.secrets?.extraHeaders) {
-          const previous = existing ? readGatewayCredential(existing.credentials as string | undefined) : { apiKey: '', extraHeaders: {} }
-          const next = { apiKey: entry.secrets.apiKey ?? previous.apiKey, extraHeaders: entry.secrets.extraHeaders ?? previous.extraHeaders }
-          if (next.apiKey !== previous.apiKey || JSON.stringify(next.extraHeaders) !== JSON.stringify(previous.extraHeaders)) {
-            await db.execute({ sql: 'UPDATE model_gateways SET credentials = ?, revision = revision + 1, updated_at = unixepoch() WHERE id = ?', args: [encrypt(JSON.stringify(next)), gatewayId] })
-            summary.revision += 1
-          }
+        const credentialChanged = nextCredential.apiKey !== previousCredential.apiKey || JSON.stringify(nextCredential.extraHeaders) !== JSON.stringify(previousCredential.extraHeaders)
+        if (credentialChanged || JSON.stringify(previousNames) !== requiredHeaders) {
+          await db.execute({ sql: 'UPDATE model_gateways SET required_headers = ?, credentials = ?, revision = revision + 1, updated_at = unixepoch() WHERE id = ?', args: [requiredHeaders, credentialChanged ? encrypt(JSON.stringify(nextCredential)) : existing?.credentials ?? null, gatewayId] })
+          summary.revision += 1
         }
         summaries.push(summary)
       }

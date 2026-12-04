@@ -11,6 +11,6 @@ it('declares standalone image generation independently of Responses import and a
   try {
     const response = await app.inject({ method: 'GET', url: '/api/v1/model-gateways/capabilities' })
     expect(response.statusCode).toBe(200)
-    expect(response.json().data).toMatchObject({ supported: true, formats: ['openai-responses'], standaloneImageGeneration: true, responsesImageGeneration: true })
+    expect(response.json().data).toMatchObject({ supported: true, formats: ['openai-responses'], standaloneImageGeneration: true, responsesImageGeneration: true, imageRequestHeaders: true })
   } finally { await app.close() }
 })

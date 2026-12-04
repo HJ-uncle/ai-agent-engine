@@ -1,3 +1,4 @@
+import { deliveredImageScope, deliverImageAfterTextInterruption, isInterruptedImageCloseout } from '../image-generation/interrupted-answer.js'
 import { appendRunHistory } from './append-run-history.js'
 import { inspectionFailure } from '../llm-adapter/data-inspection.js'
 import { isThinkingDisabled } from '../llm-adapter/thinking.js'
@@ -595,6 +596,10 @@ export class ReActStrategy implements LoopStrategy {
     let outputContinuation: { messageId: string; suffix: string } | undefined
     let finalTextPrefix = ''
     let deferredTextPrefix = ''
+    let savedImage: 'only' | 'part' | undefined
+    let hasOtherWork = Boolean(this.options.delegatedTools?.length || ctx.executionContinuation || ctx.resumeToolCall)
+    const sealFinalInput = () => ctx.sqliteDelivery ? sealSQLiteReActInput(ctx.sqliteDelivery, ctx)
+      : ctx.jsonlDelivery ? sealJSONLReActInput(ctx.jsonlDelivery, ctx) : true
     let answeredAfterCollaboration = false
     const continuedResponseFingerprints = new Set<string>()
     let toolOutputRecoveryFingerprint: string | undefined
@@ -700,6 +705,7 @@ export class ReActStrategy implements LoopStrategy {
 
       const queuedDelegations = this.options.takeDelegatedTools?.() ?? []
       if (queuedDelegations.length) {
+        hasOtherWork = true
         yield* this.launchDelegations(queuedDelegations, ctx)
         if (ctx.signal?.aborted) return
       }
@@ -928,6 +934,7 @@ export class ReActStrategy implements LoopStrategy {
       const integrated = ctx.sqliteDelivery ? await consumeSQLiteReActIteration(ctx.sqliteDelivery, ctx)
         : ctx.jsonlDelivery ? await consumeJSONLReActIteration(ctx.jsonlDelivery, ctx) : undefined
       if (integrated?.receipts.length) {
+        if (savedImage) hasOtherWork = true
         // Publish only newly committed, authenticated controller rows. Their
         // boundary keeps the next assistant segment after the user's words.
         const history = ctx.sqliteDelivery ? await readSQLiteReActHistory(ctx.sqliteDelivery, ctx)
@@ -1114,6 +1121,7 @@ export class ReActStrategy implements LoopStrategy {
         publishedContext = snapshot
         return '\x00__usage__' + snapshot
       }
+      let reserveImageAnswerId = false
       const persistPartial = async (status: 'failed' | 'cancelled', stopReason: string,
         responseDiagnostics?: Record<string, unknown>, recoveryIndex?: number,
         recoveryKind: 'tool' | 'reasoning' | 'empty' = 'tool') => {
@@ -1121,7 +1129,7 @@ export class ReActStrategy implements LoopStrategy {
           && !promptUsageReported && !completionUsageReported && !toolCallsMap.size)) return
         // Recoverable segments need independent IDs; the final reply still owns
         // the root assistant ID, and every physical request keeps its own usage.
-        const messageId = recoveryIndex !== undefined ? uuidv4() : ctx.assistantMessageId ?? uuidv4()
+        const messageId = recoveryIndex !== undefined || reserveImageAnswerId ? uuidv4() : ctx.assistantMessageId ?? uuidv4()
         const promptTokens = invocationPromptTokens()
         const completionTokens = invocationCompletionTokens()
         await appendRunHistory({ id: messageId, role: 'assistant', content: deferDependencyText ? '' : response.content, ...dependencyDraft(),
@@ -1348,11 +1356,21 @@ export class ReActStrategy implements LoopStrategy {
           : err?.code === 'TOKEN_BUDGET_EXCEEDED' ? 'budget' : 'provider_error'
         const refusal = failureReason === 'provider_error' ? inspectionFailure(err) : undefined
         failureDiagnostic = refusal?.message ?? (err instanceof Error ? err.message : String(err))
+        const textCutOff = failureReason === 'provider_error' && !refusal && isInterruptedImageCloseout(err, streamChunkCount > 0)
+        if (textCutOff && savedImage === 'only' && !hasOtherWork && !toolCallsMap.size && !finalizationReason
+          && !ctx.signal?.aborted && !this.options.hasPendingDelegations?.() && !childReview.hasPendingDependencies) {
+          try { reserveImageAnswerId = !await childReview.beforeFinal(ctx) && await sealFinalInput() }
+          catch { /* An unverified input boundary cannot complete the run. */ }
+        }
         await persistInterruptedPartial()
         const interruptionFrames = await settleInterruptedStream()
         await reportInterruptedPersistenceFailure()
+        // A verified tool receipt proves the image is complete even if the verbal closeout never reaches a terminal chunk.
+        // Never promote an unfinished provider tool call, mixed job, cancelled turn or a source that can no longer be verified.
+        const recoveredImage = reserveImageAnswerId && !partialPersistenceFailed && !interruptedSettlementFailed
+          ? await deliverImageAfterTextInterruption(ctx) : undefined
         let failureNotice: string | undefined
-        if (!partialPersistenceFailed && !interruptedSettlementFailed) {
+        if (!recoveredImage && !partialPersistenceFailed && !interruptedSettlementFailed) {
           // The known terminal cause must survive a viewer returning at the
           // first catch frame, rather than becoming a generic incomplete run.
           if (err.name === 'AbortError' || ctx.signal?.aborted) {
@@ -1371,9 +1389,10 @@ export class ReActStrategy implements LoopStrategy {
             failureNotice = '\n\n' + refusal.message
           } else {
             ctx.logger.error({ err }, 'LLM call failed')
+            const interruptedMessage = textCutOff && savedImage ? '原图已保存到工作区，后续回复中断。本轮任务未全部完成。' : undefined
             await ctx.runObserver?.onOutcome?.({ status: 'failed', stopReason: 'provider_error', partialOutput,
-              error: { retryable: isRetryable(err), code: 'PROVIDER_ERROR', message: err instanceof Error ? err.message : String(err) } })
-            failureNotice = '\n\n[Error: LLM call failed - ' + (err instanceof Error ? err.message : 'unknown error') + ']'
+              error: { retryable: isRetryable(err), code: 'PROVIDER_ERROR', message: interruptedMessage ?? (err instanceof Error ? err.message : String(err)) } })
+            failureNotice = interruptedMessage ? '\n\n' + interruptedMessage : '\n\n[Error: LLM call failed - ' + (err instanceof Error ? err.message : 'unknown error') + ']'
           }
         }
         if (partialSaved) yield `\x00__usage__${JSON.stringify({
@@ -1392,6 +1411,7 @@ export class ReActStrategy implements LoopStrategy {
           ...contextSnapshot() })}`
         for (const frame of interruptionFrames) yield frame
         if (partialPersistenceFailed || interruptedSettlementFailed) return
+        if (recoveredImage) { yield* recoveredImage; return }
         if (failureNotice) yield failureNotice
         return
       } finally {
@@ -1772,6 +1792,14 @@ export class ReActStrategy implements LoopStrategy {
           failedToPersist ||= settled.failedToPersist
           blocked ||= Boolean(result.metadata?.blocked)
         }
+        hasOtherWork ||= registered.some(item => item.call.name !== 'generate_image') || Boolean(batch.pending || batch.yieldedForUserInput)
+        if (!failedToPersist) for (const [i, result] of batch.results.entries()) {
+          if (registered[i].call.name !== 'generate_image') continue
+          // Only a confirmed final image delivery may recover a subsequently truncated text reply.
+          const scope = deliveredImageScope(result)
+          if (!result.success) hasOtherWork = true
+          savedImage = scope
+        }
         const globalConsecutiveFailures = toolProgress.observe(calls, batch.results)
         // The consumer may disconnect/return after any frame. All started tool
         // results must already be durable before yielding the first terminal card.
@@ -1905,8 +1933,7 @@ export class ReActStrategy implements LoopStrategy {
         let sealed: boolean
         try {
           const reviewRequired = pendingDelegations || await childReview.beforeFinal(ctx)
-          sealed = reviewRequired ? false : ctx.sqliteDelivery ? await sealSQLiteReActInput(ctx.sqliteDelivery, ctx)
-            : ctx.jsonlDelivery ? await sealJSONLReActInput(ctx.jsonlDelivery, ctx) : true
+          sealed = !reviewRequired && await sealFinalInput()
         } catch (error) {
           // The provider already completed and charged this response. Preserve
           // it exactly once even if cancellation/projection fails during join.

@@ -11,6 +11,7 @@ import { RootRunStore, type RootRun } from '../root-runs/index.js'
 import { JSONLConversationHistory } from '../conversation/jsonl-history.js'
 import { createAgentContext } from '../../core/agent-context/factory.js'
 import type { AgentContext } from '../../core/agent-context/types.js'
+import type { ChatAttachmentInput } from '../../core/attachment-input.js'
 import { ToolRegistry } from '../../core/tool-registry/index.js'
 import { SubagentStore } from '../../core/subagent/store.js'
 import { SubagentRunner } from '../../core/subagent/runner.js'
@@ -46,6 +47,8 @@ async function admit(sessionId = 'result-session'): Promise<void> {
 beforeEach(async () => {
   dir = path.resolve('.e2e-tmp', `final-results-${randomUUID()}`); workspace = path.join(dir, 'workspace'); fs.mkdirSync(workspace, { recursive: true })
   vi.stubEnv('DATA_DIR', path.join(dir, 'agent.db')); vi.stubEnv('HISTORY_BACKEND', 'jsonl')
+  // An operator's history override must never take precedence over the per-case fixture.
+  vi.stubEnv('AETHER_HISTORY_DATA_DIR', path.join(dir, 'agent.db'))
   vi.stubEnv('AETHER_ALLOWED_WORKSPACE_ROOTS', workspace); vi.stubEnv('AETHER_WORKSPACE_BINDINGS_FILE', path.join(dir, 'bindings.json'))
   db = new LocalSqliteProcessClient({ url: 'file:' + path.join(dir, 'agent.db').replaceAll('\\', '/') })
   vi.spyOn(database, 'getDb').mockImplementation(() => db)
@@ -652,7 +655,7 @@ it('withholds the final frame and asset when cancellation wins the final assista
 })
 
 /** A generation that has already returned bytes is still a draft until its owner publishes the result. */
-async function startImageCase() {
+async function startImageCase(attachments?: readonly ChatAttachmentInput[]) {
   const image = await import('../../core/image-generation/client.js')
   const { runImageTurn } = await import('../../core/image-generation/turn.js')
   ctx.userMessageId = root.userMessageId
@@ -663,7 +666,7 @@ async function startImageCase() {
   vi.spyOn(workspaceManager, 'withBindingLease').mockImplementation(manager.withBindingLease.bind(manager))
   vi.spyOn(workspaceManager, 'resolveSafePathForSnapshot').mockImplementation(manager.resolveSafePathForSnapshot.bind(manager))
   const guard = manager.getBindingSnapshot(ctx)
-  const stream = runImageTurn(ctx, '画一朵黄花', { model: 'local-image', baseUrl: 'http://127.0.0.1/unused' }, '画一朵黄花', undefined, guard)
+  const stream = runImageTurn(ctx, '画一朵黄花', { model: 'local-image', baseUrl: 'http://127.0.0.1/unused' }, '画一朵黄花', undefined, guard, attachments)
   return { stream, provider }
 }
 
@@ -729,4 +732,52 @@ it('独立出图：工作区文件写入后用户停止，回收本轮文件且�
   expect(fs.existsSync(path.join(workspace, '生成图片'))).toBe(false)
   expect((await history.getFullHistory(ctx)).filter(m => m.metadata?.finalResult)).toHaveLength(0)
   expect(provider).toHaveBeenCalledTimes(1)
+})
+
+/** Reuse real archived answers and workspace bytes so the public edit path must establish, not guess, its sources. */
+async function publishCanvasOriginal(name: string, bytes: Buffer) {
+  const [item] = await store.stage(ctx, [{ path: write(name, bytes) }])
+  const result = await complete()
+  return { runId: result.runId, assetId: item.assetId }
+}
+
+it('画布来源：原图附件被替换后提示重新加入，不请求出图，也不覆盖原件', async () => {
+  const { createCanvas } = await import('@napi-rs/canvas')
+  const original = createCanvas(13, 7).toBuffer('image/png')
+  const sourceImage = await publishCanvasOriginal('猫.png', original)
+  await admit()
+  const draft = write('当前附件.png', original)
+  fs.writeFileSync(draft, createCanvas(7, 13).toBuffer('image/png'))
+  const { stream, provider } = await startImageCase([{ name: '当前附件.png', type: 'image/png', sourceImage }])
+  expect((await stream.next()).value).toContain('__user_msg_id__')
+  await expect(stream.next()).rejects.toThrow(/从画布重新加入原图/)
+  expect(provider).not.toHaveBeenCalled()
+  expect(fs.existsSync(path.join(workspace, '生成图片'))).toBe(false)
+  const saved = await store.readAsset(tenant, ctx.sessionId, sourceImage.runId, sourceImage.assetId, history)
+  expect(Buffer.from(saved.content, 'base64')).toEqual(original)
+})
+
+it('画布来源：相同像素的不同历史原图和独立上传都参与编辑，重复选择同一原件只算一次', async () => {
+  const { createCanvas } = await import('@napi-rs/canvas')
+  const bytes = createCanvas(13, 7).toBuffer('image/png')
+  const first = await publishCanvasOriginal('第一次生成.png', bytes)
+  await admit()
+  const second = await publishCanvasOriginal('第二次生成.png', bytes)
+  await admit()
+  ctx.runObserver = { onOutcome: async () => { await roots.finishOwned(owner, { status: 'succeeded', stopReason: 'completed' }) } }
+  const selected = [first, second, undefined, first].map((sourceImage, i) => {
+    const name = `选择-${i}.png`
+    write(name, bytes)
+    return { name, type: 'image/png', ...(sourceImage ? { sourceImage } : {}) }
+  })
+  const { stream, provider } = await startImageCase(selected)
+  let delivered: FinalResult | undefined
+  for await (const frame of stream) {
+    const prefix = '\x00__final_result__'
+    if (frame.startsWith(prefix)) delivered = JSON.parse(frame.slice(prefix.length))
+  }
+  expect(provider).toHaveBeenCalledTimes(1)
+  expect(delivered?.imageInputs?.map(item => item.sourceImage)).toEqual([first, second, undefined])
+  expect(delivered?.imageInputs?.map(item => item.name)).toEqual(['选择-0.png', '选择-1.png', '选择-2.png'])
+  expect(new Set(delivered?.imageInputs?.map(item => item.assetId)).size).toBe(3)
 })

@@ -12,6 +12,17 @@ export interface ImageConnection {
   apiFormat?: string
   extraHeaders?: Record<string, string>
 }
+export const MAX_IMAGE_REFERENCES = 4
+export const MAX_IMAGE_REFERENCE_BYTES = 32 * 1024 * 1024
+export interface ImageReference {
+  bytes: Buffer
+  mimeType: 'image/png' | 'image/jpeg' | 'image/webp'
+  name: string
+  /** Set only when resolved from an authorized previous publication. */
+  sourceImage?: { runId: string; assetId: string }
+  /** The exact admitted attachment this snapshot captured, independent of its filename or pixels. */
+  sourceAttachment?: { messageId: string; attachmentId: string }
+}
 export interface GeneratedImage { bytes: Buffer; extension: 'png' | 'jpg' | 'webp' }
 
 export class ImageGenerationError extends Error { readonly code = 'IMAGE_GENERATION_FAILED' }
@@ -52,7 +63,7 @@ async function boundedJson(response: Response, limit: number): Promise<unknown> 
   try { return JSON.parse(Buffer.concat(chunks, total).toString('utf8')) } catch { return fail('出图服务返回的不是有效的 JSON 图像响应。') }
 }
 const record = (v: unknown): v is Record<string, unknown> => !!v && typeof v === 'object' && !Array.isArray(v)
-function imageExtension(bytes: Buffer): GeneratedImage['extension'] | undefined {
+export function imageExtension(bytes: Buffer): GeneratedImage['extension'] | undefined {
   // Only select the decoder here. It validates the complete original before publication.
   if (bytes.subarray(0, 8).equals(Buffer.from('89504e470d0a1a0a', 'hex'))) return 'png'
   if (bytes[0] === 0xff && bytes[1] === 0xd8) return 'jpg'
@@ -65,8 +76,9 @@ function decodeOriginal(value: unknown): Buffer {
   return bytes
 }
 
-function upstreamFailure(status: number, responses = false): never {
+function upstreamFailure(status: number, responses = false, editing = false): never {
   if (status === 401 || status === 403) return fail('出图服务拒绝了身份验证，请检查该模型的密钥和图像权限。')
+  if (editing && [400, 404, 405, 415, 422, 501].includes(status)) return fail(`所选网关未接受参考图编辑（HTTP ${status}）。请确认该模型支持${responses ? ' Responses 图片输入和出图工具' : ' /images/edits'}；没有改为重新生图。`)
   if (status === 404 || status === 405 || status === 501) return fail(responses
     ? '网关没有提供这个 Responses 出图工具或模型，请核对调用模型、图像模型、网关地址和工具权限。'
     : '网关未提供该图像模型或 /images/generations 接口。若仅支持 Responses，请在模型设置或再次导入时选择「Responses 出图工具」并填写调用模型。')
@@ -77,22 +89,36 @@ function upstreamFailure(status: number, responses = false): never {
 }
 
 /** One model-bound request. A retry after an ambiguous upstream result may bill twice. */
-export async function generateImage(connection: ImageConnection, prompt: string, signal?: AbortSignal): Promise<GeneratedImage> {
+export async function generateImage(connection: ImageConnection, prompt: string, signal?: AbortSignal, references: readonly ImageReference[] = []): Promise<GeneratedImage> {
   if (!prompt.trim() || prompt.length > 32000) return fail('请提供 1 至 32000 字的图片描述。')
   let host: string | null | undefined
   try { host = checkedImageHostModel({ modelId: connection.model, modelKind: 'image' }, connection.imageHostModel) }
   catch (error) { return fail(error instanceof ImageHostModelError ? error.message : 'Responses 调用模型无效。') }
-  const target = prefix(connection) + (host ? '/responses' : '/images/generations')
+  const editing = references.length > 0
+  if (references.length > MAX_IMAGE_REFERENCES || references.reduce((n, ref) => n + ref.bytes.length, 0) > MAX_IMAGE_REFERENCE_BYTES) return fail('最多使用 4 张参考图，合计不能超过 32 MiB。')
+  const target = prefix(connection) + (host ? '/responses' : editing ? '/images/edits' : '/images/generations')
   const timeout = AbortSignal.timeout(5 * 60_000)
   const deadline = signal ? AbortSignal.any([signal, timeout]) : timeout
   try {
-    const body = host ? {
-      model: host, instructions: 'Use the selected image generation tool to generate one image from the user description.',
-      input: [{ role: 'user', content: [{ type: 'input_text', text: prompt }] }],
-      tools: [{ type: 'image_generation', model: connection.model }], tool_choice: { type: 'image_generation' }, store: false, stream: true,
-    } : { model: connection.model, prompt, n: 1, ...(/^dall-e-(2|3)$/i.test(connection.model) ? { response_format: 'b64_json' } : {}) }
-    const response = await fetch(target, { method: 'POST', headers: headers(connection), redirect: 'error', signal: deadline, body: JSON.stringify(body) })
-    if (!response.ok) { await response.body?.cancel(); return upstreamFailure(response.status, !!host) }
+    const requestHeaders = new Headers(headers(connection))
+    let body: string | FormData
+    if (host) body = JSON.stringify({
+      model: host, instructions: editing ? 'Edit the supplied image(s) according to the user request, preserving unrelated details. The first image is the base; subsequent images are references.' : 'Use the selected image generation tool to generate one image from the user description.',
+      input: [{ role: 'user', content: [{ type: 'input_text', text: prompt }, ...references.map(ref => ({ type: 'input_image', image_url: `data:${ref.mimeType};base64,${ref.bytes.toString('base64')}` }))] }],
+      tools: [{ type: 'image_generation', model: connection.model, ...(editing ? { action: 'edit' } : {}) }], tool_choice: { type: 'image_generation' }, store: false, stream: true,
+    })
+    else if (editing) {
+      const form = new FormData(); form.set('model', connection.model); form.set('prompt', prompt); form.set('n', '1')
+      if (connection.model.toLowerCase() === 'dall-e-2') form.set('response_format', 'b64_json')
+      for (const [index, ref] of references.entries()) {
+        const ext = ref.mimeType === 'image/jpeg' ? 'jpg' : ref.mimeType.slice(6)
+        form.append(references.length === 1 ? 'image' : 'image[]', new Blob([new Uint8Array(ref.bytes)], { type: ref.mimeType }), `reference-${index + 1}.${ext}`)
+      }
+      // The native encoder must own the multipart boundary, even for gateways with custom headers.
+      requestHeaders.delete('content-type'); body = form
+    } else body = JSON.stringify({ model: connection.model, prompt, n: 1, ...(/^dall-e-(2|3)$/i.test(connection.model) ? { response_format: 'b64_json' } : {}) })
+    const response = await fetch(target, { method: 'POST', headers: requestHeaders, redirect: 'error', signal: deadline, body })
+    if (!response.ok) { await response.body?.cancel(); return upstreamFailure(response.status, !!host, editing) }
     let bytes: Buffer
     if (host) {
       const stream = /^text\/event-stream(?:\s*;|$)/i.test(response.headers.get('content-type') ?? '')

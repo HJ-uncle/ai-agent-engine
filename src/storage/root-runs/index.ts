@@ -1,4 +1,6 @@
-import { randomUUID } from 'node:crypto'
+import { createHash, randomUUID } from 'node:crypto'
+import { MAX_IMAGE_BATCH, type ImageBatchProgress, type ImageFramePlan, type ImageFrameState } from '../../core/image-generation/batch-plan.js'
+
 import type { Client } from '@libsql/client'
 import { getDb, getDbEpoch } from '../sqlite/db.js'
 import { withHistoryLock, isSessionHistoryMutating, isSessionHistoryCompressing, waitForSessionHistoryCompression } from '../conversation/serialization.js'
@@ -16,6 +18,7 @@ import { SOURCE_CHANGE_CHOICES, SOURCE_WRITE_CHANGE_CHOICES } from '../../runtim
 import { markedPluginRootProvenance } from '../root-admission/plugin-owner.js'
 import { ensureRootContinuationSchema, bindRootAdmissionSubject, assertRootContinuationSubject, lookupRootContinuation, prepareContinuationAttempt, validateContinuationTarget,
   type PreparedRootContinuation, type RootContinuationReceipt, type RootContinuationSelector } from '../root-admission/continuation.js'
+import { attachmentHistoryMetadata, type ChatAttachmentInput } from '../../core/attachment-input.js'
 import type { ControllerSubject } from '../../core/collaboration/controller-origin.js'
 
 export type { CompactionState } from '../../core/subagent/types.js'
@@ -68,6 +71,7 @@ export interface RootRunRequestConfig {
   thinkingMode?: boolean | 'low' | 'medium' | 'high'
   subagentModel?: string
   utilityModel?: string
+  imageGenerationModelRef?: string
   skills?: string[]
   mcpServers?: string[]
   knowledgeBases?: string[]
@@ -86,6 +90,7 @@ export interface RootRun {
   /** Physical execution identity; logical run/turn identities survive explicit continuation. */
   attemptId?: string
   status: RootRunStatus
+  imageBatch?: ImageBatchProgress
   activity?: RootRunActivity
   modelId: string
   /** Last model that actually delivered output; modelId remains the requested resume configuration. */
@@ -106,14 +111,14 @@ export interface RootRun {
   serverAdmissionReceipt?: ServerAdmissionReceipt
   continuationReceipt?: RootContinuationReceipt
 }
-interface StoredRun extends RootRun { request: Record<string, unknown>; attemptId: string }
+interface StoredRun extends RootRun { request: Record<string, unknown>; attemptId: string; delegatedImageClaimed?: boolean; imageClaims?: Array<{ call: string; plan: string; attempt: string }> }
 const schemas = new WeakMap<Client, Promise<void>>()
 const recovered = new WeakMap<Client, Promise<void>>()
 
 /** Deliberately omit credentials; resume resolves the same model's stored connection. */
 export function resumableRequest(request: Record<string, unknown>): Record<string, unknown> {
   const allowed = ['automationRunId', 'cronJobId', 'cronTimeoutSeconds', 'agentId', 'systemPrompt', 'maxAskUserCount', 'thinkingMode', 'inheritContext', 'workspacePaths',
-    'model', 'subagentModel', 'utilityModel', 'modelBaseUrl', 'modelProvider', 'capabilities', 'skills', 'mcpServers',
+    'model', 'modelRef', 'imageGenerationModelRef', 'subagentModel', 'utilityModel', 'modelBaseUrl', 'modelProvider', 'capabilities', 'skills', 'mcpServers',
     'knowledgeBases', 'memoryScope', 'allowedTools', 'toolkits', 'inlineSkills', 'inlineAgents', 'inlineAgent', 'inlineKnowledgeBases', 'ragTopK', 'metadata', 'toolProfile']
   const clean = (value: unknown): unknown => {
     if (Array.isArray(value)) return value.map(clean)
@@ -122,7 +127,13 @@ export function resumableRequest(request: Record<string, unknown>): Record<strin
     return value
   }
   const owner = markedPluginRootProvenance(request)
+  // A parked edit must keep its original attachments: losing them would silently turn it into a fresh generation.
+  // Persist only workspace locators/display metadata; an inline-only input stays ineligible after resuming.
+  const imageFiles = typeof request.imageGenerationModelRef === 'string' && request.modelKind !== 'image' && Array.isArray(request.attachments)
+    ? request.attachments.filter((file): file is ChatAttachmentInput => Boolean(file && typeof file === 'object' && typeof file.name === 'string'))
+      .map(file => ({ ...attachmentHistoryMetadata(file), ...(file.content !== undefined || file.encoding !== undefined ? { encoding: 'base64' as const } : {}) })) : []
   return { ...Object.fromEntries(allowed.filter(key => request[key] !== undefined).map(key => [key, clean(request[key])])),
+    ...(imageFiles.length ? { attachments: imageFiles } : {}),
     ...(request.modelKind === 'image' ? { modelKind: 'image' } : {}),
     ...(owner ? { pluginAgentOwner: { ...owner } } : {}) }
 }
@@ -130,7 +141,7 @@ export function resumableRequest(request: Record<string, unknown>): Record<strin
 export function publicRequestConfig(request: Record<string, unknown>): RootRunRequestConfig {
   const config: RootRunRequestConfig = {}
   if (request.modelKind === 'image') config.modelKind = 'image'
-  for (const key of ['automationRunId', 'cronJobId', 'agentId', 'subagentModel', 'utilityModel'] as const) {
+  for (const key of ['automationRunId', 'cronJobId', 'agentId', 'subagentModel', 'utilityModel', 'imageGenerationModelRef'] as const) {
     if (typeof request[key] === 'string') config[key] = request[key]
   }
   for (const key of ['skills', 'mcpServers', 'knowledgeBases', 'toolkits'] as const) {
@@ -199,8 +210,9 @@ export class RootRunStore {
   }
 
   public(run: StoredRun): RootRun {
-    const { request, requestConfig: _storedConfig, ...result } = run
+    const { request, requestConfig: _storedConfig, delegatedImageClaimed: _privateCostGuard, imageClaims: _imageClaims, ...result } = run
     if (result.status !== 'running') delete result.activity
+    if (result.imageBatch && !['running','waiting'].includes(result.status)) result.imageBatch = {frames: result.imageBatch.frames.map(f => f.state==='queued' || f.state==='running' ? {...f,state:f.state==='queued'?'skipped':result.status==='cancelled'?'cancelled':'failed',error: '本次出图已结束，未重新提交。'} : f)}
     // Reproject the private request on every read, including old database rows.
     return { ...result, pending: result.pending.map(publicPending),
       ...(result.error?.code === 'PERMISSION_REQUIRED' ? { error: { ...result.error, message: publicPermissionText(result.error.message) } } : {}),
@@ -448,6 +460,98 @@ export class RootRunStore {
       })
       return this.public(run)
     })
+  }
+
+  /** Reserve the whole plan before dispatch. A dropped acknowledgement, duplicate tool call or
+   * recovered attempt must never buy this plan again. Published state has no call fingerprints. */
+  async reserveImageFrames(
+    owner: ExecutionOwner,
+    callId: string,
+    plan: readonly ImageFramePlan[]
+  ): Promise<{ run: RootRun; first: number }> {
+    if (!callId || plan.length < 1 || plan.length > MAX_IMAGE_BATCH) throw new Error('INVALID_IMAGE_PLAN')
+    const digest = (value: string) => createHash('sha256').update(value).digest('hex'),
+      call = digest(callId),
+      fingerprint = digest(JSON.stringify(plan.map((f) => [f.prompt, !!f.useLastImage])))
+    const run = await this.imageTransaction(owner, (r) => {
+      if (
+        r.delegatedImageClaimed ||
+        r.imageClaims?.some((c) => c.call === call || c.plan === fingerprint || c.attempt !== r.attemptId)
+      )
+        throw new Error('DUPLICATE_IMAGE_PLAN')
+      const frames = r.imageBatch?.frames ?? []
+      if (frames.some((f) => f.state === 'failed' || f.state === 'cancelled' || f.state === 'skipped'))
+        throw new Error('IMAGE_PLAN_CLOSED')
+      if (frames.length + plan.length > MAX_IMAGE_BATCH) throw new Error('IMAGE_BATCH_LIMIT')
+      if (frames.some((f) => f.state !== 'succeeded')) throw new Error('IMAGE_PLAN_IN_FLIGHT')
+      r.imageClaims = [...(r.imageClaims ?? []), { call, plan: fingerprint, attempt: r.attemptId }]
+      r.imageBatch = {
+        frames: [...frames, ...plan.map((f, i) => ({ ...f, index: frames.length + i + 1, state: 'queued' as const }))]
+      }
+    })
+    return { run, first: run.imageBatch!.frames.length - plan.length + 1 }
+  }
+  async setImageFrame(
+    owner: ExecutionOwner,
+    index: number,
+    state: Exclude<ImageFrameState, 'queued'>,
+    assetId?: string,
+    error?: string
+  ): Promise<RootRun> {
+    return this.imageTransaction(owner, (r) => {
+      const frames = r.imageBatch?.frames
+      const frame = frames?.find((f) => f.index === index)
+      if (
+        !frames ||
+        !frame ||
+        !(
+          (frame.state === 'queued' && ['running', 'skipped', 'cancelled'].includes(state)) ||
+          (frame.state === 'running' && ['succeeded', 'failed', 'cancelled'].includes(state))
+        )
+      )
+        throw new Error('INVALID_IMAGE_FRAME_TRANSITION')
+      if (state === 'succeeded' && !assetId) throw new Error('MISSING_IMAGE_FRAME_ASSET')
+      frame.state = state
+      if (assetId) frame.assetId = assetId
+      if (error) frame.error = error.slice(0, 480)
+    })
+  }
+  private async imageTransaction(owner: ExecutionOwner, mutate: (run: StoredRun) => void): Promise<RootRun> {
+    const service = serviceForOwner(owner),
+      binding = service.record(owner).binding
+    service.assertDispatch(owner)
+    const db = await this.ready()
+    if (binding.kind !== 'root' || service.db !== db) throw new Error('Invalid image execution owner')
+    return withHistoryLock(binding.tenantId, () =>
+      withCronWrite(db, async (tx) => {
+        service.assertDispatch(owner)
+        await service.collaboration.store.assertProducer(tx, binding, true)
+        const row = (
+          await tx.execute({
+            sql: 'SELECT seq,state FROM root_runs WHERE tenant_id=? AND run_id=?',
+            args: [binding.tenantId, binding.rootRunId]
+          })
+        ).rows[0]
+        if (!row) throw new Error('STALE_IMAGE_ATTEMPT')
+        const r: StoredRun = { ...JSON.parse(String(row.state)), seq: Number(row.seq) }
+        if (
+          r.sessionId !== binding.rootSessionId ||
+          r.turnId !== binding.turnId ||
+          r.attemptId !== binding.rootAttemptId ||
+          r.status !== 'running'
+        )
+          throw new Error('STALE_IMAGE_ATTEMPT')
+        mutate(r)
+        r.version++
+        r.updatedAt = Date.now()
+        await tx.execute({
+          sql: 'UPDATE root_runs SET state=? WHERE tenant_id=? AND run_id=?',
+          args: [JSON.stringify(r), binding.tenantId, r.runId]
+        })
+        service.assertDispatch(owner)
+        return this.public(r)
+      })
+    )
   }
 
   /** Activity is execution-owned state, never a tool receipt or a model turn. */

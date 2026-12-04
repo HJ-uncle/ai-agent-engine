@@ -3,6 +3,7 @@ import { isIP } from 'node:net'
 import { lookup } from 'node:dns/promises'
 import {
   ModelGatewayError,
+  isImagesOnlyGateway,
   parseModelGatewayDocument,
   validateGatewaySecrets,
   type ModelGatewaySecrets,
@@ -82,7 +83,7 @@ export async function modelGatewayRoutes(fastify: FastifyInstance) {
   const store = new ModelGatewayStore()
 
   fastify.get('/api/v1/model-gateways/capabilities', async (_request, reply) => {
-    return reply.send(success({ supported: true, formats: ['openai-responses'], standaloneImageGeneration: true, responsesImageGeneration: true }))
+    return reply.send(success({ supported: true, formats: ['openai-responses'], standaloneImageGeneration: true, responsesImageGeneration: true, delegatedImageGeneration: true, imageReferenceEditing: true, imageRequestHeaders: true }))
   })
 
   fastify.get('/api/v1/model-gateways/models', async (request, reply) => {
@@ -100,8 +101,9 @@ export async function modelGatewayRoutes(fastify: FastifyInstance) {
       const body = request.body as { document?: unknown; credentials?: unknown; models?: unknown }
       const document = parseModelGatewayDocument(body.document)
       await assertTrustedPlaintext(document.gateways, request)
-      const unsupported = document.gateways.find(gateway => gateway.apiFormat !== 'openai-responses')
-      if (unsupported) throw new ModelGatewayError('MODEL_GATEWAY_UNSUPPORTED', '首版仅支持 openai-responses 网关。', 'gateways.apiFormat')
+      if (document.gateways.some(gateway => gateway.apiFormat !== 'openai-responses' && !isImagesOnlyGateway(gateway))) {
+        throw new ModelGatewayError('MODEL_GATEWAY_UNSUPPORTED', '仅支持 Responses 网关及只包含 Images API 图像模型的网关。', 'gateways.apiFormat')
+      }
       const entries: ModelGatewayImportEntry[] = document.gateways.map(gateway => ({ gateway }))
       credentials(body.credentials, entries)
       selectedModels(body.models, entries)

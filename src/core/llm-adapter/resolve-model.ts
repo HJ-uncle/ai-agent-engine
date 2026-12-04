@@ -5,6 +5,7 @@ import { createLLMAdapter, resolveAdapterOptionsWithDbConfig, type CreateAdapter
 import type { LLMAdapter } from './types.js'
 import { resolveThinkingFamily } from './thinking-family.js'
 import { ModelGatewayStore, resolveModelGatewayCredential } from '../../storage/models/model-gateways.js'
+import { modelKindOf } from '../model-kind.js'
 
 /** This object holds credentials by memory reference. Never put it in history, events or logs. */
 export interface ResolvedModelConfig extends CreateAdapterOptions {
@@ -40,6 +41,9 @@ export async function resolveModelConfig({tenantId, model, parent, overrides}: R
   const gatewayRecord = requested ? await gatewayStore.getModelById(requested, tenantId) : null
   if (gatewayRecord && !gatewayRecord.isEnabled) throw new Error('该网关模型未启用，请先启用后重试。')
   const record = gatewayRecord ? undefined : await findModelForUse(store, tenantId, requested, true)
+  if ((gatewayRecord && gatewayRecord.apiFormat !== 'openai-responses' && modelKindOf(gatewayRecord) === 'image') || record?.extraHeaders) {
+    throw new Error('此 Images API 连接不能用于聊天请求，请选择对话模型。')
+  }
   const credential = gatewayRecord ? await resolveModelGatewayCredential(gatewayStore.store, gatewayRecord) : undefined
   const resolved = gatewayRecord ? {
     model: gatewayRecord.modelId, provider: gatewayRecord.provider, apiKey: credential?.apiKey, baseUrl: gatewayRecord.baseUrl,

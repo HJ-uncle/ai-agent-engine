@@ -1,7 +1,7 @@
 import OpenAI from 'openai'
 import { isIP } from 'node:net'
 import { lookup } from 'node:dns/promises'
-import type { Response as ResponsesResponse, ResponseCreateParamsNonStreaming, ResponseCreateParamsStreaming, ResponseInputItem, ResponseStreamEvent } from 'openai/resources/responses/responses'
+import type { Response as ResponsesResponse, ResponseCreateParamsNonStreaming, ResponseCreateParamsStreaming, ResponseInputImage, ResponseInputItem, ResponseInputText, ResponseStreamEvent } from 'openai/resources/responses/responses'
 import type { Fetch } from 'openai/core'
 import { getDefaultSecurityMode, setSecurityMode } from '../../security/policy-engine.js'
 import { requestContextMessages } from './request-context.js'
@@ -9,7 +9,8 @@ import { observeRequest, observeStreamRequest, openAIUsage, openAIUsageSnapshot,
 import { preserveProviderStreamErrors } from './anthropic-stream-error.js'
 import { estimateTokens } from '../utils/tokens.js'
 import { modelMessageContent } from '../utils/model-context.js'
-import { imageDimensionsDescription, imageToolPayload } from '../utils/multimodal-context.js'
+import { imageDimensionsDescription, imageToolPayload, imageVersionDescription } from '../utils/multimodal-context.js'
+import { browserSnapshotImageText } from '../utils/browser-output.js'
 import type { Message } from '../agent-context/index.js'
 import type { LLMAdapter, LLMAdapterOptions, LLMResponse, LLMStreamChunk } from './types.js'
 
@@ -25,50 +26,76 @@ export function responsesBaseUrl(value: string | undefined): string | undefined 
   return `${urlString}/`
 }
 
-function contentParts(message: Message): any[] {
-  const parts: any[] = []
-  const content = modelMessageContent(message)
-  if (typeof content === 'string') return [{ type: 'input_text', text: content }]
+type ImagePolicy = 'include' | 'omit' | 'reject'
+type InputPart = ResponseInputText | ResponseInputImage
+const inputText = (text: string): ResponseInputText => ({ type: 'input_text', text })
+const omittedImage = 'Image pixels were not sent: vision is disabled for the selected model.'
+
+function inputImage(url: string | undefined, detail?: string): ResponseInputImage {
+  if (typeof url !== 'string' || !/^data:image\/(png|jpe?g|webp|gif);base64,/i.test(url)) throw new Error('Responses gateway currently accepts only inline PNG, JPEG, WebP or GIF images.')
+  return { type: 'input_image', image_url: url, detail: detail === 'low' || detail === 'high' ? detail : 'auto' }
+}
+
+function contentParts(content: Message['content'], policy: ImagePolicy): InputPart[] {
+  if (typeof content === 'string') return [inputText(content)]
+  const parts: InputPart[] = []
   for (const part of content) {
-    if (!part || typeof part !== 'object') continue
-    if (part.type === 'text' && typeof part.text === 'string') parts.push({ type: 'input_text', text: part.text })
-    else if ((part.type === 'image_url' || part.type === 'image') && typeof part.image_url?.url === 'string') {
-      const data = part.image_url.url.match(/^data:image\/(png|jpe?g|webp|gif);base64,/i)
-      if (!data) throw new Error('Responses gateway currently accepts only inline PNG, JPEG, WebP or GIF images.')
-      parts.push({ type: 'input_image', image_url: part.image_url.url })
+    if (part?.type === 'text' && typeof part.text === 'string') parts.push(inputText(part.text))
+    else if (part?.type === 'image_url' || part?.type === 'image') {
+      if (policy === 'reject') throw new Error('当前对话模型不支持直接看图，请选择支持图片输入的模型或移除本次图片。')
+      if (policy === 'omit') { parts.push(inputText(omittedImage)); continue }
+      const source = part.source
+      const url = part.image_url?.url ?? (source?.type === 'base64' && typeof source.data === 'string'
+        ? `data:${source.media_type ?? 'image/png'};base64,${source.data}` : source?.url)
+      parts.push(inputImage(url, part.image_url?.detail))
     }
   }
   return parts
 }
 
-export function messagesToResponses(messages: Message[]): ResponseInputItem[] {
+function toolOutput(content: Message['content'], supportsVision: boolean): string | InputPart[] {
+  let parts: InputPart[]
+  if (typeof content === 'string') {
+    const image = imageToolPayload(content)
+    if (!image) {
+      // An invalid native-image envelope must not fall back to sending its raw base64 as prose.
+      if (content.trimStart().startsWith('{') && content.includes('"dataUrl"')) {
+        try {
+          const candidate = JSON.parse(content)
+          if (typeof candidate?.dataUrl === 'string' && candidate.dataUrl.startsWith('data:image/')) return 'Image pixels were not sent: the native image payload is invalid or exceeds the byte limit.'
+        } catch { /* ordinary output may quote an example containing dataUrl */ }
+      }
+      return content
+    }
+    const path = typeof image.path === 'string' ? image.path : typeof image.filename === 'string' ? image.filename : ''
+    const description = typeof image.description === 'string' ? image.description.slice(0, 1024) : ''
+    const evidence = [path ? `[Image evidence: ${path}]` : '', description, imageDimensionsDescription(image).trim(),
+      imageVersionDescription(image.fileVersion).trim(), browserSnapshotImageText(image)].filter(Boolean).join('\n')
+    parts = evidence ? [inputText(evidence)] : []
+    parts.push(supportsVision ? inputImage(image.dataUrl) : inputText(omittedImage))
+  } else {
+    parts = contentParts(content, supportsVision ? 'include' : 'omit')
+  }
+  // Text-only gateways also commonly require a string for function_call_output.
+  if (parts.every((part): part is ResponseInputText => part.type === 'input_text')) return parts.map(part => part.text).join('\n')
+  return parts
+}
+
+export function messagesToResponses(messages: Message[], supportsVision = true, requestContext?: string): ResponseInputItem[] {
   const result: ResponseInputItem[] = []
-  for (const message of messages) {
+  // Runtime context is an appended user-role message, but never the user's current turn.
+  const currentUser = supportsVision ? -1 : messages.reduce((last, message, i) => message.role === 'user' ? i : last, -1)
+  for (const [index, message] of requestContextMessages(messages, requestContext).entries()) {
     if (message.role === 'tool') {
       if (!message.toolCallId) continue
-      // Tool images are the model-visible image after preprocessing, not pixels
-      // from the original user attachment. Keep text for the image's provenance.
-      const modelInput = message.modelInputContent ?? message.content
-      const image = typeof modelInput === 'string' ? imageToolPayload(modelInput) : undefined
-      const parts: any[] = []
-      if (typeof modelInput === 'string') {
-        if (image) {
-          const original = JSON.parse(modelInput) as { path?: string; mimeType?: string }
-          if (original.path) parts.push({ type: 'input_text', text: `[Image evidence: ${original.path}]` })
-          parts.push({ type: 'input_image', image_url: `data:${image.mimeType};base64,${image.data}` })
-        } else parts.push({ type: 'input_text', text: modelInput })
-      } else if (Array.isArray(modelInput)) {
-        const dimensions = imageDimensionsDescription(modelInput)
-        parts.push(...contentParts({ ...message, modelInputContent: modelInput, content: modelInput }))
-        if (dimensions) parts.push({ type: 'input_text', text: dimensions })
-      }
-      // The tool result must follow its function call in the same input array.
-      // Replaying the assistant call later causes gateways to reject the turn.
-      result.push({ type: 'function_call_output', call_id: message.toolCallId, output: parts.length === 1 && parts[0].type === 'input_text' ? parts[0].text : parts } as ResponseInputItem)
+      const output = toolOutput(modelMessageContent(message), supportsVision)
+      // Preserve call_id and replay order even when the result's pixels are withheld.
+      result.push({ type: 'function_call_output', call_id: message.toolCallId, output } as ResponseInputItem)
       continue
     }
     if (message.role === 'user' || message.role === 'system') {
-      result.push({ role: message.role, content: contentParts(message) } as ResponseInputItem)
+      const policy = supportsVision ? 'include' : index === currentUser ? 'reject' : 'omit'
+      result.push({ role: message.role, content: contentParts(modelMessageContent(message), policy) })
       continue
     }
     if (message.role === 'assistant') {
@@ -159,14 +186,13 @@ export class OpenAIResponsesAdapter implements LLMAdapter {
   }
 
   private request(messages: Message[], options: LLMAdapterOptions | undefined, stream: boolean) {
-    const params = { model: options?.model ?? this.model, input: messagesToResponses(requestContextMessages(messages, options?.requestContext)),
+    const params = { model: options?.model ?? this.model, input: messagesToResponses(messages, this.supportsVision, options?.requestContext),
       ...(options?.systemPrompt ? { instructions: options.systemPrompt } : {}), stream,
       ...(options?.maxTokens !== undefined ? { max_output_tokens: Math.max(1, Math.floor(options.maxTokens)) } : {}),
       ...(options?.reasoningEffort ? { reasoning: { effort: options.reasoningEffort } } : {}),
       ...(options?.tools?.length ? { tools: options.tools.map(tool => ({ type: 'function' as const, name: tool.name, description: tool.description, parameters: tool.parameters, strict: false })), tool_choice: 'auto' as const } : {}) }
     // No previous_response_id: the complete local history is authoritative, so
     // a restarted engine does not depend on a remote response store.
-    if (!this.supportsVision && messages.some(message => typeof message.content !== 'string' || typeof message.modelInputContent === 'object')) throw new Error('该 Responses 模型未启用图片输入，请移除图片或在模型能力设置中明确启用。')
     const requestContext = prepareRequestContext(options, params, params.max_output_tokens)
     if (options?.contextWindow && requestContext.maxTokens !== undefined) params.max_output_tokens = requestContext.maxTokens
     return { params, requestContext }

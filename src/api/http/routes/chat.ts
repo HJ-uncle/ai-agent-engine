@@ -1,6 +1,10 @@
 import { IMAGE_TURN_CANNOT_CONTINUE, modelKindOf } from '../../../core/model-kind.js'
-import { ImageGenerationError } from '../../../core/image-generation/client.js'
+import { ImageGenerationError, MAX_IMAGE_REFERENCES } from '../../../core/image-generation/client.js'
+import { createDelegatedImageTool, resolveDelegatedImageConnection } from '../../../core/image-generation/delegated-tool.js'
+import { isSupportedImageAttachment } from '../../../core/image-generation/references.js'
+import { trustBuiltinTool } from '../../../security/tool-policy.js'
 import { runImageTurn } from '../../../core/image-generation/turn.js'
+import { directPlan, type DirectImageBatch } from '../../../core/image-generation/batch-plan.js'
 import { isManagedChildTenant } from '../../../auth/account-scope.js'
 import { attachmentDescription, attachmentHistoryMetadata, type ChatAttachmentInput } from '../../../core/attachment-input.js'
 // TODO: LLM response caching is not implemented for streaming (SSE) endpoints.
@@ -134,7 +138,10 @@ interface ChatBody {
   modelRef?: string
   /** Reject a changed connection before invoking any provider; client intent cannot make a chat model image-capable. */
   requiredModelKind?: 'image'
+  imageBatch?: DirectImageBatch
   requiredImageHostModel?: string
+  /** Separate tenant-owned connection used only if the ordinary model calls generate_image. */
+  imageGenerationModelRef?: string
   /**
    * 子代理专用模型（可选）：subagent 工具未显式指定 model 时优先用它，
    * 再回退到主会话模型。用于「主对话强模型 + 子任务便宜模型」的省钱组合。
@@ -621,6 +628,8 @@ export async function chatRoutes(fastify: FastifyInstance, options: ChatRouteOpt
           ragTopK: { type: 'number' },
           model: { type: 'string' },
           modelRef: { type: 'string' },
+          imageBatch: { type: 'object', additionalProperties:false,required:['count'],properties:{count:{type:'integer',minimum:1,maximum:3},mode:{type:'string',enum:['independent','sequence']}} },
+          imageGenerationModelRef: { type: 'string', minLength: 1, maxLength: 256, pattern: '^[^\\s\\u0000-\\u001f\\u007f]+$' },
           requiredModelKind: { type: 'string', enum: ['image'] },
           requiredImageHostModel: { type: 'string', minLength: 1, maxLength: 256, pattern: '^[^\\s\\u0000-\\u001f\\u007f]+$' },
           subagentModel: { type: 'string' },
@@ -1072,6 +1081,7 @@ export async function chatRoutes(fastify: FastifyInstance, options: ChatRouteOpt
         knowledgeReadScope: boundKnowledgeBases,
         ownedCollaboration: selectedCollaborators.length > 0,
         securityContext: { tenantId, sessionId, toolProfile },
+        delegatedImageRequested: Boolean(request.body.imageGenerationModelRef),
         memoryScope: effectiveMemoryScope,
         memoryScopes: effectiveMemoryScopes,
         allowedSkills,
@@ -1184,6 +1194,7 @@ export async function chatRoutes(fastify: FastifyInstance, options: ChatRouteOpt
     // Shared producers always publish bounded deltas; each viewer negotiates its own conversion.
     ctx.subagentEventVersion = 2
     ctx.emitSubagentEvent = event => publishObserved(() => streamBus.publish('\x00__subagent_event__' + JSON.stringify(event)))
+    ctx.emitImageResult = result => publishObserved(() => streamBus.publish('\x00__final_result__' + JSON.stringify(result)))
     ctx.emitRootActivity = run => publishObserved(() => streamBus.publishRunStateOrdered(run))
     ctx.rootSessionId = sessionId
     ctx.resourceScope = { skills: allowedSkills?.length ? allowedSkills : null,
@@ -1307,9 +1318,11 @@ export async function chatRoutes(fastify: FastifyInstance, options: ChatRouteOpt
     // Explicit selection never sends image IDs or prompts to a fallback text provider.
     if (!selectedRecord && effectiveModel && modelKindOf({ modelId: effectiveModel }) === 'image') return reply.code(409).send(fail(40900, '找不到所选图像模型，请在设置中添加或重新选择。'))
     if (imageModel) {
+      try { directPlan(extractPlainText(message), request.body.imageBatch) } catch(error) { return reply.code(400).send(fail(40001,error instanceof Error ? error.message : '图片数量或描述无效。')) }
       if (!imageModel.isEnabled) return reply.code(409).send(fail(40900, '所选图像模型未启用，请在设置中启用或重新选择。'))
       if (continuation || toolResponse) return reply.code(409).send(fail(40900, IMAGE_TURN_CANNOT_CONTINUE))
-      if (attachments?.length || Array.isArray(message) && message.some(part => !part || part.type !== 'text') || request.body.collaborators?.length || requestedMetadata?.mentions?.length) return reply.code(400).send(fail(40001, '此模型目前支持文字生成图片，请移除附件和引用，或切换对话模型。'))
+      if (attachments?.some(file => !isSupportedImageAttachment(file)) || Array.isArray(message) && message.some(part => !part || part.type !== 'text') || request.body.collaborators?.length || requestedMetadata?.mentions?.length) return reply.code(400).send(fail(40001, '此出图连接仅支持文字及 PNG、JPEG、WebP 参考图片，请移除其他附件或引用。'))
+      if ((attachments?.length ?? 0) > MAX_IMAGE_REFERENCES) return reply.code(400).send(fail(40001, `最多添加 ${MAX_IMAGE_REFERENCES} 张参考图。`))
       const prompt = extractPlainText(message).trim()
       if (!prompt || prompt.length > 32000) return reply.code(400).send(fail(40001, '请提供 1 至 32000 字的图片描述。'))
     }
@@ -1404,6 +1417,15 @@ export async function chatRoutes(fastify: FastifyInstance, options: ChatRouteOpt
     // 把模型名 + 能力注入 ctx，让下游工具（smart-read 等）按能力分支
     ctx.modelName = currentModelName
     ctx.modelCaps = modelCaps
+    if (!imageModel && modelCaps.toolCalling !== false && request.body.imageGenerationModelRef) {
+      const ref = request.body.imageGenerationModelRef
+      const connection = await resolveDelegatedImageConnection(tenantId, ref)
+      if (connection) {
+        const tool = createDelegatedImageTool(tenantId, ref, connection, preparingWorkspace.snapshot, attachments)
+        registry.register(trustBuiltinTool(tool, 'serial'))
+        if (registry.has(tool.name)) toolCategories.builtinTools.push(tool.name)
+      }
+    }
     // 按用途指派的模型（客户端设置「子代理/轻任务模型」）：请求级下发，
     // 空字符串等价于未指定 —— 回退到主模型（subagent）或 env（vision-proxy）。
     ctx.subagentModel = requestedSubagentModel?.trim() || undefined
@@ -1416,16 +1438,13 @@ export async function chatRoutes(fastify: FastifyInstance, options: ChatRouteOpt
     //
     // 因此这里根据模型真实视觉能力给出**互斥**的两句话，绝不两头都说：
     //   - 视觉模型 → 明确告知「已内嵌，禁止再用读图工具」，并明确「不要怀疑自己能否看到」
-    //   - 非视觉模型 → 明确告知「你无法直接看图」，图片内容已由视觉代理/OCR 转为文本，
+    //   - 非视觉模型 → 明确告知「你无法直接看图」，只依据实际提供的文字与描述，
     //                 并**明确封死**「自己动手解码图片」这条死路
-    const visionProxyModel = process.env.VISION_PROXY_MODEL?.trim()
+    const imageEditing = !modelCaps.vision && registry.has('generate_image')
+      ? registry.has('read_file') ? 'with-reader' : 'without-reader' : undefined
     const visionCapabilityNote = modelCaps.vision === true
       ? `\n本机当前模型具备视觉能力：以上图片已内嵌到消息中，**你确实能够看到图片内容**。请直接基于看到的画面作答，不要怀疑自己的视觉能力，也不要再调用 \`read_file\` / \`smart_read\` 等工具重复读取。`
-      : `\n注意：当前模型**不具备视觉能力**，无法查看图片像素。${
-          visionProxyModel
-            ? `图片内容已由视觉代理模型 \`${visionProxyModel}\` 转换为结构化文本描述（含布局/间距/对齐），并附在消息里。`
-            : `图片内容已由系统在服务端转换为文本（文本类走 smart_read，图片类走 OCR），并附在消息里。`
-        }\n请基于这些文本内容作答。**严禁**再用 \`read_file mode:"vision"\` 尝试看图，**严禁**自己写脚本解码 PNG/JPEG 二进制做「像素取证」——图片数据从未进入你的上下文，这条路必然失败，只会浪费大量轮次。`
+      : `\n当前模型不具备视觉能力，附件像素不会进入你的上下文。如有提取的文字或描述，只依据实际提供的内容作答，不要猜测画面或自行解码图片。`
 
     // ── Thinking Mode 注入：根据能力 + 模型族 决定具体 thinking 参数 ────────
     // thinkingMode 支持布尔与档位字符串两种形态：
@@ -1498,8 +1517,10 @@ export async function chatRoutes(fastify: FastifyInstance, options: ChatRouteOpt
     }
 
     const officeExecutionPrompt = buildOfficeExecutionPrompt(toolProfile, registry, externalSkills)
+    const editNote = imageEditing && attachments?.some(isSupportedImageAttachment)
+      ? '\n用户要求编辑或合成图片时，直接调用 generate_image；它会读取、校验当前图片附件，无需先识图。' : ''
     const attachmentPrompt = attachments?.length
-      ? '\n\n## 本次消息已附带以下文件\n' + attachments.map(a => '- ' + attachmentDescription(a)).join('\n') + visionCapabilityNote : ''
+      ? '\n\n## 本次消息已附带以下文件\n' + attachments.map(a => '- ' + attachmentDescription(a)).join('\n') + visionCapabilityNote + editNote : ''
     const { fullSystemPrompt, pureSystemPrompt, requestContext: memoryRequestContext } = buildChatSystemPrompts({
       base: baseSystemPrompt, rag: ragPrompt, memory: memoryRecallBlock, modelName: currentModelName,
       inlineMemories: inlineMemoriesBlock, contextWindow: effectiveContextWindow(modelCaps.contextWindow),
@@ -1793,9 +1814,9 @@ export async function chatRoutes(fastify: FastifyInstance, options: ChatRouteOpt
           // A generation is one durable user turn with no ReAct loop or secondary model/utility call.
           await publishRun(await rootRunStore.update(tenantId, rootRun.runId, { actualModelId: imageModel.modelId }, attemptId))
           const connection = { model: imageModel.modelId, imageHostModel: imageModel.imageHostModel, baseUrl: imageModel.baseUrl, apiFormat: imageModel.apiFormat,
-            apiKey: gatewayModel ? gatewayCredential?.apiKey : imageModel.apiKey, extraHeaders: gatewayModel ? gatewayCredential?.extraHeaders : undefined }
+            apiKey: gatewayModel ? gatewayCredential?.apiKey : imageModel.apiKey, extraHeaders: gatewayModel ? gatewayCredential?.extraHeaders : modelInfo?.extraHeaders }
           yield* runImageTurn(ctx, messageText.trim(), connection, admittedInputContent ?? (keyedAdmission ? keyedAdmission.userContent : message) ?? messageText,
-            requestedMetadata, preparingWorkspace.snapshot)
+            { ...requestedMetadata, ...(attachments?.length ? { attachments: attachments.map(attachmentHistoryMetadata) } : {}) }, preparingWorkspace.snapshot, attachments, request.body.imageBatch)
           return
         }
 
@@ -1808,7 +1829,7 @@ export async function chatRoutes(fastify: FastifyInstance, options: ChatRouteOpt
           const { autoProcessAttachments } = await import('./attachment-auto-processor.js')
           const result = await autoProcessAttachments(ctx, message, messageText, attachments, {
             messageText,
-            isVisionModel,
+            isVisionModel, imageEditing,
           })
           prompt = result.prompt
           // 记录「图片是否真的进了多模态上下文」，便于线上排查视觉相关死循环
@@ -2012,12 +2033,17 @@ export async function chatRoutes(fastify: FastifyInstance, options: ChatRouteOpt
             ? '生成期间工作区已切换，本次图片没有交付。请在目标工作区重新生成。'
             : '未能将图片保存为会话成果，请检查工作区目录和写入权限。') : undefined
         if (cancelled) reqLogger.info({ agentId, runId: rootRun.runId }, 'Agent execution cancelled')
+        else if (imageError) reqLogger.error({ code: imageError.code, message: imageError.message, runId: rootRun.runId }, 'Image generation failed')
         else reqLogger.error({ err, agentId }, 'Agent execution error')
         try {
           await publishRun(await finishRoot(cancelled
             ? { status: 'cancelled', stopReason: abortController.signal.reason instanceof Error ? abortController.signal.reason.message : 'Execution cancelled' }
             : { status: 'failed', error: { code: imageError?.code ?? 'CHAT_FAILED', message: imageError?.message ?? (err.message || String(err)), retryable: false } }))
         } catch (persistenceError) {
+          if (imageModel) {
+            reqLogger.error({ runId: rootRun.runId }, 'Image generation outcome could not be persisted')
+            throw new ImageGenerationError('未能保存本次出图的结果状态，请检查工作区后重试。')
+          }
           reqLogger.error({ err, persistenceError, runId: rootRun.runId }, 'Agent failure could not be persisted')
           throw new AggregateError([err, persistenceError], 'Agent failure could not be persisted')
         }
@@ -2156,7 +2182,7 @@ export async function chatRoutes(fastify: FastifyInstance, options: ChatRouteOpt
             const publishedUsage = checkpoint.snapshot.projection.find(frame=>frame.usage)?.usage as Record<string,unknown>|undefined
             return checkedChildEnvelope(success({...checkpoint.snapshot,finished:closure.closed,...(closure.error?{error:closure.error}:{}),
               source:'persisted-published',sessionId,run,executionRun:rootRunStore.public(stillOwned!),
-              runs:[...runs.filter(item=>item.runId!==run.runId),run].sort((a,b)=>a.seq-b.seq),history:await publicSessionHistoryMessages(tenantId, storedHistory),
+              runs:[...runs.filter(item=>item.runId!==run.runId),run].sort((a,b)=>a.seq-b.seq),history:await publicSessionHistoryMessages(tenantId, storedHistory, sessionId),
               historySource:cached?'pre-compaction-cache':'current-history',historyCompacted:storedHistory.some(item=>item.role==='system' && item.metadata?.isCompactSummary===true),
               todos,changes,commandJobs:jobs,sessionUsage:sessionUsageAtWatermark(totals.sessionUsage,totals.turnUsage,publishedUsage),
               currentTurnComplete:checkpoint.currentTurnComplete,bootstrap:{checkpointId:checkpoint.checkpointId,fence,currentTurnComplete:checkpoint.currentTurnComplete},
@@ -2189,7 +2215,7 @@ export async function chatRoutes(fastify: FastifyInstance, options: ChatRouteOpt
           const { subagentWatermarks: _legacyWatermarks, ...header } = snapshot
           return checkedChildEnvelope(success({ ...header, projection, projectionIndices, source: 'live', sessionId, run, executionRun: rootRunStore.public(owned!),
             runs: [...runs.filter(item => item.runId !== run.runId), run].sort((a, b) => a.seq - b.seq),
-            history: await publicSessionHistoryMessages(tenantId, storedHistory), historyCompacted: storedHistory.some(message => message.role === 'system' && message.metadata?.isCompactSummary === true),
+            history: await publicSessionHistoryMessages(tenantId, storedHistory, sessionId), historyCompacted: storedHistory.some(message => message.role === 'system' && message.metadata?.isCompactSummary === true),
             todos, changes, commandJobs: jobs, sessionUsage: sessionUsageAtWatermark(totals.sessionUsage, totals.turnUsage, publishedUsage),
             subagentRecovery: { source: 'live-published', ...recovery.data },
             subagentProjectionArchive: { protocolVersion: 1, snapshotId: recovery.data.snapshotId, totalCount: entries.length,
@@ -2228,7 +2254,7 @@ export async function chatRoutes(fastify: FastifyInstance, options: ChatRouteOpt
           const subagentRuns = publishedSubagentRuns(childRuns, publishedChildren, { tenantId, sessionId }, subagentProtocol, run.turnId)
           const projection = subagentProjectionForViewer(snapshot.projection, publishedChildren, subagentProtocol)
           return reply.send(success({ ...snapshot, projection, source: 'live', sessionId, run, executionRun: runs.find(item => item.runId === run.runId), runs: projectedRuns,
-            history: await publicSessionHistoryMessages(tenantId, cache.history), historyCompacted: cache.history.some(message => message.role === 'system' && message.metadata?.isCompactSummary === true),
+            history: await publicSessionHistoryMessages(tenantId, cache.history, sessionId), historyCompacted: cache.history.some(message => message.role === 'system' && message.metadata?.isCompactSummary === true),
             todos, changes, commandJobs: jobs, subagentRuns,
             sessionUsage: sessionUsageAtWatermark(cache.totals.sessionUsage, cache.totals.turnUsage, publishedUsage),
             sessionSubagentUsage: sessionSubagentUsage(subagentRuns, { tenantId, sessionId }) }))
@@ -2249,7 +2275,7 @@ export async function chatRoutes(fastify: FastifyInstance, options: ChatRouteOpt
           ? await snapshotHistory.getUsageTotals({ tenantId, sessionId }, latestTurnId)
           : { sessionUsage: await snapshotHistory.getSessionUsage({ tenantId, sessionId }),
             turnUsage: latestTurnId ? await snapshotHistory.getSessionUsage({ tenantId, sessionId }, latestTurnId) : {} }
-        const history = await publicSessionHistoryMessages(tenantId, storedHistory)
+        const history = await publicSessionHistoryMessages(tenantId, storedHistory, sessionId)
         // JSONL keeps the pre-compaction transcript on disk but exposes only
         // the summary + recent tail to the model/UI snapshot.  Tell the UI
         // that an explicit archive read is available without embedding the

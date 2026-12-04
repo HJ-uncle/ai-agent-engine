@@ -1,0 +1,166 @@
+import type { AgentContext, Tool, ToolResult } from '../agent-context/types.js'
+import type { ChatAttachmentInput } from '../attachment-input.js'
+import type { WorkspaceBindingSnapshot } from '../../workspace/manager.js'
+import { modelKindOf } from '../model-kind.js'
+import { ModelCredentialError } from '../../utils/encryption.js'
+import { ModelGatewayStore, resolveModelGatewayCredential } from '../../storage/models/model-gateways.js'
+import { ModelsStore } from '../../storage/sqlite/models.js'
+import { executeImageBatch } from './turn.js'
+import { delegatedPlan } from './batch-plan.js'
+import { imageDeliveryReceipt } from './interrupted-answer.js'
+import { ImageGenerationError, type ImageConnection } from './client.js'
+import { isSupportedImageAttachment } from './references.js'
+import { assertOwnedDispatch } from '../collaboration/execution-owner.js'
+import { throwIfAborted } from '../utils/abort.js'
+
+const trusted = new WeakSet<Tool>()
+export const isDelegatedImageTool = (tool: Tool): boolean => trusted.has(tool)
+
+/** A reference is a tenant-owned connection ID, never a model slug, default model, or credentials from the main request. */
+export async function resolveDelegatedImageConnection(
+  tenantId: string,
+  ref: string
+): Promise<ImageConnection | undefined> {
+  const gateways = new ModelGatewayStore()
+  try {
+    const gateway = await gateways.getModelById(ref, tenantId)
+    const manual = gateway ? null : await new ModelsStore().getModelById(ref, tenantId)
+    const model = gateway ?? manual
+    if (!model || model.id !== ref || !model.isEnabled || modelKindOf(model) !== 'image') return undefined
+    const credential = gateway
+      ? await resolveModelGatewayCredential(gateways.store, gateway)
+      : { apiKey: model.apiKey, extraHeaders: manual?.extraHeaders }
+    if (!credential.apiKey && !Object.keys(credential.extraHeaders ?? {}).length) return undefined
+    return {
+      model: model.modelId,
+      baseUrl: model.baseUrl,
+      imageHostModel: model.imageHostModel,
+      apiFormat: model.apiFormat,
+      ...credential
+    }
+  } catch (err) {
+    if (err instanceof ModelCredentialError) return undefined
+    throw err
+  }
+}
+
+const fail = (output: string): ToolResult => ({ success: false, output, metadata: { code: 'IMAGE_GENERATION_FAILED' } })
+export function createDelegatedImageTool(
+  tenantId: string,
+  ref: string,
+  connection: ImageConnection,
+  binding: Readonly<WorkspaceBindingSnapshot>,
+  attachments: readonly ChatAttachmentInput[] = []
+): Tool {
+  const tool: Tool = {
+    name: 'generate_image',
+    displayName: '生成或编辑图片',
+    executionMode: 'serial',
+    description:
+      '用户要求生成、修改或合成图片时调用。只需一张时用 prompt；用户要多个动作、分镜或不同版本时，优先一次把全部 1–3 张的独立描述放入 frames，不要求用户拆成多条消息。超过 3 张只规划前 3 张并说明限制。连贯动作第二帧开始 useLastImage:true，逐帧以上一张实际成品为底图（1→2→3）；独立图省略。首帧只有用户要延续会话上一张图时才 useLastImage:true；已附底图无需设置。附件按顺序作为真实参考。只讨论或写提示词不调用。结果已登记，不要重复购买。',
+    parameters: {
+      type: 'object',
+      additionalProperties: false,
+      properties: {
+        prompt: {
+          type: 'string',
+          minLength: 1,
+          maxLength: 32000,
+          description: '单张图片的完整画面描述。与 frames 二选一。'
+        },
+        useLastImage: { type: 'boolean', description: '单张模式：以上一张实际生成的原图作为底图。' },
+        frames: {
+          type: 'array',
+          minItems: 1,
+          maxItems: 3,
+          description: '同一批各帧的供应商提示词，按画面顺序。',
+          items: {
+            type: 'object',
+            additionalProperties: false,
+            required: ['prompt'],
+            properties: {
+              prompt: { type: 'string', minLength: 1, maxLength: 32000 },
+              useLastImage: { type: 'boolean', description: '引用紧邻上一张生成结果，连贯动作后续帧为 true。' }
+            }
+          }
+        },
+        onlyRequestedDeliverable: {
+          type: 'boolean',
+          description: '本轮只需要这些图时设 true；还有正文或其他任务时省略。'
+        }
+      }
+    },
+    async execute(input: unknown, ctx: AgentContext) {
+      let parsed: ReturnType<typeof delegatedPlan>
+      try {
+        parsed = delegatedPlan(input)
+      } catch (error) {
+        return fail(error instanceof Error ? error.message : '请提供画面描述。')
+      }
+      if (
+        ctx.tenantId !== tenantId ||
+        !ctx.executionOwner ||
+        ctx.parentSessionId ||
+        !ctx.rootRunId ||
+        !ctx.assistantMessageId
+      )
+        return fail('没有可交付图片的主会话。')
+      try {
+        throwIfAborted(ctx.signal)
+        assertOwnedDispatch(ctx.executionOwner)
+        if (!ctx.currentToolCallId) return fail('缺少可核对的本轮出图请求编号，未发送出图请求。')
+        const verify = async () => {
+          const latest = await resolveDelegatedImageConnection(tenantId, ref)
+          if (
+            !latest ||
+            latest.model !== connection.model ||
+            latest.baseUrl !== connection.baseUrl ||
+            latest.imageHostModel !== connection.imageHostModel ||
+            latest.apiFormat !== connection.apiFormat
+          )
+            throw new ImageGenerationError('当前出图连接已停用或发生变更，未发送出图请求。')
+          return latest
+        }
+        const out = await executeImageBatch(
+          ctx,
+          ctx.currentToolCallId,
+          parsed.frames,
+          connection,
+          binding,
+          attachments.filter((file) => isSupportedImageAttachment(file) || /^image\//i.test(file.type ?? '')),
+          verify
+        )
+        const paths =
+          out.result?.items
+            .filter((item) => item.imageFrame && item.imageFrame.index >= out.first)
+            .map((item) => item.path) ?? []
+        if (!out.completed) return fail(out.errors.join('；') || '未生成图片。')
+        const message = out.errors.length
+          ? '部分图片已生成；如实说明哪些帧没有完成，不要自动重试。'
+          : '已保存本次请求的原图并登记为本轮成果。若用户要求的画面已全部完成则直接答复；尚有明确要求的后续画面可在本轮继续（整批最多 3 张）。'
+        return {
+          success: !out.errors.length,
+          output: JSON.stringify({
+            ...(paths.length === 1 ? { path: paths[0] } : {}),
+            paths,
+            completed: out.completed,
+            requested: parsed.frames.length,
+            ...(out.errors.length ? { errors: out.errors } : {}),
+            message
+          }),
+          ...(out.changes.length === 1 ? { change: out.changes[0] } : { changes: out.changes }),
+          metadata: imageDeliveryReceipt(parsed.only && !out.errors.length)
+        }
+      } catch (err) {
+        throwIfAborted(ctx.signal)
+        return fail(
+          err instanceof ImageGenerationError
+            ? err.message
+            : '未能完成出图或保存到当前工作区。没有自动重试，请检查图像模型及工作区。'
+        )
+      }
+    }
+  }
+  trusted.add(tool)
+  return tool
+}

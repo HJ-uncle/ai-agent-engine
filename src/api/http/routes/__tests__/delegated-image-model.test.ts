@@ -1,0 +1,187 @@
+import fs from 'node:fs'
+import path from 'node:path'
+import { createServer, type Server } from 'node:http'
+import { createCanvas } from '@napi-rs/canvas'
+import Fastify, { type FastifyInstance } from 'fastify'
+import fastifyMultipart from '@fastify/multipart'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import { closeDb, initDb } from '../../../../storage/sqlite/db.js'
+import { modelGatewayRoutes } from '../model-gateways.js'
+import { modelsRoutes } from '../models.js'
+import type { FinalResult } from '../../../../core/final-result.js'
+
+vi.hoisted(() => { process.env.AETHER_GLOBAL_DIR = process.cwd() + '/.e2e-tmp/active-image-model/test-profile'; process.env.ENCRYPTION_KEY = 'ad'.repeat(32); process.env.LOG_LEVEL = 'silent' })
+const root = path.resolve('.e2e-tmp/active-image-model/engine-integration')
+let fixture: string, project: string, base: string, app: FastifyInstance, upstream: Server
+let scenario: 'draw' | 'duplicate' | 'plain' | 'failure' | 'cutoff' | 'early-cutoff' | 'mixed-cutoff' | 'filtered' | 'edit' | 'read-upload' = 'draw'
+const calls: { url: string; model: string; auth?: string; extra?: string; tools: string[]; args?: string }[] = []
+const receivedReferences: Buffer[][] = []
+let strictText = false
+const textWire: { pixels: boolean; messages: string; user: string }[] = []
+// Small distinguishable silhouettes let us check both original byte order and that the rendered edit is a new asset.
+function sampleImage(kind: 'cat' | 'bottle' | 'merged'): Buffer {
+  const c=createCanvas(32,20), g=c.getContext('2d')
+  if(kind!=='bottle'){g.fillStyle='#aa6833';g.beginPath();g.moveTo(2,3);g.lineTo(7,6);g.lineTo(11,6);g.lineTo(16,3);g.lineTo(16,14);g.quadraticCurveTo(9,20,2,14);g.closePath();g.fill()}
+  if(kind!=='cat'){g.fillStyle='#208a93';g.fillRect(23,2,4,5);g.fillRect(21,7,8,10)}
+  return c.toBuffer('image/png')
+}
+const cat=sampleImage('cat'), bottle=sampleImage('bottle'), merged=sampleImage('merged')
+const imageOnTextWire = (value: string): boolean => /"(?:image_url|image_data|inline_data|inlineData)"\s*:|"type"\s*:\s*"(?:workspace_image|image_url|input_image|output_image|image_file|image)"|data:image\//i.test(value)
+  || [cat,bottle,merged].some(image=>value.includes(image.toString('base64')))
+const png = createCanvas(13,7).toBuffer('image/png')
+async function setup(backend: string) {
+  fs.mkdirSync(root,{ recursive:true }); fixture=fs.mkdtempSync(path.join(root,'case-')); project=path.join(fixture,'project'); fs.mkdirSync(project)
+  scenario='draw'; calls.length=0;receivedReferences.length=0;strictText=false;textWire.length=0
+  upstream = createServer(async(req,res) => {
+    const url=req.url ?? '', chunks: Buffer[]=[]; for await(const chunk of req) chunks.push(Buffer.from(chunk)); const raw=Buffer.concat(chunks)
+    if (url==='/image/images/edits') {
+      const type=req.headers['content-type'] ?? ''
+      const form=await new Response(new Uint8Array(raw),{headers:{'Content-Type':type}}).formData()
+      const files=[...form.getAll('image'),...form.getAll('image[]')]
+      receivedReferences.push(await Promise.all(files.map(async file=>typeof file==='string'?Buffer.alloc(0):Buffer.from(await file.arrayBuffer()))))
+      calls.push({url,model:String(form.get('model')),auth:req.headers.authorization,tools:[],args:String(form.get('prompt'))})
+      res.writeHead(200,{'content-type':'application/json'}).end(JSON.stringify({data:[{b64_json:(strictText?merged:png).toString('base64')}]}));return
+    }
+    const body=JSON.parse(raw.toString() || '{}')
+    calls.push({url,model:body.model,auth:req.headers.authorization,extra:String(req.headers['x-channel'] ?? ''),tools:(body.tools??[]).map((tool:{function:{name:string}})=>tool.function.name),args:body.prompt})
+    if (url==='/image/images/generations') { res.writeHead(scenario==='failure'?503:200,{'content-type':'application/json'}).end(JSON.stringify({data:[{b64_json:(strictText?cat:png).toString('base64')}]}));return }
+    if (url!=='/chat/chat/completions') { res.writeHead(400).end();return }
+    if (strictText) {
+      const messages=JSON.stringify(body.messages), pixels=imageOnTextWire(messages)
+      textWire.push({messages,pixels,user:JSON.stringify(body.messages.filter((m:{role:string;content:unknown})=>m.role==='user' && !String(m.content).startsWith('[Current runtime context]')).at(-1)?.content ?? '')});if (pixels) {res.writeHead(415,{'content-type':'application/json'}).end(JSON.stringify({error:{message:'Fixture accepts text and tools only'}}));return}
+    }
+    const previous=scenario==='edit'||scenario==='read-upload'?calls.filter(c=>c.url==='/chat/chat/completions').length-1:body.messages.filter((m:{role:string})=>m.role==='tool').length
+    if (scenario==='filtered' && previous) { res.writeHead(200,{'content-type':'text/event-stream'}).end('data: {"choices":[{"index":0,"delta":{},"finish_reason":"content_filter"}]}\n\ndata: [DONE]\n\n'); return }
+    if (scenario==='early-cutoff' || ['cutoff','mixed-cutoff'].includes(scenario) && previous) { res.writeHead(200,{'content-type':'text/event-stream'}).end('data: {"choices":[{"index":0,"delta":{"content":"Partial text"},"finish_reason":null}]}\n\n'); return }
+    const dispatch = scenario!=='plain' && (!previous || ((scenario==='duplicate' || scenario==='failure') && previous===1))
+    const delta=dispatch?{role:'assistant',tool_calls:[{index:0,id:'image-call-'+previous,type:'function',function:{name:scenario==='read-upload'?'read_file':'generate_image',arguments:JSON.stringify(scenario==='read-upload'?{path:'.ae/attachments/bottle.png',mode:'ocr'}:{prompt:strictText&&scenario==='edit'?'把上传的瓶子放到上一张猫图旁边':'小猫坐在池塘边钓鱼', ...(scenario==='edit'?{useLastImage:true}:{}), ...(['cutoff','filtered'].includes(scenario) ? {onlyRequestedDeliverable:true} : {})})}}]}:{role:'assistant',content:'本地对话模型完成。'}
+    const chunk={id:'fixture-text',model:body.model,choices:[{index:0,delta,finish_reason:dispatch?'tool_calls':'stop'}]}
+    res.writeHead(200,{'content-type':'text/event-stream'}).end(`data: ${JSON.stringify(chunk)}\n\ndata: [DONE]\n\n`)
+  }); await new Promise<void>((ok,err)=>upstream.once('error',err).listen(0,'127.0.0.1',ok)); const addr=upstream.address(); if (!addr || typeof addr==='string') throw new Error('invalid loopback'); base=`http://127.0.0.1:${addr.port}`
+  for(const [k,v] of Object.entries({AETHER_GLOBAL_DIR:fixture,DATA_DIR:path.join(fixture,'engine.db'),AETHER_ASSOCIATED_DB:path.join(fixture,'model.db'),AETHER_SQLITE_SCHEMA:'full',AUTH_ENABLED:'false',AETHER_DESKTOP_OWNED:'1',AETHER_ENGINE_HOST:'127.0.0.1',WORKSPACE_ROOT:path.join(fixture,'scratch'),AETHER_ALLOWED_WORKSPACE_ROOTS:root,AETHER_WORKSPACE_BINDINGS_FILE:path.join(fixture,'bindings.json'),SKILLS_ROOT:path.join(fixture,'skills'),MCP_CONFIG_PATH:path.join(fixture,'mcp.json'),AETHER_MODEL_STORE:backend,AETHER_CONFIG_STORE:'sqlite',DEFAULT_SECURITY_MODE:'standard',MEMORY_DB_PATH:path.join(fixture,'memory.db'),HISTORY_BACKEND:'jsonl',ENABLE_LONG_TERM_MEMORY:'false',OSM_MODE:'off',QA_LOG_ENABLED:'false',OPENAI_API_KEY:'fixture-fallback-disabled',OPENAI_BASE_URL:base+'/wrong',LLM_PROVIDER:'openai',LLM_PRIMARY_MODEL:'unused-model',LLM_FALLBACK_MODEL:'',LLM_SUMMARIZE_MODEL:''})) vi.stubEnv(k,v)
+  await initDb(); app=Fastify({logger:false,ajv:{customOptions:{allowUnionTypes:true}}}); app.addHook('onRequest',async (_request,reply)=>{reply.raw.setTimeout=()=>reply.raw})
+  await app.register(fastifyMultipart);await app.register((await import('../workspace.js')).workspaceRoutes);await app.register(modelsRoutes);await app.register(modelGatewayRoutes);await app.register((await import('../chat.js')).chatRoutes);await app.register((await import('../conversation.js')).conversationRoutes)
+}
+afterEach(async()=>{
+  const {activeStreams}=await import('../../../../core/stream-pipeline/stream-bus.js'); for(const [key,stream] of activeStreams) { if(stream.disconnectTimeout) clearTimeout(stream.disconnectTimeout); await stream.endOrdered(); activeStreams.delete(key) }
+  await (await import('../../../../storage/memory/db.js')).closeMemoryDb();await app?.close();await closeDb(); if(upstream){upstream.closeAllConnections();await new Promise<void>(ok=>upstream.close(()=>ok()))}; vi.unstubAllEnvs()
+  if(fixture && fs.existsSync(fixture)){ if(fs.lstatSync(fixture).isSymbolicLink()||path.dirname(fs.realpathSync(fixture))!==fs.realpathSync(root)||!path.basename(fixture).startsWith('case-')) throw new Error('Unexpected fixture path'); fs.rmSync(fixture,{recursive:true,maxRetries:8,retryDelay:50}) }
+})
+async function catalog(){
+  const save=async (modelId:string, kind:string, token:string, suffix:string)=>{
+    const res=await app.inject({method:'POST',url:'/api/v1/models',payload:{modelId,modelKind:kind,provider:'custom',apiFormat:'openai',baseUrl:base+suffix,apiKey:token}}); expect(res.statusCode,res.body).toBe(200); const id=res.json().data.id as string
+    expect((await app.inject({method:'PUT',url:'/api/v1/models/'+id,payload:{isEnabled:true}})).statusCode).toBe(200); return id
+  }
+  const chat=await save('regular-text','chat','fixture-ordinary-key','/chat'), other=await save('shared-image-slug','image','fixture-manual-key','/manual')
+  const imported=await app.inject({method:'POST',url:'/api/v1/model-gateways/import',payload:{document:{kind:'aether-model-gateways',schemaVersion:1,gateways:[{key:'selected',name:'selected',baseUrl:base+'/image',allowInsecureHttp:true,apiFormat:'openai-responses',auth:{type:'bearer',requiredHeaders:['x-channel']},models:[{modelId:'shared-image-slug',modelKind:'image'}]}]},credentials:{selected:{apiKey:'fixture-image-key',extraHeaders:{'x-channel':'images'}}}}});expect(imported.statusCode,imported.body).toBe(200)
+  return { chat,image:imported.json().data.models[0].id as string,other }
+}
+async function conversation(sessionId:string, model:string, imageGenerationModelRef?:string, others:Record<string,unknown>={}){
+  const response=await app.inject({method:'POST',url:'/chat',payload:{message:scenario==='plain'?'几点了':'生成一张小猫钓鱼图',sessionId,model,imageGenerationModelRef,workspacePaths:[project],memoryScope:'off',mcpServers:[],thinkingMode:false,...others}});expect(response.statusCode,response.body).toBe(200)
+  const snapshot=await app.inject('/chat/snapshot?sessionId='+sessionId);expect(snapshot.statusCode,snapshot.body).toBe(200)
+  return {raw:response.body, data:snapshot.json().data}
+}
+async function assertPublishedOriginal(sessionId: string, history: Array<{metadata?: {finalResult?: FinalResult}}>, expected=png) {
+  const results = history.flatMap(message => message.metadata?.finalResult ? [message.metadata.finalResult] : [])
+  expect(results).toHaveLength(1)
+  const [result] = results
+  expect(result).toMatchObject({sessionId, presentation:'generated-image', items:[{kind:'image', mimeType:'image/png'}]})
+  const query = new URLSearchParams({sessionId,runId:result.runId,assetId:result.items[0].assetId})
+  const read = await app.inject('/conversation/result-asset?' + query)
+  expect(read.statusCode).toBe(200)
+  const body = read.json(); expect(body, JSON.stringify({code:body.code,msg:body.msg})).toMatchObject({code:200,data:{encoding:'base64',mimeType:'image/png',totalSize:expected.length}})
+  expect(Buffer.from(body.data.content,'base64')).toEqual(expected)
+  query.set('sessionId',sessionId+'-unrelated')
+  expect((await app.inject('/conversation/result-asset?' + query)).json()).toMatchObject({code:40400,data:null})
+  return result
+}
+for(const backend of ['sqlite','file']) describe(backend+' delegated image',()=>{
+ beforeEach(()=>setup(backend))
+ it('advertises the capability and actually delegates exactly once to the selected connection, preserving the text model and decoded original',async()=>{
+   expect((await app.inject('/api/v1/model-gateways/capabilities')).json().data).toMatchObject({delegatedImageGeneration:true,imageReferenceEditing:true}); const {chat,image}=await catalog();scenario='duplicate'
+   const {raw,data}=await conversation('delegated-draw', chat,image)
+   expect(calls[0].tools).toContain('generate_image'); expect(calls.filter(v=>v.url!=='/chat/chat/completions')).toEqual([{url:'/image/images/generations',model:'shared-image-slug',auth:'Bearer fixture-image-key',extra:'images',tools:[],args:'小猫坐在池塘边钓鱼'}]);expect(calls.filter(v=>v.url==='/chat/chat/completions').every(v=>v.model==='regular-text'&&v.auth==='Bearer fixture-ordinary-key')).toBe(true)
+   expect(data.run).toMatchObject({status:'succeeded',actualModelId:'regular-text'});expect(raw).toContain('generated-image');expect(raw).not.toContain('fixture-image-key')
+   const dir=path.join(project,'生成图片'),files=fs.readdirSync(dir);expect(files).toHaveLength(1);expect(fs.readFileSync(path.join(dir,files[0]))).toEqual(png);await assertPublishedOriginal('delegated-draw',data.history)
+ },60000)
+ it('does not offer a missing/stale/slug/text/disabled connection and keeps ordinary messages free of image requests',async()=>{
+   const {chat,image,other}=await catalog();scenario='plain';await app.inject({method:'PUT',url:'/api/v1/models/'+other,payload:{isEnabled:false}})
+   for(const [i,ref] of [undefined,'missing-id','shared-image-slug',chat,other,image,image].entries()) { const before=calls.length;const res=await conversation('plain-'+i,chat,ref,i===6?{allowedTools:[]}:{});expect(res.data.run.status).toBe('succeeded');expect(calls.length).toBe(before+1);expect(calls.at(-1)?.tools.includes('generate_image')).toBe(i===5) }
+   expect(calls.every(v=>v.url==='/chat/chat/completions')).toBe(true)
+ },60000)
+ it('delivers the already saved original when only the subsequent text stream cuts off; gets no image when the initial tool call is incomplete',async()=>{
+   const {chat,image}=await catalog();scenario='cutoff';const {raw,data}=await conversation('cutoff-after-file',chat,image)
+   expect(calls.filter(c=>c.url==='/image/images/generations')).toHaveLength(1)
+   expect(data.run).toMatchObject({status:'succeeded',stopReason:'image_delivered_text_interrupted'});expect(raw).toContain('generated-image');expect(raw).toContain('文字回复中断');expect(fs.readdirSync(path.join(project,'生成图片'))).toHaveLength(1)
+   const dir=path.join(project,'生成图片');fs.renameSync(path.join(dir,fs.readdirSync(dir)[0]),path.join(fixture,'moved-original.png'));await assertPublishedOriginal('cutoff-after-file',data.history)
+   calls.length=0; scenario='early-cutoff';const before=await conversation('cutoff-before-file',chat,image);expect(before.data.run.status).toBe('failed');expect(before.raw).not.toContain('generated-image');expect(calls.filter(c=>c.url==='/image/images/generations')).toHaveLength(0)
+ },60000)
+ it('does not mark an unfinished mixed request or an explicit provider rejection as a completed task',async()=>{
+   const {chat,image}=await catalog()
+   scenario='mixed-cutoff';const mixed=await conversation('mixed-delivery',chat,image,{message:'请画一只猫，另外写一篇训练幼猫的详细说明。'})
+   expect(calls.filter(call=>call.url==='/image/images/generations')).toHaveLength(1);expect(mixed.data.run.status).toBe('failed');expect(mixed.data.run.stopReason).not.toBe('image_delivered_text_interrupted');expect(mixed.raw).toContain('本轮任务未全部完成')
+   calls.length=0;scenario='filtered';const denied=await conversation('provider-denied',chat,image)
+   expect(calls.filter(call=>call.url==='/image/images/generations')).toHaveLength(1);expect(denied.data.run.status).toBe('failed');expect(denied.data.run.stopReason).not.toBe('image_delivered_text_interrupted')
+ },60000)
+ it('deduplicates a verified canvas original only by its origin; mismatched bytes never reach the image provider',async()=>{
+   const {chat,image}=await catalog(), session='canvas-origins'
+   const first=await conversation(session,chat,image);const original=await assertPublishedOriginal(session,first.data.history)
+   const sourceImage={runId:original.runId,assetId:original.items[0].assetId}
+   for(const name of ['canvas.png','upload.png']) fs.writeFileSync(path.join(project,name),png)
+   const disk={name:'upload.png',type:'image/png'},canvas={name:'canvas.png',type:'image/png',sourceImage}
+   scenario='edit';calls.length=0
+   const edit=await conversation(session,chat,image,{message:'把两张参考图合在一起。',attachments:[canvas,disk]})
+   expect(receivedReferences).toEqual([[png,png]]); expect(calls.filter(call=>call.url==='/image/images/generations')).toHaveLength(0)
+   const currentResult=(history:Array<{metadata?:{finalResult?:FinalResult}}>,runId:string)=>history.map(m=>m.metadata?.finalResult).find(r=>r?.runId===runId)
+   const edited=currentResult(edit.data.history,edit.data.run.runId)
+   expect(edited?.imageInputs).toHaveLength(2);expect(edited?.imageInputs?.[0].sourceImage).toEqual(sourceImage);expect(edited?.imageInputs?.[1].sourceImage).toBeUndefined()
+   calls.length=0;fs.writeFileSync(path.join(project,'canvas.png'),createCanvas(4,3).toBuffer('image/png'))
+   const bad=await conversation(session,chat,image,{message:'用选择的画布图片再次修改。',attachments:[canvas]})
+   expect(calls.filter(call=>call.url.startsWith('/image/'))).toHaveLength(0);expect(bad.raw).toContain('请从画布重新加入原图');const refused=currentResult(bad.data.history,bad.data.run.runId);expect(refused?.presentation).not.toBe('generated-image');expect(refused?.imageInputs ?? []).toHaveLength(0);expect(refused?.items ?? []).toHaveLength(0)
+ },60000)
+ it('lets a text-only tool model edit a previous cat with an uploaded bottle, without sending a single pixel to the chat gateway',async()=>{
+   const {chat,image}=await catalog(), session='text-only-edit'
+   const caps={vision:false,toolCalling:true}
+   expect((await app.inject({method:'PUT',url:'/api/v1/models/'+chat,payload:{capabilityOverrides:caps}})).json()).toMatchObject({code:200})
+   expect((await app.inject('/api/v1/models')).json().data).toContainEqual(expect.objectContaining({id:chat,capabilityOverrides:caps,resolvedCapabilities:expect.objectContaining(caps)}))
+   vi.stubEnv('VISION_PROXY_MODEL','');const ocr=vi.spyOn(await import('../../../../tools/file/ocr.js'),'extractTextWithOCR').mockResolvedValue({success:false,output:'fixture: no OCR text available'})
+   try {
+     strictText=true
+     // The exact endpoint under test must really reject a multimodal request; discard this harness probe before exercising the application.
+     const probe=await fetch(base+'/chat/chat/completions',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({model:'regular-text',messages:[{role:'user',content:[{type:'image_url',image_url:{url:'data:image/png;base64,'+cat.toString('base64')}}]}]})})
+     expect(probe.status).toBe(415);await probe.text();calls.length=0;textWire.length=0
+     const binding=(await app.inject({method:'POST',url:'/workspace/bind',payload:{sessionId:session,workspaceRoot:project}})).json();expect(binding).toMatchObject({code:200,data:{workspaceRoot:project}})
+     const first=await conversation(session,chat,image), original=await assertPublishedOriginal(session,first.data.history,cat)
+     expect(calls.filter(c=>c.url.startsWith('/image/')).map(c=>c.url)).toEqual(['/image/images/generations']);expect(textWire.length).toBeGreaterThan(0);expect(textWire.every(r=>!r.pixels)).toBe(true)
+     const name='.ae/attachments/bottle.png',form=new FormData();form.set('sessionId',session);form.set('path',name);form.set('expectedRoot',binding.data.workspaceRoot);form.set('bindingEpoch',binding.data.bindingEpoch);form.set('file',new Blob([new Uint8Array(bottle)],{type:'image/png'}),'bottle.png')
+     const request=new Response(form),upload=await app.inject({method:'POST',url:'/workspace/upload',headers:{'content-type':request.headers.get('content-type')!},payload:Buffer.from(await request.arrayBuffer())})
+     expect(upload.json()).toMatchObject({code:200,data:{path:name,size:bottle.length}});expect(fs.readFileSync(path.join(project,name))).toEqual(bottle)
+     calls.length=0;textWire.length=0;scenario='edit'
+     const edit=await conversation(session,chat,image,{message:'把上传的瓶子放到上一张猫图旁边',attachments:[{name,type:'image/png',displayName:'bottle.png',referenceLabel:'瓶子'}]})
+     expect(edit.data.run).toMatchObject({status:'succeeded',actualModelId:'regular-text'})
+     expect(receivedReferences).toEqual([[cat,bottle]]);expect(calls.filter(c=>c.url.startsWith('/image/'))).toEqual([{url:'/image/images/edits',model:'shared-image-slug',auth:'Bearer fixture-image-key',tools:[],args:'把上传的瓶子放到上一张猫图旁边'}])
+     expect(calls.filter(c=>c.url==='/chat/chat/completions').every(c=>c.model==='regular-text'&&c.auth==='Bearer fixture-ordinary-key')).toBe(true)
+     expect(textWire.length).toBeGreaterThanOrEqual(2);expect(textWire.every(r=>!r.pixels)).toBe(true)
+     const thisTurn=edit.data.history.filter((m:{metadata?:{finalResult?:FinalResult}})=>m.metadata?.finalResult?.runId===edit.data.run.runId)
+     const edited=await assertPublishedOriginal(session,thisTurn,merged);expect(edited.imageInputs).toHaveLength(2);expect(edited.imageInputs?.[0].sourceImage).toEqual({runId:original.runId,assetId:original.items[0].assetId});expect(edited.imageInputs?.[1].name).toBe('bottle.png')
+     expect(textWire[0].messages).not.toContain('附件读取失败')
+     expect(textWire[0].user).toContain('调用 generate_image 读取并校验原图');expect(textWire[0].user).toContain('read_file');expect(ocr).not.toHaveBeenCalled()
+     calls.length=0;textWire.length=0;scenario='read-upload';ocr.mockResolvedValueOnce({success:true,output:'显式读取瓶身编号 RAW-849'})
+     const read=await conversation(session,chat,image,{message:'读取这个瓶子上的文字，不要修改图片',attachments:[{name,type:'image/png'}]})
+     expect(read.data.run.status).toBe('succeeded');expect(calls[0].tools).toContain('read_file');expect(ocr).toHaveBeenCalledTimes(1);expect(textWire[0].user).not.toContain('RAW-849');expect(textWire.at(-1)?.messages).toContain('RAW-849');expect(textWire.every(r=>!r.pixels)).toBe(true);expect(calls.filter(c=>c.url.startsWith('/image/'))).toHaveLength(0)
+     calls.length=0;textWire.length=0;scenario='edit'
+     const missing=await conversation(session,chat,image,{message:'修改这个已移除的附件',attachments:[{name:'.ae/attachments/missing.png',type:'image/png'}]})
+     expect(calls.filter(c=>c.url.startsWith('/image/'))).toHaveLength(0);expect(missing.raw).toContain('无法读取本轮参考图');expect(textWire[0].user).toContain('附件读取失败');expect(textWire[0].user).not.toContain('当前只提供附件名称')
+     // Without a permitted on-demand reader, keep automatic extraction. A blank OCR transcript does not mean a missing file.
+     calls.length=0;textWire.length=0;scenario='plain'
+     await conversation(session,chat,image,{message:'看看这个瓶子',attachments:[{name,type:'image/png'}],allowedTools:['generate_image']})
+     expect(ocr).toHaveBeenCalledTimes(2);expect(textWire[0].user).toContain('这张图片没有可用的文字描述');expect(textWire[0].user).not.toContain('附件读取失败')
+     calls.length=0;textWire.length=0;ocr.mockResolvedValue({success:true,output:'瓶身编号 ABC-731'})
+     await conversation(session,chat,undefined,{message:'读取瓶身标签',attachments:[{name,type:'image/png'}]})
+     expect(ocr).toHaveBeenCalledTimes(3);expect(textWire[0].user).toContain('瓶身编号 ABC-731');expect(receivedReferences).toHaveLength(1)
+   } finally {ocr.mockRestore()}
+ },60000)
+ it('does not automatically repeat an ambiguous failed image request, including a model retry with a new call ID',async()=>{
+   const {chat,image}=await catalog();scenario='failure';const res=await conversation('image-failure',chat,image);expect(calls.filter(call=>call.url==='/image/images/generations')).toHaveLength(1);expect(res.raw).toContain('503');expect(res.raw).not.toContain('generated-image');expect(fs.existsSync(path.join(project,'生成图片'))).toBe(false)
+ },60000)
+})

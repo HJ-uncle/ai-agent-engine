@@ -184,7 +184,7 @@ export async function conversationRoutes(fastify: FastifyInstance) {
     }
     const sessionUsage = await history.getSessionUsage({ tenantId, sessionId })
     
-    const response = paginateArray(await publicSessionHistoryMessages(tenantId, messages), current, pageSize)
+    const response = paginateArray(await publicSessionHistoryMessages(tenantId, messages, sessionId), current, pageSize)
     response.metadata = { sessionUsage, subagentRuns, runs: await rootRunStore.list(tenantId, sessionId), commandJobs: jobs }
     
     return reply.code(200).send(response)
@@ -212,7 +212,7 @@ export async function conversationRoutes(fastify: FastifyInstance) {
         const job = jobs.find(item => item.toolCallId && item.toolCallId === message.toolCallId && item.ownerSessionId === sessionId)
         if (job) message.metadata = { ...message.metadata, commandJob: job }
       }
-      return reply.send(success({ ...display, messages: await publicSessionHistoryMessages(tenantId, display.messages) }))
+      return reply.send(success({ ...display, messages: await publicSessionHistoryMessages(tenantId, display.messages, sessionId) }))
     } catch (error) {
       if (error instanceof DisplayHistoryAnchorNotFoundError) return reply.code(404).send(fail(40400, error.message))
       throw error

@@ -5,6 +5,8 @@ import { workspaceManager } from '../../../workspace/index.js'
 import { readFileTool } from '../../../tools/file/index.js'
 import { describeImageWithVisionProxy, isVisionProxyConfigured } from '../../../tools/file/vision-proxy.js'
 import { attachmentDescription, type ChatAttachmentInput } from '../../../core/attachment-input.js'
+import { isSupportedImageAttachment } from '../../../core/image-generation/references.js'
+import { MAX_IMAGE_REFERENCE_BYTES } from '../../../core/image-generation/client.js'
 
 interface ImageUrlPart {
   type: 'image_url'
@@ -27,7 +29,7 @@ interface FileHandler {
   /** Return true if this handler should process the file */
   match: (fileName: string) => boolean
   /** Process the file in the workspace; return processed content (or null to skip) */
-  process: (ctx: AgentContext, fileName: string, opts: AutoProcessOptions) => Promise<{
+  process: (ctx: AgentContext, fileName: string, opts: AutoProcessOptions, attachment?: ChatAttachmentInput) => Promise<{
     text?: string
     imageParts?: ImageUrlPart[]
   } | null>
@@ -38,6 +40,8 @@ export interface AutoProcessOptions {
   messageText: string
   /** Whether the current LLM supports vision natively */
   isVisionModel: boolean
+  /** Defer expensive pixel description only when the model can ask an allowed reader for it later. */
+  imageEditing?: 'with-reader' | 'without-reader'
 }
 
 export interface AutoProcessResult {
@@ -65,7 +69,7 @@ const imageHandler: FileHandler = {
     const ext = path.extname(fileName).toLowerCase()
     return ext in MIME_MAP
   },
-  process: async (ctx, fileName, opts) => {
+  process: async (ctx, fileName, opts, attachment) => {
     const safePath = workspaceManager.resolveSafePath(ctx, fileName)
     if (!fs.existsSync(safePath)) return null
 
@@ -83,12 +87,27 @@ const imageHandler: FileHandler = {
       }
     }
 
+    // Only explicitly admitted attachments go to the image tool. A filename alone, or an inline payload,
+    // is not a reference. Generation rechecks file identity, decoding and byte limits at dispatch.
+    let editable = false
+    if (opts.imageEditing && attachment && attachment.content === undefined && attachment.encoding === undefined && isSupportedImageAttachment(attachment)) {
+      try {
+        const st = fs.lstatSync(safePath)
+        if (!st.isFile()) return null
+        fs.accessSync(safePath, fs.constants.R_OK)
+        editable = st.size > 0 && st.size <= MAX_IMAGE_REFERENCE_BYTES
+      } catch { return null }
+    }
+    if (editable && opts.imageEditing === 'with-reader') return {
+      text: '当前只提供附件名称，不附像素或文字描述。用户要求编辑或合成时，调用 generate_image 读取并校验原图；需要识图或提取文字时，再用 read_file（auto 或 ocr）。',
+    }
+
     // 主模型无视觉能力：优先请视觉子模型代看（结构化描述），否则退回 OCR。
     // 转录实证：直接走 OCR 只能拿到零散文字，模型无法理解布局，进而反复
     // 怀疑「我到底能不能看到图片」。视觉代理能给出布局/间距/对齐描述。
     if (isVisionProxyConfigured(ctx)) {
       const proxyResult = await describeImageWithVisionProxy(safePath, ctx)
-      if (proxyResult.success) {
+      if (proxyResult.success && proxyResult.output.trim()) {
         return { text: proxyResult.output }
       }
       ctx.logger.warn(`[vision-proxy] 回退到 OCR：${proxyResult.output}`)
@@ -98,7 +117,8 @@ const imageHandler: FileHandler = {
       { path: fileName, mode: 'ocr', language: 'eng+chi_sim' },
       ctx
     )
-    if (!ocrResult.success) return null
+    if (!ocrResult.success || !ocrResult.output.trim()) return editable
+      ? { text: '这张图片没有可用的文字描述。用户要求编辑或合成时，仍可调用 generate_image 读取并校验原图。' } : null
     return { text: ocrResult.output }
   }
 }
@@ -163,7 +183,7 @@ export async function autoProcessAttachments(
     const description = attachmentDescription(metadata.get(name) ?? { name })
     for (const handler of FILE_HANDLERS) {
       if (!handler.match(name)) continue
-      const result = await handler.process(ctx, name, opts)
+      const result = await handler.process(ctx, name, opts, metadata.get(name))
       if (!result) {
         textBlocks.push(`\n\n【${description}】\n附件读取失败，此编号没有对应的图片或文件内容。`)
         break

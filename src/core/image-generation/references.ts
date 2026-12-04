@@ -1,0 +1,68 @@
+import { constants, promises as fs } from 'node:fs'
+import path from 'node:path'
+import type { AgentContext } from '../agent-context/types.js'
+import type { ChatAttachmentInput } from '../attachment-input.js'
+import { workspaceManager } from '../../workspace/index.js'
+import type { WorkspaceBindingSnapshot } from '../../workspace/manager.js'
+import { finalResults } from '../../storage/results/index.js'
+import { throwIfAborted } from '../utils/abort.js'
+import { imageExtension, ImageGenerationError, MAX_IMAGE_REFERENCES, MAX_IMAGE_REFERENCE_BYTES, type ImageReference } from './client.js'
+import { verifyGeneratedImage } from './verified-output.js'
+
+export type { ImageReference } from './client.js'
+const error = (text: string): never => { throw new ImageGenerationError(text) }
+const types = { png: 'image/png', jpg: 'image/jpeg', webp: 'image/webp' } as const
+export const isSupportedImageAttachment = (file: ChatAttachmentInput): boolean =>
+  /^(image\/(png|jpeg|webp))$/i.test(file.type ?? '') || (!file.type && /\.(png|jpe?g|webp)$/i.test(file.displayName ?? file.name))
+
+/** Read only the attachments actually admitted with this turn. Models cannot supply paths or URLs. */
+export async function resolveImageInputs(ctx: AgentContext, binding: Readonly<WorkspaceBindingSnapshot>, attachments: readonly ChatAttachmentInput[] | undefined, useLastImage = false): Promise<ImageReference[]> {
+  const files = attachments ?? [], result: ImageReference[] = []
+  if (files.length > MAX_IMAGE_REFERENCES) return error('最多添加 4 张参考图。')
+  const guard = workspaceManager.bindingReadGuard(ctx, binding)
+  const check = () => { throwIfAborted(ctx.signal); guard.assertCurrent() }; check()
+  let total = 0
+  if (useLastImage) {
+    try { const image = await finalResults.latestGeneratedImage(ctx); result.push(image); total += image.bytes.length }
+    catch { check(); return error('当前会话没有可读取的上一张生成图，请添加要修改的原图。') }
+  }
+  for (const file of files) {
+    check()
+    if (!isSupportedImageAttachment(file)) return error('参考图仅支持 PNG、JPEG 或 WebP，请移除其他文件。')
+    if (file.content !== undefined || file.encoding !== undefined) return error('参考图需要作为当前会话的图片附件上传。')
+    const safe = workspaceManager.resolveSafePathForSnapshot(ctx, guard.snapshot, file.name)
+    const name = path.basename((file.displayName || file.name).replace(/\\/g, '/'))
+    let bytes: Buffer
+    try {
+      const before = await fs.lstat(safe, { bigint: true })
+      if (!before.isFile() || before.isSymbolicLink()) return error('参考图必须是当前工作区内的普通文件。')
+      const handle = await fs.open(safe, constants.O_RDONLY | (constants.O_NOFOLLOW || 0))
+      try {
+        const st = await handle.stat({ bigint: true })
+        if (!st.isFile() || st.ino !== before.ino || st.dev !== before.dev || st.size <= 0n || st.size > BigInt(MAX_IMAGE_REFERENCE_BYTES)) return error('参考图不可读取或超过 32 MiB。')
+        // Bound allocations even if a file is replaced or grows while being read.
+        bytes = Buffer.alloc(Number(st.size)); let at = 0
+        while (at < bytes.length) { const { bytesRead } = await handle.read(bytes, at, bytes.length - at, at); if (!bytesRead) return error('参考图读取不完整，请重新添加。'); at += bytesRead }
+        const now = await fs.lstat(safe, { bigint: true })
+        if (now.isSymbolicLink() || now.dev !== st.dev || now.ino !== st.ino || now.size !== st.size || now.ctimeNs !== st.ctimeNs || safe !== workspaceManager.resolveSafePathForSnapshot(ctx, guard.snapshot, file.name)) return error('参考图已变化，请重新添加。')
+      } finally { await handle.close() }
+    } catch (cause) { if (cause instanceof ImageGenerationError) throw cause; return error('无法读取本轮参考图，请重新添加图片。') }
+    check()
+    // A canvas selection identifies a particular immutable original. Identical bytes from a disk upload
+    // or a different generation are independent references, even if their pixels happen to match.
+    const sourceImage = file.sourceImage && await finalResults.sourceForImageReference(ctx, file.sourceImage, bytes)
+    check()
+    if (file.sourceImage && !sourceImage) return error('所选画布原图已变化或不可读取，请从画布重新加入原图。')
+    if (sourceImage && result.some(entry => entry.sourceImage?.runId === sourceImage.runId && entry.sourceImage.assetId === sourceImage.assetId && entry.bytes.equals(bytes))) continue
+    if (result.length >= MAX_IMAGE_REFERENCES || total + bytes.length > MAX_IMAGE_REFERENCE_BYTES) return error('包括上一张图在内，最多使用 4 张参考图，合计不能超过 32 MiB。')
+    const ext = imageExtension(bytes)
+    if (!ext || (file.type && file.type.toLowerCase() !== types[ext])) return error('参考图格式与文件内容不符，请上传有效的 PNG、JPEG 或 WebP。')
+    try { await verifyGeneratedImage(bytes, ext) } catch { return error('参考图损坏或尺寸过大，请更换图片后再试。') }
+    // The original bytes just validated belong to this message and this one admitted attachment. An
+    // ambiguous/reused client ID is not proof, even if display names and hashes happen to match.
+    const id=file.attachmentId, sourceAttachment = ctx.userMessageId && typeof id==='string' && id.length>0 && id.length<=4096 && !/[\u0000-\u001f\u007f]/.test(id) && files.filter(f=>f.attachmentId===id).length===1
+      ? { messageId:ctx.userMessageId, attachmentId:id } : undefined
+    total += bytes.length; result.push({name,bytes,mimeType:types[ext],...(sourceImage ? {sourceImage}:{}),...(sourceAttachment?{sourceAttachment}:{})})
+  }
+  check(); return result
+}

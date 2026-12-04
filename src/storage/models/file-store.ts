@@ -5,9 +5,9 @@ import { getUserAetherDir } from '../../core/aether-config.js'
 import { capabilityPatchFromInput, mergeCapabilityOverrides } from '../../core/model-capabilities/overrides.js'
 import { normalizeApiFormat, type ApiFormat } from '../../core/llm-adapter/protocol.js'
 import { encrypt } from '../../utils/encryption.js'
-import { keyForModelUse, modelCatalogEntry, storedModelKey, type ModelCatalogEntry, type ModelLookup, type ModelMetadata } from './credential-view.js'
+import { encryptImageHeaders, keyForModelUse, modelCatalogEntry, storedImageHeaders, storedModelKey, updateEncryptedImageHeaders, type ModelCatalogEntry, type ModelLookup, type ModelMetadata } from './credential-view.js'
 import { checkedImageHostModel, checkedModelKind } from '../../core/model-kind.js'
-import { ModelIdentityConflictError, type ModelConfig, type ModelUpdate, type ModelWhitelist } from '../sqlite/models.js'
+import { ModelIdentityConflictError, type CreateModel, type ModelConfig, type ModelForUse, type ModelUpdate, type ModelWhitelist } from '../sqlite/models.js'
 
 const FILE_VERSION = 1
 const MODELS_FILE = 'models.json'
@@ -175,10 +175,14 @@ function referencedKey(stored: StoredModel, secrets: SecretsDocument): string | 
   return stored.secretRef ? secrets.values[stored.secretRef] : undefined
 }
 
-function materializeModel(stored: StoredModel, secrets: SecretsDocument, forUse = false): ModelConfig {
+function imageHeaderRef(id: string): string { return `model/${id}/image-headers` }
+
+function materializeModel(stored: StoredModel, secrets: SecretsDocument, forUse = false, includeHeaders = forUse, replacementKey?: string): ModelForUse {
   const model = modelMetadata(stored)
   const encrypted = referencedKey(stored, secrets)
-  return { ...model, apiKey: forUse ? keyForModelUse(model, encrypted) : storedModelKey(encrypted) }
+  const extraHeaders = includeHeaders ? storedImageHeaders(model, secrets.values[imageHeaderRef(stored.id)]) : undefined
+  const apiKey = replacementKey ?? (forUse ? keyForModelUse(model, encrypted, extraHeaders) : storedModelKey(encrypted))
+  return { ...model, apiKey, ...(extraHeaders ? { extraHeaders } : {}) }
 }
 
 function storedModel(data: Omit<ModelConfig, 'id' | 'createdAt' | 'updatedAt'>, id: string, timestamp: number, secretRef: string): StoredModel {
@@ -261,7 +265,7 @@ export class FileModelsStore {
     return lookup ? rows.slice(0, 1) : rows
   }
 
-  async getModels(tenantId: string, lookup?: ModelLookup): Promise<ModelConfig[]> {
+  async getModels(tenantId: string, lookup?: ModelLookup): Promise<ModelForUse[]> {
     const rows = this.activeModels(tenantId, lookup)
     if (!rows.length) return []
     const secrets = readSecretsDocument(this.secretsFile)
@@ -272,17 +276,17 @@ export class FileModelsStore {
     const rows = this.activeModels(tenantId, lookup)
     if (!rows.length) return []
     const secrets = readSecretsDocument(this.secretsFile)
-    return rows.map(model => modelCatalogEntry(modelMetadata(model), referencedKey(model, secrets)))
+    return rows.map(model => modelCatalogEntry(modelMetadata(model), referencedKey(model, secrets), secrets.values[imageHeaderRef(model.id)]))
   }
 
-  async getModelById(id: string, tenantId: string): Promise<ModelConfig | null> {
+  async getModelById(id: string, tenantId: string, replacementKey?: string): Promise<ModelForUse | null> {
     const { document } = readModelsDocument(this.modelsFile)
     const stored = document.models.find(model => modelMatches(model, id, tenantId))
     if (!stored) return null
-    return materializeModel(stored, readSecretsDocument(this.secretsFile))
+    return materializeModel(stored, readSecretsDocument(this.secretsFile), false, true, replacementKey)
   }
 
-  async createModel(data: Omit<ModelConfig, 'id' | 'createdAt' | 'updatedAt'>): Promise<ModelConfig> {
+  async createModel(data: CreateModel): Promise<ModelForUse> {
     return runSerialized(async () => {
       const { document } = readModelsDocument(this.modelsFile)
       const secrets = readSecretsDocument(this.secretsFile)
@@ -294,16 +298,21 @@ export class FileModelsStore {
       const secretRef = existing?.secretRef ?? `model/${id}/api-key`
       const timestamp = now()
       const next = storedModel(data, id, existing?.createdAt ?? timestamp, secretRef)
+      const headerRef = imageHeaderRef(id)
+      const encryptedHeaders = encryptImageHeaders(next.baseUrl, data.extraHeaders ?? {})
       if (data.apiKey) secrets.values[secretRef] = encrypt(data.apiKey)
+      else delete secrets.values[secretRef]
+      if (encryptedHeaders) secrets.values[headerRef] = encryptedHeaders
+      else delete secrets.values[headerRef]
+      if (data.apiKey || encryptedHeaders || existing) writeJsonAtomic(this.secretsFile, secrets)
       if (existingIndex >= 0) document.models[existingIndex] = next
       else document.models.push(next)
       writeJsonAtomic(this.modelsFile, document)
-      if (data.apiKey) writeJsonAtomic(this.secretsFile, secrets)
-      return materializeModel(next, secrets)
+      return materializeModel(next, secrets, false, true)
     })
   }
 
-  async updateModel(id: string, tenantId: string, data: ModelUpdate): Promise<ModelConfig | null> {
+  async updateModel(id: string, tenantId: string, data: ModelUpdate): Promise<ModelForUse | null> {
     return runSerialized(async () => {
       const { document } = readModelsDocument(this.modelsFile)
       const index = document.models.findIndex(model => modelMatches(model, id, tenantId))
@@ -314,12 +323,6 @@ export class FileModelsStore {
       const next: StoredModel = { ...current }
       let secretsChanged = false
 
-      if (data.apiKey) {
-        const secretRef = current.secretRef ?? `model/${id}/api-key`
-        next.secretRef = secretRef
-        secrets.values[secretRef] = encrypt(data.apiKey)
-        secretsChanged = true
-      }
       if (data.baseUrl) next.baseUrl = data.baseUrl
       if (data.modelKind !== undefined) next.modelKind = checkedModelKind(data.modelKind)
       if (data.imageHostModel !== undefined || data.modelKind === 'chat') next.imageHostModel = checkedImageHostModel(next, data.imageHostModel ?? null)
@@ -330,10 +333,24 @@ export class FileModelsStore {
       if (capabilityPatch !== undefined) next.capabilities = mergeCapabilityOverrides(current.capabilities, capabilityPatch)
       next.updatedAt = now()
 
+      const ref = imageHeaderRef(id)
+      const encryptedHeaders = updateEncryptedImageHeaders(modelMetadata(current), modelMetadata(next), referencedKey(current, secrets), secrets.values[ref], data)
+      if (encryptedHeaders !== undefined) {
+        if (encryptedHeaders) secrets.values[ref] = encryptedHeaders
+        else delete secrets.values[ref]
+        secretsChanged = true
+      }
+      if (data.apiKey || data.apiKey === null) {
+        const secretRef = current.secretRef ?? `model/${id}/api-key`
+        next.secretRef = secretRef
+        if (data.apiKey) secrets.values[secretRef] = encrypt(data.apiKey)
+        else delete secrets.values[secretRef]
+        secretsChanged = true
+      }
+      if (secretsChanged) writeJsonAtomic(this.secretsFile, secrets)
       document.models[index] = next
       writeJsonAtomic(this.modelsFile, document)
-      if (secretsChanged) writeJsonAtomic(this.secretsFile, secrets)
-      return materializeModel(next, secrets)
+      return materializeModel(next, secrets, false, true)
     })
   }
 

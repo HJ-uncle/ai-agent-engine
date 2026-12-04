@@ -10,11 +10,14 @@ import { throwIfAborted } from '../utils/abort.js'
 import { workspaceManager } from '../../workspace/index.js'
 import { type WorkspaceBindingSnapshot } from '../../workspace/manager.js'
 import { finalResults } from '../../storage/results/index.js'
-import { ChangeStore } from '../../storage/changes/index.js'
+import type { FinalResult } from '../final-result.js'
+import { directPlan, type DirectImageBatch, type ImageFramePlan } from './batch-plan.js'
 import { rootRunStore } from '../../storage/root-runs/index.js'
 import { withFileLocks } from '../../shared/file-version.js'
 import { readOldSnapshot, commitWriteChangeWithReceipt } from '../../tools/file/change-recorder.js'
-import { generateImage, type ImageConnection, ImageGenerationError } from './client.js'
+import { generateImage, type ImageConnection, type ImageReference, ImageGenerationError } from './client.js'
+import { resolveImageInputs } from './references.js'
+import type { ChatAttachmentInput } from '../attachment-input.js'
 
 /** Generated names belong to the engine. No prompt, provider path or redirect may select a file. */
 function imageDirectory(ctx: AgentContext, binding: Readonly<WorkspaceBindingSnapshot>): string {
@@ -26,21 +29,14 @@ function imageDirectory(ctx: AgentContext, binding: Readonly<WorkspaceBindingSna
   return target
 }
 
-export async function* runImageTurn(ctx: AgentContext, prompt: string, connection: ImageConnection, displayContent: Message['content'], metadata: Record<string, unknown> | undefined, binding: Readonly<WorkspaceBindingSnapshot>): AsyncGenerator<string> {
-  if (!ctx.executionOwner || !ctx.rootRunId || !ctx.turnId || !ctx.userMessageId || !ctx.assistantMessageId) throw new ImageGenerationError('没有可交付图片的会话，请开启新的 Work 对话。')
+/** Both direct turns and tool calls use the same validated provider response, workspace binding, file ledger and rollback rules. */
+export async function generateWorkspaceImage(ctx: AgentContext, prompt: string, connection: ImageConnection, binding: Readonly<WorkspaceBindingSnapshot>, references: readonly ImageReference[]) {
   const check = () => { throwIfAborted(ctx.signal); assertOwnedDispatch(ctx.executionOwner) }
-  check()
-  const base = { rootRunId: ctx.rootRunId, turnId: ctx.turnId }, conversationId = ctx.turnId
-  const user: Message & { conversationId: string } = { id: ctx.userMessageId, role: 'user', content: displayContent, conversationId, createdAt: Date.now(), metadata: { ...metadata, ...base } }
-  const savedUserId = await appendRunHistory(user, ctx) ?? ctx.userMessageId
-  if (ctx.sqliteDelivery) await bindSQLiteReActBoundary(ctx.sqliteDelivery, ctx, savedUserId, displayContent)
-  else if (ctx.jsonlDelivery) await bindJSONLReActBoundary(ctx.jsonlDelivery, ctx, savedUserId, displayContent)
-  yield `\x00__user_msg_id__${savedUserId}`
   const guard = workspaceManager.bindingReadGuard(ctx, binding)
   imageDirectory(ctx, guard.snapshot); check()
-  const image = await generateImage(connection, prompt, ctx.signal)
+  const image = await generateImage(connection, prompt, ctx.signal, references)
   check(); guard.assertCurrent()
-  const { change, receipt, identity } = await workspaceManager.withBindingLease(ctx, guard.snapshot, async lease => {
+  const { change, receipt } = await workspaceManager.withBindingLease(ctx, guard.snapshot, async lease => {
     lease.assertCurrent(); check()
     const directory = imageDirectory(ctx, lease.snapshot)
     // An empty session may not have materialized its scratch root yet. It belongs to the session, not this file's rollback.
@@ -65,37 +61,192 @@ export async function* runImageTurn(ctx: AgentContext, prompt: string, connectio
       }
     })
   })
-  let delivered = false
+  return { guard, change, receipt }
+}
+
+const guardMessages: Record<string, string> = {
+  DUPLICATE_IMAGE_PLAN: '这一出图请求已经处理或提交过，不会重复收费。请使用已有成果，勿重试。',
+  IMAGE_BATCH_LIMIT: '本批最多 3 张，未提交更多出图请求。请使用本批已有成果。',
+  IMAGE_PLAN_CLOSED: '本批已有未完成的图片，不会自动重复购买。已成功的图片仍然可用。',
+  IMAGE_PLAN_IN_FLIGHT: '本批还有正在生成的图片，未重复提交。'
+}
+interface ImageBatchExecution {
+  result?: FinalResult
+  changes: Record<string, unknown>[]
+  errors: string[]
+  completed: number
+  first: number
+}
+export async function executeImageBatch(
+  ctx: AgentContext,
+  callId: string,
+  plan: readonly ImageFramePlan[],
+  connection: ImageConnection,
+  binding: Readonly<WorkspaceBindingSnapshot>,
+  attachments: readonly ChatAttachmentInput[] = [],
+  checkConnection?: () => Promise<ImageConnection>,
+  shareOriginal = false
+): Promise<ImageBatchExecution> {
+  const owner = ctx.executionOwner
+  if (!owner || !ctx.assistantMessageId) throw new ImageGenerationError('没有可交付图片的主会话。')
+  const check = () => {
+    throwIfAborted(ctx.signal)
+    assertOwnedDispatch(owner)
+  }
+  check()
+  let reservation
   try {
-    yield `\x00__file_change__${JSON.stringify(change)}`
-    check(); guard.assertCurrent()
-    await finalResults.stage(ctx, [{ path: receipt.path, expectedHash: receipt.expectedHash }])
-    const text = '图片已生成，原图已保存到工作区。', messageId = ctx.assistantMessageId
-    const final = await finalResults.prepare(ctx, text, messageId, 'generated-image')
-    if (!final) throw new Error('无法将图片交付到当前会话。')
-    const answer: Message & { conversationId: string } = { id: messageId, role: 'assistant', content: text, modelId: connection.model, conversationId,
-      createdAt: Date.now(), metadata: { ...base, finalResult: final } }
-    await appendRunHistory(answer, ctx)
-    yield `\x00__assistant_msg_id__${messageId}`
+    reservation = await rootRunStore.reserveImageFrames(owner, callId, plan)
+  } catch (error) {
+    throw new ImageGenerationError(
+      guardMessages[error instanceof Error ? error.message : ''] ?? '本轮出图状态无法确认，没有重新提交。'
+    )
+  }
+  await ctx.emitRootActivity?.(reservation.run)
+  const update = async (
+    index: number,
+    state: 'running' | 'succeeded' | 'failed' | 'skipped',
+    asset?: string,
+    error?: string
+  ) => {
+    const updated = await rootRunStore.setImageFrame(owner, index, state, asset, error)
+    await ctx.emitRootActivity?.(updated)
+  }
+  let result: FinalResult | undefined,
+    completed = 0,
+    previousFailed = false,
+    originalInputs: ImageReference[] | undefined
+  const changes: Record<string, unknown>[] = [],
+    errors: string[] = []
+  for (const [offset, frame] of plan.entries()) {
+    const index = reservation.first + offset
     check()
-    await ctx.runObserver?.onOutcome?.({ status: 'succeeded', output: text, finalOutput: text, stopReason: 'completed' })
-    const settled = await rootRunStore.get(ctx.tenantId, final.runId)
-    if (settled?.status === 'succeeded' && settled.turnId === final.turnId && settled.sessionId === final.sessionId) {
-      delivered = true
-      yield text
-      yield `\x00__final_result__${JSON.stringify(final)}`
+    if (previousFailed && frame.useLastImage) {
+      const reason = '前一帧未生成，已跳过，未提交出图。'
+      await update(index, 'skipped', undefined, reason)
+      errors.push('第' + index + '帧：' + reason)
+      continue
     }
-  } finally {
-    if (!delivered && ctx.executionAttemptId && typeof change.id === 'string') {
-      try {
-        if (await finalResults.discardUnpublishedImage(ctx, ctx.rootRunId, ctx.executionAttemptId)) {
-          const current = fs.lstatSync(receipt.path, { bigint: true, throwIfNoEntry: false })
-          // A concurrent editor may have replaced the path, even with identical bytes. The ledger also checks the content hash under its own lock.
-          if (current?.isFile() && current.dev === identity.dev && current.ino === identity.ino && !fs.lstatSync(path.dirname(receipt.path)).isSymbolicLink()) {
-            await new ChangeStore().revertBatch(ctx.tenantId, { sessionId: ctx.sessionId, ids: [change.id], scope: 'pending' })
-          }
-        }
-      } catch { ctx.logger.warn({ runId: ctx.rootRunId }, 'Unpublished image cleanup could not be confirmed') }
+    await update(index, 'running')
+    let next: FinalResult, change: Record<string, unknown>
+    try {
+      const currentConnection = checkConnection ? await checkConnection() : connection
+      check()
+      // After frame 1 a sequence sends just the real preceding output, which already incorporates the originals.
+      // Reuploading all four originals here would exceed the provider input limit and obscure the real lineage.
+      const files = index > 1 && frame.useLastImage ? [] : attachments
+      const inputs =
+        shareOriginal && originalInputs
+          ? originalInputs
+          : await resolveImageInputs(ctx, binding, files, frame.useLastImage === true || shareOriginal)
+      if (shareOriginal) originalInputs = inputs
+      const generated = await generateWorkspaceImage(ctx, frame.prompt, currentConnection, binding, inputs)
+      generated.guard.assertCurrent()
+      check()
+      next = await finalResults.appendGeneratedImage(
+        ctx,
+        { path: generated.receipt.path, expectedHash: generated.receipt.expectedHash },
+        { index, prompt: frame.prompt },
+        inputs
+      )
+      change = generated.change
+    } catch (error) {
+      check()
+      const reason =
+        error instanceof ImageGenerationError ? error.message : '未能完成出图或保存到工作区。没有自动重试。'
+      await update(index, 'failed', undefined, reason)
+      errors.push('第' + index + '帧：' + reason)
+      previousFailed = true
+      continue
     }
+    // Once stored the frame is a deliverable, even if a subscriber disconnects before its notification.
+    const asset = next.items.find((item) => item.imageFrame?.index === index)
+    if (!asset) throw new Error('已保存的图片缺少帧凭据。')
+    result = next
+    changes.push(change)
+    completed++
+    previousFailed = false
+    await update(index, 'succeeded', asset.assetId)
+    await ctx.emitImageResult?.(next)
+  }
+  return { result, changes, errors, completed, first: reservation.first }
+}
+
+export async function* runImageTurn(
+  ctx: AgentContext,
+  prompt: string,
+  connection: ImageConnection,
+  displayContent: Message['content'],
+  metadata: Record<string, unknown> | undefined,
+  binding: Readonly<WorkspaceBindingSnapshot>,
+  attachments?: readonly ChatAttachmentInput[],
+  batch?: DirectImageBatch
+): AsyncGenerator<string> {
+  if (!ctx.executionOwner || !ctx.rootRunId || !ctx.turnId || !ctx.userMessageId || !ctx.assistantMessageId)
+    throw new ImageGenerationError('没有可交付图片的会话，请开启新的 Work 对话。')
+  const check = () => {
+    throwIfAborted(ctx.signal)
+    assertOwnedDispatch(ctx.executionOwner)
+  }
+  check()
+  const base = { rootRunId: ctx.rootRunId, turnId: ctx.turnId },
+    conversationId = ctx.turnId
+  const user: Message & { conversationId: string } = {
+    id: ctx.userMessageId,
+    role: 'user',
+    content: displayContent,
+    conversationId,
+    createdAt: Date.now(),
+    metadata: { ...metadata, ...base }
+  }
+  const savedUserId = (await appendRunHistory(user, ctx)) ?? ctx.userMessageId
+  if (ctx.sqliteDelivery) await bindSQLiteReActBoundary(ctx.sqliteDelivery, ctx, savedUserId, displayContent)
+  else if (ctx.jsonlDelivery) await bindJSONLReActBoundary(ctx.jsonlDelivery, ctx, savedUserId, displayContent)
+  yield `\x00__user_msg_id__${savedUserId}`
+  const frames = directPlan(prompt, batch)
+  const shareOriginal =
+    frames.length > 1 && frames[0].useLastImage === true && frames.slice(1).every((f) => !f.useLastImage)
+  const output = await executeImageBatch(
+    ctx,
+    'direct:' + ctx.userMessageId,
+    frames,
+    connection,
+    binding,
+    attachments,
+    undefined,
+    shareOriginal
+  )
+  for (const change of output.changes) yield '\x00__file_change__' + JSON.stringify(change)
+  if (!output.result) throw new ImageGenerationError(output.errors.join('；') || '没有生成图片。')
+  const text = output.errors.length
+    ? '本批已生成 ' + output.completed + ' / ' + frames.length + ' 张。' + output.errors.join('；')
+    : frames.length === 1
+      ? '图片已生成，原图已保存到工作区。'
+      : '本批 ' + frames.length + ' 张图片已生成，原图已保存到工作区。'
+  const messageId = ctx.assistantMessageId,
+    final = await finalResults.prepare(ctx, text, messageId)
+  if (!final) throw new Error('无法将图片交付到当前会话。')
+  const answer: Message & { conversationId: string } = {
+    id: messageId,
+    role: 'assistant',
+    content: text,
+    modelId: connection.model,
+    conversationId,
+    createdAt: Date.now(),
+    metadata: { ...base, finalResult: final }
+  }
+  await appendRunHistory(answer, ctx)
+  yield '\x00__assistant_msg_id__' + messageId
+  check()
+  await ctx.runObserver?.onOutcome?.({
+    status: 'succeeded',
+    output: text,
+    finalOutput: text,
+    stopReason: output.errors.length ? 'image_batch_partial' : 'completed'
+  })
+  const settled = await rootRunStore.get(ctx.tenantId, final.runId)
+  if (settled?.status === 'succeeded' && settled.turnId === final.turnId && settled.sessionId === final.sessionId) {
+    yield text
+    yield '\x00__final_result__' + JSON.stringify(final)
   }
 }

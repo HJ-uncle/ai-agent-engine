@@ -1,4 +1,5 @@
-import { checkedImageHostModel, type ModelKind } from '../model-kind.js'
+import { checkedImageHostModel, modelKindOf, type ModelKind } from '../model-kind.js'
+import { imageHeaderLimit, requestHeaderName, requestHeaderValue } from '../image-generation/request-headers.js'
 
 export const MODEL_GATEWAY_FILE_LIMIT_BYTES = 512 * 1024
 export const MODEL_GATEWAY_LIMIT = 32
@@ -119,19 +120,24 @@ export function normalizeGateway(value: unknown, index = 0): ModelGatewayInput {
   if (auth.type !== 'api-key' && source.apiFormat === 'anthropic') throw new ModelGatewayError('INVALID_GATEWAY_CONFIG', 'anthropic 协议请使用 api-key 鉴权。', `${path}.auth.type`)
   if (source.apiFormat === 'openai-responses' && auth.type !== 'bearer') throw new ModelGatewayError('INVALID_GATEWAY_CONFIG', 'openai-responses 首版使用 bearer 鉴权。', `${path}.auth.type`)
   const headers = auth.requiredHeaders ?? []
-  if (!Array.isArray(headers) || headers.length > 16) throw new ModelGatewayError('INVALID_GATEWAY_CONFIG', '最多声明 16 个请求头名称。', `${path}.auth.requiredHeaders`)
+  if (!Array.isArray(headers) || headers.length > imageHeaderLimit) throw new ModelGatewayError('INVALID_GATEWAY_CONFIG', '最多声明 16 个请求头名称。', `${path}.auth.requiredHeaders`)
   const headerSet = new Set<string>()
   for (const header of headers) {
-    if (typeof header !== 'string' || !/^[A-Za-z0-9][A-Za-z0-9-]{0,63}$/.test(header)) throw new ModelGatewayError('INVALID_GATEWAY_CONFIG', '请求头名称只能包含英文字母、数字和连字符，最长 64 字符。', `${path}.auth.requiredHeaders`)
-    const normalized = header.toLowerCase()
-    if (['authorization', 'x-api-key', 'cookie', 'host', 'content-length', 'transfer-encoding', 'connection', 'proxy-authorization'].includes(normalized)
-      || normalized.startsWith('forwarded') || normalized.startsWith('x-forwarded-') || normalized.startsWith('x-aether-')) {
-      throw new ModelGatewayError('INVALID_GATEWAY_CONFIG', `请求头「${header}」不能在导入配置中覆盖。`, `${path}.auth.requiredHeaders`)
+    let normalized: string
+    if (source.apiFormat === 'openai-responses') {
+      if (typeof header !== 'string' || !/^[A-Za-z0-9][A-Za-z0-9-]{0,63}$/.test(header)) throw new ModelGatewayError('INVALID_GATEWAY_CONFIG', '请求头名称只能包含英文字母、数字和连字符，最长 64 字符。', `${path}.auth.requiredHeaders`)
+      normalized = header.toLowerCase()
+      if (['authorization', 'x-api-key', 'cookie', 'host', 'content-length', 'transfer-encoding', 'connection', 'proxy-authorization'].includes(normalized)
+        || /^(?:forwarded|x-forwarded-|x-aether-)/.test(normalized)) {
+        throw new ModelGatewayError('INVALID_GATEWAY_CONFIG', '此请求头不能在导入配置中覆盖。', `${path}.auth.requiredHeaders`)
+      }
+    } else {
+      try { normalized = requestHeaderName(header) }
+      catch (error) { throw new ModelGatewayError('INVALID_GATEWAY_CONFIG', (error as Error).message, `${path}.auth.requiredHeaders`) }
     }
-    if (headerSet.has(normalized)) throw new ModelGatewayError('INVALID_GATEWAY_CONFIG', `请求头「${header}」重复声明。`, `${path}.auth.requiredHeaders`)
+    if (headerSet.has(normalized)) throw new ModelGatewayError('INVALID_GATEWAY_CONFIG', '请求头名称不能重复（不区分大小写）。', `${path}.auth.requiredHeaders`)
     headerSet.add(normalized)
   }
-  if (auth.type === 'none' && headerSet.size) throw new ModelGatewayError('INVALID_GATEWAY_CONFIG', '无鉴权网关不能声明请求头。', `${path}.auth.requiredHeaders`)
   if (!Array.isArray(source.models) || source.models.length > MODELS_PER_GATEWAY_LIMIT) throw new ModelGatewayError('INVALID_GATEWAY_CONFIG', `必须是包含最多 ${MODELS_PER_GATEWAY_LIMIT} 个模型的数组。`, `${path}.models`)
   const modelSet = new Set<string>()
   const models = source.models.map((entry, modelIndex): ModelGatewayInput['models'][number] => {
@@ -152,6 +158,11 @@ export function normalizeGateway(value: unknown, index = 0): ModelGatewayInput {
   return { key: source.key, name, apiFormat: source.apiFormat as ModelGatewayApiFormat, baseUrl: normalizeGatewayBaseUrl(source.baseUrl, `${path}.baseUrl`, source.allowInsecureHttp === true),
     ...(source.allowInsecureHttp ? { allowInsecureHttp: true } : {}),
     auth: { type: auth.type as ModelGatewayAuthType, ...(headers.length ? { requiredHeaders: [...headerSet].sort() } : {}) }, models }
+}
+
+export function isImagesOnlyGateway(gateway: ModelGatewayInput): boolean {
+  return gateway.apiFormat !== 'openai-responses' && gateway.models.length > 0
+    && gateway.models.every(model => modelKindOf(model) === 'image' && !model.imageHostModel)
 }
 
 export function parseModelGatewayDocument(value: unknown): ModelGatewayDocument {
@@ -175,7 +186,7 @@ export function assertMatchingGateway(previous: ModelGatewayInput, next: ModelGa
   const normalizedPrevious = normalizeGateway(previous)
   if (normalizedPrevious.baseUrl !== next.baseUrl || normalizedPrevious.apiFormat !== next.apiFormat || normalizedPrevious.auth.type !== next.auth.type
     || Boolean(normalizedPrevious.allowInsecureHttp) !== Boolean(next.allowInsecureHttp)
-    || JSON.stringify(normalizedPrevious.auth.requiredHeaders ?? []) !== JSON.stringify(next.auth.requiredHeaders ?? [])) {
+    || (next.apiFormat === 'openai-responses' && JSON.stringify(normalizedPrevious.auth.requiredHeaders ?? []) !== JSON.stringify(next.auth.requiredHeaders ?? []))) {
     throw new ModelGatewayError('MODEL_GATEWAY_KEY_CONFLICT', `网关标识 ${next.key} 已存在，但 API 地址、协议或鉴权方式与已保存配置不同。原配置未更改，已有凭据不会发往新地址。若要接入新网关，请使用不同的 key；若要补充原网关的模型，请保持连接配置一致。`, 'gateways.key')
   }
 }
@@ -192,9 +203,18 @@ export function validateGatewaySecrets(input: ModelGatewayInput, secrets?: Model
     const expected = new Set(input.auth.requiredHeaders ?? [])
     const headers: Record<string, string> = {}
     for (const [name, value] of Object.entries(secrets.extraHeaders)) {
-      if (!expected.has(name.toLowerCase())) throw new ModelGatewayError('INVALID_GATEWAY_CONFIG', `附加头 ${name} 未在配置中声明。`, 'credentials.extraHeaders')
-      if (typeof value !== 'string' || !value.trim() || value.length > 4096 || /[\r\n\u0000-\u001f\u007f]/.test(value)) throw new ModelGatewayError('INVALID_GATEWAY_CONFIG', `附加头 ${name} 的值无效。`, 'credentials.extraHeaders')
-      headers[name.toLowerCase()] = value
+      const key = name.toLowerCase()
+      if (!expected.has(key)) throw new ModelGatewayError('INVALID_GATEWAY_CONFIG', '附加头未在配置中声明。', 'credentials.extraHeaders')
+      if (Object.hasOwn(headers, key)) throw new ModelGatewayError('INVALID_GATEWAY_CONFIG', '请求头名称不能重复（不区分大小写）。', 'credentials.extraHeaders')
+      if (input.apiFormat === 'openai-responses') {
+        if (typeof value !== 'string' || !value.trim() || value.length > 4096 || /[\u0000-\u001f\u007f]/.test(value)) {
+          throw new ModelGatewayError('INVALID_GATEWAY_CONFIG', '附加头的值无效。', 'credentials.extraHeaders')
+        }
+        headers[key] = value
+      } else {
+        try { headers[key] = requestHeaderValue(value) }
+        catch (error) { throw new ModelGatewayError('INVALID_GATEWAY_CONFIG', (error as Error).message, 'credentials.extraHeaders') }
+      }
     }
     if (Object.keys(headers).length) result.extraHeaders = headers
   }

@@ -6,6 +6,7 @@ import type { AgentContext, ConversationHistory, Message } from '../../core/agen
 import { serviceForOwner } from '../../core/collaboration/execution-owner.js'
 import { throwIfAborted } from '../../core/utils/abort.js'
 import { MAX_RESULT_ASSET_BYTES, MAX_RESULT_ITEMS, MAX_RESULT_TOTAL_BYTES, type FinalResult, type FinalResultItem } from '../../core/final-result.js'
+import { MAX_IMAGE_REFERENCES, MAX_IMAGE_REFERENCE_BYTES, type ImageReference } from '../../core/image-generation/client.js'
 import { workspaceManager } from '../../workspace/index.js'
 import { getDb } from '../sqlite/db.js'
 import { rootRunStore } from '../root-runs/index.js'
@@ -58,6 +59,11 @@ async function ready(db: Client): Promise<void> {
         run_id TEXT NOT NULL, root_run_id TEXT NOT NULL, root_attempt_id TEXT NOT NULL,
         report_key TEXT NOT NULL, input_hash TEXT NOT NULL, items TEXT NOT NULL, created_at INTEGER NOT NULL,
         PRIMARY KEY(tenant_id,child_session_id,run_id,report_key))`,
+      `CREATE TABLE IF NOT EXISTS generated_image_batches (
+        tenant_id TEXT NOT NULL, session_id TEXT NOT NULL, run_id TEXT NOT NULL, turn_id TEXT NOT NULL, attempt_id TEXT NOT NULL,
+        user_message_id TEXT NOT NULL, assistant_message_id TEXT NOT NULL, final_result TEXT NOT NULL, PRIMARY KEY(tenant_id,session_id,run_id))`,
+      `CREATE INDEX IF NOT EXISTS idx_image_batch_user ON generated_image_batches(tenant_id,user_message_id)`,
+      `CREATE INDEX IF NOT EXISTS idx_image_batch_assistant ON generated_image_batches(tenant_id,assistant_message_id)`,
       `CREATE TABLE IF NOT EXISTS result_asset_sources (
         tenant_id TEXT NOT NULL, session_id TEXT NOT NULL, asset_id TEXT NOT NULL, source_change_id TEXT,
         PRIMARY KEY(tenant_id,session_id,asset_id))`], 'write').then(() => {})
@@ -65,6 +71,13 @@ async function ready(db: Client): Promise<void> {
     promise.catch(() => { if (schemas.get(db) === promise) schemas.delete(db) })
   }
   await promise
+}
+
+/** Older single-image manifests attach all inputs to their image. In a batch only the owning frame may expose them. */
+function hasPublishedInput(result: FinalResult, available: FinalResultItem[], assetId: string): boolean {
+  return result.items.some(item => item.imageFrame)
+    ? available.some(item => item.imageFrame?.inputAssetIds.includes(assetId))
+    : available.some(item => item.kind === 'image')
 }
 
 /** Source files may be replaced or deleted after delivery; only these private bytes are served. */
@@ -139,9 +152,45 @@ export class FinalResultStore {
     return revoked
   }
 
+  /** A page containing the genuine user turn is sufficient to replay previously completed frames
+   * while its answer is running, failed or cancelled. Never synthesize an entry for an absent turn
+   * or silently resurrect a deleted assistant publication from an otherwise successful run. */
+  private async withImageCheckpoints(tenantId: string, sessionId: string, messages: Message[]): Promise<Message[]> {
+    const ids = messages.flatMap(m => m.id && (m.role === 'user' || m.role === 'assistant') ? [m.id] : [])
+    if (!ids.length) return messages
+    const db = this.db, selector = JSON.stringify(ids)
+    await ready(db)
+    const rows = (await db.execute({ sql: `SELECT turn_id,run_id,attempt_id,user_message_id,assistant_message_id,final_result FROM generated_image_batches
+      WHERE tenant_id=? AND session_id=? AND (user_message_id IN (SELECT value FROM json_each(?)) OR assistant_message_id IN (SELECT value FROM json_each(?)))`,
+      args: [tenantId, sessionId, selector, selector] })).rows
+    if (!rows.length) return messages
+    const out = [...messages]
+    for (const row of rows) {
+      const result: FinalResult = JSON.parse(String(row.final_result)), run = await rootRunStore.get(tenantId, result.runId)
+      // A completed turn has its own final answer (including separately requested documents). Never resurrect a deleted answer.
+      if (!run || run.status === 'succeeded' || run.sessionId !== sessionId || run.turnId !== row.turn_id ||
+        run.attemptId !== row.attempt_id || run.userMessageId !== row.user_message_id || run.assistantMessageId !== row.assistant_message_id) continue
+      const anchor = out.findIndex(m => m.role === 'user' && m.id === run.userMessageId)
+      const target = out.findIndex(m => m.role === 'assistant' && m.id === result.assistantMessageId)
+      if (target >= 0) {
+        const existing = out[target]
+        out[target] = { ...existing, metadata: { ...existing.metadata, finalResult: result } }
+      } else if (anchor >= 0) {
+        let at = anchor
+        while (at + 1 < out.length && out[at + 1].role !== 'user' && out[at + 1].metadata?.rootRunId === result.runId) at++
+        // Match the execution segment for this run, so replay joins its tools and picture into one assistant row.
+        out.splice(at + 1, 0, { id: result.assistantMessageId, role: 'assistant', content: '', createdAt: result.publishedAt,
+          metadata: { rootRunId: run.runId, turnId: run.turnId, attemptId: run.attemptId, assistantSegmentId: result.assistantMessageId, finalResult: result } })
+      }
+    }
+    return out
+  }
+
   /** Keep the original answer as evidence when rollback is partial, while all
    * public projections agree on which attachments are still delivered. */
-  async projectHistory(tenantId: string, messages: Message[]): Promise<Message[]> {
+  async projectHistory(tenantId: string, messages: Message[], checkpointSessionId?: string): Promise<Message[]> {
+    // Exact-ID and offset-based readers must not receive an extra, synthetic assistant row.
+    if (checkpointSessionId) messages = await this.withImageCheckpoints(tenantId, checkpointSessionId, messages)
     const results = messages.flatMap(message => {
       const result = message.metadata?.finalResult as FinalResult | undefined
       return result?.schemaVersion === 1 && Array.isArray(result.items) ? [result] : []
@@ -151,8 +200,10 @@ export class FinalResultStore {
     return messages.map(message => {
       const result = message.metadata?.finalResult as FinalResult | undefined
       const assets = result && revoked.get(result.runId)
-      return !result || !assets ? message : { ...message, metadata: { ...message.metadata,
-        finalResult: { ...result, items: result.items.filter(item => !assets.has(item.assetId)) } } }
+      if (!result || !assets) return message
+      const items = result.items.filter(item => !assets.has(item.assetId))
+      const imageInputs = result.imageInputs?.filter(input => hasPublishedInput(result, items, input.assetId))
+      return { ...message, metadata: { ...message.metadata, finalResult: { ...result, items, ...(result.imageInputs ? { imageInputs: imageInputs?.length ? imageInputs : undefined } : {}) } } }
     })
   }
 
@@ -465,8 +516,65 @@ export class FinalResultStore {
     return changed
   }
 
-  /** This is a candidate until both the assistant archive and root success are durable. */
-  async prepare(ctx: AgentContext, text: string, assistantMessageId: string, presentation?: FinalResult['presentation']): Promise<FinalResult | undefined> {
+  /** Make one completed frame durable independently of the text closeout. It stays independent of the normal
+   * document selection until closeout, so neither overwrites the other. */
+  async appendGeneratedImage(ctx: AgentContext, file: ChildArtifactFileInput, frame: {index: number; prompt: string}, references: readonly ImageReference[] = []): Promise<FinalResult> {
+    const scope = ownedScope(ctx), db = this.db, messageId = ctx.assistantMessageId
+    if (!messageId || !Number.isInteger(frame.index) || frame.index < 1 || frame.index > 3 || !frame.prompt.trim() || frame.prompt.length > 32000) throw new Error('每批最多 3 张，每帧需要实际提交的提示词。')
+    if (references.length > MAX_IMAGE_REFERENCES || references.reduce((n,ref) => n+ref.bytes.length,0) > MAX_IMAGE_REFERENCE_BYTES) throw new Error('无效的出图参考资料。')
+    await ready(db)
+    const { item, bytes, sourceChangeId } = await this.captureFile(ctx, file)
+    if (item.kind !== 'image') throw new Error('出图结果必须是已保存的图片。')
+    await this.saveBytes(scope.tenantId, bytes, item)
+    const inputItems: FinalResultItem[] = []
+    for (const ref of references) {
+      ownedScope(ctx)
+      const assetId = randomUUID(), name = path.basename(ref.name.replace(/\\/g,'/')).replace(/[\x00-\x1f\x7f]/g,'').slice(0,240) || '参考图'
+      const input: FinalResultItem = { id: assetId, assetId, name, path: 'image-reference/'+assetId+'/'+name, mimeType: ref.mimeType, size: ref.bytes.length,
+        sha256: digest(ref.bytes), kind: 'image', ...(ref.sourceImage ? { sourceImage: { ...ref.sourceImage } } : {}), ...(ref.sourceAttachment ? {sourceAttachment:{...ref.sourceAttachment}} : {}) }
+      await this.saveBytes(scope.tenantId, ref.bytes, input); inputItems.push(input)
+    }
+    return withHistoryLock(scope.tenantId,async()=>{
+      const run = await rootRunStore.get(scope.tenantId,scope.runId)
+      ownedScope(ctx)
+      if (!run || run.status !== 'running' || run.sessionId !== scope.sessionId || run.turnId !== scope.turnId || run.attemptId !== scope.attemptId) throw new Error('Final result attempt is no longer active')
+      const row = (await db.execute({sql:'SELECT turn_id,final_result FROM generated_image_batches WHERE tenant_id=? AND session_id=? AND run_id=?',args:[scope.tenantId,scope.sessionId,scope.runId]})).rows[0]
+      const prior = row && row.turn_id === scope.turnId ? JSON.parse(String(row.final_result)) as FinalResult : undefined
+      const priorFrame = prior?.items.find(o=>o.imageFrame?.index === frame.index)
+      if (priorFrame) {
+        // A lost acknowledgement is not a new publication. Pixel equality alone cannot identify the input or its owner.
+        const from = (x: FinalResultItem) => JSON.stringify([x.sha256,x.size,x.mimeType,x.name,x.sourceImage?.runId,x.sourceImage?.assetId,x.sourceAttachment?.messageId,x.sourceAttachment?.attachmentId])
+        const recorded = priorFrame.imageFrame!.inputAssetIds.map(id=>prior!.imageInputs?.find(x=>x.assetId===id)).filter((x):x is FinalResultItem=>!!x)
+        if (priorFrame.path===item.path && priorFrame.sha256===item.sha256 && priorFrame.imageFrame!.prompt===frame.prompt && recorded.length===inputItems.length && recorded.every((v,i)=>from(v)===from(inputItems[i]))) return prior!
+        throw new Error('该帧已交付，不能用其他图片或提示词覆盖。')
+      }
+      if ((prior?.items.at(-1)?.imageFrame?.index ?? 0) >= frame.index || (prior?.items.length ?? 0) >= 3) throw new Error('图片帧顺序不正确。')
+      const imageInputs = [...(prior?.imageInputs ?? [])]
+      const selected = inputItems.map(input=>{
+        // Sibling variants from the same admitted upload share a single source card. Two independent
+        // uploads, even byte-for-byte copies, are distinct; changed bytes under a reused ID are ambiguous.
+        const identity=input.sourceAttachment
+        const existing=identity && imageInputs.find(other=>other.sourceAttachment?.messageId===identity.messageId && other.sourceAttachment.attachmentId===identity.attachmentId &&
+          other.sha256===input.sha256 && other.mimeType===input.mimeType && other.size===input.size && other.sourceImage?.runId===input.sourceImage?.runId && other.sourceImage?.assetId===input.sourceImage?.assetId)
+        if(existing)return existing.assetId
+        imageInputs.push(input);return input.assetId
+      })
+      item.imageFrame = {index:frame.index,prompt:frame.prompt,inputAssetIds:selected}
+      const result: FinalResult = {schemaVersion:1,presentation:'generated-image',sessionId:scope.sessionId,turnId:scope.turnId,runId:scope.runId,assistantMessageId:messageId,
+        text:'',items:[...(prior?.items ?? []),item],...(imageInputs.length ? {imageInputs} : {}),publishedAt:Date.now()}
+      const args=[scope.tenantId,scope.sessionId,scope.runId,scope.turnId,scope.attemptId], serialized=JSON.stringify(result)
+      ownedScope(ctx)
+      await db.batch([
+        {sql:'INSERT INTO result_asset_sources(tenant_id,session_id,asset_id,source_change_id) VALUES(?,?,?,?)',args:[scope.tenantId,scope.sessionId,item.assetId,sourceChangeId]},
+        {sql:'INSERT INTO generated_image_batches(tenant_id,session_id,run_id,turn_id,attempt_id,user_message_id,assistant_message_id,final_result) VALUES(?,?,?,?,?,?,?,?) ON CONFLICT(tenant_id,session_id,run_id) DO UPDATE SET attempt_id=excluded.attempt_id,assistant_message_id=excluded.assistant_message_id,final_result=excluded.final_result',args:[...args,run.userMessageId,messageId,serialized]},
+      ],'write')
+      ownedScope(ctx)
+      return result
+    })
+  }
+
+  /** Normal deliver_files remains a candidate until both the assistant archive and root success are durable. */
+  async prepare(ctx: AgentContext, text: string, assistantMessageId: string, presentation?: FinalResult['presentation'], references: readonly ImageReference[] = []): Promise<FinalResult | undefined> {
     if (!ctx.rootRunId || !ctx.turnId || ctx.parentSessionId || !ctx.executionOwner) return undefined
     const scope = ownedScope(ctx), db = this.db
     await ready(db)
@@ -474,17 +582,38 @@ export class FinalResultStore {
       ownedScope(ctx)
       const run = await rootRunStore.get(scope.tenantId, scope.runId)
       if (!run || run.status !== 'running' || run.sessionId !== scope.sessionId || run.turnId !== scope.turnId || run.attemptId !== scope.attemptId) throw new Error('Final result attempt is no longer active')
-      const row = await db.execute({ sql: 'SELECT items,turn_id,attempt_id FROM final_result_manifests WHERE tenant_id=? AND session_id=? AND run_id=?', args: [scope.tenantId, scope.sessionId, scope.runId] })
-      // A parked run keeps its accepted selection. Only the newly admitted owner
-      // may adopt it; stale attempts cannot replace it because stage rechecks ownership.
-      const stored = row.rows[0]
-      const items: FinalResultItem[] = stored?.turn_id === scope.turnId ? JSON.parse(String(stored.items)) : []
-      const changed = await this.changedSources(ctx, items)
+      const row = (await db.execute({ sql: `SELECT f.items, f.turn_id, f.final_result, b.final_result AS image_batch FROM
+        (SELECT ? AS tenant_id, ? AS session_id, ? AS run_id) owner
+        LEFT JOIN final_result_manifests f USING (tenant_id,session_id,run_id)
+        LEFT JOIN generated_image_batches b ON b.tenant_id=owner.tenant_id AND b.session_id=owner.session_id AND b.run_id=owner.run_id AND b.attempt_id=?`,
+        args: [scope.tenantId, scope.sessionId, scope.runId, scope.attemptId] })).rows[0]
+      const selected: FinalResultItem[] = row?.turn_id === scope.turnId ? JSON.parse(String(row.items)) : []
+      const batch: FinalResult | undefined = row?.image_batch ? JSON.parse(String(row.image_batch)) : undefined
+      const prior: FinalResult | undefined = !presentation && row?.turn_id === scope.turnId && row.final_result ? JSON.parse(String(row.final_result)) : undefined
+      const preparedImage = batch ?? (prior?.presentation === 'generated-image' && prior.items.length === selected.length &&
+        prior.items.every((entry, i) => entry.assetId === selected[i].assetId) ? prior : undefined)
+      const display = presentation ?? preparedImage?.presentation
+      const frames = batch?.items ?? []
+      // The generated image was already published as immutable bytes. Re-selecting the same version via deliver_files keeps its stable ID.
+      const files = selected.filter(i => !frames.some(frame => i.assetId === frame.assetId || (i.path === frame.path && i.sha256 === frame.sha256)))
+      const changed = await this.changedSources(ctx, files)
       if (changed.length) throw new StaleFinalDeliveryError(changed)
+      const items = [...frames, ...files]
       for (const item of items) await this.readBytes(scope.tenantId, item)
       ownedScope(ctx)
-      if (presentation === 'generated-image' && (items.length !== 1 || items[0].kind !== 'image')) throw new Error('出图结果必须包含一张已保存的图片。')
-      const result: FinalResult = { schemaVersion: 1, ...(presentation ? { presentation } : {}), sessionId: scope.sessionId, turnId: scope.turnId, runId: scope.runId, assistantMessageId, text, items, publishedAt: Date.now() }
+      if (display === 'generated-image' && (batch ? !frames.length || frames.length > 3 : !items.length || items.length > 3 || items.some(i => i.kind !== 'image'))) throw new Error('出图结果必须包含一至三张已保存的图片。')
+      if (references.length && (presentation !== 'generated-image' || references.length > MAX_IMAGE_REFERENCES || references.reduce((n, ref) => n + ref.bytes.length, 0) > MAX_IMAGE_REFERENCE_BYTES)) throw new Error('无效的出图参考资料。')
+      // Preserve exactly what the provider received independently of later changes to an upload or workspace path.
+      const imageInputs: FinalResultItem[] = [...(preparedImage?.imageInputs ?? [])]
+      for (const ref of references) {
+        ownedScope(ctx)
+        const assetId = randomUUID(), name = path.basename(ref.name.replace(/\\/g, '/')).replace(/[\x00-\x1f\x7f]/g, '').slice(0, 240) || '参考图'
+        const item: FinalResultItem = { id: assetId, assetId, name, path: `image-reference/${assetId}/${name}`, mimeType: ref.mimeType,
+          size: ref.bytes.length, sha256: digest(ref.bytes), kind: 'image', ...(ref.sourceImage ? { sourceImage: ref.sourceImage } : {}), ...(ref.sourceAttachment ? {sourceAttachment:{...ref.sourceAttachment}} : {}) }
+        await this.saveBytes(scope.tenantId, ref.bytes, item); imageInputs.push(item)
+      }
+      ownedScope(ctx)
+      const result: FinalResult = { schemaVersion: 1, ...(imageInputs.length ? { imageInputs } : {}), ...(display ? { presentation: display } : {}), sessionId: scope.sessionId, turnId: scope.turnId, runId: scope.runId, assistantMessageId, text, items, publishedAt: Date.now() }
       await db.execute({ sql: `INSERT INTO final_result_manifests(tenant_id,session_id,run_id,turn_id,attempt_id,items,final_result)
         VALUES(?,?,?,?,?,?,?) ON CONFLICT(tenant_id,session_id,run_id) DO UPDATE SET
         turn_id=excluded.turn_id,attempt_id=excluded.attempt_id,items=excluded.items,final_result=excluded.final_result`,
@@ -503,6 +632,7 @@ export class FinalResultStore {
       const run = await rootRunStore.get(ctx.tenantId, runId)
       if (!run || run.sessionId !== ctx.sessionId || run.attemptId !== attemptId || run.status === 'succeeded') return false
       const args = [ctx.tenantId, ctx.sessionId, runId, attemptId]
+      if ((await db.execute({sql:'SELECT 1 FROM generated_image_batches WHERE tenant_id=? AND session_id=? AND run_id=? AND attempt_id=?',args})).rows.length) return false
       const where = 'tenant_id=? AND session_id=? AND run_id=? AND attempt_id=?'
       await db.batch([
         { sql: `DELETE FROM result_asset_sources WHERE tenant_id=? AND session_id=? AND asset_id IN (SELECT json_extract(item.value, '$.assetId') FROM final_result_manifests f, json_each(f.items) item WHERE f.tenant_id=? AND f.session_id=? AND f.run_id=? AND f.attempt_id=?)`, args: [ctx.tenantId, ctx.sessionId, ...args] },
@@ -512,25 +642,68 @@ export class FinalResultStore {
     })
   }
 
-  async readAsset(tenantId: string, sessionId: string, runId: string, assetId: string, history: ConversationHistory): Promise<{
-    path: string; content: string; isBinary: boolean; totalSize: number; tooLarge: false; truncated: false; mimeType: string; encoding: 'base64'; sha256: string
-  }> {
+  /** Sequence editing prefers a completed (still live) frame in this run. A historical batch contributes
+   * its last output, never items[0]. Lookup is scoped to this tenant/conversation and reauthorised on read. */
+  async latestGeneratedImage(ctx: AgentContext): Promise<ImageReference> {
+    const scope=ownedScope(ctx), db=this.db; await ready(db)
+    const rows=(await db.execute({sql:`SELECT run_id,final_result FROM (
+      SELECT b.run_id,b.final_result,r.seq,1 AS checkpoint FROM generated_image_batches b JOIN root_runs r ON r.tenant_id=b.tenant_id AND r.session_id=b.session_id AND r.run_id=b.run_id
+      WHERE b.tenant_id=? AND b.session_id=? AND b.attempt_id=json_extract(r.state,'$.attemptId')
+      UNION ALL SELECT f.run_id,f.final_result,r.seq,0 FROM final_result_manifests f JOIN root_runs r ON r.tenant_id=f.tenant_id AND r.session_id=f.session_id AND r.run_id=f.run_id
+      WHERE f.tenant_id=? AND f.session_id=? AND json_extract(f.final_result,'$.presentation')='generated-image' AND json_extract(r.state,'$.status')='succeeded' AND f.attempt_id=json_extract(r.state,'$.attemptId'))
+      ORDER BY (run_id=?) DESC, seq DESC, checkpoint DESC LIMIT 1`,args:[scope.tenantId,scope.sessionId,scope.tenantId,scope.sessionId,scope.runId]})).rows
+    const row=rows[0], result:FinalResult|undefined=row?.final_result ? JSON.parse(String(row.final_result)) : undefined
+    const assetId=result?.items.at(-1)?.assetId
+    if (!assetId || !result) throw new Error('当前会话没有已生成的原图，请添加要修改的图片。')
+    const { item,bytes }=await this.verifiedAsset(scope.tenantId,scope.sessionId,result.runId,assetId,ctx.history)
+    ownedScope(ctx)
+    if (item.kind!=='image'||!(item.mimeType==='image/png'||item.mimeType==='image/jpeg'||item.mimeType==='image/webp')) throw new Error('上一张图不支持编辑，请添加 PNG、JPEG 或 WebP 原图。')
+    return {name:item.name,mimeType:item.mimeType,bytes,sourceImage:{runId:result.runId,assetId:item.assetId}}
+  }
+
+  /** An attachment may carry a canvas hint, but only this session's published immutable bytes establish lineage. */
+  async sourceForImageReference(ctx: AgentContext, locator: NonNullable<ImageReference['sourceImage']>, bytes: Buffer): Promise<ImageReference['sourceImage']> {
+    const scope = ownedScope(ctx)
+    try {
+      const { item } = await this.verifiedAsset(scope.tenantId, scope.sessionId, locator.runId, locator.assetId, ctx.history)
+      ownedScope(ctx)
+      return item.kind === 'image' && item.size === bytes.length && item.sha256 === digest(bytes) ? { ...(item.sourceImage ?? locator) } : undefined
+    } catch { return undefined }
+  }
+
+  private async verifiedAsset(tenantId: string, sessionId: string, runId: string, assetId: string, history: ConversationHistory): Promise<{ item: FinalResultItem; bytes: Buffer }> {
     if (![sessionId, runId, assetId].every(value => typeof value === 'string' && value.length > 0 && value.length <= 512)) throw new Error('Invalid result identity')
     const db = this.db
     await ready(db)
     const authorize = async (): Promise<{ result: FinalResult; item: FinalResultItem }> => {
       const run = await rootRunStore.get(tenantId, runId)
-      if (!run || run.sessionId !== sessionId || run.status !== 'succeeded') throw new Error('Final result is not available')
-      const rows = await db.execute({ sql: 'SELECT final_result,attempt_id FROM final_result_manifests WHERE tenant_id=? AND session_id=? AND run_id=?', args: [tenantId, sessionId, runId] })
-      const row = rows.rows[0]
-      if (!row?.final_result || row.attempt_id !== run.attemptId) throw new Error('Final result is not available')
-      const result: FinalResult = JSON.parse(String(row.final_result))
-      if (result.sessionId !== sessionId || result.runId !== runId || result.turnId !== run.turnId) throw new Error('Final result identity mismatch')
-      const message = await history.getMessageById(result.assistantMessageId, tenantId, sessionId)
-      if (message?.role !== 'assistant' || JSON.stringify(message.metadata?.finalResult) !== JSON.stringify(result)) throw new Error('Final result is no longer in this conversation')
-      const item = result.items.find(candidate => candidate.assetId === assetId)
+      if (!run || run.sessionId !== sessionId) throw new Error('Final result is not available')
+      const args=[tenantId,sessionId,runId]
+      const manifest=(await db.execute({sql:'SELECT final_result,attempt_id FROM final_result_manifests WHERE tenant_id=? AND session_id=? AND run_id=?',args})).rows[0]
+      let result:FinalResult|undefined
+      if (run.status==='succeeded' && manifest?.final_result && manifest.attempt_id===run.attemptId) {
+        const prepared:FinalResult=JSON.parse(String(manifest.final_result))
+        if (prepared.items.some(i=>i.assetId===assetId) || prepared.imageInputs?.some(i=>i.assetId===assetId)) {
+          const message=await history.getMessageById(prepared.assistantMessageId,tenantId,sessionId)
+          if (message?.role==='assistant' && JSON.stringify(message.metadata?.finalResult)===JSON.stringify(prepared)) result=prepared
+        }
+      }
+      if (!result) {
+        if (run.status === 'succeeded') throw new Error('Final result is no longer in this conversation')
+        // Only the trusted image-output path writes this receipt. Generic deliver_files candidates
+        // still require a matching archived assistant answer and successful root completion.
+        const saved=(await db.execute({sql:'SELECT final_result,attempt_id,user_message_id FROM generated_image_batches WHERE tenant_id=? AND session_id=? AND run_id=?',args})).rows[0]
+        if (!saved?.final_result || saved.attempt_id!==run.attemptId || run.userMessageId!==saved.user_message_id) throw new Error('Final result is not available')
+        const batch:FinalResult=JSON.parse(String(saved.final_result))
+        const anchor=await history.getMessageById(run.userMessageId,tenantId,sessionId)
+        if (anchor?.role!=='user') throw new Error('Final result is no longer in this conversation')
+        result=batch
+      }
+      if (result.sessionId!==sessionId || result.runId!==runId || result.turnId!==run.turnId) throw new Error('Final result identity mismatch')
+      const output=result.items.find(i=>i.assetId===assetId), item=output ?? result.imageInputs?.find(i=>i.assetId===assetId)
       if (!item) throw new Error('Result asset does not belong to this final result')
-      if ((await this.revokedAssets(tenantId, [result])).get(runId)?.has(assetId)) throw new Error('Result asset was withdrawn by file rollback')
+      const revoked=(await this.revokedAssets(tenantId,[result])).get(runId)
+      if (revoked?.has(assetId) || (!output && !hasPublishedInput(result, result.items.filter(entry => !revoked?.has(entry.assetId)), assetId))) throw new Error('Result asset was withdrawn by file rollback')
       return { result, item }
     }
     const { item } = await authorize()
@@ -538,6 +711,13 @@ export class FinalResultStore {
     // A concurrent history deletion or run replacement must not complete an old read.
     const current = await authorize()
     if (current.item.sha256 !== item.sha256) throw new Error('Result asset changed during reading')
+    return { item, bytes }
+  }
+
+  async readAsset(tenantId: string, sessionId: string, runId: string, assetId: string, history: ConversationHistory): Promise<{
+    path: string; content: string; isBinary: boolean; totalSize: number; tooLarge: false; truncated: false; mimeType: string; encoding: 'base64'; sha256: string
+  }> {
+    const { item, bytes } = await this.verifiedAsset(tenantId, sessionId, runId, assetId, history)
     return { path: item.path, content: bytes.toString('base64'), isBinary: resultAssetIsBinary(bytes, item.path, item.mimeType, item.kind), totalSize: bytes.length, tooLarge: false, truncated: false, mimeType: item.mimeType, encoding: 'base64', sha256: item.sha256 }
   }
 }

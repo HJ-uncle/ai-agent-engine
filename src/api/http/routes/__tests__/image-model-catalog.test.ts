@@ -1,11 +1,16 @@
 /** A custom image ID must survive real HTTP writes, both persistence backends and catalog upgrades. */
 import fs from 'node:fs'
 import path from 'node:path'
+import { randomUUID } from 'node:crypto'
 import { createServer, type RequestListener, type Server } from 'node:http'
+import { Writable } from 'node:stream'
 import { createCanvas } from '@napi-rs/canvas'
-import Fastify, { type FastifyInstance } from 'fastify'
+import Fastify, { type FastifyInstance, type FastifyServerOptions } from 'fastify'
+import { pino } from 'pino'
 import { afterAll, afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import { logger } from '../../../../observability/logger.js'
 import { closeDb, getDb, initDb } from '../../../../storage/sqlite/db.js'
+import { up as addImageHeaders } from '../../../../storage/sqlite/migrations/042_model_image_headers.js'
 import { up as addImageHost } from '../../../../storage/sqlite/migrations/041_image_host_model.js'
 import { up as addModelKind } from '../../../../storage/sqlite/migrations/040_model_kind.js'
 import { modelGatewayRoutes } from '../model-gateways.js'
@@ -32,6 +37,7 @@ afterEach(async () => {
     for (const [id, stream] of activeStreams) { if (stream.disconnectTimeout) clearTimeout(stream.disconnectTimeout); await stream.endOrdered(); activeStreams.delete(id) }
     await (await import('../../../../storage/memory/db.js')).closeMemoryDb(); withTurns = false
   }
+  vi.restoreAllMocks()
   await app?.close(); app = undefined; await closeDb()
   if (upstream) { const server = upstream; upstream = undefined; server.closeAllConnections(); await new Promise<void>((done, reject) => server.close(err => err ? reject(err) : done())) }
   vi.unstubAllEnvs()
@@ -40,7 +46,7 @@ afterEach(async () => {
 })
 afterAll(() => { if (fs.existsSync(root) && fs.readdirSync(root).length === 0) fs.rmdirSync(root) })
 
-async function open(backend: 'file' | 'sqlite', turnOrigin?: string) {
+async function open(backend: 'file' | 'sqlite', turnOrigin?: string, logs?: string[]) {
   if (app) { await app.close(); await closeDb() }
   vi.stubEnv('AETHER_MODEL_STORE', backend)
   if (turnOrigin) {
@@ -50,11 +56,15 @@ async function open(backend: 'file' | 'sqlite', turnOrigin?: string) {
       OPENAI_API_KEY: 'fixture-only-no-default', OPENAI_BASE_URL: turnOrigin + '/wrong-default', LLM_PROVIDER: 'openai', LLM_PRIMARY_MODEL: 'fixture-unselected', LLM_FALLBACK_MODEL: '', LLM_SUMMARIZE_MODEL: '' })) vi.stubEnv(key, value)
   }
   if (backend === 'sqlite' || turnOrigin) await initDb()
-  app = Fastify({ logger: false, ajv: { customOptions: { allowUnionTypes: true } } })
-  if (turnOrigin) app.addHook('onRequest', async (_req, reply) => { reply.raw.setTimeout = () => reply.raw })
-  await app.register(modelsRoutes); await app.register(modelGatewayRoutes)
-  if (turnOrigin) await app.register((await import('../chat.js')).chatRoutes)
-  return app
+  const capture = logs && pino(new Writable({ write(chunk, _encoding, done) { logs.push(chunk.toString()); done() } }))
+  if (capture) vi.spyOn(logger, 'child').mockImplementation(bindings => capture.child(bindings))
+  const options: FastifyServerOptions = { ...(capture ? { loggerInstance: capture } : { logger: false }), ajv: { customOptions: { allowUnionTypes: true } } }
+  const server = Fastify(options)
+  app = server
+  if (turnOrigin) server.addHook('onRequest', async (_req, reply) => { reply.raw.setTimeout = () => reply.raw })
+  await server.register(modelsRoutes); await server.register(modelGatewayRoutes)
+  if (turnOrigin) await server.register((await import('../chat.js')).chatRoutes)
+  return server
 }
 function ordinary(modelId: string, patch: Record<string, unknown> = {}) {
   return { modelId, provider: 'custom', baseUrl: 'https://image-model.invalid/v1', apiKey: token, ...patch }
@@ -63,12 +73,12 @@ type Entry = { id: string; modelId: string; modelKind: string; displayName?: str
 async function listed(url = collection): Promise<Entry[]> {
   const response = await app!.inject(url); expect(response.statusCode, response.body).toBe(200); return response.json().data
 }
-async function importModels(models: { modelId: string; displayName?: string; modelKind?: string; imageHostModel?: string | null }[], selected?: string[], baseUrl = 'https://imported-models.invalid/v1') {
+async function importModels(models: { modelId: string; displayName?: string; modelKind?: string; imageHostModel?: string | null }[], selected?: string[], baseUrl = 'https://imported-models.invalid/v1', extraHeaders: Record<string, string> = { 'x-project': 'images' }) {
   return app!.inject({ method: 'POST', url: '/api/v1/model-gateways/import', payload: {
     document: { kind: 'aether-model-gateways', schemaVersion: 1, gateways: [{ key: 'sample', name: 'Sample',
       baseUrl, ...(baseUrl.startsWith('http:') ? { allowInsecureHttp: true } : {}), apiFormat: 'openai-responses',
-      auth: { type: 'bearer', requiredHeaders: ['x-project'] }, models }] },
-    ...(selected ? { models: { sample: selected } } : {}), credentials: { sample: { apiKey: token, extraHeaders: { 'x-project': 'images' } } },
+      auth: { type: 'bearer', requiredHeaders: Object.keys(extraHeaders) }, models }] },
+    ...(selected ? { models: { sample: selected } } : {}), credentials: { sample: { apiKey: token, extraHeaders } },
   } })
 }
 async function startUpstream(listener?: RequestListener) {
@@ -125,6 +135,19 @@ describe.each(['file', 'sqlite'] as const)('image model catalog (%s)', backend =
     expect((await importModels([{ ...a, imageHostModel: null }])).json().data.models.find((m: Entry) => m.id === gatewayId).imageHostModel).toBeNull()
     expect((await app!.inject({ method: 'PUT', url: collection + '/' + id, payload: { modelKind: 'chat' } })).json().data.imageHostModel).toBeNull()
     expect((await importModels([{ ...b, imageHostModel: b.modelId }])).statusCode).toBe(400)
+  })
+
+  it('keeps existing Responses header rules when reimporting or reopening a gateway', async () => {
+    await open(backend)
+    const models = [{ modelId: 'response-draw', modelKind: 'image', imageHostModel: 'response-host' }]
+    const headers = { 'Content-Type': 'application/json; charset=utf-8' }
+    const first = await importModels(models, undefined, undefined, headers)
+    expect(first.statusCode).toBe(200)
+    const saved = first.json().data.models[0]
+    await open(backend)
+    const second = await importModels(models, undefined, undefined, headers)
+    expect(second.statusCode).toBe(200)
+    expect(second.json().data.models[0]).toMatchObject({ id: saved.id, imageHostModel: 'response-host' })
   })
 
   it('fills missing explicit categories on reimport without replacing IDs, overwriting a choice or upgrading an unselected record', async () => {
@@ -208,6 +231,96 @@ describe.each(['file', 'sqlite'] as const)('image model catalog (%s)', backend =
     ])
   }, 30_000)
 
+  it('uses saved custom headers for Images only, retains them on reimport, and never exposes their values', async () => {
+    const initial = randomUUID(), current = randomUUID(), added = randomUUID()
+    const logs: string[] = []
+    const seen: Array<{ path: string; method: string; project: string; second: boolean; bearer: boolean; noStandardAuth: boolean; model: string }> = []
+    const pixels = createCanvas(3, 2).toBuffer('image/png').toString('base64')
+    const origin = await startUpstream(async (req, res) => {
+      let raw = ''; for await (const part of req) raw += part.toString()
+      const body = JSON.parse(raw || '{}')
+      const header = req.headers['x-project']
+      seen.push({ path: req.url ?? '', method: req.method ?? '', project: header === current ? 'current' : header === initial ? 'initial' : 'wrong',
+        second: req.headers['x-second'] === added, bearer: req.headers.authorization === 'Bearer ' + token,
+        noStandardAuth: !req.headers.authorization && !req.headers['x-api-key'], model: body.model ?? '' })
+      const denied = body.prompt === 'Reject the image' || req.url?.endsWith('/rejected')
+      res.writeHead(denied ? 401 : 200, { 'content-type': 'application/json' })
+      res.end(JSON.stringify(denied ? { error: { message: String(header) } } : req.method === 'GET'
+        ? { id: req.url?.split('/').pop() } : { data: [{ b64_json: pixels }], diagnostic: String(header) }))
+    })
+    const project = path.join(fixture, 'project'); fs.mkdirSync(project)
+    let server = await open(backend, origin, logs)
+    const safe = (text: string) => { for (const value of [initial, current, added]) expect(text.includes(value)).toBe(false) }
+    const manual = { provider: 'custom', modelId: 'manual-draw', modelKind: 'image', baseUrl: origin + '/manual', apiKey: token, extraHeaders: { 'X-Project': initial } }
+    const created = await server.inject({ method: 'POST', url: collection, payload: manual })
+    safe(created.body); expect(created.statusCode).toBe(200)
+    const modelId = created.json().data.id as string
+    expect(created.json().data).toMatchObject({ extraHeaderNames: ['x-project'] }); expect(created.json().data).not.toHaveProperty('extraHeaders')
+    const put = (payload: Record<string, unknown>) => server.inject({ method: 'PUT', url: `${collection}/${modelId}`, payload })
+    const probe = (id: string, payload: Record<string, unknown> = {}) => server.inject({ method: 'POST', url: `${collection}/${id}/test`, payload })
+    for (const response of [await put({ baseUrl: origin + '/other' }), await put({ baseUrl: origin + '/other', extraHeaders: { 'x-project': current } }),
+      await probe(modelId, { baseUrl: origin + '/other' }), await probe(modelId, { baseUrl: origin + '/other', extraHeaders: { 'x-project': current } }),
+      await put({ modelKind: 'chat' }), await put({ extraHeaders: { authorization: initial } }), await put({ apiKey: null, extraHeaders: { 'x-project': null } })]) {
+      safe(response.body); expect(response.statusCode).toBe(400)
+    }
+    expect(seen).toEqual([])
+    const draft = await probe('new', manual); safe(draft.body); expect(draft.json().data.success).toBe(true)
+    const importGateway = (baseUrl: string, extraHeaders: Record<string, string>) => server.inject({ method: 'POST', url: '/api/v1/model-gateways/import', payload: {
+      document: { kind: 'aether-model-gateways', schemaVersion: 1, gateways: [{ key: 'private-images', name: 'Private Images',
+        baseUrl, allowInsecureHttp: true, apiFormat: 'openai', auth: { type: 'none', requiredHeaders: Object.keys(extraHeaders) }, models: [{ modelId: 'gateway-draw', modelKind: 'image' }] }] },
+      credentials: { 'private-images': { extraHeaders } },
+    } })
+    const first = await importGateway(origin + '/gateway', { 'x-project': current }); safe(first.body); expect(first.statusCode).toBe(200)
+    const gatewayId = first.json().data.models[0].id as string
+    const conflict = await importGateway(origin + '/other', { 'x-project': initial }); safe(conflict.body); expect(conflict.statusCode).toBe(409)
+    const merged = await importGateway(origin + '/gateway', { 'x-second': added }); safe(merged.body); expect(merged.statusCode).toBe(200)
+    expect(merged.json().data.models[0].id).toBe(gatewayId)
+    const repeat = await importGateway(origin + '/gateway', {}); safe(repeat.body); expect(repeat.statusCode).toBe(200)
+    expect(repeat.json().data.gateways[0].revision).toBe(merged.json().data.gateways[0].revision)
+    server = await open(backend, origin, logs)
+    const listedModels = await server.inject(collection); safe(listedModels.body); expect(listedModels.statusCode).toBe(200)
+    const saved = listedModels.json().data.find((model: Entry) => model.id === modelId)
+    expect(saved.extraHeaderNames).toEqual(['x-project']); expect(saved).not.toHaveProperty('extraHeaders')
+    const { resolveModelConfig } = await import('../../../../core/llm-adapter/resolve-model.js')
+    for (const id of [modelId, gatewayId]) {
+      await expect(resolveModelConfig({ tenantId: 'default', model: id })).rejects.toThrow('不能用于聊天请求')
+    }
+    const override = await probe(gatewayId, { extraHeaders: { 'x-project': initial } }); safe(override.body); expect(override.statusCode).toBe(400)
+    const invalid = await probe('new', { ...manual, apiKey: undefined, modelId: 'rejected' }); safe(invalid.body); expect(invalid.json().data.success).toBe(false)
+    expect((await probe(gatewayId)).json().data.success).toBe(true)
+    const turn = async (sessionId: string, image: 'manual' | 'gateway', rejected = false) => {
+      const response = await server.inject({ method: 'POST', url: '/chat', headers: { 'x-aether-run-lifetime': 'durable' }, payload: {
+        message: rejected ? 'Reject the image' : 'Draw one image', sessionId, requiredModelKind: 'image',
+        ...(image === 'manual' ? { model: modelId } : { model: 'gateway-draw', modelRef: gatewayId }),
+        workspacePaths: [project], memoryScope: 'off', skills: [], mcpServers: [], knowledgeBases: [], thinkingMode: false,
+      } })
+      safe(response.body); expect(response.statusCode).toBe(200)
+      const snapshot = await server.inject(`/chat/snapshot?sessionId=${sessionId}`)
+      safe(snapshot.body); expect(snapshot.json().data.run.status).toBe(rejected ? 'failed' : 'succeeded')
+    }
+    await turn('manual-with-key', 'manual')
+    const changed = await put({ apiKey: null, extraHeaders: { 'x-project': current } }); safe(changed.body); expect(changed.statusCode).toBe(200)
+    expect(changed.json().data.apiKey).toBe('')
+    await turn('manual-only-header', 'manual')
+    await turn('gateway-with-headers', 'gateway')
+    await turn('gateway-rejected', 'gateway', true)
+    expect(seen.map(({ path, method, project, second, bearer, noStandardAuth, model }) => [path, method, project, second, bearer, noStandardAuth, model])).toEqual([
+      ['/vendor/v1/manual/models/manual-draw', 'GET', 'initial', false, true, false, ''],
+      ['/vendor/v1/manual/models/rejected', 'GET', 'initial', false, false, true, ''],
+      ['/vendor/v1/gateway/models/gateway-draw', 'GET', 'current', true, false, true, ''],
+      ['/vendor/v1/manual/images/generations', 'POST', 'initial', false, true, false, 'manual-draw'],
+      ['/vendor/v1/manual/images/generations', 'POST', 'current', false, false, true, 'manual-draw'],
+      ['/vendor/v1/gateway/images/generations', 'POST', 'current', true, false, true, 'gateway-draw'],
+      ['/vendor/v1/gateway/images/generations', 'POST', 'current', true, false, true, 'gateway-draw'],
+    ])
+    const captured = logs.join(''); safe(captured)
+    expect(captured.includes('Image model connection check failed')).toBe(true)
+    expect(captured.includes('Image generation failed')).toBe(true)
+    for (const file of backend === 'file' ? ['models.json', 'secrets/models.json', 'model-gateways.json'] : ['model.db']) {
+      safe(fs.readFileSync(path.join(fixture, file), 'utf8'))
+    }
+  }, 30_000)
+
   it('queries metadata once using the actual credentials for drafts, saved custom models and gateways, never purchasing an image', async () => {
     const server = await open(backend), baseUrl = await startUpstream()
     const probe = (id: string, payload: Record<string, unknown> = {}) => server.inject({ method: 'POST', url: `${collection}/${id}/test`, payload })
@@ -239,6 +352,8 @@ it('upgrades pre-category tables twice without replacing records or assigning a 
     await db.execute(`INSERT INTO ${table} VALUES ('stable', 'gpt-image-1')`)
   }
   await addModelKind(db); await addModelKind(db); await addImageHost(db); await addImageHost(db)
+  await addImageHeaders(db); await addImageHeaders(db)
+  expect((await db.execute('SELECT image_headers FROM models WHERE id = ?', ['stable'])).rows[0]?.image_headers).toBeNull()
   for (const table of ['models', 'model_gateway_models']) {
     expect((await db.execute(`SELECT * FROM ${table}`)).rows[0]).toMatchObject({ id: 'stable', model_id: 'gpt-image-1', model_kind: null, image_host_model: null })
     await expect(db.execute(`UPDATE ${table} SET model_kind = 'vision'`)).rejects.toThrow(/CHECK/i)

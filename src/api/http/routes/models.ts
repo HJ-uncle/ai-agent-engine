@@ -1,8 +1,9 @@
 import OpenAI from 'openai'
 import { checkedImageHostModel, checkedModelKind, ImageHostModelError, modelKindOf, type ModelKind } from '../../../core/model-kind.js'
-import { ImageMetadataUnavailableError, probeImageConnection } from '../../../core/image-generation/client.js'
+import { ImageGenerationError, ImageMetadataUnavailableError, probeImageConnection } from '../../../core/image-generation/client.js'
+import { ImageRequestHeaderError, readImageHeaderPatch, resolveImageHeaders, type ImageHeaderPatch } from '../../../core/image-generation/request-headers.js'
 import type { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify'
-import { ModelIdentityConflictError, ModelsStore, type ModelConfig } from '../../../storage/sqlite/models.js'
+import { ModelIdentityConflictError, ModelsStore, type ModelConfig, type ModelForUse } from '../../../storage/sqlite/models.js'
 import { ModelCredentialError, ModelCredentialMissingError } from '../../../utils/encryption.js'
 import type { ModelCatalogEntry } from '../../../storage/models/credential-view.js'
 import { success, fail } from '../response.js'
@@ -15,8 +16,9 @@ import { ModelGatewayStore, resolveModelGatewayCredential } from '../../../stora
 
 type ApiFormatInput = ApiFormat | null | ''
 
-function presentModel({ apiKey, ...metadata }: ModelConfig) {
-  return presentCatalogModel({ ...metadata, apiKeyHint: apiKey ? '...' + apiKey.slice(-4) : '' })
+function presentModel({ apiKey, extraHeaders, ...metadata }: ModelForUse) {
+  return presentCatalogModel({ ...metadata, apiKeyHint: apiKey ? '...' + apiKey.slice(-4) : '',
+    ...(extraHeaders ? { extraHeaderNames: Object.keys(extraHeaders).sort() } : {}) })
 }
 
 function presentCatalogModel({ apiKeyHint, ...model }: ModelCatalogEntry) {
@@ -51,7 +53,7 @@ function modelReadFailure(error: unknown, request: FastifyRequest, reply: Fastif
 }
 
 function modelWriteFailure(error: unknown, request: FastifyRequest, reply: FastifyReply) {
-  if (error instanceof ImageHostModelError) return reply.code(400).send(fail(40001, error.message))
+  if (error instanceof ImageHostModelError || error instanceof ImageRequestHeaderError) return reply.code(400).send(fail(40001, error.message))
   if (error instanceof ModelCredentialError) return modelReadFailure(error, request, reply)
   if (error instanceof ModelIdentityConflictError) {
     return reply.code(409).send(fail(40901, error.message, {
@@ -107,7 +109,7 @@ export async function modelsRoutes(fastify: FastifyInstance) {
   })
 
   // 3. POST /api/v1/models
-  fastify.post<{ Body: { provider: string; modelId: string; modelKind?: ModelKind; imageHostModel?: string | null; apiKey: string; baseUrl: string; apiFormat?: ApiFormatInput; displayName?: string; version?: string; capabilities?: CapabilityOverridePatch | null; capabilityOverrides?: CapabilityOverridePatch | null } }>(
+  fastify.post<{ Body: { provider: string; modelId: string; modelKind?: ModelKind; imageHostModel?: string | null; apiKey?: string; extraHeaders?: unknown; baseUrl: string; apiFormat?: ApiFormatInput; displayName?: string; version?: string; capabilities?: CapabilityOverridePatch | null; capabilityOverrides?: CapabilityOverridePatch | null } }>(
     '/api/v1/models',
     async (request, reply) => {
       const authContext = (request as any).authContext
@@ -132,19 +134,21 @@ export async function modelsRoutes(fastify: FastifyInstance) {
       if (!isValidChatCompletionsEndpoint(baseUrl)) {
         return reply.code(400).send(fail(40001, 'Invalid base URL. Use an http(s) URL without credentials or a fragment.'))
       }
-      if (!apiKey || apiKey.length < 16) {
+      if (apiKey !== undefined && (typeof apiKey !== 'string' || apiKey.length < 16) || apiKey === undefined && request.body.extraHeaders === undefined) {
         return reply.code(400).send(fail(40001, 'API key must be at least 16 characters long.'))
       }
 
-
       try {
+        const headerPatch = readImageHeaderPatch(request.body.extraHeaders, false)
+        const extraHeaders = headerPatch && resolveImageHeaders({ modelId, modelKind, imageHostModel: request.body.imageHostModel, baseUrl }, apiKey ?? '', headerPatch)
         const newModel = await store.createModel({
           tenantId,
           provider,
           modelId,
           modelKind,
           imageHostModel: request.body.imageHostModel,
-          apiKey,
+          apiKey: apiKey ?? '',
+          extraHeaders,
           baseUrl,
           apiFormat,
           displayName,
@@ -161,7 +165,7 @@ export async function modelsRoutes(fastify: FastifyInstance) {
   )
 
   // 4. PUT /api/v1/models/:id
-  fastify.put<{ Params: { id: string }, Body: { isEnabled?: boolean; modelKind?: ModelKind; imageHostModel?: string | null; apiKey?: string; baseUrl?: string; apiFormat?: ApiFormatInput; displayName?: string; version?: string; capabilities?: CapabilityOverridePatch | null; capabilityOverrides?: CapabilityOverridePatch | null } }>(
+  fastify.put<{ Params: { id: string }, Body: { isEnabled?: boolean; modelKind?: ModelKind; imageHostModel?: string | null; apiKey?: string | null; extraHeaders?: unknown; baseUrl?: string; apiFormat?: ApiFormatInput; displayName?: string; version?: string; capabilities?: CapabilityOverridePatch | null; capabilityOverrides?: CapabilityOverridePatch | null } }>(
     '/api/v1/models/:id',
     async (request, reply) => {
       const authContext = (request as any).authContext
@@ -183,17 +187,13 @@ export async function modelsRoutes(fastify: FastifyInstance) {
       if (data.baseUrl && !isValidChatCompletionsEndpoint(data.baseUrl)) {
         return reply.code(400).send(fail(40001, 'Invalid base URL.'))
       }
-      if (data.apiKey && data.apiKey.length < 16 && !data.apiKey.startsWith('...')) {
+      if (data.apiKey != null && (typeof data.apiKey !== 'string' || data.apiKey && data.apiKey.length < 16 && !data.apiKey.startsWith('...'))) {
         return reply.code(400).send(fail(40001, 'API key must be at least 16 characters long.'))
       }
 
-      // If masked key is sent, ignore it
-      const updateData = { ...data, modelKind }
-      if (updateData.apiKey?.startsWith('...')) {
-        delete updateData.apiKey
-      }
-
       try {
+        const updateData = { ...data, modelKind, extraHeaders: readImageHeaderPatch(data.extraHeaders, true) }
+        if (updateData.apiKey?.startsWith('...')) delete updateData.apiKey
         const updated = await store.updateModel(id, tenantId, updateData)
         if (!updated) {
           return reply.code(404).send(fail(40400, 'Model not found.'))
@@ -220,22 +220,19 @@ export async function modelsRoutes(fastify: FastifyInstance) {
   })
 
   // 6. POST /api/v1/models/{id}/test
-  fastify.post<{ Params: { id: string }, Body?: { provider?: string, modelId?: string, modelKind?: ModelKind, imageHostModel?: string | null, apiKey?: string, baseUrl?: string, apiFormat?: ApiFormatInput } }>('/api/v1/models/:id/test', async (request, reply) => {
-    const tenantId = (request as any).authContext?.tenantId ?? 'default'
+  fastify.post<{ Params: { id: string }, Body?: { provider?: string, modelId?: string, modelKind?: ModelKind, imageHostModel?: string | null, apiKey?: string | null, extraHeaders?: unknown, baseUrl?: string, apiFormat?: ApiFormatInput } }>('/api/v1/models/:id/test', async (request, reply) => {
+    const tenantId = getTenantId(request)
     const { id } = request.params
-    
-    // A replacement key can be tested without decrypting or overwriting the damaged original.
-    const candidate = request.body?.apiKey?.trim()
-    const replacementKey = candidate && !candidate.startsWith('...') ? candidate : undefined
-    let model: ModelConfig | null = null
+    const suppliedKey = request.body?.apiKey
+    if (suppliedKey != null && typeof suppliedKey !== 'string') return reply.code(400).send(fail(40001, 'API Key 格式无效。'))
+    const candidate = suppliedKey?.trim()
+    const replacementKey = suppliedKey === null ? '' : candidate && !candidate.startsWith('...') ? candidate : undefined
+    let headerPatch: ImageHeaderPatch | undefined
+    try { headerPatch = id === 'new' ? readImageHeaderPatch(request.body?.extraHeaders, false) : readImageHeaderPatch(request.body?.extraHeaders, true) }
+    catch (error) { return modelWriteFailure(error, request, reply) }
+    let model: ModelForUse | null = null
     try {
-      if (id !== 'new' && replacementKey) {
-        const entry = (await store.getModelCatalog(tenantId, { reference: id })).find(row => row.id === id)
-        if (entry) {
-          const { apiKeyHint: _hint, credentialStatus: _status, ...metadata } = entry
-          model = { ...metadata, apiKey: replacementKey }
-        }
-      } else if (id !== 'new') model = await store.getModelById(id, tenantId)
+      if (id !== 'new') model = await store.getModelById(id, tenantId, replacementKey)
     } catch (error) { return modelReadFailure(error, request, reply) }
     const gatewayStore = new ModelGatewayStore()
     let gatewayModel: ModelConfig | null = null
@@ -243,7 +240,7 @@ export async function modelsRoutes(fastify: FastifyInstance) {
       try { gatewayModel = await gatewayStore.getModelById(id, tenantId) }
       catch (error) { return modelReadFailure(error, request, reply) }
       if (!gatewayModel && id !== 'new') return reply.code(404).send(fail(40400, 'Model not found.'))
-      if (gatewayModel && Object.keys(request.body ?? {}).some(key => ['provider', 'modelId', 'modelKind', 'imageHostModel', 'apiKey', 'baseUrl', 'apiFormat'].includes(key))) {
+      if (gatewayModel && Object.keys(request.body ?? {}).some(key => ['provider', 'modelId', 'modelKind', 'imageHostModel', 'apiKey', 'extraHeaders', 'baseUrl', 'apiFormat'].includes(key))) {
         return reply.code(400).send(fail(40001, '网关模型的连接配置由所属网关统一管理，不能在模型测试中覆盖。'))
       }
     }
@@ -271,13 +268,22 @@ export async function modelsRoutes(fastify: FastifyInstance) {
       return reply.code(400).send(fail(40001, 'Invalid base URL. Use an http(s) URL without credentials or a fragment.'))
     }
 
-    if (model && !apiKey && !usesNativeOllama(provider, baseUrl, apiFormat)) return modelReadFailure(new ModelCredentialMissingError(), request, reply)
+    let extraHeaders = gatewayCredential?.extraHeaders
+    if (!gatewayModel && (headerPatch !== undefined || model?.extraHeaders || suppliedKey === null)) {
+      try {
+        extraHeaders = resolveImageHeaders({ modelId, modelKind, imageHostModel, baseUrl }, apiKey ?? '', headerPatch,
+          model ? { target: model, headers: model.extraHeaders, reusesKey: replacementKey === undefined && Boolean(apiKey) } : undefined)
+      } catch (error) { return modelWriteFailure(error, request, reply) }
+    }
+    if (model && !apiKey && !Object.keys(extraHeaders ?? {}).length && !usesNativeOllama(provider, baseUrl, apiFormat)) {
+      return modelReadFailure(new ModelCredentialMissingError(), request, reply)
+    }
 
     // Use a short timeout for test
     try {
       const start = Date.now()
       if (modelKind === 'image') {
-        await probeImageConnection({ model: modelId, imageHostModel, apiKey, baseUrl, apiFormat, extraHeaders: gatewayCredential?.extraHeaders })
+        await probeImageConnection({ model: modelId, imageHostModel, apiKey, baseUrl, apiFormat, extraHeaders })
         return reply.code(200).send(success({ latency: Date.now() - start, success: true, verification: 'image-metadata' }))
       }
       const response = await createLLMAdapter({
@@ -299,6 +305,10 @@ export async function modelsRoutes(fastify: FastifyInstance) {
       }))
     } catch (err: any) {
       if (err instanceof ImageMetadataUnavailableError) return reply.code(200).send(success({ success: false, verification: 'unverified', error: err.message }))
+      if (modelKind === 'image') {
+        request.log.warn('Image model connection check failed')
+        return reply.code(200).send(success({ success: false, error: err instanceof ImageGenerationError ? err.message : '无法查询图像模型，请检查地址、权限和请求头。' }))
+      }
       return reply.code(200).send(success({
         success: false,
         error: err instanceof OpenAI.APIConnectionError && err.cause instanceof Error

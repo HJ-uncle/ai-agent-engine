@@ -1,3 +1,4 @@
+import { isDelegatedImageTool } from '../core/image-generation/delegated-tool.js'
 import { effectiveMemoryScopes } from '../middleware/memory/policy.js'
 /**
  * 统一工具注册工厂
@@ -70,6 +71,8 @@ export interface RegistryFactoryOptions {
   /** Cancels request-owned discovery before an Agent has been admitted. */
   signal?: AbortSignal
   securityContext?: Pick<AgentContext, 'tenantId' | 'sessionId' | 'toolProfile'>
+  /** Admits only the engine-owned image tool into this root registry, still subject to both explicit tool ceilings. */
+  delegatedImageRequested?: boolean
   /** Project root used to resolve project-scoped MCP configuration. */
   workspaceRoot?: string
   /** general preserves service capabilities; code selects the IDE's executable programming tools. */
@@ -186,6 +189,8 @@ export async function createToolRegistry(opts: RegistryFactoryOptions = {}): Pro
   const ownedControls = new Set(opts.ownedCollaboration ? ownedCollaborationTools : [])
   const ownedControlNames = new Set([...ownedControls].map(tool => tool.name))
   const registry = new ToolRegistry(tool => {
+    if (tool.name === 'generate_image') return opts.delegatedImageRequested === true && isDelegatedImageTool(tool)
+      && (!managementCeiling || managementCeiling.includes(tool.name)) && (!explicitAllowedTools || explicitAllowedTools.includes(tool.name))
     if ((tool.source === 'plugin' || tool.name.startsWith('plugin_')) && !pluginImplementations.has(tool) && !managementImplementations.has(tool)) return false
     if (MANAGEMENT_TOOL_NAMES.has(tool.name) && !managementImplementations.has(tool)) return false
     // A structured resource selection grants data access, independently of the
