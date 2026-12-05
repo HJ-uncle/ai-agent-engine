@@ -6,7 +6,8 @@ import { capabilityPatchFromInput, mergeCapabilityOverrides } from '../../core/m
 import { normalizeApiFormat, type ApiFormat } from '../../core/llm-adapter/protocol.js'
 import { encrypt } from '../../utils/encryption.js'
 import { encryptImageHeaders, keyForModelUse, modelCatalogEntry, storedImageHeaders, storedModelKey, updateEncryptedImageHeaders, type ModelCatalogEntry, type ModelLookup, type ModelMetadata } from './credential-view.js'
-import { checkedImageHostModel, checkedModelKind } from '../../core/model-kind.js'
+import { checkedImageHostModel, checkedModelKind, modelKindOf } from '../../core/model-kind.js'
+import { checkedMediaConfig } from '../../core/media-models.js'
 import { ModelIdentityConflictError, type CreateModel, type ModelConfig, type ModelForUse, type ModelUpdate, type ModelWhitelist } from '../sqlite/models.js'
 
 const FILE_VERSION = 1
@@ -153,6 +154,11 @@ function readSecretsDocument(file: string): SecretsDocument {
 }
 
 function modelMetadata(stored: StoredModel): ModelMetadata {
+  let mediaConfig = stored.mediaConfig ?? null
+  if (mediaConfig) {
+    try { mediaConfig = checkedMediaConfig(stored, mediaConfig) ?? null }
+    catch { mediaConfig = null }
+  }
   return {
     id: stored.id,
     tenantId: stored.tenantId,
@@ -160,6 +166,7 @@ function modelMetadata(stored: StoredModel): ModelMetadata {
     modelId: stored.modelId,
     modelKind: checkedModelKind(stored.modelKind),
     imageHostModel: checkedImageHostModel(stored, stored.imageHostModel),
+    ...(mediaConfig ? { mediaConfig } : {}),
     baseUrl: stored.baseUrl,
     apiFormat: stored.apiFormat ? normalizeApiFormat(stored.apiFormat) : undefined,
     displayName: stored.displayName,
@@ -186,6 +193,7 @@ function materializeModel(stored: StoredModel, secrets: SecretsDocument, forUse 
 }
 
 function storedModel(data: Omit<ModelConfig, 'id' | 'createdAt' | 'updatedAt'>, id: string, timestamp: number, secretRef: string): StoredModel {
+  const mediaConfig = checkedMediaConfig(data, data.mediaConfig)
   return {
     id,
     tenantId: data.tenantId,
@@ -193,6 +201,7 @@ function storedModel(data: Omit<ModelConfig, 'id' | 'createdAt' | 'updatedAt'>, 
     modelId: data.modelId,
     modelKind: checkedModelKind(data.modelKind),
     imageHostModel: checkedImageHostModel(data, data.imageHostModel),
+    ...(mediaConfig ? { mediaConfig } : {}),
     baseUrl: data.baseUrl,
     apiFormat: normalizeApiFormat(data.apiFormat),
     displayName: data.displayName,
@@ -206,6 +215,7 @@ function storedModel(data: Omit<ModelConfig, 'id' | 'createdAt' | 'updatedAt'>, 
 }
 
 function importedStoredModel(data: ModelConfig, secretRef: string): StoredModel {
+  const mediaConfig = checkedMediaConfig(data, data.mediaConfig)
   return {
     id: data.id,
     tenantId: data.tenantId,
@@ -213,6 +223,7 @@ function importedStoredModel(data: ModelConfig, secretRef: string): StoredModel 
     modelId: data.modelId,
     modelKind: checkedModelKind(data.modelKind),
     imageHostModel: checkedImageHostModel(data, data.imageHostModel),
+    ...(mediaConfig ? { mediaConfig } : {}),
     baseUrl: data.baseUrl,
     apiFormat: normalizeApiFormat(data.apiFormat),
     displayName: data.displayName,
@@ -325,7 +336,14 @@ export class FileModelsStore {
 
       if (data.baseUrl) next.baseUrl = data.baseUrl
       if (data.modelKind !== undefined) next.modelKind = checkedModelKind(data.modelKind)
-      if (data.imageHostModel !== undefined || data.modelKind === 'chat') next.imageHostModel = checkedImageHostModel(next, data.imageHostModel ?? null)
+      if (data.imageHostModel !== undefined || (data.modelKind !== undefined && modelKindOf(next) !== 'image')) {
+        next.imageHostModel = checkedImageHostModel(next, data.imageHostModel ?? null)
+      }
+      if (data.mediaConfig !== undefined || (data.modelKind !== undefined && modelKindOf(next) !== modelKindOf(current))) {
+        const nextMedia = data.mediaConfig !== undefined ? checkedMediaConfig(next, data.mediaConfig) : null
+        if (nextMedia) next.mediaConfig = nextMedia
+        else delete next.mediaConfig
+      }
       if (data.apiFormat !== undefined) next.apiFormat = normalizeApiFormat(data.apiFormat)
       if (data.displayName !== undefined) next.displayName = data.displayName
       if (data.isEnabled !== undefined) next.isEnabled = data.isEnabled

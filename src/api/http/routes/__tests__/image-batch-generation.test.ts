@@ -1,5 +1,6 @@
 import fs from 'node:fs'
 import path from 'node:path'
+import { createHash } from 'node:crypto'
 import { createServer, type Server } from 'node:http'
 import { createCanvas } from '@napi-rs/canvas'
 import Fastify, { type FastifyInstance } from 'fastify'
@@ -440,4 +441,32 @@ describe('one-turn image batches with actual providers and durable history', () 
     const collision=ambiguous.data.history.find((m:{metadata?:{finalResult?:FinalResult}})=>m.metadata?.finalResult).metadata.finalResult as FinalResult
     expect(collision.imageInputs?.map(i=>i.sourceAttachment)).toEqual([undefined,undefined]);expect(collision.items[0].imageFrame?.inputAssetIds).toHaveLength(2)
   },60000)
+  it('explicit imageEditBase pins frame 1 over previous-turn wording while keeping sequential frame 2 chained to frame 1', async () => {
+    scenario = 'direct'
+    const { image } = await catalog()
+    const direct = { modelRef: image, requiredModelKind: 'image' }
+    const name = 'explicit-base-sequence'
+    await conversation(name, 'shared-image-slug', undefined, { ...direct, message: '第一轮画猫' })
+    await conversation(name, 'shared-image-slug', undefined, { ...direct, message: '第二轮画瓶子' })
+    fs.writeFileSync(path.join(project, 'base-cat.png'), cat)
+    fs.writeFileSync(path.join(project, 'extra-merged.png'), merged)
+    const base = { attachmentId: 'att-base-cat', sha256: createHash('sha256').update(cat).digest('hex') }
+    calls.length = 0
+    receivedReferences.length = 0
+    const next = await conversation(name, 'shared-image-slug', undefined, {
+      ...direct,
+      message: '参考上一张原图，再出两个连贯动作的画面：先抬头，再走向镜头。',
+      attachments: [
+        { name: 'extra-merged.png', type: 'image/png', attachmentId: 'att-extra' },
+        { name: 'base-cat.png', type: 'image/png', attachmentId: 'att-base-cat' }
+      ],
+      imageEditBase: base
+    })
+    expect(calls.filter((c) => c.url.startsWith('/image/')).map((c) => c.url)).toEqual(
+      Array(2).fill('/image/images/edits')
+    )
+    expect(receivedReferences).toEqual([[cat, merged], [cat]])
+    const userRow = next.data.history.find((m: { id: string }) => m.id === next.data.run.userMessageId)
+    expect(userRow?.metadata?.imageEditBase).toEqual(base)
+  }, 60000)
 })

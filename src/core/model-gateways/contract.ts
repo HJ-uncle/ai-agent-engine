@@ -149,7 +149,7 @@ export function normalizeGateway(value: unknown, index = 0): ModelGatewayInput {
     if (model.displayName !== undefined && (typeof model.displayName !== 'string' || !model.displayName.trim() || model.displayName.trim().length > 128 || /[\u0000-\u001f\u007f]/.test(model.displayName))) {
       throw new ModelGatewayError('INVALID_GATEWAY_CONFIG', '填写时须为 1–128 个字符，不能包含控制字符。', `${path}.models[${modelIndex}].displayName`)
     }
-    if (model.modelKind !== undefined && model.modelKind !== 'image' && model.modelKind !== 'chat') throw new ModelGatewayError('INVALID_GATEWAY_CONFIG', '模型用途必须是 chat 或 image。', `${path}.models[${modelIndex}].modelKind`)
+    if (model.modelKind !== undefined && model.modelKind !== 'image' && model.modelKind !== 'chat' && model.modelKind !== 'video' && model.modelKind !== 'audio') throw new ModelGatewayError('INVALID_GATEWAY_CONFIG', '模型用途必须是 chat、image、video 或 audio。', `${path}.models[${modelIndex}].modelKind`)
     let imageHostModel: string | null | undefined
     try { imageHostModel = checkedImageHostModel({ modelId, modelKind: model.modelKind }, model.imageHostModel) }
     catch (error) { throw new ModelGatewayError('INVALID_GATEWAY_CONFIG', error instanceof Error ? error.message : '调用模型无效。', `${path}.models[${modelIndex}].imageHostModel`) }

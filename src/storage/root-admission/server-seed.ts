@@ -1,5 +1,6 @@
 import { createHash } from 'node:crypto'
 import { attachmentHistoryMetadata } from '../../core/attachment-input.js'
+import { storedImageEditBase } from '../../core/model-kind.js'
 import type { Client, Transaction } from '@libsql/client'
 import type { Message } from '../../core/agent-context/types.js'
 import type { RootRun } from '../root-runs/index.js'
@@ -31,11 +32,17 @@ export function prepareServerAdmissionInput(request: Record<string, unknown>): P
   if (!(typeof request.message === 'string' && (request.message.length || attachments.length) || Array.isArray(request.message) && request.message.length)) return undefined
   const metadata = { ...(record(request.metadata) ? request.metadata : {}) }
   delete metadata.attachments
+  delete metadata.imageEditBase
   if (attachments.length) metadata.attachments = attachments.map(attachment => {
     if (!record(attachment) || typeof attachment.name !== 'string' || !attachment.name || attachment.type !== undefined && typeof attachment.type !== 'string') admissionError('INVALID_ADMISSION_ATTACHMENT', 400)
     return attachmentHistoryMetadata({ ...attachment, name: attachment.name,
       ...(typeof attachment.type === 'string' ? { type: attachment.type } : {}) })
   })
+  if (request.imageEditBase !== undefined) {
+    const imageEditBase = storedImageEditBase(request.imageEditBase)
+    if (!imageEditBase) admissionError('INVALID_ADMISSION_IMAGE_EDIT_BASE', 400)
+    metadata.imageEditBase = imageEditBase
+  }
   const pluginOwner = markedPluginRootProvenance(request)
   return JSON.parse(canonicalAdmissionBody({ content: request.message, metadata, ...(pluginOwner ? { pluginOwner } : {}) })) as PreparedServerInput
 }

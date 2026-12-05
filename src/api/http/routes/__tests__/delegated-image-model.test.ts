@@ -1,5 +1,6 @@
 import fs from 'node:fs'
 import path from 'node:path'
+import { createHash } from 'node:crypto'
 import { createServer, type Server } from 'node:http'
 import { createCanvas } from '@napi-rs/canvas'
 import Fastify, { type FastifyInstance } from 'fastify'
@@ -98,7 +99,7 @@ async function assertPublishedOriginal(sessionId: string, history: Array<{metada
 for(const backend of ['sqlite','file']) describe(backend+' delegated image',()=>{
  beforeEach(()=>setup(backend))
  it('advertises the capability and actually delegates exactly once to the selected connection, preserving the text model and decoded original',async()=>{
-   expect((await app.inject('/api/v1/model-gateways/capabilities')).json().data).toMatchObject({delegatedImageGeneration:true,imageReferenceEditing:true}); const {chat,image}=await catalog();scenario='duplicate'
+   expect((await app.inject('/api/v1/model-gateways/capabilities')).json().data).toMatchObject({delegatedImageGeneration:true,imageReferenceEditing:true,imageEditBase:true}); const {chat,image}=await catalog();scenario='duplicate'
    const {raw,data}=await conversation('delegated-draw', chat,image)
    expect(calls[0].tools).toContain('generate_image'); expect(calls.filter(v=>v.url!=='/chat/chat/completions')).toEqual([{url:'/image/images/generations',model:'shared-image-slug',auth:'Bearer fixture-image-key',extra:'images',tools:[],args:'小猫坐在池塘边钓鱼'}]);expect(calls.filter(v=>v.url==='/chat/chat/completions').every(v=>v.model==='regular-text'&&v.auth==='Bearer fixture-ordinary-key')).toBe(true)
    expect(data.run).toMatchObject({status:'succeeded',actualModelId:'regular-text'});expect(raw).toContain('generated-image');expect(raw).not.toContain('fixture-image-key')
@@ -180,6 +181,51 @@ for(const backend of ['sqlite','file']) describe(backend+' delegated image',()=>
      await conversation(session,chat,undefined,{message:'读取瓶身标签',attachments:[{name,type:'image/png'}]})
      expect(ocr).toHaveBeenCalledTimes(3);expect(textWire[0].user).toContain('瓶身编号 ABC-731');expect(receivedReferences).toHaveLength(1)
    } finally {ocr.mockRestore()}
+ },60000)
+ it('honors explicit imageEditBase over delegated useLastImage regardless of attachment order and rejects tampered or unrouted bases before admission',async()=>{
+   const {chat,image}=await catalog(), session='explicit-base-conflict'
+   const digest = (buf: Buffer) => createHash('sha256').update(buf).digest('hex')
+   strictText=true
+   const first=await conversation(session,chat,image); const firstResult=await assertPublishedOriginal(session,first.data.history,cat)
+   // Produce a newer second turn image (merged) so latestGeneratedImage !== firstResult.
+   fs.writeFileSync(path.join(project,'bottle.png'),bottle)
+   scenario='edit'
+   const second=await conversation(session,chat,image,{message:'先做一轮合成图',attachments:[{name:'bottle.png',type:'image/png',attachmentId:'att-b1'}]})
+   expect(second.data.run.status).toBe('succeeded')
+   // Turn 3: select firstResult (cat) as explicit imageEditBase even though it is placed second in attachments,
+   // while the delegated LLM still sends useLastImage:true. Upstream must receive [cat, bottle], never [merged, ...].
+   fs.writeFileSync(path.join(project,'old-base.png'),cat)
+   const base={attachmentId:'att-old-base',sha256:digest(cat)}
+   const sourceImage={runId:firstResult.runId,assetId:firstResult.items[0].assetId}
+   const attachments=[
+     {name:'bottle.png',type:'image/png',attachmentId:'att-material',displayName:'瓶子.png'},
+     {name:'old-base.png',type:'image/png',attachmentId:'att-old-base',displayName:'旧原图.png',sourceImage}
+   ]
+   receivedReferences.length=0; calls.length=0
+   const third=await conversation(session,chat,image,{message:'基于旧原图加入瓶子',attachments,imageEditBase:base})
+   expect(third.data.run.status).toBe('succeeded')
+   expect(receivedReferences).toEqual([[cat,bottle]])
+   const thirdUser=third.data.history.find((m:{id:string})=>m.id===third.data.run.userMessageId)
+   expect(thirdUser?.metadata?.imageEditBase).toEqual(base)
+   const thirdResult=third.data.history.map((m:{metadata?:{finalResult?:FinalResult}})=>m.metadata?.finalResult).find((r:FinalResult|undefined)=>r?.runId===third.data.run.runId)
+   expect(thirdResult?.imageInputs).toHaveLength(2)
+   expect(thirdResult?.imageInputs?.[0].sourceImage).toEqual(sourceImage)
+   expect(thirdResult?.imageInputs?.[1].sourceAttachment).toEqual({messageId:third.data.run.userMessageId,attachmentId:'att-material'})
+
+   // Pre-admission rejections: wrong sha256, missing route, disallowed generate_image, and stripped forged metadata.imageEditBase.
+   calls.length=0
+   const wrongHash=await app.inject({method:'POST',url:'/chat',payload:{message:'校验失败',sessionId:session,model:chat,imageGenerationModelRef:image,workspacePaths:[project],memoryScope:'off',mcpServers:[],thinkingMode:false,attachments,imageEditBase:{attachmentId:'att-old-base',sha256:digest(bottle)}}})
+   expect(wrongHash.statusCode).toBe(400)
+   const noRoute=await app.inject({method:'POST',url:'/chat',payload:{message:'无路由',sessionId:session,model:chat,workspacePaths:[project],memoryScope:'off',mcpServers:[],thinkingMode:false,attachments,imageEditBase:base}})
+   expect(noRoute.statusCode).toBe(400)
+   const disallowed=await app.inject({method:'POST',url:'/chat',payload:{message:'禁工具',sessionId:session,model:chat,imageGenerationModelRef:image,allowedTools:[],workspacePaths:[project],memoryScope:'off',mcpServers:[],thinkingMode:false,attachments,imageEditBase:base}})
+   expect(disallowed.statusCode).toBe(409)
+   expect(calls).toHaveLength(0)
+
+   scenario='plain'
+   const forged=await conversation(session,chat,image,{message:'普通问题',metadata:{imageEditBase:base}})
+   const forgedUser=forged.data.history.find((m:{id:string})=>m.id===forged.data.run.userMessageId)
+   expect(forgedUser?.metadata?.imageEditBase).toBeUndefined()
  },60000)
  it('does not automatically repeat an ambiguous failed image request, including a model retry with a new call ID',async()=>{
    const {chat,image}=await catalog();scenario='failure';const res=await conversation('image-failure',chat,image);expect(calls.filter(call=>call.url==='/image/images/generations')).toHaveLength(1);expect(res.raw).toContain('503');expect(res.raw).not.toContain('generated-image');expect(fs.existsSync(path.join(project,'生成图片'))).toBe(false)

@@ -13,21 +13,30 @@ const access: CapabilityAccess = { id: 'text-and-images', revision: 1, grants: [
   refresh: async () => access, getSettings: async () => ({}), setSettings: async value => value }
 afterEach(() => { vi.unstubAllGlobals(); vi.clearAllMocks() })
 
-test('the plugin text API keeps vision input models but never selects or sends an image-generation model', async () => {
+test('the plugin text API keeps vision input models but never selects or sends image/video/audio generation models', async () => {
   const fetch = vi.fn(); vi.stubGlobal('fetch', fetch)
   const model = { tenantId: 'fixture', provider: 'custom', isEnabled: true, baseUrl: 'https://fixture.invalid/v1', capabilities: { vision: true } }
-  fixture.rows.mockResolvedValue([{ ...model, id: 'vision-row', modelId: 'reads-pictures' },
-    { ...model, id: 'image-legacy', modelId: 'gpt-image-2.6-flare' }, { ...model, id: 'image-alias', modelId: 'paintbox', modelKind: 'image' }])
+  fixture.rows.mockResolvedValue([
+    { ...model, id: 'vision-row', modelId: 'reads-pictures' },
+    { ...model, id: 'image-legacy', modelId: 'gpt-image-2.6-flare' },
+    { ...model, id: 'image-alias', modelId: 'paintbox', modelKind: 'image' },
+    { ...model, id: 'video-row', modelId: 'fal-ai/veo3.1/image-to-video', modelKind: 'video' },
+    { ...model, id: 'audio-row', modelId: 'eleven_multilingual_v2', modelKind: 'audio' },
+  ])
   await expect(invokePluginCapability(access, 'fixture', { capability: 'models.read', method: 'list', expectedRevision: 1, args: {} }))
     .resolves.toMatchObject({ models: [{ id: 'vision-row', capabilities: { vision: true } }] })
-  for (const modelId of ['image-legacy', 'paintbox']) await expect(invokePluginCapability(access, 'fixture', {
-    capability: 'ai.run', method: 'run', expectedRevision: 1, args: { modelId, prompt: 'hello' }
-  })).rejects.toThrow('此接口需要对话模型')
+  for (const modelId of ['image-legacy', 'paintbox', 'fal-ai/veo3.1/image-to-video', 'eleven_multilingual_v2']) {
+    await expect(invokePluginCapability(access, 'fixture', {
+      capability: 'ai.run', method: 'run', expectedRevision: 1, args: { modelId, prompt: 'hello' }
+    })).rejects.toThrow('此接口仅支持对话模型')
+  }
   for (const capability of ['ai.run', 'agents.manage'] as const) {
-    const args = capability === 'ai.run' ? { modelId: 'image-alias', prompt: 'hello' } : { modelId: 'image-alias', task: 'hello' }
-    const event = vi.fn()
-    await expect(streamPluginCapability(access, 'fixture', { capability, method: 'stream', sessionId: 'fixture', expectedRevision: 1, args }, event)).rejects.toThrow('此接口需要对话模型')
-    expect(event.mock.calls.map(([item]) => item.type)).toEqual(['error'])
+    for (const modelId of ['image-alias', 'video-row', 'audio-row']) {
+      const args = capability === 'ai.run' ? { modelId, prompt: 'hello' } : { modelId, task: 'hello' }
+      const event = vi.fn()
+      await expect(streamPluginCapability(access, 'fixture', { capability, method: 'stream', sessionId: 'fixture', expectedRevision: 1, args }, event)).rejects.toThrow('此接口仅支持对话模型')
+      expect(event.mock.calls.map(([item]) => item.type)).toEqual(['error'])
+    }
   }
   expect(fetch).not.toHaveBeenCalled()
 })

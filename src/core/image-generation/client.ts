@@ -1,4 +1,5 @@
 import { checkedImageHostModel, ImageHostModelError } from '../model-kind.js'
+import type { ImageMediaConfig } from '../media-models.js'
 import { ImageResponsesError, readResponsesImageStream, responsesJsonImage } from './responses.js'
 import { MAX_RESULT_ASSET_BYTES } from '../final-result.js'
 import { readReturnedImage, ReturnedImageError } from './returned-file.js'
@@ -11,6 +12,7 @@ export interface ImageConnection {
   apiKey?: string
   apiFormat?: string
   extraHeaders?: Record<string, string>
+  mediaConfig?: ImageMediaConfig | null
 }
 export const MAX_IMAGE_REFERENCES = 4
 export const MAX_IMAGE_REFERENCE_BYTES = 32 * 1024 * 1024
@@ -88,6 +90,22 @@ function upstreamFailure(status: number, responses = false, editing = false): ne
   return fail(`出图服务暂时不可用（HTTP ${status}）。`)
 }
 
+function resolveImageSize(cfg?: ImageMediaConfig | null): string | undefined {
+  if (!cfg) return undefined
+  if (cfg.size && cfg.size !== 'auto') return cfg.size
+  if (!cfg.aspectRatio) return undefined
+  switch (cfg.aspectRatio) {
+    case '1:1': return '1024x1024'
+    case '16:9':
+    case '3:2':
+    case '4:3': return '1536x1024'
+    case '9:16':
+    case '2:3':
+    case '3:4': return '1024x1536'
+    default: return undefined
+  }
+}
+
 /** One model-bound request. A retry after an ambiguous upstream result may bill twice. */
 export async function generateImage(connection: ImageConnection, prompt: string, signal?: AbortSignal, references: readonly ImageReference[] = []): Promise<GeneratedImage> {
   if (!prompt.trim() || prompt.length > 32000) return fail('请提供 1 至 32000 字的图片描述。')
@@ -97,6 +115,13 @@ export async function generateImage(connection: ImageConnection, prompt: string,
   const editing = references.length > 0
   if (references.length > MAX_IMAGE_REFERENCES || references.reduce((n, ref) => n + ref.bytes.length, 0) > MAX_IMAGE_REFERENCE_BYTES) return fail('最多使用 4 张参考图，合计不能超过 32 MiB。')
   const target = prefix(connection) + (host ? '/responses' : editing ? '/images/edits' : '/images/generations')
+  const size = resolveImageSize(connection.mediaConfig)
+  const quality = connection.mediaConfig?.quality && connection.mediaConfig.quality !== 'auto' ? connection.mediaConfig.quality : undefined
+  const seed = typeof connection.mediaConfig?.seed === 'number' && Number.isInteger(connection.mediaConfig.seed) ? connection.mediaConfig.seed : undefined
+  const extraParams = connection.mediaConfig?.extraParams && typeof connection.mediaConfig.extraParams === 'object' && !Array.isArray(connection.mediaConfig.extraParams)
+    ? connection.mediaConfig.extraParams as Record<string, unknown>
+    : undefined
+  const customAspectRatio = !size && connection.mediaConfig?.aspectRatio ? connection.mediaConfig.aspectRatio : undefined
   const timeout = AbortSignal.timeout(5 * 60_000)
   const deadline = signal ? AbortSignal.any([signal, timeout]) : timeout
   try {
@@ -105,18 +130,54 @@ export async function generateImage(connection: ImageConnection, prompt: string,
     if (host) body = JSON.stringify({
       model: host, instructions: editing ? 'Edit the supplied image(s) according to the user request, preserving unrelated details. The first image is the base; subsequent images are references.' : 'Use the selected image generation tool to generate one image from the user description.',
       input: [{ role: 'user', content: [{ type: 'input_text', text: prompt }, ...references.map(ref => ({ type: 'input_image', image_url: `data:${ref.mimeType};base64,${ref.bytes.toString('base64')}` }))] }],
-      tools: [{ type: 'image_generation', model: connection.model, ...(editing ? { action: 'edit' } : {}) }], tool_choice: { type: 'image_generation' }, store: false, stream: true,
+      tools: [{
+        ...(extraParams ?? {}),
+        type: 'image_generation',
+        model: connection.model,
+        ...(editing ? { action: 'edit' } : {}),
+        ...(size ? { size } : {}),
+        ...(customAspectRatio ? { aspect_ratio: customAspectRatio } : {}),
+        ...(quality ? { quality } : {}),
+        ...(seed !== undefined ? { seed } : {}),
+      }],
+      tool_choice: { type: 'image_generation' }, store: false, stream: true,
     })
     else if (editing) {
       const form = new FormData(); form.set('model', connection.model); form.set('prompt', prompt); form.set('n', '1')
+      if (size) form.set('size', size)
+      if (customAspectRatio) form.set('aspect_ratio', customAspectRatio)
+      if (quality && connection.model.toLowerCase() !== 'dall-e-2') form.set('quality', quality)
+      if (seed !== undefined) form.set('seed', String(seed))
       if (connection.model.toLowerCase() === 'dall-e-2') form.set('response_format', 'b64_json')
+      if (extraParams) {
+        for (const [k, v] of Object.entries(extraParams)) {
+          if (k === 'model' || k === 'prompt' || k === 'image' || k === 'image[]' || v === undefined || v === null) continue
+          if (Array.isArray(v)) {
+            for (const item of v) {
+              if (item !== undefined && item !== null) form.append(k, typeof item === 'object' ? JSON.stringify(item) : String(item))
+            }
+          } else {
+            form.set(k, typeof v === 'object' ? JSON.stringify(v) : String(v))
+          }
+        }
+      }
       for (const [index, ref] of references.entries()) {
         const ext = ref.mimeType === 'image/jpeg' ? 'jpg' : ref.mimeType.slice(6)
         form.append(references.length === 1 ? 'image' : 'image[]', new Blob([new Uint8Array(ref.bytes)], { type: ref.mimeType }), `reference-${index + 1}.${ext}`)
       }
       // The native encoder must own the multipart boundary, even for gateways with custom headers.
       requestHeaders.delete('content-type'); body = form
-    } else body = JSON.stringify({ model: connection.model, prompt, n: 1, ...(/^dall-e-(2|3)$/i.test(connection.model) ? { response_format: 'b64_json' } : {}) })
+    } else body = JSON.stringify({
+      ...(extraParams ?? {}),
+      model: connection.model,
+      prompt,
+      n: 1,
+      ...(size ? { size } : {}),
+      ...(customAspectRatio ? { aspect_ratio: customAspectRatio } : {}),
+      ...(quality && !/^dall-e-2$/i.test(connection.model) ? { quality } : {}),
+      ...(seed !== undefined ? { seed } : {}),
+      ...(/^dall-e-(2|3)$/i.test(connection.model) ? { response_format: 'b64_json' } : {}),
+    })
     const response = await fetch(target, { method: 'POST', headers: requestHeaders, redirect: 'error', signal: deadline, body })
     if (!response.ok) { await response.body?.cancel(); return upstreamFailure(response.status, !!host, editing) }
     let bytes: Buffer

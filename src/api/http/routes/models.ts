@@ -1,5 +1,7 @@
 import OpenAI from 'openai'
-import { checkedImageHostModel, checkedModelKind, ImageHostModelError, modelKindOf, type ModelKind } from '../../../core/model-kind.js'
+import { checkedImageHostModel, checkedModelKind, ImageHostModelError, isMediaModelKind, modelKindOf, type ModelKind } from '../../../core/model-kind.js'
+import { checkedMediaConfig, getDeclaredMediaCapabilities, MediaModelConfigError, probeMediaConnection, type MediaModelConfig } from '../../../core/media-models.js'
+import { listModelVerifications, recordModelVerification, resetModelVerification, type ModelVerificationRecord } from '../../../storage/models/verification-state.js'
 import { ImageGenerationError, ImageMetadataUnavailableError, probeImageConnection } from '../../../core/image-generation/client.js'
 import { ImageRequestHeaderError, readImageHeaderPatch, resolveImageHeaders, type ImageHeaderPatch } from '../../../core/image-generation/request-headers.js'
 import type { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify'
@@ -16,19 +18,21 @@ import { ModelGatewayStore, resolveModelGatewayCredential } from '../../../stora
 
 type ApiFormatInput = ApiFormat | null | ''
 
-function presentModel({ apiKey, extraHeaders, ...metadata }: ModelForUse) {
+function presentModel({ apiKey, extraHeaders, ...metadata }: ModelForUse, verification?: ModelVerificationRecord) {
   return presentCatalogModel({ ...metadata, apiKeyHint: apiKey ? '...' + apiKey.slice(-4) : '',
-    ...(extraHeaders ? { extraHeaderNames: Object.keys(extraHeaders).sort() } : {}) })
+    ...(extraHeaders ? { extraHeaderNames: Object.keys(extraHeaders).sort() } : {}) }, verification)
 }
 
-function presentCatalogModel({ apiKeyHint, ...model }: ModelCatalogEntry) {
+function presentCatalogModel({ apiKeyHint, ...model }: ModelCatalogEntry, verification?: ModelVerificationRecord) {
   const resolvedCapabilities = resolveCapabilities({
     model: model.modelId, baseUrl: model.baseUrl, provider: model.provider, apiFormat: model.apiFormat,
     dbOverrides: model.capabilities,
   })
+  const kind = modelKindOf(model)
+  const declaredMediaCapabilities = getDeclaredMediaCapabilities(model)
   return {
     ...model,
-    modelKind: modelKindOf(model),
+    modelKind: kind,
     capabilityOverrides: model.capabilities ?? null,
     resolvedCapabilities,
     // Runtime policy is independent of a provider's true capability and must
@@ -36,6 +40,10 @@ function presentCatalogModel({ apiKeyHint, ...model }: ModelCatalogEntry) {
     effectiveContextWindow: effectiveContextWindow(resolvedCapabilities.contextWindow),
     // Read alias for existing chat consumers; never write resolved values back as overrides.
     capabilities: resolvedCapabilities,
+    ...(declaredMediaCapabilities ? { declaredMediaCapabilities } : {}),
+    verificationLevel: verification?.level ?? 'inferred',
+    ...(verification?.verificationMethod ? { verificationMethod: verification.verificationMethod } : {}),
+    ...(verification?.updatedAt ? { verifiedAt: verification.updatedAt } : {}),
     apiKey: apiKeyHint,
   }
 }
@@ -53,7 +61,7 @@ function modelReadFailure(error: unknown, request: FastifyRequest, reply: Fastif
 }
 
 function modelWriteFailure(error: unknown, request: FastifyRequest, reply: FastifyReply) {
-  if (error instanceof ImageHostModelError || error instanceof ImageRequestHeaderError) return reply.code(400).send(fail(40001, error.message))
+  if (error instanceof ImageHostModelError || error instanceof ImageRequestHeaderError || error instanceof MediaModelConfigError) return reply.code(400).send(fail(40001, error.message))
   if (error instanceof ModelCredentialError) return modelReadFailure(error, request, reply)
   if (error instanceof ModelIdentityConflictError) {
     return reply.code(409).send(fail(40901, error.message, {
@@ -103,13 +111,20 @@ export async function modelsRoutes(fastify: FastifyInstance) {
   fastify.get('/api/v1/models', async (request, reply) => {
     const tenantId = getTenantId(request)
     try {
-      const [saved, gateways] = await Promise.all([store.getModelCatalog(tenantId), new ModelGatewayStore().getModels(tenantId)])
-      return reply.send(success([...saved.map(presentCatalogModel), ...gateways.map(presentModel)]))
+      const [saved, gateways, verifications] = await Promise.all([
+        store.getModelCatalog(tenantId),
+        new ModelGatewayStore().getModels(tenantId),
+        listModelVerifications(tenantId),
+      ])
+      return reply.send(success([
+        ...saved.map(m => presentCatalogModel(m, verifications.get(m.id))),
+        ...gateways.map(m => presentModel(m, verifications.get(m.id))),
+      ]))
     } catch (error) { return modelReadFailure(error, request, reply) }
   })
 
   // 3. POST /api/v1/models
-  fastify.post<{ Body: { provider: string; modelId: string; modelKind?: ModelKind; imageHostModel?: string | null; apiKey?: string; extraHeaders?: unknown; baseUrl: string; apiFormat?: ApiFormatInput; displayName?: string; version?: string; capabilities?: CapabilityOverridePatch | null; capabilityOverrides?: CapabilityOverridePatch | null } }>(
+  fastify.post<{ Body: { provider: string; modelId: string; modelKind?: ModelKind; imageHostModel?: string | null; mediaConfig?: MediaModelConfig | null; apiKey?: string; extraHeaders?: unknown; baseUrl: string; apiFormat?: ApiFormatInput; displayName?: string; version?: string; capabilities?: CapabilityOverridePatch | null; capabilityOverrides?: CapabilityOverridePatch | null } }>(
     '/api/v1/models',
     async (request, reply) => {
       const authContext = (request as any).authContext
@@ -119,12 +134,14 @@ export async function modelsRoutes(fastify: FastifyInstance) {
       const tenantId = getTenantId(request)
       const { provider, modelId, apiKey, baseUrl, displayName, version } = request.body
       let modelKind: ModelKind | undefined
+      let mediaConfig: MediaModelConfig | null | undefined
       let capabilities: ModelCapabilities | null
       let apiFormat: ApiFormat
       try {
         apiFormat = normalizeApiFormat(request.body.apiFormat)
         modelKind = checkedModelKind(request.body.modelKind)
         checkedImageHostModel({ modelId, modelKind }, request.body.imageHostModel)
+        mediaConfig = checkedMediaConfig({ modelId, modelKind, provider }, request.body.mediaConfig)
         capabilities = mergeCapabilityOverrides(null, capabilityPatchFromInput(request.body))
       } catch (error) {
         return reply.code(400).send(fail(40001, error instanceof Error ? error.message : 'Invalid capability overrides'))
@@ -141,19 +158,21 @@ export async function modelsRoutes(fastify: FastifyInstance) {
       try {
         const headerPatch = readImageHeaderPatch(request.body.extraHeaders, false)
         const extraHeaders = headerPatch && resolveImageHeaders({ modelId, modelKind, imageHostModel: request.body.imageHostModel, baseUrl }, apiKey ?? '', headerPatch)
+        const resolvedKind = modelKindOf({ modelId, modelKind })
         const newModel = await store.createModel({
           tenantId,
           provider,
           modelId,
           modelKind,
           imageHostModel: request.body.imageHostModel,
+          mediaConfig,
           apiKey: apiKey ?? '',
           extraHeaders,
           baseUrl,
           apiFormat,
           displayName,
-          // Saving a drawing connection makes it usable immediately, in the same write as its credentials.
-          isEnabled: modelKindOf({ modelId, modelKind }) === 'image',
+          // Saving a media connection makes it usable immediately, in the same write as its credentials.
+          isEnabled: isMediaModelKind(resolvedKind),
           version,
           capabilities: capabilities ?? null,
         })
@@ -165,7 +184,7 @@ export async function modelsRoutes(fastify: FastifyInstance) {
   )
 
   // 4. PUT /api/v1/models/:id
-  fastify.put<{ Params: { id: string }, Body: { isEnabled?: boolean; modelKind?: ModelKind; imageHostModel?: string | null; apiKey?: string | null; extraHeaders?: unknown; baseUrl?: string; apiFormat?: ApiFormatInput; displayName?: string; version?: string; capabilities?: CapabilityOverridePatch | null; capabilityOverrides?: CapabilityOverridePatch | null } }>(
+  fastify.put<{ Params: { id: string }, Body: { isEnabled?: boolean; modelKind?: ModelKind; imageHostModel?: string | null; mediaConfig?: MediaModelConfig | null; apiKey?: string | null; extraHeaders?: unknown; baseUrl?: string; apiFormat?: ApiFormatInput; displayName?: string; version?: string; capabilities?: CapabilityOverridePatch | null; capabilityOverrides?: CapabilityOverridePatch | null } }>(
     '/api/v1/models/:id',
     async (request, reply) => {
       const authContext = (request as any).authContext
@@ -198,7 +217,17 @@ export async function modelsRoutes(fastify: FastifyInstance) {
         if (!updated) {
           return reply.code(404).send(fail(40400, 'Model not found.'))
         }
-        return reply.code(200).send(success(presentModel(updated)))
+        if (
+          data.baseUrl !== undefined ||
+          data.apiKey !== undefined ||
+          data.mediaConfig !== undefined ||
+          data.imageHostModel !== undefined ||
+          data.modelKind !== undefined
+        ) {
+          await resetModelVerification(tenantId, id)
+        }
+        const verifications = await listModelVerifications(tenantId)
+        return reply.code(200).send(success(presentModel(updated, verifications.get(updated.id))))
       } catch (error) {
         return modelWriteFailure(error, request, reply)
       }
@@ -216,11 +245,12 @@ export async function modelsRoutes(fastify: FastifyInstance) {
       const tenantId = getTenantId(request)
     const { id } = request.params
     await store.deleteModel(id, tenantId)
+    await resetModelVerification(tenantId, id)
     return reply.code(200).send(success({ id }))
   })
 
   // 6. POST /api/v1/models/{id}/test
-  fastify.post<{ Params: { id: string }, Body?: { provider?: string, modelId?: string, modelKind?: ModelKind, imageHostModel?: string | null, apiKey?: string | null, extraHeaders?: unknown, baseUrl?: string, apiFormat?: ApiFormatInput } }>('/api/v1/models/:id/test', async (request, reply) => {
+  fastify.post<{ Params: { id: string }, Body?: { provider?: string, modelId?: string, modelKind?: ModelKind, imageHostModel?: string | null, mediaConfig?: MediaModelConfig | null, apiKey?: string | null, extraHeaders?: unknown, baseUrl?: string, apiFormat?: ApiFormatInput } }>('/api/v1/models/:id/test', async (request, reply) => {
     const tenantId = getTenantId(request)
     const { id } = request.params
     const suppliedKey = request.body?.apiKey
@@ -240,7 +270,7 @@ export async function modelsRoutes(fastify: FastifyInstance) {
       try { gatewayModel = await gatewayStore.getModelById(id, tenantId) }
       catch (error) { return modelReadFailure(error, request, reply) }
       if (!gatewayModel && id !== 'new') return reply.code(404).send(fail(40400, 'Model not found.'))
-      if (gatewayModel && Object.keys(request.body ?? {}).some(key => ['provider', 'modelId', 'modelKind', 'imageHostModel', 'apiKey', 'extraHeaders', 'baseUrl', 'apiFormat'].includes(key))) {
+      if (gatewayModel && Object.keys(request.body ?? {}).some(key => ['provider', 'modelId', 'modelKind', 'imageHostModel', 'mediaConfig', 'apiKey', 'extraHeaders', 'baseUrl', 'apiFormat'].includes(key))) {
         return reply.code(400).send(fail(40001, '网关模型的连接配置由所属网关统一管理，不能在模型测试中覆盖。'))
       }
     }
@@ -254,10 +284,15 @@ export async function modelsRoutes(fastify: FastifyInstance) {
     const modelId = gatewayModel?.modelId || request.body?.modelId || model?.modelId || 'test'
     let modelKind: ModelKind
     let imageHostModel: string | null | undefined
+    let mediaConfig: MediaModelConfig | null | undefined
     let apiFormat: ApiFormat
     try {
       modelKind = modelKindOf({ modelId, modelKind: gatewayModel?.modelKind ?? checkedModelKind(request.body?.modelKind) ?? model?.modelKind })
       imageHostModel = checkedImageHostModel({ modelId, modelKind }, gatewayModel ? gatewayModel.imageHostModel : request.body?.imageHostModel !== undefined ? request.body.imageHostModel : modelKind === 'image' ? model?.imageHostModel : undefined)
+      const rawMediaConfig = request.body?.mediaConfig !== undefined
+        ? request.body.mediaConfig
+        : model && modelKindOf(model) === modelKind ? model.mediaConfig : undefined
+      mediaConfig = modelKind === 'chat' ? undefined : checkedMediaConfig({ modelId, modelKind, provider }, rawMediaConfig)
       apiFormat = normalizeApiFormat(gatewayModel?.apiFormat ?? (request.body?.apiFormat !== undefined ? request.body.apiFormat : model?.apiFormat))
     } catch (error) {
       return reply.code(400).send(fail(40001, error instanceof Error ? error.message : 'Invalid API format'))
@@ -266,6 +301,13 @@ export async function modelsRoutes(fastify: FastifyInstance) {
     // Temporary test overrides must satisfy the same trust boundary as persisted endpoints.
     if (!isValidChatCompletionsEndpoint(baseUrl)) {
       return reply.code(400).send(fail(40001, 'Invalid base URL. Use an http(s) URL without credentials or a fragment.'))
+    }
+    if (model && replacementKey === undefined && Boolean(model.apiKey) && request.body?.baseUrl) {
+      const storedUrl = model.baseUrl?.trim().replace(/\/+$/, '') ?? ''
+      const requestedUrl = request.body.baseUrl.trim().replace(/\/+$/, '')
+      if (storedUrl !== requestedUrl) {
+        return reply.code(400).send(fail(40001, '修改服务地址测试连接时，请重新提供 API Key，不能将已保存凭据发送到新的地址。'))
+      }
     }
 
     let extraHeaders = gatewayCredential?.extraHeaders
@@ -280,11 +322,26 @@ export async function modelsRoutes(fastify: FastifyInstance) {
     }
 
     // Use a short timeout for test
+    const isTestingSavedRecordUnchanged =
+      id !== 'new' &&
+      !request.body?.baseUrl &&
+      !request.body?.modelId &&
+      replacementKey === undefined
     try {
       const start = Date.now()
       if (modelKind === 'image') {
         await probeImageConnection({ model: modelId, imageHostModel, apiKey, baseUrl, apiFormat, extraHeaders })
+        if (isTestingSavedRecordUnchanged) {
+          await recordModelVerification(tenantId, id, 'connection_verified', 'image-metadata')
+        }
         return reply.code(200).send(success({ latency: Date.now() - start, success: true, verification: 'image-metadata' }))
+      }
+      if (modelKind === 'video' || modelKind === 'audio') {
+        const probe = await probeMediaConnection({ modelKind, modelId, provider, baseUrl, apiKey, mediaConfig })
+        if (probe.success && isTestingSavedRecordUnchanged) {
+          await recordModelVerification(tenantId, id, 'connection_verified', probe.verification)
+        }
+        return reply.code(200).send(success(probe))
       }
       const response = await createLLMAdapter({
         provider,
@@ -297,7 +354,10 @@ export async function modelsRoutes(fastify: FastifyInstance) {
       if (!response.content?.trim() && !response.toolCalls?.length) throw new Error('模型返回了空响应，无法确认连接可用。')
 
       const latency = Date.now() - start
-      
+      if (isTestingSavedRecordUnchanged) {
+        await recordModelVerification(tenantId, id, 'live_tested', 'chat-completion')
+      }
+
       return reply.code(200).send(success({
         latency,
         thinkingSupported: !!response.reasoningContent,

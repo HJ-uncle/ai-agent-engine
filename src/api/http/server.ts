@@ -45,7 +45,10 @@ import { utilityRoutes } from './routes/utility.js'
 import { commandJobRoutes } from './routes/command-jobs.js'
 import { browserRoutes } from './routes/browser.js'
 import { workbenchRoutes } from './routes/workbench.js'
+import { mediaRoutes } from './routes/media.js'
 import { commandJobs } from '../../core/command-jobs/index.js'
+import { mediaJobs } from '../../core/media-jobs/index.js'
+import { timelineExporter } from '../../core/media-export/index.js'
 import { closeKnowledgeDb } from '../../storage/knowledge/db.js'
 import { cronScheduler } from '../../scheduler/cron-scheduler.js'
 import { configureRequestAuthentication, isRequestAuthenticationRequired, globalRequestMiddleware, loggingMiddleware, authMiddlewareHook, type RequestAuthenticationStartup } from './middleware.js'
@@ -81,6 +84,8 @@ export async function buildServer(startup: RequestAuthenticationStartup = {}, pa
   fastify.addHook('onRequest', loggingMiddleware)
   fastify.addHook('onRequest', authMiddlewareHook)
   await commandJobs.initialize()
+  await mediaJobs.initialize()
+  await timelineExporter.initialize()
   await initializeOwnedExecutionStartup()
   let ownedShutdown: Promise<void> | undefined
   // SSE replies cannot finish until their producers stop. Fastify's onClose
@@ -92,6 +97,7 @@ export async function buildServer(startup: RequestAuthenticationStartup = {}, pa
         observeShutdownStage(logger, 'http.executions.stop', () => stopAllOwnedExecutions()),
         observeShutdownStage(logger, 'http.terminals.stop', () => terminalManager.killAll()),
         observeShutdownStage(logger, 'http.commands.stop', () => commandJobs.shutdown('Engine shutdown')),
+        observeShutdownStage(logger, 'http.media.stop', () => mediaJobs.shutdown()),
       ])
       const failures = results.filter((result): result is PromiseRejectedResult => result.status === 'rejected')
       if (failures.length) throw new AggregateError(failures.map(result => result.reason), 'Engine owned resources failed to shut down')
@@ -161,6 +167,7 @@ export async function buildServer(startup: RequestAuthenticationStartup = {}, pa
     await api.register(commandJobRoutes)
     await api.register(browserRoutes)
     await api.register(workbenchRoutes)
+    await api.register(mediaRoutes)
     await api.register(configRoutes)
   }, { prefix: '/api/v1' })
 

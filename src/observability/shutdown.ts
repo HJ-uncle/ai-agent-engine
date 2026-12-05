@@ -2,7 +2,7 @@
 export const SHUTDOWN_STAGES = [
   'engine.shutdown', 'engine.consolidator.stop', 'engine.skills.stop',
   'http.server.close', 'http.owned.stop', 'http.cron.stop', 'http.executions.stop',
-  'http.terminals.stop', 'http.commands.stop', 'http.onClose', 'sqlite.knowledge.close',
+  'http.terminals.stop', 'http.commands.stop', 'http.media.stop', 'http.onClose', 'sqlite.knowledge.close',
   'maintenance.audit.stop', 'maintenance.history.stop', 'sqlite.memory.close', 'sqlite.main.close',
 ] as const
 export type ShutdownStage = typeof SHUTDOWN_STAGES[number]

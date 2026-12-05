@@ -1,7 +1,8 @@
 import type { AgentContext, Tool, ToolResult } from '../agent-context/types.js'
 import type { ChatAttachmentInput } from '../attachment-input.js'
 import type { WorkspaceBindingSnapshot } from '../../workspace/manager.js'
-import { modelKindOf } from '../model-kind.js'
+import { modelKindOf, type ImageEditBase } from '../model-kind.js'
+import type { ImageMediaConfig } from '../media-models.js'
 import { ModelCredentialError } from '../../utils/encryption.js'
 import { ModelGatewayStore, resolveModelGatewayCredential } from '../../storage/models/model-gateways.js'
 import { ModelsStore } from '../../storage/sqlite/models.js'
@@ -36,6 +37,7 @@ export async function resolveDelegatedImageConnection(
       baseUrl: model.baseUrl,
       imageHostModel: model.imageHostModel,
       apiFormat: model.apiFormat,
+      mediaConfig: (model.mediaConfig ?? undefined) as ImageMediaConfig | undefined,
       ...credential
     }
   } catch (err) {
@@ -50,7 +52,8 @@ export function createDelegatedImageTool(
   ref: string,
   connection: ImageConnection,
   binding: Readonly<WorkspaceBindingSnapshot>,
-  attachments: readonly ChatAttachmentInput[] = []
+  attachments: readonly ChatAttachmentInput[] = [],
+  imageEditBase?: ImageEditBase
 ): Tool {
   const tool: Tool = {
     name: 'generate_image',
@@ -128,7 +131,9 @@ export function createDelegatedImageTool(
           connection,
           binding,
           attachments.filter((file) => isSupportedImageAttachment(file) || /^image\//i.test(file.type ?? '')),
-          verify
+          verify,
+          false,
+          imageEditBase
         )
         const paths =
           out.result?.items

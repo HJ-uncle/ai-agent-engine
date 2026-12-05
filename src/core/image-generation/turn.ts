@@ -18,6 +18,7 @@ import { readOldSnapshot, commitWriteChangeWithReceipt } from '../../tools/file/
 import { generateImage, type ImageConnection, type ImageReference, ImageGenerationError } from './client.js'
 import { resolveImageInputs } from './references.js'
 import type { ChatAttachmentInput } from '../attachment-input.js'
+import type { ImageEditBase } from '../model-kind.js'
 
 /** Generated names belong to the engine. No prompt, provider path or redirect may select a file. */
 function imageDirectory(ctx: AgentContext, binding: Readonly<WorkspaceBindingSnapshot>): string {
@@ -85,7 +86,8 @@ export async function executeImageBatch(
   binding: Readonly<WorkspaceBindingSnapshot>,
   attachments: readonly ChatAttachmentInput[] = [],
   checkConnection?: () => Promise<ImageConnection>,
-  shareOriginal = false
+  shareOriginal = false,
+  imageEditBase?: ImageEditBase
 ): Promise<ImageBatchExecution> {
   const owner = ctx.executionOwner
   if (!owner || !ctx.assistantMessageId) throw new ImageGenerationError('没有可交付图片的主会话。')
@@ -134,11 +136,14 @@ export async function executeImageBatch(
       check()
       // After frame 1 a sequence sends just the real preceding output, which already incorporates the originals.
       // Reuploading all four originals here would exceed the provider input limit and obscure the real lineage.
-      const files = index > 1 && frame.useLastImage ? [] : attachments
+      const chainedFollowup = index > 1 && frame.useLastImage === true
+      const files = chainedFollowup ? [] : attachments
+      const frameEditBase = chainedFollowup ? undefined : imageEditBase
+      const frameUseLastImage = frameEditBase ? false : frame.useLastImage === true || shareOriginal
       const inputs =
         shareOriginal && originalInputs
           ? originalInputs
-          : await resolveImageInputs(ctx, binding, files, frame.useLastImage === true || shareOriginal)
+          : await resolveImageInputs(ctx, binding, files, frameUseLastImage, frameEditBase)
       if (shareOriginal) originalInputs = inputs
       const generated = await generateWorkspaceImage(ctx, frame.prompt, currentConnection, binding, inputs)
       generated.guard.assertCurrent()
@@ -180,7 +185,8 @@ export async function* runImageTurn(
   metadata: Record<string, unknown> | undefined,
   binding: Readonly<WorkspaceBindingSnapshot>,
   attachments?: readonly ChatAttachmentInput[],
-  batch?: DirectImageBatch
+  batch?: DirectImageBatch,
+  imageEditBase?: ImageEditBase
 ): AsyncGenerator<string> {
   if (!ctx.executionOwner || !ctx.rootRunId || !ctx.turnId || !ctx.userMessageId || !ctx.assistantMessageId)
     throw new ImageGenerationError('没有可交付图片的会话，请开启新的 Work 对话。')
@@ -214,7 +220,8 @@ export async function* runImageTurn(
     binding,
     attachments,
     undefined,
-    shareOriginal
+    shareOriginal,
+    imageEditBase
   )
   for (const change of output.changes) yield '\x00__file_change__' + JSON.stringify(change)
   if (!output.result) throw new ImageGenerationError(output.errors.join('；') || '没有生成图片。')

@@ -207,7 +207,12 @@ export class SqliteModelGatewaysStore implements ModelGatewaysStore {
   private ready?: Promise<void>
 
   private async ensure(): Promise<void> {
-    this.ready ??= import('../sqlite/migrations/039_model_gateways.js').then(({ up }) => up(getDb())).then(async () => (await import('../sqlite/migrations/040_model_kind.js')).up(getDb())).then(async () => (await import('../sqlite/migrations/041_image_host_model.js')).up(getDb())).catch(error => { this.ready = undefined; throw error })
+    this.ready ??= import('../sqlite/migrations/039_model_gateways.js')
+      .then(({ up }) => up(getDb()))
+      .then(async () => (await import('../sqlite/migrations/040_model_kind.js')).up(getDb()))
+      .then(async () => (await import('../sqlite/migrations/041_image_host_model.js')).up(getDb()))
+      .then(async () => (await import('../sqlite/migrations/043_multimodal_models.js')).up(getDb()))
+      .catch(error => { this.ready = undefined; throw error })
     return this.ready
   }
 

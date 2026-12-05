@@ -1,7 +1,7 @@
-import { IMAGE_TURN_CANNOT_CONTINUE, modelKindOf } from '../../../core/model-kind.js'
+import { IMAGE_TURN_CANNOT_CONTINUE, INVALID_IMAGE_EDIT_BASE, modelKindOf, requireImageEditBaseAttachment, requireImageEditBaseRoute, storedImageEditBase, type ImageEditBase } from '../../../core/model-kind.js'
 import { ImageGenerationError, MAX_IMAGE_REFERENCES } from '../../../core/image-generation/client.js'
 import { createDelegatedImageTool, resolveDelegatedImageConnection } from '../../../core/image-generation/delegated-tool.js'
-import { isSupportedImageAttachment } from '../../../core/image-generation/references.js'
+import { isSupportedImageAttachment, verifyImageEditBaseAttachment } from '../../../core/image-generation/references.js'
 import { trustBuiltinTool } from '../../../security/tool-policy.js'
 import { runImageTurn } from '../../../core/image-generation/turn.js'
 import { directPlan, type DirectImageBatch } from '../../../core/image-generation/batch-plan.js'
@@ -142,6 +142,8 @@ interface ChatBody {
   requiredImageHostModel?: string
   /** Separate tenant-owned connection used only if the ordinary model calls generate_image. */
   imageGenerationModelRef?: string
+  /** Explicit first-frame base attachment identity and exact byte digest for this turn. */
+  imageEditBase?: ImageEditBase
   /**
    * 子代理专用模型（可选）：subagent 工具未显式指定 model 时优先用它，
    * 再回退到主会话模型。用于「主对话强模型 + 子任务便宜模型」的省钱组合。
@@ -675,6 +677,21 @@ export async function chatRoutes(fastify: FastifyInstance, options: ChatRouteOpt
     try { normalizeToolkits(request.body.toolkits, toolProfile) }
     catch (error) { return reply.code(400).send(fail(40001, (error as Error).message)) }
     const runLifetime = getRequestRunLifetime(request)
+    if (request.body.imageEditBase !== undefined) {
+      if (request.body.toolResponse !== undefined || request.body.continuation !== undefined) {
+        return reply.code(400).send(fail(40001, INVALID_IMAGE_EDIT_BASE))
+      }
+      const parsedBase = storedImageEditBase(request.body.imageEditBase)
+      if (!parsedBase || typeof request.body.message !== 'string' || !Array.isArray(request.body.attachments)) {
+        return reply.code(400).send(fail(40001, INVALID_IMAGE_EDIT_BASE))
+      }
+      try {
+        requireImageEditBaseRoute(request.body.requiredModelKind, request.body.imageGenerationModelRef)
+        requireImageEditBaseAttachment(parsedBase, request.body.attachments)
+      } catch (error) {
+        return reply.code(400).send(fail(40001, error instanceof Error ? error.message : INVALID_IMAGE_EDIT_BASE))
+      }
+    }
     const continuation = prepareRootContinuation(request.body as unknown as Record<string, unknown>, { toolProfile, runLifetime, subagentProtocol })
     const continuationSubject = continuation ? controllerSubjectFromRequest(request) : undefined
     if (continuation && !continuationSubject) return reply.code(403).send(fail(40300, 'A verified user controller is required to continue this task'))
@@ -859,9 +876,13 @@ export async function chatRoutes(fastify: FastifyInstance, options: ChatRouteOpt
       inlineAgent: requestedInlineAgent, 
       inlineKnowledgeBases: requestedInlineKnowledgeBases, 
       inlineMemoriesXml: requestedInlineMemoriesXml,
-      metadata: requestedMetadata,
+      metadata: rawRequestedMetadata,
       extraHeaders: requestedExtraHeaders
     } = request.body
+    const imageEditBase = request.body.imageEditBase === undefined ? undefined : (storedImageEditBase(request.body.imageEditBase) ?? undefined)
+    const requestedMetadata = rawRequestedMetadata && typeof rawRequestedMetadata === 'object'
+      ? (({ imageEditBase: _ignored, ...rest }) => rest)(rawRequestedMetadata as Record<string, unknown>) as ChatBody['metadata']
+      : rawRequestedMetadata
 
     // Get tenant from auth context (set by auth middleware)
     const tenantId = getTenantId(request)
@@ -1305,7 +1326,11 @@ export async function chatRoutes(fastify: FastifyInstance, options: ChatRouteOpt
       throw error
     }
     const selectedRecord = gatewayModel ?? modelInfo
-    const imageModel = selectedRecord && modelKindOf(selectedRecord) === 'image' ? selectedRecord : undefined
+    const selectedKind = selectedRecord ? modelKindOf(selectedRecord) : undefined
+    if (selectedKind === 'video' || selectedKind === 'audio') {
+      return reply.code(409).send(fail(40900, `所选模型属于${selectedKind === 'video' ? '视频' : '音频'}生成连接，不能用于普通对话，请在画布媒体节点中使用或切换对话模型。`))
+    }
+    const imageModel = selectedRecord && selectedKind === 'image' ? selectedRecord : undefined
     // The catalog can change after the client's final check. Confirm the exact selected connection in this request.
     if (request.body.requiredModelKind === 'image' && (!imageModel || imageModel.id !== (requestedModelRef ?? requestedModel) ||
       (requestedModelRef && imageModel.modelId !== requestedModel))) {
@@ -1421,9 +1446,26 @@ export async function chatRoutes(fastify: FastifyInstance, options: ChatRouteOpt
       const ref = request.body.imageGenerationModelRef
       const connection = await resolveDelegatedImageConnection(tenantId, ref)
       if (connection) {
-        const tool = createDelegatedImageTool(tenantId, ref, connection, preparingWorkspace.snapshot, attachments)
+        const tool = createDelegatedImageTool(tenantId, ref, connection, preparingWorkspace.snapshot, attachments, imageEditBase)
         registry.register(trustBuiltinTool(tool, 'serial'))
         if (registry.has(tool.name)) toolCategories.builtinTools.push(tool.name)
+      }
+    }
+    if (imageEditBase && !resumeRecord) {
+      if (!imageModel && !registry.has('generate_image')) {
+        return reply.code(409).send(fail(40900, '当前对话未启用可用的出图连接，无法使用已指定的本轮底图。请检查模型设置或解除底图。'))
+      }
+      let baseFile: ChatAttachmentInput
+      try {
+        baseFile = requireImageEditBaseAttachment(imageEditBase, attachments ?? []) as ChatAttachmentInput
+      } catch (error) {
+        return reply.code(400).send(fail(40001, error instanceof Error ? error.message : INVALID_IMAGE_EDIT_BASE))
+      }
+      try {
+        await verifyImageEditBaseAttachment({ tenantId, sessionId, workspacePaths }, preparingWorkspace.snapshot, baseFile, imageEditBase, abortController.signal)
+      } catch (error) {
+        if (error instanceof ImageGenerationError) return reply.code(400).send(fail(40001, error.message))
+        throw error
       }
     }
     // 按用途指派的模型（客户端设置「子代理/轻任务模型」）：请求级下发，
@@ -1519,8 +1561,10 @@ export async function chatRoutes(fastify: FastifyInstance, options: ChatRouteOpt
     const officeExecutionPrompt = buildOfficeExecutionPrompt(toolProfile, registry, externalSkills)
     const editNote = imageEditing && attachments?.some(isSupportedImageAttachment)
       ? '\n用户要求编辑或合成图片时，直接调用 generate_image；它会读取、校验当前图片附件，无需先识图。' : ''
+    const baseNote = imageEditBase && registry.has('generate_image')
+      ? '\n本轮用户已明确指定底图，generate_image 的首帧会固定以该底图为基准，其余图片附件按顺序作为参考。' : ''
     const attachmentPrompt = attachments?.length
-      ? '\n\n## 本次消息已附带以下文件\n' + attachments.map(a => '- ' + attachmentDescription(a)).join('\n') + visionCapabilityNote + editNote : ''
+      ? '\n\n## 本次消息已附带以下文件\n' + attachments.map(a => '- ' + attachmentDescription(a)).join('\n') + visionCapabilityNote + editNote + baseNote : ''
     const { fullSystemPrompt, pureSystemPrompt, requestContext: memoryRequestContext } = buildChatSystemPrompts({
       base: baseSystemPrompt, rag: ragPrompt, memory: memoryRecallBlock, modelName: currentModelName,
       inlineMemories: inlineMemoriesBlock, contextWindow: effectiveContextWindow(modelCaps.contextWindow),
@@ -1579,7 +1623,7 @@ export async function chatRoutes(fastify: FastifyInstance, options: ChatRouteOpt
       try {
         preparingWorkspace.assertCurrent()
         // A future resume must use this turn's server-resolved kind, not a flag from the client or a changed catalog.
-        const admittedRequest = { ...request.body, modelKind: imageModel ? 'image' : undefined, workspacePaths: admittedWorkspacePaths, toolProfile, toolkits: selectedToolkits }
+        const admittedRequest = { ...request.body, metadata: requestedMetadata, modelKind: imageModel ? 'image' : undefined, workspacePaths: admittedWorkspacePaths, toolProfile, toolkits: selectedToolkits, ...(imageEditBase ? { imageEditBase } : {}) }
         if (continuation) {
           const accepted = await rootRunStore.continue(tenantId, continuation, continuationSubject, abortController.signal, registerRootPreparation)
           rootRun = accepted.run
@@ -1708,7 +1752,8 @@ export async function chatRoutes(fastify: FastifyInstance, options: ChatRouteOpt
           await publishObserved(() => streamBus.publish('\x00__user_message__' + JSON.stringify({ id: rootRun.userMessageId, role: 'user', content: message,
             conversationId: rootRun.turnId, createdAt: rootRun.createdAt,
             metadata: { ...requestedMetadata, rootRunId: rootRun.runId, turnId: rootRun.turnId,
-              attachments: attachments?.map(attachmentHistoryMetadata) } })))
+              attachments: attachments?.map(attachmentHistoryMetadata),
+              ...(imageEditBase ? { imageEditBase } : {}) } })))
         }
         const started = await withHistoryLock(tenantId, async () => {
           const current = await rootRunStore.get(tenantId, rootRun.runId)
@@ -1814,9 +1859,10 @@ export async function chatRoutes(fastify: FastifyInstance, options: ChatRouteOpt
           // A generation is one durable user turn with no ReAct loop or secondary model/utility call.
           await publishRun(await rootRunStore.update(tenantId, rootRun.runId, { actualModelId: imageModel.modelId }, attemptId))
           const connection = { model: imageModel.modelId, imageHostModel: imageModel.imageHostModel, baseUrl: imageModel.baseUrl, apiFormat: imageModel.apiFormat,
+            mediaConfig: (imageModel.mediaConfig ?? undefined) as any,
             apiKey: gatewayModel ? gatewayCredential?.apiKey : imageModel.apiKey, extraHeaders: gatewayModel ? gatewayCredential?.extraHeaders : modelInfo?.extraHeaders }
           yield* runImageTurn(ctx, messageText.trim(), connection, admittedInputContent ?? (keyedAdmission ? keyedAdmission.userContent : message) ?? messageText,
-            { ...requestedMetadata, ...(attachments?.length ? { attachments: attachments.map(attachmentHistoryMetadata) } : {}) }, preparingWorkspace.snapshot, attachments, request.body.imageBatch)
+            { ...requestedMetadata, ...(attachments?.length ? { attachments: attachments.map(attachmentHistoryMetadata) } : {}), ...(imageEditBase ? { imageEditBase } : {}) }, preparingWorkspace.snapshot, attachments, request.body.imageBatch, imageEditBase)
           return
         }
 
@@ -1879,7 +1925,8 @@ export async function chatRoutes(fastify: FastifyInstance, options: ChatRouteOpt
           reasoningEffort: effectiveReasoningEffort,
           displayContent: admittedInputContent ?? (keyedAdmission ? keyedAdmission.userContent : message || null),
           metadata: { ...requestedMetadata,
-            attachments: attachments?.map(attachmentHistoryMetadata) },
+            attachments: attachments?.map(attachmentHistoryMetadata),
+            ...(imageEditBase ? { imageEditBase } : {}) },
         })
         const pipeline = createPipeline([])
 

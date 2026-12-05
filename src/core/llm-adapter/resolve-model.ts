@@ -41,6 +41,13 @@ export async function resolveModelConfig({tenantId, model, parent, overrides}: R
   const gatewayRecord = requested ? await gatewayStore.getModelById(requested, tenantId) : null
   if (gatewayRecord && !gatewayRecord.isEnabled) throw new Error('该网关模型未启用，请先启用后重试。')
   const record = gatewayRecord ? undefined : await findModelForUse(store, tenantId, requested, true)
+  const selected = gatewayRecord ?? record
+  if (selected) {
+    const selectedKind = modelKindOf(selected)
+    if (selectedKind === 'video' || selectedKind === 'audio') {
+      throw new Error(`此${selectedKind === 'video' ? '视频' : '音频'}模型不能用于对话请求，请选择对话模型。`)
+    }
+  }
   if ((gatewayRecord && gatewayRecord.apiFormat !== 'openai-responses' && modelKindOf(gatewayRecord) === 'image') || record?.extraHeaders) {
     throw new Error('此 Images API 连接不能用于聊天请求，请选择对话模型。')
   }

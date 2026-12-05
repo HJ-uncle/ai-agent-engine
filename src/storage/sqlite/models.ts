@@ -1,4 +1,5 @@
-import { checkedImageHostModel, checkedModelKind, type ModelKind } from '../../core/model-kind.js'
+import { checkedImageHostModel, checkedModelKind, modelKindOf, type ModelKind } from '../../core/model-kind.js'
+import { checkedMediaConfig, type MediaModelConfig } from '../../core/media-models.js'
 import { getDb } from './db.js'
 import { v4 as uuidv4 } from 'uuid'
 import { encrypt } from '../../utils/encryption.js'
@@ -34,6 +35,7 @@ export interface ModelConfig {
   modelId: string
   modelKind?: ModelKind
   imageHostModel?: string | null
+  mediaConfig?: MediaModelConfig | null
   apiKey: string
   baseUrl: string
   apiFormat?: ApiFormat
@@ -69,6 +71,19 @@ function modelMetadata(row: Row): ModelMetadata {
     }
   }
 
+  let mediaConfig: MediaModelConfig | null = null
+  const mediaRaw = row['media_config']
+  if (mediaRaw && typeof mediaRaw === 'string') {
+    try {
+      mediaConfig = checkedMediaConfig(
+        { modelId: row['model_id'] as string, modelKind: row['model_kind'], provider: row['provider'] as string },
+        JSON.parse(mediaRaw),
+      ) ?? null
+    } catch {
+      mediaConfig = null
+    }
+  }
+
   return {
     id: row['id'] as string,
     tenantId: row['tenant_id'] as string,
@@ -78,6 +93,7 @@ function modelMetadata(row: Row): ModelMetadata {
     apiFormat: normalizeApiFormat(row['api_format']),
     modelKind: checkedModelKind(row['model_kind']),
     imageHostModel: checkedImageHostModel({ modelId: row['model_id'] as string, modelKind: row['model_kind'] }, row['image_host_model']),
+    ...(mediaConfig ? { mediaConfig } : {}),
     displayName: row['display_name'] as string | undefined,
     isEnabled: Boolean(row['is_enabled']),
     version: row['version'] as string | undefined,
@@ -146,14 +162,15 @@ export class SqliteModelsStore {
     // The identity constraint includes tombstones. Restore only a deleted row
     // atomically; a live identity must never become an implicit overwrite,
     // including when two callers create or restore it at the same time.
+    const mediaConfig = checkedMediaConfig(data, data.mediaConfig)
     const result = await db.execute({
-      sql: `INSERT INTO models (id, tenant_id, provider, model_id, api_key, base_url, display_name, is_enabled, version, capabilities, api_format, model_kind, image_host_model, image_headers)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      sql: `INSERT INTO models (id, tenant_id, provider, model_id, api_key, base_url, display_name, is_enabled, version, capabilities, api_format, model_kind, image_host_model, image_headers, media_config)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             ON CONFLICT(tenant_id, provider, model_id) DO UPDATE SET
               api_key = excluded.api_key, base_url = excluded.base_url,
               display_name = excluded.display_name, is_enabled = excluded.is_enabled,
               version = excluded.version, capabilities = excluded.capabilities, api_format = excluded.api_format, model_kind = excluded.model_kind, image_host_model = excluded.image_host_model,
-              image_headers = excluded.image_headers, deleted_at = NULL, updated_at = unixepoch()
+              image_headers = excluded.image_headers, media_config = excluded.media_config, deleted_at = NULL, updated_at = unixepoch()
             WHERE models.deleted_at IS NOT NULL
             RETURNING *`,
       args: [
@@ -162,6 +179,7 @@ export class SqliteModelsStore {
         data.capabilities ? JSON.stringify(data.capabilities) : null,
         normalizeApiFormat(data.apiFormat), checkedModelKind(data.modelKind) ?? null,
         checkedImageHostModel(data, data.imageHostModel) ?? null, encryptedHeaders,
+        mediaConfig ? JSON.stringify(mediaConfig) : null,
       ]
     })
 
@@ -177,7 +195,7 @@ export class SqliteModelsStore {
 
   async updateModel(id: string, tenantId: string, data: ModelUpdate): Promise<ModelForUse | null> {
     const db = getDb()
-    const readsConnection = Boolean(data.baseUrl || data.extraHeaders !== undefined || data.apiKey === null || data.modelKind !== undefined || data.imageHostModel !== undefined)
+    const readsConnection = Boolean(data.baseUrl || data.extraHeaders !== undefined || data.apiKey === null || data.modelKind !== undefined || data.imageHostModel !== undefined || data.mediaConfig !== undefined)
     if (!readsConnection) return this.writeModelUpdate(db, id, tenantId, data)
     const tx = await db.transaction('write')
     try {
@@ -196,16 +214,21 @@ export class SqliteModelsStore {
     const capabilityPatch = capabilityPatchFromInput(data)
     const updates: string[] = []
     const args: InValue[] = []
-    const connectionChanged = Boolean(data.baseUrl || data.extraHeaders !== undefined || data.apiKey === null || data.modelKind !== undefined || data.imageHostModel !== undefined)
+    const connectionChanged = Boolean(data.baseUrl || data.extraHeaders !== undefined || data.apiKey === null || data.modelKind !== undefined || data.imageHostModel !== undefined || data.mediaConfig !== undefined)
     if (connectionChanged) {
       const { rows } = await db.execute('SELECT * FROM models WHERE id = ? AND tenant_id = ? AND deleted_at IS NULL', [id, tenantId])
       const row = rows[0]
       if (!row) return null
       const current = modelMetadata(row)
       const next = { ...current, baseUrl: data.baseUrl || current.baseUrl, modelKind: data.modelKind ?? current.modelKind }
-      if (data.imageHostModel !== undefined || data.modelKind === 'chat') {
+      if (data.imageHostModel !== undefined || (data.modelKind !== undefined && modelKindOf(next) !== 'image')) {
         next.imageHostModel = checkedImageHostModel(next, data.imageHostModel ?? null)
         updates.push('image_host_model = ?'); args.push(next.imageHostModel ?? null)
+      }
+      if (data.mediaConfig !== undefined || (data.modelKind !== undefined && modelKindOf(next) !== modelKindOf(current))) {
+        const nextMedia = data.mediaConfig !== undefined ? checkedMediaConfig(next, data.mediaConfig) : null
+        next.mediaConfig = nextMedia ?? null
+        updates.push('media_config = ?'); args.push(nextMedia ? JSON.stringify(nextMedia) : null)
       }
       const headers = updateEncryptedImageHeaders(current, next, row.api_key, row.image_headers, data)
       if (headers !== undefined) { updates.push('image_headers = ?'); args.push(headers) }

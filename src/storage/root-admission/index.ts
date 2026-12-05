@@ -1,5 +1,6 @@
 import { createHash, randomUUID } from 'node:crypto'
 import { attachmentHistoryMetadata } from '../../core/attachment-input.js'
+import { storedImageEditBase } from '../../core/model-kind.js'
 import type { Client, Transaction } from '@libsql/client'
 import type { Message } from '../../core/agent-context/types.js'
 import type { RootRun } from '../root-runs/index.js'
@@ -94,13 +95,19 @@ export function prepareUserAdmission(body: Record<string, unknown>, transport: {
   if (bodyDigest !== value.bodyDigest) admissionError('ADMISSION_BODY_DIGEST_MISMATCH')
   const userMetadata: Record<string, unknown> = { ...(object(body.metadata) ? body.metadata : {}) }
   // Transcript presentation keeps only attachment labels. Never copy an
-  // inline file payload or a caller's stale attachment field into this seed.
+  // inline file payload or a caller's stale attachment/base field into this seed.
   delete userMetadata.attachments
+  delete userMetadata.imageEditBase
   if (Array.isArray(body.attachments)) userMetadata.attachments = body.attachments.map(attachment => {
     if (!object(attachment) || typeof attachment.name !== 'string' || !attachment.name || attachment.type !== undefined && typeof attachment.type !== 'string') admissionError('INVALID_ADMISSION_ATTACHMENT', 400)
     return attachmentHistoryMetadata({ ...attachment, name: attachment.name,
       ...(typeof attachment.type === 'string' ? { type: attachment.type } : {}) })
   })
+  if (body.imageEditBase !== undefined) {
+    const imageEditBase = storedImageEditBase(body.imageEditBase)
+    if (!imageEditBase) admissionError('INVALID_ADMISSION_IMAGE_EDIT_BASE', 400)
+    userMetadata.imageEditBase = imageEditBase
+  }
   const copy = JSON.parse(canonicalAdmissionBody({ userContent: body.message, userMetadata })) as Pick<PreparedUserAdmission, 'userContent' | 'userMetadata'>
   return { ...base, requestKey: value.requestKey, bodyDigest, sessionId: body.sessionId, ...copy }
 }

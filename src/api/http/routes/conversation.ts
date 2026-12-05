@@ -14,6 +14,7 @@ import { rootRunStore, type CompactionState } from '../../../storage/root-runs/i
 import { withHistoryLock, invalidateSessionHistory, withSessionHistoryMutation, bindHistoryGeneration, withSessionHistoryCompression } from '../../../storage/conversation/serialization.js'
 import type { Message } from '../../../core/agent-context/types.js'
 import { commandJobs } from '../../../core/command-jobs/index.js'
+import { mediaJobs } from '../../../core/media-jobs/index.js'
 import { publicSessionHistoryMessages } from '../history-projection.js'
 import { createAdapterFromResolved, resolveModelConfig, type ResolvedModelConfig } from '../../../core/llm-adapter/resolve-model.js'
 import type { CreateAdapterOptions } from '../../../core/llm-adapter/factory.js'
@@ -141,6 +142,7 @@ export async function conversationRoutes(fastify: FastifyInstance) {
       await stopOwnedSession(tenantId, sessionId, reason)
       await getSubagentRunner().cancelRunsForParent(tenantId, sessionId)
       await commandJobs.cancelScope({ tenantId, sessionId }, reason)
+      await mediaJobs.cancelSession(tenantId, sessionId)
       return withHistoryLock(tenantId, async () => {
         // Re-read after child settlement: no stale message/turn snapshot may drive deletion.
         const messages = await select()
@@ -413,6 +415,7 @@ export async function conversationRoutes(fastify: FastifyInstance) {
       await stopOwnedSession(tenantId, sessionId, reason)
       await getSubagentRunner().cancelRunsForParent(tenantId, sessionId)
       await commandJobs.cancelScope({ tenantId, sessionId }, reason)
+      await mediaJobs.cancelSession(tenantId, sessionId)
       return withHistoryLock(tenantId, async () => {
         await interruptSession(tenantId, sessionId, reason)
         if (!saved) {

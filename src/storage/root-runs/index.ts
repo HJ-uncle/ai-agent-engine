@@ -19,6 +19,7 @@ import { markedPluginRootProvenance } from '../root-admission/plugin-owner.js'
 import { ensureRootContinuationSchema, bindRootAdmissionSubject, assertRootContinuationSubject, lookupRootContinuation, prepareContinuationAttempt, validateContinuationTarget,
   type PreparedRootContinuation, type RootContinuationReceipt, type RootContinuationSelector } from '../root-admission/continuation.js'
 import { attachmentHistoryMetadata, type ChatAttachmentInput } from '../../core/attachment-input.js'
+import { storedImageEditBase } from '../../core/model-kind.js'
 import type { ControllerSubject } from '../../core/collaboration/controller-origin.js'
 
 export type { CompactionState } from '../../core/subagent/types.js'
@@ -132,8 +133,12 @@ export function resumableRequest(request: Record<string, unknown>): Record<strin
   const imageFiles = typeof request.imageGenerationModelRef === 'string' && request.modelKind !== 'image' && Array.isArray(request.attachments)
     ? request.attachments.filter((file): file is ChatAttachmentInput => Boolean(file && typeof file === 'object' && typeof file.name === 'string'))
       .map(file => ({ ...attachmentHistoryMetadata(file), ...(file.content !== undefined || file.encoding !== undefined ? { encoding: 'base64' as const } : {}) })) : []
+  const explicitBase = storedImageEditBase(request.imageEditBase)
+  const imageEditBase = explicitBase && imageFiles.filter(file => file.attachmentId === explicitBase.attachmentId).length === 1
+    ? explicitBase : undefined
   return { ...Object.fromEntries(allowed.filter(key => request[key] !== undefined).map(key => [key, clean(request[key])])),
     ...(imageFiles.length ? { attachments: imageFiles } : {}),
+    ...(imageEditBase ? { imageEditBase } : {}),
     ...(request.modelKind === 'image' ? { modelKind: 'image' } : {}),
     ...(owner ? { pluginAgentOwner: { ...owner } } : {}) }
 }

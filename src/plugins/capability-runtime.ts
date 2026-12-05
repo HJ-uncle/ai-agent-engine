@@ -216,7 +216,7 @@ async function dispatch(access: CapabilityAccess, tenantId: string, call: Capabi
       }
       const model = (await new ModelsStore().getModels(tenantId)).find(model => model.isEnabled && (model.id === input.modelId || model.modelId === input.modelId))
       if (!model) throw new PluginError('PLUGIN_MODEL', '所选模型未配置或未启用', 404)
-      if (modelKindOf(model) === 'image') throw new PluginError('PLUGIN_MODEL', '此接口需要对话模型。要生成图片，请在工作台选择图像生成模型。', 400)
+      if (modelKindOf(model) !== 'chat') throw new PluginError('PLUGIN_MODEL', '此接口仅支持对话模型，不能调用图像、视频或音频生成模型。', 400)
       const messages: Message[] = [...input.messages ?? [], ...(input.prompt ? [{ role: 'user' as const, content: input.prompt }] : [])]
       if (!messages.length) throw new PluginError('PLUGIN_ARGUMENTS', '请提供 prompt 或 messages')
       let result: LLMResponse
