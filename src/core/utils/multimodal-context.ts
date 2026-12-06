@@ -91,6 +91,9 @@ function nativeImage(part: unknown): ImageIdentity | undefined {
   if (block.type === 'image_url' && typeof block.image_url?.url === 'string') {
     return { url: block.image_url.url, lowDetail: block.image_url.detail === 'low' }
   }
+  if (block.type === 'input_image' && typeof block.image_url === 'string') {
+    return { url: block.image_url, lowDetail: block.detail === 'low' }
+  }
   if (block.type === 'image' && block.source?.type === 'base64' && typeof block.source.data === 'string') {
     return { url: `data:${block.source.media_type ?? 'image/png'};base64,${block.source.data}`, mimeType: block.source.media_type }
   }

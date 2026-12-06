@@ -12,6 +12,12 @@ export interface FinalResultItem {
   sourceAttachment?: { messageId: string; attachmentId: string }
   /** The exact prompt sent for this output, and only the immutable inputs consumed by it. Indices are 1-based. */
   imageFrame?: { index: number; prompt: string; inputAssetIds: string[] }
+  /** Session media asset reference for streaming video/audio deliverables without 32 MiB base64 copies. */
+  mediaAssetId?: string
+  mediaJobId?: string
+  durationMs?: number
+  width?: number
+  height?: number
   /** Produced from a stored child receipt, never supplied as a display-only claim. */
   producerChildSessionId?: string
   producerRunId?: string

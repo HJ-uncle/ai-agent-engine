@@ -10,7 +10,7 @@ import type { WorkspaceBindingSnapshot } from '../../workspace/manager.js'
 import { finalResults } from '../../storage/results/index.js'
 import { throwIfAborted } from '../utils/abort.js'
 import { imageExtension, ImageGenerationError, MAX_IMAGE_REFERENCES, MAX_IMAGE_REFERENCE_BYTES, type ImageReference } from './client.js'
-import { verifyGeneratedImage } from './verified-output.js'
+import { ImageOutputVerificationError, MAX_IMAGE_EDGE, verifyGeneratedImage } from './verified-output.js'
 
 export type { ImageReference } from './client.js'
 type WorkspaceScope = Parameters<typeof workspaceManager.bindingReadGuard>[0]
@@ -45,7 +45,11 @@ async function readVerifiedImageBytes(
     const handle = await fs.open(safe, constants.O_RDONLY | (constants.O_NOFOLLOW || 0))
     try {
       const st = await handle.stat({ bigint: true })
-      if (!st.isFile() || st.ino !== before.ino || st.dev !== before.dev || st.size <= 0n || st.size > BigInt(MAX_IMAGE_REFERENCE_BYTES)) return error('参考图不可读取或超过 32 MiB。')
+      if (!st.isFile() || st.ino !== before.ino || st.dev !== before.dev || st.size <= 0n) return error(`参考图「${name}」不可读取或为空文件。`)
+      if (st.size > BigInt(MAX_IMAGE_REFERENCE_BYTES)) {
+        const sizeMiB = (Number(st.size) / (1024 * 1024)).toFixed(1)
+        return error(`参考图「${name}」大小为 ${sizeMiB} MiB，超过单张参考图 32 MiB 上限。`)
+      }
       // Bound allocations even if a file is replaced or grows while being read.
       bytes = Buffer.alloc(Number(st.size)); let at = 0
       while (at < bytes.length) { const { bytesRead } = await handle.read(bytes, at, bytes.length - at, at); if (!bytesRead) return error('参考图读取不完整，请重新添加。'); at += bytesRead }
@@ -56,7 +60,20 @@ async function readVerifiedImageBytes(
   check()
   const ext = imageExtension(bytes)
   if (!ext || (expectedMimeType && expectedMimeType.toLowerCase() !== types[ext])) return error('参考图格式与文件内容不符，请上传有效的 PNG、JPEG 或 WebP。')
-  try { await verifyGeneratedImage(bytes, ext) } catch { return error('参考图损坏或尺寸过大，请更换图片后再试。') }
+  try {
+    await verifyGeneratedImage(bytes, ext)
+  } catch (cause) {
+    if (cause instanceof ImageOutputVerificationError) {
+      if (cause.reason === 'dimensions') {
+        const dim = cause.width && cause.height ? `（${cause.width}×${cause.height}）` : ''
+        return error(`参考图「${name}」尺寸过大${dim}，最多支持 1677 万像素且单边不超过 ${MAX_IMAGE_EDGE} 像素。`)
+      }
+      if (cause.reason === 'decoder_unavailable') {
+        return error(`图片解码组件不可用，无法校验参考图「${name}」，请检查引擎安装。`)
+      }
+    }
+    return error(`参考图「${name}」文件内容损坏或无法解码，请更换有效的 PNG、JPEG 或 WebP 图片。`)
+  }
   return { name, bytes, mimeType: types[ext], sha256: sha256Hex(bytes) }
 }
 

@@ -7,6 +7,7 @@ import { isVisionModelAvailable } from '../utils.js'
 import { extractTextWithOCR } from '../ocr.js'
 import { describeImageWithVisionProxy, isVisionProxyConfigured } from '../vision-proxy.js'
 import { imageDimensionsFromHeader, MAX_NATIVE_IMAGE_BYTES } from '../../../core/utils/multimodal-context.js'
+import { MAX_IMAGE_REFERENCE_BYTES } from '../../../core/image-generation/client.js'
 
 export class ImageHandler implements FileHandler {
   extensions = Object.keys(IMAGE_MIME_TYPES)
@@ -69,9 +70,20 @@ export class ImageHandler implements FileHandler {
         content: ocrResult.output
       }
     } else {
-      if (fs.statSync(filePath).size > MAX_NATIVE_IMAGE_BYTES) throw new Error(`Image exceeds native vision byte limit (${MAX_NATIVE_IMAGE_BYTES} bytes). Resize the image or use OCR; no pixels were sent.`)
+      const oversizeMessage = (sizeBytes: number, grew: boolean): string => {
+        const sizeMiB = (sizeBytes / (1024 * 1024)).toFixed(1)
+        const base = grew
+          ? `Image grew beyond the native vision byte limit (${sizeMiB} MiB > 9.0 MiB); no pixels were sent.`
+          : `Image exceeds native vision byte limit (${sizeBytes} bytes / ${sizeMiB} MiB > ${MAX_NATIVE_IMAGE_BYTES} bytes). Resize the image or use OCR (mode: "ocr"); no pixels were sent.`
+        if (ctx.tools?.has('generate_image') && sizeBytes <= MAX_IMAGE_REFERENCE_BYTES) {
+          return `${base} If you only need this file as an image-generation reference, pass its workspace path directly via generate_image({ referencePaths: [...] }) (up to 32 MiB total).`
+        }
+        return base
+      }
+      const initialSize = fs.statSync(filePath).size
+      if (initialSize > MAX_NATIVE_IMAGE_BYTES) throw new Error(oversizeMessage(initialSize, false))
       const buffer = fs.readFileSync(filePath)
-      if (buffer.length > MAX_NATIVE_IMAGE_BYTES) throw new Error('Image grew beyond the native vision byte limit; no pixels were sent.')
+      if (buffer.length > MAX_NATIVE_IMAGE_BYTES) throw new Error(oversizeMessage(buffer.length, true))
       const base64 = buffer.toString('base64')
       const dataUrl = `data:${mimeType};base64,${base64}`
 

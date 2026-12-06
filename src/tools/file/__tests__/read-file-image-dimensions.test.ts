@@ -110,3 +110,16 @@ it.each(['openai', 'deepseek', 'anthropic', 'anthropic-gateway'] as const)('%s r
     expect(wire.split(png.base64)).toHaveLength(2)
   }
 })
+
+it('suggests direct generate_image referencePaths when an image exceeds 9 MiB but fits 32 MiB', async () => {
+  const bigPath = path.join(root, 'big-reference.png')
+  fs.writeFileSync(bigPath, Buffer.alloc(10 * 1024 * 1024, 1))
+  const withGenCtx = {
+    ...ctx,
+    tools: { has: (name: string) => name === 'generate_image' },
+  } as unknown as AgentContext
+  const result = await readFileTool.execute({ path: 'big-reference.png', mode: 'vision' }, withGenCtx)
+  expect(result.success).toBe(false)
+  expect(result.output).toContain('Image exceeds native vision byte limit')
+  expect(result.output).toContain('generate_image({ referencePaths: [...] })')
+})

@@ -1,6 +1,14 @@
 import { IMAGE_TURN_CANNOT_CONTINUE, INVALID_IMAGE_EDIT_BASE, modelKindOf, requireImageEditBaseAttachment, requireImageEditBaseRoute, storedImageEditBase, type ImageEditBase } from '../../../core/model-kind.js'
 import { ImageGenerationError, MAX_IMAGE_REFERENCES } from '../../../core/image-generation/client.js'
 import { createDelegatedImageTool, resolveDelegatedImageConnection } from '../../../core/image-generation/delegated-tool.js'
+import {
+  createDelegatedVideoTool,
+  createDelegatedAudioTtsTool,
+  createDelegatedAudioTranscriptionTool,
+  resolveDelegatedVideoConnection,
+  resolveDelegatedAudioTtsConnection,
+  resolveDelegatedAudioTranscriptionConnection,
+} from '../../../core/media-generation/delegated-tools.js'
 import { isSupportedImageAttachment, verifyImageEditBaseAttachment } from '../../../core/image-generation/references.js'
 import { trustBuiltinTool } from '../../../security/tool-policy.js'
 import { runImageTurn } from '../../../core/image-generation/turn.js'
@@ -142,6 +150,10 @@ interface ChatBody {
   requiredImageHostModel?: string
   /** Separate tenant-owned connection used only if the ordinary model calls generate_image. */
   imageGenerationModelRef?: string
+  /** Separate tenant-owned connections used only if the ordinary model calls generate_video / generate_audio / transcribe_audio. */
+  videoGenerationModelRef?: string
+  audioTtsModelRef?: string
+  audioTranscriptionModelRef?: string
   /** Explicit first-frame base attachment identity and exact byte digest for this turn. */
   imageEditBase?: ImageEditBase
   /**
@@ -632,6 +644,9 @@ export async function chatRoutes(fastify: FastifyInstance, options: ChatRouteOpt
           modelRef: { type: 'string' },
           imageBatch: { type: 'object', additionalProperties:false,required:['count'],properties:{count:{type:'integer',minimum:1,maximum:3},mode:{type:'string',enum:['independent','sequence']}} },
           imageGenerationModelRef: { type: 'string', minLength: 1, maxLength: 256, pattern: '^[^\\s\\u0000-\\u001f\\u007f]+$' },
+          videoGenerationModelRef: { type: 'string', minLength: 1, maxLength: 256, pattern: '^[^\\s\\u0000-\\u001f\\u007f]+$' },
+          audioTtsModelRef: { type: 'string', minLength: 1, maxLength: 256, pattern: '^[^\\s\\u0000-\\u001f\\u007f]+$' },
+          audioTranscriptionModelRef: { type: 'string', minLength: 1, maxLength: 256, pattern: '^[^\\s\\u0000-\\u001f\\u007f]+$' },
           requiredModelKind: { type: 'string', enum: ['image'] },
           requiredImageHostModel: { type: 'string', minLength: 1, maxLength: 256, pattern: '^[^\\s\\u0000-\\u001f\\u007f]+$' },
           subagentModel: { type: 'string' },
@@ -1103,6 +1118,9 @@ export async function chatRoutes(fastify: FastifyInstance, options: ChatRouteOpt
         ownedCollaboration: selectedCollaborators.length > 0,
         securityContext: { tenantId, sessionId, toolProfile },
         delegatedImageRequested: Boolean(request.body.imageGenerationModelRef),
+        delegatedVideoRequested: Boolean(request.body.videoGenerationModelRef),
+        delegatedAudioTtsRequested: Boolean(request.body.audioTtsModelRef),
+        delegatedAudioTranscriptionRequested: Boolean(request.body.audioTranscriptionModelRef),
         memoryScope: effectiveMemoryScope,
         memoryScopes: effectiveMemoryScopes,
         allowedSkills,
@@ -1451,6 +1469,33 @@ export async function chatRoutes(fastify: FastifyInstance, options: ChatRouteOpt
         if (registry.has(tool.name)) toolCategories.builtinTools.push(tool.name)
       }
     }
+    if (!imageModel && modelCaps.toolCalling !== false && request.body.videoGenerationModelRef) {
+      const ref = request.body.videoGenerationModelRef
+      const connection = await resolveDelegatedVideoConnection(tenantId, ref)
+      if (connection) {
+        const tool = createDelegatedVideoTool(tenantId, ref, connection, preparingWorkspace.snapshot, attachments)
+        registry.register(trustBuiltinTool(tool, 'serial'))
+        if (registry.has(tool.name)) toolCategories.builtinTools.push(tool.name)
+      }
+    }
+    if (!imageModel && modelCaps.toolCalling !== false && request.body.audioTtsModelRef) {
+      const ref = request.body.audioTtsModelRef
+      const connection = await resolveDelegatedAudioTtsConnection(tenantId, ref)
+      if (connection) {
+        const tool = createDelegatedAudioTtsTool(tenantId, ref, connection, preparingWorkspace.snapshot)
+        registry.register(trustBuiltinTool(tool, 'serial'))
+        if (registry.has(tool.name)) toolCategories.builtinTools.push(tool.name)
+      }
+    }
+    if (!imageModel && modelCaps.toolCalling !== false && request.body.audioTranscriptionModelRef) {
+      const ref = request.body.audioTranscriptionModelRef
+      const connection = await resolveDelegatedAudioTranscriptionConnection(tenantId, ref)
+      if (connection) {
+        const tool = createDelegatedAudioTranscriptionTool(tenantId, ref, connection, preparingWorkspace.snapshot, attachments)
+        registry.register(trustBuiltinTool(tool, 'serial'))
+        if (registry.has(tool.name)) toolCategories.builtinTools.push(tool.name)
+      }
+    }
     if (imageEditBase && !resumeRecord) {
       if (!imageModel && !registry.has('generate_image')) {
         return reply.code(409).send(fail(40900, '当前对话未启用可用的出图连接，无法使用已指定的本轮底图。请检查模型设置或解除底图。'))
@@ -1567,8 +1612,19 @@ export async function chatRoutes(fastify: FastifyInstance, options: ChatRouteOpt
       ? '\n用户要求编辑或合成图片时，直接调用 generate_image；它会读取、校验当前图片附件，无需先识图。若后续轮次或连续多帧需继续固定引用某张角色/三视图或工作区原图，请在 generate_image 的 referencePaths 中传入其工作区路径。' : ''
     const baseNote = imageEditBase && registry.has('generate_image')
       ? '\n本轮用户已明确指定底图，generate_image 的首帧会固定以该底图为基准，其余图片附件按顺序作为参考。' : ''
-    const attachmentPrompt = attachments?.length
-      ? '\n\n## 本次消息已附带以下文件\n' + attachments.map(a => '- ' + attachmentDescription(a)).join('\n') + visionCapabilityNote + editNote + baseNote : ''
+    const mediaToolNotes: string[] = []
+    if (registry.has('generate_video')) {
+      mediaToolNotes.push('本会话已配置默认视频模型并挂载 generate_video 工具：当用户要求生成视频（文生视频、图生视频、首尾帧生成视频）时，必须直接调用 generate_video，切勿用 ffmpeg/Python 拼静态图幻灯片替代；基于单张图传 firstFramePath 或 useLastImage:true，基于两张图传 firstFramePath 和 lastFramePath。')
+    }
+    if (registry.has('generate_audio')) {
+      mediaToolNotes.push('本会话已配置默认配音模型并挂载 generate_audio 工具：当用户要求生成配音、朗读文本或旁白音频时，直接调用 generate_audio。')
+    }
+    if (registry.has('transcribe_audio')) {
+      mediaToolNotes.push('本会话已配置默认音频转写模型并挂载 transcribe_audio 工具：当用户要求把音频转为文字或字幕时，直接调用 transcribe_audio。')
+    }
+    const mediaToolPrompt = mediaToolNotes.length ? '\n\n## 可用的默认媒体工具\n' + mediaToolNotes.map(line => '- ' + line).join('\n') : ''
+    const attachmentPrompt = (attachments?.length
+      ? '\n\n## 本次消息已附带以下文件\n' + attachments.map(a => '- ' + attachmentDescription(a)).join('\n') + visionCapabilityNote + editNote + baseNote : '') + mediaToolPrompt
     const { fullSystemPrompt, pureSystemPrompt, requestContext: memoryRequestContext } = buildChatSystemPrompts({
       base: baseSystemPrompt, rag: ragPrompt, memory: memoryRecallBlock, modelName: currentModelName,
       inlineMemories: inlineMemoriesBlock, contextWindow: effectiveContextWindow(modelCaps.contextWindow),

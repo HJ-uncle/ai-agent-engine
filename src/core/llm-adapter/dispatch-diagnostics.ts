@@ -27,8 +27,9 @@ export function requestDispatchDiagnostic(
     const expectedTail = requestContext ? requestContextMessage(requestContext).content : undefined
     const last = messages.at(-1)
     const tail = last?.role === 'assistant' && last.prefix === true ? messages.at(-2) : last
+    const tailPart = Array.isArray(tail?.content) ? tail.content.at(-1) : undefined
     const wireTail = tail?.role === 'user' && (typeof tail.content === 'string' ? tail.content
-      : Array.isArray(tail.content) && tail.content.at(-1)?.type === 'text' ? tail.content.at(-1).text : undefined)
+      : (tailPart?.type === 'text' || tailPart?.type === 'input_text') ? tailPart.text : undefined)
     const trustedTail = expectedTail && wireTail === expectedTail ? expectedTail : ''
     const text = [systemText(request.system), ...systemMessages.map(message => systemText(message.content)), trustedTail].join('\n')
     return { ...common, availability: 'captured',

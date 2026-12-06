@@ -79,8 +79,80 @@ function decodeOriginal(value: unknown): Buffer {
   return bytes
 }
 
-function upstreamFailure(status: number, responses = false, editing = false): never {
+const formatMiB = (bytes: number): string => `${(bytes / (1024 * 1024)).toFixed(1)} MiB`
+
+interface UpstreamFailureContext {
+  referenceCount?: number
+  referenceBytes?: number
+  wireBytes?: number
+  detail?: string
+}
+
+async function boundedErrorText(response: Response, limit = 2048): Promise<string> {
+  if (!response.body) return ''
+  const contentType = (response.headers.get('content-type') ?? '').toLowerCase()
+  if (contentType.includes('text/html')) {
+    await response.body.cancel().catch(() => undefined)
+    return ''
+  }
+  const reader = response.body.getReader()
+  const chunks: Buffer[] = []
+  let total = 0
+  try {
+    for (;;) {
+      const next = await reader.read()
+      if (next.done) break
+      const remaining = limit - total
+      if (remaining <= 0) {
+        await reader.cancel().catch(() => undefined)
+        break
+      }
+      const slice = next.value.byteLength > remaining ? next.value.subarray(0, remaining) : next.value
+      chunks.push(Buffer.from(slice))
+      total += slice.byteLength
+      if (total >= limit) {
+        await reader.cancel().catch(() => undefined)
+        break
+      }
+    }
+  } catch {
+    return ''
+  } finally {
+    reader.releaseLock()
+  }
+  const raw = Buffer.concat(chunks, total).toString('utf8').trim()
+  if (!raw) return ''
+  let extracted = raw
+  if (raw.startsWith('{')) {
+    try {
+      const parsed = JSON.parse(raw) as Record<string, any>
+      const msg = parsed?.error?.message ?? parsed?.message ?? parsed?.detail
+      if (typeof msg === 'string' && msg.trim()) extracted = msg
+    } catch { /* keep raw bounded snippet */ }
+  }
+  return extracted
+    .replace(/data:image\/[a-z0-9.+-]+;base64,[A-Za-z0-9+/=]+/gi, '[image-data-omitted]')
+    .replace(/[\u0000-\u001f\u007f]+/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim()
+    .slice(0, 200)
+}
+
+function upstreamFailure(status: number, responses = false, editing = false, context?: UpstreamFailureContext): never {
   if (status === 401 || status === 403) return fail('出图服务拒绝了身份验证，请检查该模型的密钥和图像权限。')
+  if (status === 413) {
+    const detailSuffix = context?.detail ? `（网关返回：${context.detail}）` : ''
+    if (editing && (context?.referenceCount ?? 0) > 0) {
+      const rawBytes = context?.referenceBytes ?? 0
+      const wireBytes = context?.wireBytes ?? (responses ? Math.ceil(rawBytes * 4 / 3) : rawBytes)
+      const transport = responses
+        ? `Responses JSON（base64 约 ${formatMiB(wireBytes)}）`
+        : `multipart 二进制（约 ${formatMiB(wireBytes)}）`
+      const channelHint = responses ? '，或改用支持 multipart /images/edits 的通道' : ''
+      return fail(`出图请求体超出网关大小上限（HTTP 413）：本次附带 ${context?.referenceCount} 张参考图（原图合计 ${formatMiB(rawBytes)}，通过 ${transport} 发送）。请减少同时绑定的参考图数量、换用请求体上限更高的网关${channelHint}；未自动压缩或丢弃参考图。${detailSuffix}`)
+    }
+    return fail(`出图请求体超出网关大小上限（HTTP 413），请缩短提示词或检查网关请求体限制。${detailSuffix}`)
+  }
   if (editing && [400, 404, 405, 415, 422, 501].includes(status)) return fail(`所选网关未接受参考图编辑（HTTP ${status}）。请确认该模型支持${responses ? ' Responses 图片输入和出图工具' : ' /images/edits'}；没有改为重新生图。`)
   if (status === 404 || status === 405 || status === 501) return fail(responses
     ? '网关没有提供这个 Responses 出图工具或模型，请核对调用模型、图像模型、网关地址和工具权限。'
@@ -114,7 +186,8 @@ export async function generateImage(connection: ImageConnection, prompt: string,
   try { host = checkedImageHostModel({ modelId: connection.model, modelKind: 'image' }, connection.imageHostModel) }
   catch (error) { return fail(error instanceof ImageHostModelError ? error.message : 'Responses 调用模型无效。') }
   const editing = references.length > 0
-  if (references.length > MAX_IMAGE_REFERENCES || references.reduce((n, ref) => n + ref.bytes.length, 0) > MAX_IMAGE_REFERENCE_BYTES) return fail('最多使用 4 张参考图，合计不能超过 32 MiB。')
+  const totalReferenceBytes = references.reduce((n, ref) => n + ref.bytes.length, 0)
+  if (references.length > MAX_IMAGE_REFERENCES || totalReferenceBytes > MAX_IMAGE_REFERENCE_BYTES) return fail('最多使用 4 张参考图，合计不能超过 32 MiB。')
   const target = prefix(connection) + (host ? '/responses' : editing ? '/images/edits' : '/images/generations')
   const size = resolveImageSize(connection.mediaConfig)
   const quality = connection.mediaConfig?.quality && connection.mediaConfig.quality !== 'auto' ? connection.mediaConfig.quality : undefined
@@ -180,7 +253,20 @@ export async function generateImage(connection: ImageConnection, prompt: string,
       ...(/^dall-e-(2|3)$/i.test(connection.model) ? { response_format: 'b64_json' } : {}),
     })
     const response = await fetch(target, { method: 'POST', headers: requestHeaders, redirect: 'error', signal: deadline, body })
-    if (!response.ok) { await response.body?.cancel(); return upstreamFailure(response.status, !!host, editing) }
+    if (!response.ok) {
+      if (response.status === 413) {
+        const detail = await boundedErrorText(response)
+        const wireBytes = typeof body === 'string' ? Buffer.byteLength(body, 'utf8') : totalReferenceBytes
+        return upstreamFailure(response.status, !!host, editing, {
+          referenceCount: references.length,
+          referenceBytes: totalReferenceBytes,
+          wireBytes,
+          detail,
+        })
+      }
+      await response.body?.cancel()
+      return upstreamFailure(response.status, !!host, editing)
+    }
     let bytes: Buffer
     if (host) {
       const stream = /^text\/event-stream(?:\s*;|$)/i.test(response.headers.get('content-type') ?? '')

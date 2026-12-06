@@ -10,6 +10,7 @@ import { MAX_IMAGE_REFERENCES, MAX_IMAGE_REFERENCE_BYTES, type ImageReference } 
 import { workspaceManager } from '../../workspace/index.js'
 import { getDb } from '../sqlite/db.js'
 import { rootRunStore } from '../root-runs/index.js'
+import { sessionMediaAssets } from '../media-assets/index.js'
 import { withHistoryLock } from '../conversation/serialization.js'
 import { resultAssetIsBinary, resultAssetMimeType } from './content-type.js'
 import { resultImageExtension, resultToolImages } from './tool-images.js'
@@ -64,6 +65,9 @@ async function ready(db: Client): Promise<void> {
         user_message_id TEXT NOT NULL, assistant_message_id TEXT NOT NULL, final_result TEXT NOT NULL, PRIMARY KEY(tenant_id,session_id,run_id))`,
       `CREATE INDEX IF NOT EXISTS idx_image_batch_user ON generated_image_batches(tenant_id,user_message_id)`,
       `CREATE INDEX IF NOT EXISTS idx_image_batch_assistant ON generated_image_batches(tenant_id,assistant_message_id)`,
+      `CREATE TABLE IF NOT EXISTS generated_media_items (
+        tenant_id TEXT NOT NULL, session_id TEXT NOT NULL, run_id TEXT NOT NULL, turn_id TEXT NOT NULL, attempt_id TEXT NOT NULL,
+        items TEXT NOT NULL, PRIMARY KEY(tenant_id,session_id,run_id))`,
       `CREATE TABLE IF NOT EXISTS result_asset_sources (
         tenant_id TEXT NOT NULL, session_id TEXT NOT NULL, asset_id TEXT NOT NULL, source_change_id TEXT,
         PRIMARY KEY(tenant_id,session_id,asset_id))`], 'write').then(() => {})
@@ -583,6 +587,47 @@ export class FinalResultStore {
     })
   }
 
+  /** Register a generated video/audio deliverable backed by sessionMediaAssets (streaming, >32 MiB safe). */
+  async appendGeneratedMedia(ctx: AgentContext, item: FinalResultItem, sourceChangeId: string | null = null): Promise<FinalResultItem> {
+    const scope = ownedScope(ctx), db = this.db
+    if (!item.mediaAssetId) throw new Error('Generated media deliverable requires mediaAssetId')
+    await ready(db)
+    const verified = await sessionMediaAssets.getById(scope.tenantId, scope.sessionId, item.mediaAssetId)
+    if (!verified || verified.sha256 !== item.sha256 || verified.sizeBytes !== item.size) {
+      throw new Error('Generated media asset integrity check failed')
+    }
+    return withHistoryLock(scope.tenantId, async () => {
+      ownedScope(ctx)
+      const run = await rootRunStore.get(scope.tenantId, scope.runId)
+      if (!run || run.status !== 'running' || run.sessionId !== scope.sessionId || run.turnId !== scope.turnId || run.attemptId !== scope.attemptId) {
+        throw new Error('Final result attempt is no longer active')
+      }
+      const row = (await db.execute({
+        sql: 'SELECT turn_id, attempt_id, items FROM generated_media_items WHERE tenant_id=? AND session_id=? AND run_id=?',
+        args: [scope.tenantId, scope.sessionId, scope.runId],
+      })).rows[0]
+      const prior: FinalResultItem[] = row && row.turn_id === scope.turnId && row.attempt_id === scope.attemptId
+        ? JSON.parse(String(row.items)) as FinalResultItem[]
+        : []
+      const existing = prior.find(entry => entry.assetId === item.assetId || (entry.mediaAssetId === item.mediaAssetId && entry.path === item.path))
+      if (existing) return existing
+      if (prior.length >= MAX_RESULT_ITEMS) throw new Error(`本轮最多登记 ${MAX_RESULT_ITEMS} 个交付项。`)
+      const next = [...prior, item]
+      ownedScope(ctx)
+      await db.batch([
+        { sql: 'INSERT OR IGNORE INTO result_asset_sources(tenant_id,session_id,asset_id,source_change_id) VALUES(?,?,?,?)', args: [scope.tenantId, scope.sessionId, item.assetId, sourceChangeId] },
+        {
+          sql: `INSERT INTO generated_media_items(tenant_id,session_id,run_id,turn_id,attempt_id,items)
+                VALUES(?,?,?,?,?,?) ON CONFLICT(tenant_id,session_id,run_id) DO UPDATE SET
+                turn_id=excluded.turn_id,attempt_id=excluded.attempt_id,items=excluded.items`,
+          args: [scope.tenantId, scope.sessionId, scope.runId, scope.turnId, scope.attemptId, JSON.stringify(next)],
+        },
+      ], 'write')
+      ownedScope(ctx)
+      return item
+    })
+  }
+
   /** Normal deliver_files remains a candidate until both the assistant archive and root success are durable. */
   async prepare(ctx: AgentContext, text: string, assistantMessageId: string, presentation?: FinalResult['presentation'], references: readonly ImageReference[] = []): Promise<FinalResult | undefined> {
     if (!ctx.rootRunId || !ctx.turnId || ctx.parentSessionId || !ctx.executionOwner) return undefined
@@ -592,24 +637,38 @@ export class FinalResultStore {
       ownedScope(ctx)
       const run = await rootRunStore.get(scope.tenantId, scope.runId)
       if (!run || run.status !== 'running' || run.sessionId !== scope.sessionId || run.turnId !== scope.turnId || run.attemptId !== scope.attemptId) throw new Error('Final result attempt is no longer active')
-      const row = (await db.execute({ sql: `SELECT f.items, f.turn_id, f.final_result, b.final_result AS image_batch FROM
+      const row = (await db.execute({ sql: `SELECT f.items, f.turn_id, f.final_result, b.final_result AS image_batch, m.items AS media_items FROM
         (SELECT ? AS tenant_id, ? AS session_id, ? AS run_id) owner
         LEFT JOIN final_result_manifests f USING (tenant_id,session_id,run_id)
-        LEFT JOIN generated_image_batches b ON b.tenant_id=owner.tenant_id AND b.session_id=owner.session_id AND b.run_id=owner.run_id AND b.attempt_id=?`,
-        args: [scope.tenantId, scope.sessionId, scope.runId, scope.attemptId] })).rows[0]
+        LEFT JOIN generated_image_batches b ON b.tenant_id=owner.tenant_id AND b.session_id=owner.session_id AND b.run_id=owner.run_id AND b.attempt_id=?
+        LEFT JOIN generated_media_items m ON m.tenant_id=owner.tenant_id AND m.session_id=owner.session_id AND m.run_id=owner.run_id AND m.turn_id=? AND m.attempt_id=?`,
+        args: [scope.tenantId, scope.sessionId, scope.runId, scope.attemptId, scope.turnId, scope.attemptId] })).rows[0]
       const selected: FinalResultItem[] = row?.turn_id === scope.turnId ? JSON.parse(String(row.items)) : []
       const batch: FinalResult | undefined = row?.image_batch ? JSON.parse(String(row.image_batch)) : undefined
+      const mediaItems: FinalResultItem[] = row?.media_items ? JSON.parse(String(row.media_items)) : []
       const prior: FinalResult | undefined = !presentation && row?.turn_id === scope.turnId && row.final_result ? JSON.parse(String(row.final_result)) : undefined
       const preparedImage = batch ?? (prior?.presentation === 'generated-image' && prior.items.length === selected.length &&
         prior.items.every((entry, i) => entry.assetId === selected[i].assetId) ? prior : undefined)
       const display = presentation ?? preparedImage?.presentation
       const frames = batch?.items ?? []
-      // The generated image was already published as immutable bytes. Re-selecting the same version via deliver_files keeps its stable ID.
-      const files = selected.filter(i => !frames.some(frame => i.assetId === frame.assetId || (i.path === frame.path && i.sha256 === frame.sha256)))
+      // The generated image/media was already published as immutable bytes. Re-selecting the same version via deliver_files keeps its stable ID.
+      const files = selected.filter(i =>
+        !frames.some(frame => i.assetId === frame.assetId || (i.path === frame.path && i.sha256 === frame.sha256))
+        && !mediaItems.some(media => i.assetId === media.assetId || (i.path === media.path && i.sha256 === media.sha256))
+      )
       const changed = await this.changedSources(ctx, files)
       if (changed.length) throw new StaleFinalDeliveryError(changed)
-      const items = [...frames, ...files]
-      for (const item of items) await this.readBytes(scope.tenantId, item)
+      const items = [...frames, ...mediaItems, ...files]
+      for (const item of items) {
+        if (item.mediaAssetId) {
+          const mediaAsset = await sessionMediaAssets.getById(scope.tenantId, scope.sessionId, item.mediaAssetId)
+          if (!mediaAsset || mediaAsset.sha256 !== item.sha256 || mediaAsset.sizeBytes !== item.size) {
+            throw new Error('Media result asset integrity check failed')
+          }
+        } else {
+          await this.readBytes(scope.tenantId, item)
+        }
+      }
       ownedScope(ctx)
       if (display === 'generated-image' && (batch ? !frames.length || frames.length > 3 : !items.length || items.length > 3 || items.some(i => i.kind !== 'image'))) throw new Error('出图结果必须包含一至三张已保存的图片。')
       if (references.length && (presentation !== 'generated-image' || references.length > MAX_IMAGE_REFERENCES || references.reduce((n, ref) => n + ref.bytes.length, 0) > MAX_IMAGE_REFERENCE_BYTES)) throw new Error('无效的出图参考资料。')
@@ -753,7 +812,9 @@ export class FinalResultStore {
       return { result, item }
     }
     const { item } = await authorize()
-    const bytes = await this.readBytes(tenantId, item)
+    const bytes = item.mediaAssetId
+      ? (await sessionMediaAssets.readVerifiedBuffer(tenantId, sessionId, item.mediaAssetId, MAX_RESULT_ASSET_BYTES)).bytes
+      : await this.readBytes(tenantId, item)
     // A concurrent history deletion or run replacement must not complete an old read.
     const current = await authorize()
     if (current.item.sha256 !== item.sha256) throw new Error('Result asset changed during reading')

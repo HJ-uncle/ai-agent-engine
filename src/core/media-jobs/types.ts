@@ -116,7 +116,7 @@ export interface SubmitMediaJobInput {
     port: 'first_frame' | 'last_frame' | 'audio_source'
     assetId: string
   }>
-  params?: Partial<VideoMediaConfig & AudioMediaConfig> & {
+  params?: (Partial<VideoMediaConfig> | Partial<AudioMediaConfig>) & {
     seed?: number
   }
   graphRevision?: number

@@ -1,4 +1,5 @@
 import type { Message } from '../../core/agent-context/types.js'
+import { isPayloadTooLargeImageMarker } from '../../core/agent-loop/image-history.js'
 import type { RootRun } from '../../storage/root-runs/index.js'
 import { publicHistoryMessage } from './history-projection.js'
 
@@ -16,6 +17,7 @@ export function persistedTurnProjection(history: HistoryMessage[], run: RootRun)
   let projectedAttempt: string | undefined
   let confirmedContext: { used: number; contextWindow?: number; modelId?: string } | undefined
   for (const message of history.filter(item => item.conversationId === run.turnId || item.id === run.userMessageId)) {
+    if (isPayloadTooLargeImageMarker(message)) continue
     if (message.role === 'user') { frames.push({ userMessage: publicHistoryMessage(message) }); continue }
     if (message.role === 'assistant') {
       const attemptId = typeof message.metadata?.attemptId === 'string' ? message.metadata.attemptId

@@ -6,6 +6,7 @@ import { Readable } from 'node:stream'
 import { isIP } from 'node:net'
 import { lookup } from 'node:dns/promises'
 import type { MediaAssetRecord, SessionMediaAssetStore } from '../../storage/media-assets/index.js'
+import { isStrictOfficialFalVideoEndpoint } from '../media-models.js'
 import {
   MediaJobError,
   type FrozenMediaJobSnapshot,
@@ -167,13 +168,15 @@ export interface FalSubmitReceipt {
 export async function submitFalVideoJob(options: {
   snapshot: FrozenMediaJobSnapshot
   apiKey: string
+  extraHeaders?: Record<string, string>
   assets: SessionMediaAssetStore
   tenantId: string
   sessionId: string
   signal?: AbortSignal
 }): Promise<FalSubmitReceipt> {
-  const { snapshot, apiKey, assets, tenantId, sessionId, signal } = options
-  if (!apiKey.trim()) {
+  const { snapshot, apiKey, extraHeaders, assets, tenantId, sessionId, signal } = options
+  const hasExtraHeaders = Boolean(extraHeaders && Object.keys(extraHeaders).length > 0)
+  if (!apiKey.trim() && !hasExtraHeaders) {
     throw new MediaJobError('MISSING_CREDENTIAL', '视频模型缺少 API 密钥，请在模型设置中补充。', 400)
   }
 
@@ -203,8 +206,13 @@ export async function submitFalVideoJob(options: {
     const first = snapshot.inputs.find(item => item.port === 'first_frame')
     const last = snapshot.inputs.find(item => item.port === 'last_frame')
     if (!first || !last) throw new MediaJobError('MISSING_INPUT', '首尾帧视频需要同时绑定首帧和尾帧图片。', 400)
-    payload.first_frame_url = await toDataUri(first.assetId)
+    const firstDataUri = await toDataUri(first.assetId)
+    payload.first_frame_url = firstDataUri
     payload.last_frame_url = await toDataUri(last.assetId)
+    // Custom fal-compatible services often read image_url + last_frame_url for first-last-frame jobs.
+    if (!isStrictOfficialFalVideoEndpoint(snapshot.modelId)) {
+      payload.image_url = firstDataUri
+    }
   } else if (snapshot.operation === 'text-to-video') {
     if (!snapshot.prompt?.trim()) throw new MediaJobError('MISSING_PROMPT', '文生视频需要提供描述词。', 400)
   }
@@ -214,7 +222,8 @@ export async function submitFalVideoJob(options: {
     res = await fetch(endpointUrl, {
       method: 'POST',
       headers: {
-        Authorization: `Key ${apiKey}`,
+        ...(extraHeaders ?? {}),
+        ...(apiKey.trim() ? { Authorization: `Key ${apiKey}` } : {}),
         'Content-Type': 'application/json',
         Accept: 'application/json',
       },
@@ -307,9 +316,10 @@ export async function pollFalVideoStatus(options: {
   snapshot: FrozenMediaJobSnapshot
   upstream: MediaJobUpstreamState
   apiKey: string
+  extraHeaders?: Record<string, string>
   signal?: AbortSignal
 }): Promise<FalPollResult> {
-  const { snapshot, upstream, apiKey, signal } = options
+  const { snapshot, upstream, apiKey, extraHeaders, signal } = options
   if (!upstream.statusUrl) {
     throw new MediaJobError('MISSING_STATUS_URL', '作业缺少上游状态查询地址。', 500)
   }
@@ -317,7 +327,8 @@ export async function pollFalVideoStatus(options: {
   const res = await fetch(url, {
     method: 'GET',
     headers: {
-      Authorization: `Key ${apiKey}`,
+      ...(extraHeaders ?? {}),
+      ...(apiKey.trim() ? { Authorization: `Key ${apiKey}` } : {}),
       Accept: 'application/json',
     },
     redirect: 'error',
@@ -357,15 +368,17 @@ export async function requestFalVideoCancel(options: {
   snapshot: FrozenMediaJobSnapshot
   upstream: MediaJobUpstreamState
   apiKey: string
+  extraHeaders?: Record<string, string>
   signal?: AbortSignal
 }): Promise<{ confirmedCancelled: boolean; upstreamStatus?: string }> {
-  const { snapshot, upstream, apiKey, signal } = options
+  const { snapshot, upstream, apiKey, extraHeaders, signal } = options
   if (!upstream.cancelUrl) return { confirmedCancelled: false }
   const url = await assertTrustedProviderUrl(upstream.cancelUrl, snapshot.baseUrl, true, 'api')
   const res = await fetch(url, {
     method: 'PUT',
     headers: {
-      Authorization: `Key ${apiKey}`,
+      ...(extraHeaders ?? {}),
+      ...(apiKey.trim() ? { Authorization: `Key ${apiKey}` } : {}),
       Accept: 'application/json',
     },
     redirect: 'error',
@@ -387,10 +400,11 @@ export async function fetchAndArchiveFalVideoResult(options: {
   snapshot: FrozenMediaJobSnapshot
   upstream: MediaJobUpstreamState
   apiKey: string
+  extraHeaders?: Record<string, string>
   assets: SessionMediaAssetStore
   signal?: AbortSignal
 }): Promise<{ asset: MediaAssetRecord; outputUrl: string }> {
-  const { jobId, tenantId, sessionId, snapshot, upstream, apiKey, assets, signal } = options
+  const { jobId, tenantId, sessionId, snapshot, upstream, apiKey, extraHeaders, assets, signal } = options
   if (!upstream.responseUrl) {
     throw new MediaJobError('MISSING_RESPONSE_URL', '作业缺少上游结果地址。', 500)
   }
@@ -400,7 +414,8 @@ export async function fetchAndArchiveFalVideoResult(options: {
     const res = await fetch(responseUrl, {
       method: 'GET',
       headers: {
-        Authorization: `Key ${apiKey}`,
+        ...(extraHeaders ?? {}),
+        ...(apiKey.trim() ? { Authorization: `Key ${apiKey}` } : {}),
         Accept: 'application/json',
       },
       redirect: 'error',
@@ -502,11 +517,13 @@ export async function runElevenLabsSpeechJob(options: {
   sessionId: string
   snapshot: FrozenMediaJobSnapshot
   apiKey: string
+  extraHeaders?: Record<string, string>
   assets: SessionMediaAssetStore
   signal?: AbortSignal
 }): Promise<MediaAssetRecord> {
-  const { jobId, tenantId, sessionId, snapshot, apiKey, assets, signal } = options
-  if (!apiKey.trim()) {
+  const { jobId, tenantId, sessionId, snapshot, apiKey, extraHeaders, assets, signal } = options
+  const hasExtraHeaders = Boolean(extraHeaders && Object.keys(extraHeaders).length > 0)
+  if (!apiKey.trim() && !hasExtraHeaders) {
     throw new MediaJobError('MISSING_CREDENTIAL', '音频模型缺少 ElevenLabs API 密钥。', 400)
   }
   const text = snapshot.prompt?.trim()
@@ -554,7 +571,8 @@ export async function runElevenLabsSpeechJob(options: {
   const res = await fetch(url, {
     method: 'POST',
     headers: {
-      'xi-api-key': apiKey,
+      ...(extraHeaders ?? {}),
+      ...(apiKey.trim() ? { 'xi-api-key': apiKey } : {}),
       'Content-Type': 'application/json',
       Accept: acceptHeader,
     },
@@ -636,11 +654,13 @@ export async function runOpenAIAudioTranscriptionJob(options: {
   sessionId: string
   snapshot: FrozenMediaJobSnapshot
   apiKey: string
+  extraHeaders?: Record<string, string>
   assets: SessionMediaAssetStore
   signal?: AbortSignal
 }): Promise<{ text: string; segments?: TranscriptSegment[]; subtitles?: string }> {
-  const { tenantId, sessionId, snapshot, apiKey, assets, signal } = options
-  if (!apiKey.trim()) {
+  const { tenantId, sessionId, snapshot, apiKey, extraHeaders, assets, signal } = options
+  const hasExtraHeaders = Boolean(extraHeaders && Object.keys(extraHeaders).length > 0)
+  if (!apiKey.trim() && !hasExtraHeaders) {
     throw new MediaJobError('MISSING_CREDENTIAL', '转写模型缺少 API 密钥。', 400)
   }
   const source = snapshot.inputs.find(item => item.port === 'audio_source')
@@ -683,7 +703,10 @@ export async function runOpenAIAudioTranscriptionJob(options: {
   const url = `${cleanBaseUrl(snapshot.baseUrl)}/audio/transcriptions`
   const res = await fetch(url, {
     method: 'POST',
-    headers: { Authorization: `Bearer ${apiKey}` },
+    headers: {
+      ...(extraHeaders ?? {}),
+      ...(apiKey.trim() ? { Authorization: `Bearer ${apiKey}` } : {}),
+    },
     body: form,
     redirect: 'error',
     signal: withRequestTimeout(signal, 120_000),

@@ -215,6 +215,10 @@ function optionalCleanToken(value: unknown, maxLen: number, label: string): stri
   return trimmed
 }
 
+export function isStrictOfficialFalVideoEndpoint(modelId: string): boolean {
+  return /^fal-ai\//i.test(modelId.trim())
+}
+
 export function inferVideoOperationFromEndpoint(modelId: string): VideoOperation | null {
   const lower = modelId.trim().toLowerCase()
   if (lower.includes('first-last-frame')) return 'first-last-frame-to-video'
@@ -234,7 +238,7 @@ export function getDeclaredMediaCapabilities(model: {
   if (kind === 'chat') return null
   if (kind === 'video') {
     const inferred = inferVideoOperationFromEndpoint(model.modelId)
-    const ops: VideoOperation[] = inferred
+    const ops: VideoOperation[] = inferred && isStrictOfficialFalVideoEndpoint(model.modelId)
       ? [inferred]
       : ['image-to-video', 'text-to-video', 'first-last-frame-to-video']
     return {
@@ -355,7 +359,7 @@ export function checkedMediaConfig(
     if (!VIDEO_OPERATIONS.has(operation)) {
       throw new MediaModelConfigError('视频模型任务类型必须是 image-to-video、text-to-video 或 first-last-frame-to-video。')
     }
-    if (inferredOp && inferredOp !== operation) {
+    if (inferredOp && inferredOp !== operation && isStrictOfficialFalVideoEndpoint(model.modelId)) {
       throw new MediaModelConfigError(`端点 ${model.modelId} 仅支持 ${inferredOp} 任务，与所选任务 ${operation} 不匹配。`)
     }
     const result: VideoMediaConfig = { protocol, operation }

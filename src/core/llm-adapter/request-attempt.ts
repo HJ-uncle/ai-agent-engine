@@ -5,12 +5,29 @@ import type { LLMAdapterOptions, RequestAttemptUsage } from './types.js'
 import { isAbortError, throwIfAborted } from '../utils/abort.js'
 import { estimateProviderRequestInput } from '../utils/multimodal-context.js'
 
+function responsesInputToObservationMessages(input: unknown): Array<Record<string, unknown>> {
+  if (!Array.isArray(input)) {
+    return [{ role: 'user', content: typeof input === 'string' ? input : JSON.stringify(input ?? '') }]
+  }
+  return input.map((item): Record<string, unknown> => {
+    if (!item || typeof item !== 'object') return { role: 'user', content: JSON.stringify(item ?? '') }
+    const record = item as Record<string, unknown>
+    if (record.type === 'function_call_output') {
+      return { role: 'tool', tool_call_id: record.call_id, content: record.output }
+    }
+    if (typeof record.role === 'string') {
+      return { role: record.role, content: record.content }
+    }
+    return { ...record, content: null }
+  })
+}
+
 function finalWireObservation(request: { model?: unknown; messages?: unknown; tools?: unknown; system?: unknown; input?: unknown; instructions?: unknown }) {
   if (!('input' in request) && !('instructions' in request)) return request
-  // Request-budget accounting expects a message-shaped diagnostic, not a second
-  // provider-specific serializer. Serialize only for counting/hashing locally.
+  // Preserve structured Responses input items so multimodal image blocks
+  // (input_image) are priced by image-token allowance instead of raw base64 text.
   return { model: request.model, tools: request.tools, system: request.instructions,
-    messages: [{ role: 'user', content: JSON.stringify(request.input ?? '') }] }
+    messages: responsesInputToObservationMessages(request.input) }
 }
 
 /** Use the same final wire estimate for admission, output capacity and observation. */

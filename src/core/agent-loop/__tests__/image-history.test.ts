@@ -1,6 +1,7 @@
 import { describe, expect, it, vi } from 'vitest'
 import type { AgentContext, Message, Tool } from '../../agent-context/types.js'
 import type { LLMAdapter, LLMStreamChunk } from '../../llm-adapter/types.js'
+import { publicHistoryMessages } from '../../../api/http/history-projection.js'
 import { projectHistoricalImages } from '../image-history.js'
 import { ReActStrategy } from '../react.js'
 
@@ -241,5 +242,165 @@ describe('projectHistoricalImages (view-once pixel unloading)', () => {
     // Durable history still preserves the original read_file tool result.
     const storedToolMsg = history.find(m => m.role === 'tool' && m.toolCallId === 'read-1')!
     expect(String(storedToolMsg.content)).toContain(PNG_DATA_URL)
+  })
+
+  it('defers excess parallel unseen images past the single-request byte budget while keeping the first image lossless', () => {
+    const bigUrlA = 'data:image/png;base64,' + 'A'.repeat(800)
+    const bigUrlB = 'data:image/png;base64,' + 'B'.repeat(800)
+    const makeBigTool = (id: string, callId: string, filePath: string, dataUrl: string): Message => ({
+      id,
+      role: 'tool',
+      toolCallId: callId,
+      toolName: 'read_file',
+      content: JSON.stringify({
+        filename: filePath,
+        mimeType: 'image/png',
+        size: 600,
+        width: 512,
+        height: 512,
+        fileVersion: {
+          path: filePath,
+          expectedHash: 'sha256:' + 'c'.repeat(64),
+          encoding: 'binary-or-non-utf8',
+          lineEnding: 'none',
+          utf8Bom: false,
+        },
+        dataUrl,
+        hasDataUrl: true,
+      }),
+      createdAt: 1,
+    })
+
+    const messages: Message[] = [
+      { id: 'u1', role: 'user', content: 'Compare both large images', createdAt: 1 },
+      { id: 'a1', role: 'assistant', content: '', toolCall: { id: 'c1', name: 'read_file', args: { path: 'one.png' } }, toolCallId: 'c1', createdAt: 2 },
+      { id: 'a2', role: 'assistant', content: '', toolCall: { id: 'c2', name: 'read_file', args: { path: 'two.png' } }, toolCallId: 'c2', createdAt: 3 },
+      makeBigTool('t1', 'c1', 'one.png', bigUrlA),
+      makeBigTool('t2', 'c2', 'two.png', bigUrlB),
+    ]
+
+    const projected = projectHistoricalImages(messages, { maxBatchBase64Chars: 1000 })
+    expect(projected.unloadedImages).toBe(0)
+    expect(projected.deferredImages).toBe(1)
+    // First image stays 100% lossless even if it alone is close to the budget.
+    expect(String(projected.messages[3].content)).toContain(bigUrlA)
+    // Second image is deferred with anti-hallucination instructions.
+    expect(String(projected.messages[4].content)).not.toContain(bigUrlB)
+    const deferred = JSON.parse(String(projected.messages[4].content))
+    expect(deferred).toMatchObject({
+      path: 'two.png',
+      hasDataUrl: false,
+      imagePixelsDeferredByBatchBudget: true,
+    })
+    expect(deferred.note).toContain('Do NOT guess')
+    expect(deferred.note).toContain('two.png')
+    // Durable messages remain completely untouched.
+    expect(String(messages[4].content)).toContain(bigUrlB)
+  })
+
+  it('persists an internal 413 rejection anchor, emits clear Chinese diagnostics, and unloads rejected pixels on input=null continuation', async () => {
+    const history: Message[] = []
+    const toolDefs: Tool[] = [
+      { name: 'read_file', description: 'Read file', parameters: { type: 'object' }, execute: async () => ({ success: true, output: '' }) },
+    ]
+    const seenRequests: Message[][] = []
+    const outcomes: Array<Record<string, any>> = []
+    let callCount = 0
+    const llm: LLMAdapter = {
+      model: 'vision-test',
+      provider: 'fixture',
+      complete: vi.fn(),
+      countTokens: () => 0,
+      stream: vi.fn(async function* (messages: Message[]): AsyncGenerator<LLMStreamChunk> {
+        seenRequests.push(messages.map(m => ({ ...m })))
+        const current = callCount++
+        if (current === 0) {
+          yield { done: true, content: '', toolCalls: [{ id: 'read-413', name: 'read_file', args: '{"path":"huge.png"}', index: 0 }], promptTokens: 10, completionTokens: 10 }
+        } else if (current === 1) {
+          throw Object.assign(new Error('413 Failed to buffer the request body: length limit exceeded'), { status: 413 })
+        } else {
+          yield { done: true, content: '已按卸载后的元数据继续处理。', promptTokens: 15, completionTokens: 10 }
+        }
+      }),
+    }
+
+    const ctx = {
+      tenantId: 't1',
+      sessionId: 's413',
+      rootRunId: 'r413',
+      turnId: 'turn-413',
+      userMessageId: 'user-413',
+      assistantMessageId: 'asst-413',
+      workspaceDir: '.',
+      tokenBudget: 100_000,
+      modelCaps: { vision: true, contextWindow: 100_000 },
+      runObserver: { onOutcome: vi.fn(async outcome => { outcomes.push(outcome) }) },
+      history: {
+        getHistory: async () => history.map(m => ({ ...m })),
+        getFullHistory: async () => history.map(m => ({ ...m })),
+        append: async (message: Message) => { history.push(message); return message.id },
+        microCompactToolResults: async () => ({ cleared: 0, freedChars: 0 }),
+        compress: async () => ({ preTokens: 0, postTokens: 0 }),
+      },
+      tools: {
+        list: () => toolDefs,
+        listForModel: () => toolDefs,
+        has: (name: string) => toolDefs.some(t => t.name === name),
+        executionMode: () => 'readonly',
+        preflight: async () => undefined,
+        execute: vi.fn(async () => ({
+          success: true,
+          output: JSON.stringify({
+            filename: 'huge.png',
+            mimeType: 'image/png',
+            size: 68,
+            width: 1,
+            height: 1,
+            fileVersion: {
+              path: 'huge.png',
+              expectedHash: 'sha256:' + 'd'.repeat(64),
+              encoding: 'binary-or-non-utf8',
+              lineEnding: 'none',
+              utf8Bom: false,
+            },
+            dataUrl: PNG_DATA_URL,
+            hasDataUrl: true,
+          }),
+        })),
+      },
+      logger: { debug: vi.fn(), info: vi.fn(), warn: vi.fn(), error: vi.fn() },
+    } as unknown as AgentContext
+
+    // Run 1: read_file succeeds, next provider call fails with HTTP 413.
+    const frames1: string[] = []
+    for await (const frame of new ReActStrategy(llm, { maxIterations: 5, maxOutputTokens: 100 }).run('看一眼 huge.png', ctx)) {
+      frames1.push(frame)
+    }
+    expect(frames1.join('')).toContain('HTTP 413')
+    expect(frames1.join('')).toContain('huge.png')
+    expect(outcomes[0]).toMatchObject({
+      status: 'failed',
+      error: { code: 'PAYLOAD_TOO_LARGE', retryable: false },
+    })
+    // Internal marker is persisted in durable history, but filtered out from UI public history.
+    expect(history.some(m => m.metadata?.imagePayloadRejectedBy413 === true)).toBe(true)
+    expect(publicHistoryMessages(history).some(m => m.metadata?.imagePayloadRejectedBy413 === true)).toBe(false)
+
+    // Run 2: input === null continuation must unload the 413-rejected image and NOT send the marker message.
+    const frames2: string[] = []
+    for await (const frame of new ReActStrategy(llm, { maxIterations: 5, maxOutputTokens: 100 }).run(null, ctx)) {
+      frames2.push(frame)
+    }
+    expect(frames2.join('')).toContain('已按卸载后的元数据继续处理')
+    expect(seenRequests).toHaveLength(3)
+    expect(JSON.stringify(seenRequests[2])).not.toContain(PNG_DATA_URL)
+    expect(seenRequests[2].some(m => m.metadata?.imagePayloadRejectedBy413 === true)).toBe(false)
+    const unloadedTool = seenRequests[2].find(m => m.role === 'tool' && m.toolCallId === 'read-413')!
+    expect(JSON.parse(String(unloadedTool.content))).toMatchObject({
+      path: 'huge.png',
+      hasDataUrl: false,
+      imagePixelsUnloaded: true,
+      imagePayloadRejectedBy413: true,
+    })
   })
 })

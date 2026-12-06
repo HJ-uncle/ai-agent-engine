@@ -1,6 +1,7 @@
 import { deliveredImageScope, deliverImageAfterTextInterruption, isInterruptedImageCloseout } from '../image-generation/interrupted-answer.js'
 import { appendRunHistory } from './append-run-history.js'
 import { inspectionFailure } from '../llm-adapter/data-inspection.js'
+import { AnthropicStreamError } from '../llm-adapter/anthropic-stream-error.js'
 import { isThinkingDisabled } from '../llm-adapter/thinking.js'
 import { mergeThoughtSignature } from '../llm-adapter/thought-signature.js'
 import type { LoopStrategy } from './strategy.js'
@@ -30,7 +31,13 @@ import { consumeEmptyOutputRecovery } from '../../storage/conversation/empty-out
 import { resolveCapabilities } from '../model-capabilities/index.js'
 import { ToolProgressTracker, toolFailureLimit } from './tool-progress.js'
 import { projectReadonlyHistory, readonlyHistoryNotice, type ReadonlyHistoryProjection } from './readonly-history.js'
-import { projectHistoricalImages } from './image-history.js'
+import {
+  collectRejectedImageAnchors,
+  collectRequestImageStats,
+  isPayloadTooLargeImageMarker,
+  projectHistoricalImages,
+  type RequestImageStats,
+} from './image-history.js'
 import { estimateModelHistoryTokens, estimateModelMessageTokens, modelMessageContent } from '../utils/model-context.js'
 import { createHash } from 'node:crypto'
 import { browserOutputFramePayload, browserOutputPresentation } from '../utils/browser-output.js'
@@ -260,6 +267,34 @@ function isEmptyRecoverySegment(message: Message): boolean {
     && typeof content === 'string' && !content
 }
 
+function isPayloadTooLargeError(err: unknown): boolean {
+  if (!err || typeof err !== 'object') return false
+  if (err instanceof AnthropicStreamError) {
+    if (err.providerErrorType === 'request_too_large' || err.providerStatus === 413 || err.responseStatus === 413) {
+      return true
+    }
+  }
+  const value = err as { status?: number; statusCode?: number; httpStatus?: number; message?: string }
+  const status = value.status ?? value.statusCode ?? value.httpStatus
+  if (status === 413) return true
+  const message = typeof value.message === 'string' ? value.message : ''
+  return /\brequest_too_large\b|request entity too large|payload too large|failed to buffer the request body:\s*length limit exceeded|body length limit exceeded/i.test(message)
+}
+
+function formatPayloadTooLargeMessage(stats: RequestImageStats): string {
+  const formatMiB = (bytes: number) => `${(bytes / (1024 * 1024)).toFixed(1)} MiB`
+  if (stats.totalImages > 0) {
+    const pathPreview = stats.paths.length
+      ? `（${stats.paths.slice(0, 4).join('、')}${stats.paths.length > 4 ? ' 等' : ''}）`
+      : ''
+    const sizeInfo = stats.estimatedRawBytes > 0
+      ? `，原图约 ${formatMiB(stats.estimatedRawBytes)}（base64 约 ${formatMiB(stats.totalBase64Chars)}）`
+      : ''
+    return `本次请求携带了 ${stats.totalImages} 张无损原图${pathPreview}${sizeInfo}，超出当前模型网关的请求体大小上限（HTTP 413）；未对原图做压缩。后续续跑会自动卸载这批超限图像素以避免重复失败。建议单张分批查看、纯识字改用 OCR、跳过读图直接将路径传给 generate_image（referencePaths），或切换请求体上限更高的网关。`
+  }
+  return '当前对话请求体超出模型网关的大小上限（HTTP 413）。建议先压缩对话上下文、减少单次附带内容，或开启新会话后重试。'
+}
+
 /** Read the complete active history so backend windows cannot hide system constraints. */
 async function requestHistory(ctx: AgentContext, recoveryToolInRequest: boolean): Promise<ReadonlyHistoryProjection & { emptyRecoveryUsed: boolean }> {
   const sqlite = ctx.sqliteDelivery ? await readSQLiteReActHistory(ctx.sqliteDelivery, ctx)
@@ -272,8 +307,11 @@ async function requestHistory(ctx: AgentContext, recoveryToolInRequest: boolean)
     const lastUser = all.map(message => message.role).lastIndexOf('user')
     if (lastUser >= 0) selected = all.slice(lastUser)
   }
-  const projected = projectReadonlyHistory(selected.filter(message => !isReasoningRecoverySegment(message) && !isEmptyRecoverySegment(message)),
-    call => ctx.tools.executionMode?.(call.name, call.args))
+  const rejectedAnchors = collectRejectedImageAnchors(selected)
+  const projected = projectReadonlyHistory(
+    selected.filter(message => !isReasoningRecoverySegment(message) && !isEmptyRecoverySegment(message) && !isPayloadTooLargeImageMarker(message)),
+    call => ctx.tools.executionMode?.(call.name, call.args),
+  )
   const searchHistoryAvailable = recoveryToolInRequest && ctx.tools.has('search_history') && ctx.tools.executionMode?.('search_history', {}) === 'readonly'
   const argumentRecovery = ctx.tools.supportsHistoryProjection?.('search_history') === true
     && ctx.tools.executionMode?.('search_history', {}) === 'readonly'
@@ -287,7 +325,13 @@ async function requestHistory(ctx: AgentContext, recoveryToolInRequest: boolean)
   if (writes.projectedCalls && !recoveryToolInRequest) ctx.tools.loadForModel?.(['search_history'])
   // Unload already-viewed image pixels before pairToolHistory reorders parallel
   // tool results, so the active tool batch stays fully visible on the next call.
-  const modelMessages = projectHistoricalImages(writes.messages.map(message => projectModelMessage(message, searchHistoryAvailable))).messages
+  const modelMessages = projectHistoricalImages(
+    writes.messages.map(message => projectModelMessage(message, searchHistoryAvailable)),
+    {
+      forceUnloadToolCallIds: rejectedAnchors.toolCallIds,
+      forceUnloadMessageIds: rejectedAnchors.messageIds,
+    },
+  ).messages
   return { ...projected, messages: pairToolHistory(modelMessages),
     emptyRecoveryUsed: ctx.rootRunId !== undefined && all.some(message => isEmptyRecoverySegment(message)
       && message.metadata?.rootRunId === ctx.rootRunId && message.metadata?.turnId === ctx.turnId) }
@@ -1359,8 +1403,13 @@ export class ReActStrategy implements LoopStrategy {
         failureReason = err.name === 'AbortError' || ctx.signal?.aborted ? 'cancelled'
           : err?.code === 'TOKEN_BUDGET_EXCEEDED' ? 'budget' : 'provider_error'
         const refusal = failureReason === 'provider_error' ? inspectionFailure(err) : undefined
-        failureDiagnostic = refusal?.message ?? (err instanceof Error ? err.message : String(err))
-        const textCutOff = failureReason === 'provider_error' && !refusal && isInterruptedImageCloseout(err, streamChunkCount > 0)
+        const payloadTooLarge = failureReason === 'provider_error' && !refusal && isPayloadTooLargeError(err)
+        const requestImageStats = payloadTooLarge ? collectRequestImageStats(messages) : undefined
+        const payloadTooLargeMessage = payloadTooLarge && requestImageStats
+          ? formatPayloadTooLargeMessage(requestImageStats)
+          : undefined
+        failureDiagnostic = refusal?.message ?? payloadTooLargeMessage ?? (err instanceof Error ? err.message : String(err))
+        const textCutOff = failureReason === 'provider_error' && !refusal && !payloadTooLarge && isInterruptedImageCloseout(err, streamChunkCount > 0)
         if (textCutOff && savedImage === 'only' && !hasOtherWork && !toolCallsMap.size && !finalizationReason
           && !ctx.signal?.aborted && !this.options.hasPendingDelegations?.() && !childReview.hasPendingDependencies) {
           try { reserveImageAnswerId = !await childReview.beforeFinal(ctx) && await sealFinalInput() }
@@ -1369,6 +1418,29 @@ export class ReActStrategy implements LoopStrategy {
         await persistInterruptedPartial()
         const interruptionFrames = await settleInterruptedStream()
         await reportInterruptedPersistenceFailure()
+        // Record an internal anchor when HTTP 413 rejected live image pixels so
+        // subsequent continuations (input === null) or controller deliveries unload them.
+        if (payloadTooLarge && requestImageStats && requestImageStats.totalImages > 0
+          && !partialPersistenceFailed && !interruptedSettlementFailed) {
+          try {
+            await appendRunHistory({
+              id: uuidv4(),
+              role: 'assistant',
+              content: '',
+              createdAt: Date.now(),
+              conversationId,
+              metadata: {
+                rootRunId: ctx.rootRunId,
+                turnId: ctx.turnId,
+                imagePayloadRejectedBy413: true,
+                rejectedToolCallIds: requestImageStats.toolCallIds,
+                rejectedMessageIds: requestImageStats.messageIds,
+              },
+            } as Message, ctx)
+          } catch (markerErr) {
+            ctx.logger.warn({ err: markerErr }, 'Failed to persist 413 image rejection marker')
+          }
+        }
         // A verified tool receipt proves the image is complete even if the verbal closeout never reaches a terminal chunk.
         // Never promote an unfinished provider tool call, mixed job, cancelled turn or a source that can no longer be verified.
         const recoveredImage = reserveImageAnswerId && !partialPersistenceFailed && !interruptedSettlementFailed
@@ -1391,6 +1463,11 @@ export class ReActStrategy implements LoopStrategy {
             await ctx.runObserver?.onOutcome?.({ status: 'failed', stopReason: 'provider_error', partialOutput,
               error: { code: refusal.code, message: refusal.message, retryable: false } })
             failureNotice = '\n\n' + refusal.message
+          } else if (payloadTooLargeMessage) {
+            ctx.logger.warn({ err, imageCount: requestImageStats?.totalImages ?? 0, totalBase64Chars: requestImageStats?.totalBase64Chars ?? 0 }, 'Provider rejected oversized request payload (HTTP 413)')
+            await ctx.runObserver?.onOutcome?.({ status: 'failed', stopReason: 'provider_error', partialOutput,
+              error: { retryable: false, code: 'PAYLOAD_TOO_LARGE', message: payloadTooLargeMessage } })
+            failureNotice = '\n\n' + payloadTooLargeMessage
           } else {
             ctx.logger.error({ err }, 'LLM call failed')
             const interruptedMessage = textCutOff && savedImage ? '原图已保存到工作区，后续回复中断。本轮任务未全部完成。' : undefined

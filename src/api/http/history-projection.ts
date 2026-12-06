@@ -1,4 +1,5 @@
 import type { Message } from '../../core/agent-context/types.js'
+import { isPayloadTooLargeImageMarker } from '../../core/agent-loop/image-history.js'
 import { finalResults } from '../../storage/results/index.js'
 
 /** UI history uses display content; exact provider snapshots stay in storage/search_history. */
@@ -10,7 +11,7 @@ export function publicHistoryMessage(message: Message): Message {
 }
 
 export function publicHistoryMessages(messages: Message[]): Message[] {
-  return messages.map(publicHistoryMessage)
+  return messages.filter(message => !isPayloadTooLargeImageMarker(message)).map(publicHistoryMessage)
 }
 
 /** Rollback revokes attachments independently of whether all history could be truncated. */

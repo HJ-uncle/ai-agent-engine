@@ -11,6 +11,8 @@ vi.mock('node:fs', () => ({
     readFileSync: (path: string) => Buffer.from(path),
     lstatSync: (path: string) => {
       if (path.includes('missing')) throw Object.assign(new Error('ENOENT'), { code: 'ENOENT' })
+      if (path.includes('oversized-12mb')) return { isFile: () => true, size: 12 * 1024 * 1024 }
+      if (path.includes('huge-40mb')) return { isFile: () => true, size: 40 * 1024 * 1024 }
       return { isFile: () => true, size: path.length }
     },
     accessSync: (path: string) => {
@@ -64,6 +66,36 @@ describe('attachment reference labels', () => {
     expect(result.prompt).toContain('referencePaths')
     expect(result.prompt).toContain('【图2（文件：.ae/attachments/missing.png）】\n附件读取失败')
     expect(result.prompt).not.toContain('data:image/')
+  })
+
+  it('guides oversized vision attachments (> 9 MiB) to OCR or direct generate_image referencePaths without compression', async () => {
+    const deferred = await autoProcessAttachments(context, '请用大图做角色参考', '请用大图做角色参考', [
+      { name: '.ae/attachments/oversized-12mb.png', type: 'image/png', referenceLabel: '图1' },
+      { name: '.ae/attachments/huge-40mb.png', type: 'image/png', referenceLabel: '图2' },
+    ], {
+      isVisionModel: true,
+      deferVisionImageInlining: true,
+      hasImageGeneration: true,
+      messageText: '请用大图做角色参考',
+    })
+    expect(deferred.visionInlined).toBe(false)
+    expect(deferred.prompt).toContain('超过聊天视觉单图 9 MiB 上限')
+    expect(deferred.prompt).toContain('mode: "ocr"')
+    expect(deferred.prompt).toContain('未超过生图 32 MiB 上限')
+    expect(deferred.prompt).toContain('referencePaths')
+    expect(deferred.prompt).toContain('同时超过了生图参考图 32 MiB 上限')
+
+    const nonDeferred = await autoProcessAttachments(context, '看看大图', '看看大图', [
+      { name: 'oversized-12mb.png', type: 'image/png', referenceLabel: '图1' },
+    ], {
+      isVisionModel: true,
+      deferVisionImageInlining: false,
+      messageText: '看看大图',
+    })
+    expect(nonDeferred.visionInlined).toBe(false)
+    expect(typeof nonDeferred.prompt).toBe('string')
+    expect(nonDeferred.prompt).toContain('超过聊天视觉单图 9 MiB 上限')
+    expect(nonDeferred.prompt).not.toContain('data:image/')
   })
 
   it('keeps labels in OCR and ordinary file text when native vision is unavailable', async () => {

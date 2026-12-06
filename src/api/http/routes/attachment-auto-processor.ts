@@ -7,6 +7,7 @@ import { describeImageWithVisionProxy, isVisionProxyConfigured } from '../../../
 import { attachmentDescription, type ChatAttachmentInput } from '../../../core/attachment-input.js'
 import { isSupportedImageAttachment } from '../../../core/image-generation/references.js'
 import { MAX_IMAGE_REFERENCE_BYTES } from '../../../core/image-generation/client.js'
+import { MAX_NATIVE_IMAGE_BYTES } from '../../../core/utils/multimodal-context.js'
 
 interface ImageUrlPart {
   type: 'image_url'
@@ -88,6 +89,17 @@ const imageHandler: FileHandler = {
           fs.accessSync(safePath, fs.constants.R_OK)
           const sizeLabel = st.size > 0 ? `，大小 ${st.size} 字节` : ''
           const canBindToImageGen = Boolean(opts.hasImageGeneration) && isSupportedImageAttachment(attachment ?? { name: fileName, type: mime })
+          if (st.size > MAX_NATIVE_IMAGE_BYTES) {
+            const sizeMiB = (st.size / (1024 * 1024)).toFixed(1)
+            const imageGenHint = canBindToImageGen
+              ? st.size <= MAX_IMAGE_REFERENCE_BYTES
+                ? '若仅需将其作为生图底图/参考图，该图未超过生图 32 MiB 上限，可直接调用 generate_image（本轮附件默认自动附带；后续轮次或连续多帧需持续固定引用时，在 referencePaths 中传入此路径），无需先读图。'
+                : '该图同时超过了生图参考图 32 MiB 上限，无法直接传入 generate_image，请提示用户提供不超过 32 MiB 的图片。'
+              : ''
+            return {
+              text: `图片附件已就绪（路径：${fileName}，类型：${mime}${sizeLabel}，约 ${sizeMiB} MiB）。该原图超过聊天视觉单图 9 MiB 上限，无法通过 read_file 直接向聊天模型发送原图像素；未对原图做压缩。若只需提取图内文字，可调用 read_file({ path: ${JSON.stringify(fileName)}, mode: "ocr" })。${imageGenHint}`,
+            }
+          }
           const generateHint = canBindToImageGen
             ? '若仅需将其作为生图底图/参考图，可直接调用 generate_image（本轮附件默认自动附带；后续轮次或连续多帧需持续固定引用时，在 referencePaths 中传入此路径），无需先读图。'
             : ''
@@ -97,6 +109,18 @@ const imageHandler: FileHandler = {
         } catch {
           return null
         }
+      }
+      try {
+        const st = fs.lstatSync(safePath)
+        if (!st.isFile()) return null
+        if (st.size > MAX_NATIVE_IMAGE_BYTES) {
+          const sizeMiB = (st.size / (1024 * 1024)).toFixed(1)
+          return {
+            text: `图片附件（路径：${fileName}，类型：${mime}，约 ${sizeMiB} MiB）超过聊天视觉单图 9 MiB 上限，未内嵌原图像素以避免请求体超限（未做压缩）。请告知用户原因，或换用更小/裁剪后的图片。`,
+          }
+        }
+      } catch {
+        return null
       }
       const buffer = fs.readFileSync(safePath)
       const base64 = buffer.toString('base64')

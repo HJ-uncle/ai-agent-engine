@@ -4,14 +4,35 @@ import { MAX_RESULT_ASSET_BYTES } from '../final-result.js'
 
 type Format = 'png' | 'jpg' | 'webp'
 type Size = { width: number; height: number }
+export type ImageVerificationFailureReason = 'corrupt' | 'dimensions' | 'decoder_unavailable'
 export class ImageOutputVerificationError extends Error {
-  constructor(message: string) { super(message); this.name = 'ImageOutputVerificationError' }
+  readonly reason: ImageVerificationFailureReason
+  readonly width?: number
+  readonly height?: number
+  constructor(
+    message: string,
+    reason: ImageVerificationFailureReason = 'corrupt',
+    size?: { width?: number; height?: number },
+  ) {
+    super(message)
+    this.name = 'ImageOutputVerificationError'
+    this.reason = reason
+    this.width = size?.width
+    this.height = size?.height
+  }
 }
 export const MAX_IMAGE_PIXELS = 16_777_216
-const bad = (): never => { throw new ImageOutputVerificationError('网关返回的图像像素数据无效或不完整，请重新生成。') }
+export const MAX_IMAGE_EDGE = 16384
+const bad = (): never => { throw new ImageOutputVerificationError('网关返回的图像像素数据无效或不完整，请重新生成。', 'corrupt') }
 const dimensions = (width: number, height: number): Size => {
   if (!width || !height) return bad()
-  if (width > 16384 || height > 16384 || width * height > MAX_IMAGE_PIXELS) throw new ImageOutputVerificationError('网关返回的图片尺寸过大，最多支持 1677 万像素，单边不超过 16384 像素。')
+  if (width > MAX_IMAGE_EDGE || height > MAX_IMAGE_EDGE || width * height > MAX_IMAGE_PIXELS) {
+    throw new ImageOutputVerificationError(
+      '网关返回的图片尺寸过大，最多支持 1677 万像素，单边不超过 16384 像素。',
+      'dimensions',
+      { width, height },
+    )
+  }
   return { width, height }
 }
 const pngMagic = Buffer.from([137, 80, 78, 71, 13, 10, 26, 10])
@@ -111,7 +132,7 @@ async function inspectGeneratedImage(bytes: Buffer, extension: Format): Promise<
   const size = extension === 'png' ? await pngRaster(bytes) : extension === 'jpg' ? jpegSize(bytes) : webpSize(bytes)
   // The PDF runtime already ships this rasterizer and platform binding in the production engine.
   // Only initiate native decoding after the dimensions of the single raster have been bounded.
-  const { loadImage, createCanvas } = await import('@napi-rs/canvas').catch(() => { throw new ImageOutputVerificationError('图片解码组件不可用，请检查引擎安装。') })
+  const { loadImage, createCanvas } = await import('@napi-rs/canvas').catch(() => { throw new ImageOutputVerificationError('图片解码组件不可用，请检查引擎安装。', 'decoder_unavailable') })
   try {
     const img = await loadImage(bytes)
     // EXIF orientation can swap dimensions on a 90 degree rotation.

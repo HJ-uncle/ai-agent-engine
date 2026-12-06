@@ -73,6 +73,9 @@ export interface RootRunRequestConfig {
   subagentModel?: string
   utilityModel?: string
   imageGenerationModelRef?: string
+  videoGenerationModelRef?: string
+  audioTtsModelRef?: string
+  audioTranscriptionModelRef?: string
   skills?: string[]
   mcpServers?: string[]
   knowledgeBases?: string[]
@@ -119,7 +122,7 @@ const recovered = new WeakMap<Client, Promise<void>>()
 /** Deliberately omit credentials; resume resolves the same model's stored connection. */
 export function resumableRequest(request: Record<string, unknown>): Record<string, unknown> {
   const allowed = ['automationRunId', 'cronJobId', 'cronTimeoutSeconds', 'agentId', 'systemPrompt', 'maxAskUserCount', 'thinkingMode', 'inheritContext', 'workspacePaths',
-    'model', 'modelRef', 'imageGenerationModelRef', 'subagentModel', 'utilityModel', 'modelBaseUrl', 'modelProvider', 'capabilities', 'skills', 'mcpServers',
+    'model', 'modelRef', 'imageGenerationModelRef', 'videoGenerationModelRef', 'audioTtsModelRef', 'audioTranscriptionModelRef', 'subagentModel', 'utilityModel', 'modelBaseUrl', 'modelProvider', 'capabilities', 'skills', 'mcpServers',
     'knowledgeBases', 'memoryScope', 'allowedTools', 'toolkits', 'inlineSkills', 'inlineAgents', 'inlineAgent', 'inlineKnowledgeBases', 'ragTopK', 'metadata', 'toolProfile']
   const clean = (value: unknown): unknown => {
     if (Array.isArray(value)) return value.map(clean)
@@ -128,9 +131,13 @@ export function resumableRequest(request: Record<string, unknown>): Record<strin
     return value
   }
   const owner = markedPluginRootProvenance(request)
-  // A parked edit must keep its original attachments: losing them would silently turn it into a fresh generation.
+  // A parked edit/media turn must keep its original attachments: losing them would silently turn it into a fresh generation.
   // Persist only workspace locators/display metadata; an inline-only input stays ineligible after resuming.
-  const imageFiles = typeof request.imageGenerationModelRef === 'string' && request.modelKind !== 'image' && Array.isArray(request.attachments)
+  const hasDelegatedMediaRef =
+    typeof request.imageGenerationModelRef === 'string'
+    || typeof request.videoGenerationModelRef === 'string'
+    || typeof request.audioTranscriptionModelRef === 'string'
+  const imageFiles = hasDelegatedMediaRef && request.modelKind !== 'image' && Array.isArray(request.attachments)
     ? request.attachments.filter((file): file is ChatAttachmentInput => Boolean(file && typeof file === 'object' && typeof file.name === 'string'))
       .map(file => ({ ...attachmentHistoryMetadata(file), ...(file.content !== undefined || file.encoding !== undefined ? { encoding: 'base64' as const } : {}) })) : []
   const explicitBase = storedImageEditBase(request.imageEditBase)
@@ -146,7 +153,7 @@ export function resumableRequest(request: Record<string, unknown>): Record<strin
 export function publicRequestConfig(request: Record<string, unknown>): RootRunRequestConfig {
   const config: RootRunRequestConfig = {}
   if (request.modelKind === 'image') config.modelKind = 'image'
-  for (const key of ['automationRunId', 'cronJobId', 'agentId', 'subagentModel', 'utilityModel', 'imageGenerationModelRef'] as const) {
+  for (const key of ['automationRunId', 'cronJobId', 'agentId', 'subagentModel', 'utilityModel', 'imageGenerationModelRef', 'videoGenerationModelRef', 'audioTtsModelRef', 'audioTranscriptionModelRef'] as const) {
     if (typeof request[key] === 'string') config[key] = request[key]
   }
   for (const key of ['skills', 'mcpServers', 'knowledgeBases', 'toolkits'] as const) {

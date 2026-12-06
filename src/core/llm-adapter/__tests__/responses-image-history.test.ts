@@ -100,4 +100,37 @@ describe('Responses image delegation and replay', () => {
     await expect(adapter(false).complete([{ role: 'user', content: [text('直接看图'), picture(storedImage)] }], options)).rejects.toThrow(/图片|视觉/)
     expect(transport).not.toHaveBeenCalled()
   })
+
+  it('prices large Responses input_image base64 blocks by vision allowance instead of dense text tokens', async () => {
+    // ~4 MiB raw PNG-prefixed base64 payload (~5.3M chars) would exceed a 64k window if counted as text.
+    const pngHeaderB64 = 'iVBORw0KGgoAAAANSUhEUgAAAQAAAAEAAQMAAABmvDol'
+    const largeImageUrl = 'data:image/png;base64,' + pngHeaderB64 + 'A'.repeat(4 * 1024 * 1024)
+    const messages: Message[] = [
+      { role: 'user', content: [text('请查看两张原图'), picture(largeImageUrl)] },
+      { role: 'assistant', content: '', toolCall },
+      {
+        role: 'tool',
+        toolCallId: toolCall.id,
+        content: JSON.stringify({
+          path: 'assets/poster.png',
+          filename: 'poster.png',
+          mimeType: 'image/png',
+          width: 256,
+          height: 256,
+          dataUrl: largeImageUrl,
+        }),
+      },
+    ]
+    const observedStarts: Array<{ estimatedInputTokens?: number }> = []
+    await adapter(true).complete(messages, {
+      ...options,
+      contextWindow: 64_000,
+      onRequestAttempt: event => {
+        if (event.type === 'start') observedStarts.push(event)
+      },
+    })
+    expect(transport).toHaveBeenCalledTimes(1)
+    expect(observedStarts).toHaveLength(1)
+    expect(observedStarts[0].estimatedInputTokens).toBeLessThan(30_000)
+  })
 })

@@ -6,6 +6,7 @@ import { createHash, randomUUID } from 'node:crypto'
 import type { Client, Row } from '@libsql/client'
 import { getDb } from '../../storage/sqlite/db.js'
 import { ModelsStore, type ModelForUse } from '../../storage/sqlite/models.js'
+import { ModelGatewayStore, resolveModelGatewayCredential } from '../../storage/models/model-gateways.js'
 import { checkedMediaConfig, defaultAudioConfig, defaultVideoConfig, type AudioMediaConfig, type VideoMediaConfig } from '../media-models.js'
 import { modelKindOf } from '../model-kind.js'
 import { SessionMediaAssetStore, sessionMediaAssets } from '../../storage/media-assets/index.js'
@@ -148,6 +149,20 @@ export class MediaJobManager {
   private get db(): Client { return this.options.db ?? getDb() }
   private get assets(): SessionMediaAssetStore { return this.options.assets ?? sessionMediaAssets }
   private get modelsStore(): ModelsStore { return this.options.modelsStore ?? new ModelsStore() }
+  private async findModelForUse(modelRecordId: string, tenantId: string): Promise<ModelForUse | null> {
+    const manual = await this.modelsStore.getModelById(modelRecordId, tenantId)
+    if (manual) return manual
+    if (this.options.modelsStore) return null
+    const gateways = new ModelGatewayStore()
+    const gateway = await gateways.getModelById(modelRecordId, tenantId)
+    if (!gateway) return null
+    const credential = await resolveModelGatewayCredential(gateways.store, gateway)
+    return {
+      ...gateway,
+      apiKey: credential.apiKey ?? '',
+      extraHeaders: credential.extraHeaders,
+    }
+  }
   private get pollIntervalMs(): number { return this.options.pollIntervalMs ?? 1200 }
   private get maxPollIntervalMs(): number { return this.options.maxPollIntervalMs ?? 8000 }
   private get maxPollAttempts(): number { return this.options.maxPollAttempts ?? 600 }
@@ -211,7 +226,7 @@ export class MediaJobManager {
     await ready(this.db)
 
     // 1. Resolve & freeze model record
-    const model = await this.modelsStore.getModelById(input.modelRecordId, input.tenantId)
+    const model = await this.findModelForUse(input.modelRecordId, input.tenantId)
     if (!model) {
       throw new MediaJobError('MODEL_NOT_FOUND', '所选媒体模型不存在或无权访问。', 404)
     }
@@ -457,7 +472,10 @@ export class MediaJobManager {
     return res.rows.map(rowToJob)
   }
 
-  async waitForTerminal(tenantId: string, sessionId: string, jobId: string, timeoutMs = 120_000): Promise<MediaJobRecord> {
+  async waitForTerminal(tenantId: string, sessionId: string, jobId: string, timeoutMs = 120_000, signal?: AbortSignal): Promise<MediaJobRecord> {
+    if (signal?.aborted) {
+      throw new MediaJobError('WAIT_ABORTED', '等待媒体作业已取消。', 499)
+    }
     let resolved = false
     let cleanup: (() => void) | undefined
     const waiterPromise = new Promise<MediaJobRecord>((resolve, reject) => {
@@ -465,6 +483,11 @@ export class MediaJobManager {
         cleanup?.()
         reject(new MediaJobError('WAIT_TIMEOUT', '等待媒体作业超时。', 504))
       }, timeoutMs)
+
+      const onAbort = () => {
+        cleanup?.()
+        reject(new MediaJobError('WAIT_ABORTED', '等待媒体作业已取消。', 499))
+      }
 
       const onDone = (job: MediaJobRecord) => {
         if (!isTerminalMediaJobStatus(job.status)) return
@@ -479,8 +502,10 @@ export class MediaJobManager {
         this.waiters.set(jobId, set)
       }
       set.add(onDone)
+      signal?.addEventListener('abort', onAbort, { once: true })
       cleanup = () => {
         clearTimeout(timer)
+        signal?.removeEventListener('abort', onAbort)
         set?.delete(onDone)
         if (set && !set.size) this.waiters.delete(jobId)
       }
@@ -494,6 +519,10 @@ export class MediaJobManager {
     if (isTerminalMediaJobStatus(current.status) || resolved) {
       cleanup?.()
       return current
+    }
+    if (signal?.aborted) {
+      cleanup?.()
+      throw new MediaJobError('WAIT_ABORTED', '等待媒体作业已取消。', 499)
     }
     return waiterPromise
   }
@@ -547,6 +576,7 @@ export class MediaJobManager {
           snapshot: updated.snapshot,
           upstream: updated.upstream,
           apiKey: model.apiKey,
+          extraHeaders: model.extraHeaders,
         })
         if (cancelRes.confirmedCancelled) {
           this.active.get(jobId)?.controller.abort()
@@ -679,7 +709,7 @@ export class MediaJobManager {
   }
 
   private async loadModelForJob(job: MediaJobRecord): Promise<ModelForUse> {
-    const model = await this.modelsStore.getModelById(job.snapshot.modelRecordId, job.tenantId)
+    const model = await this.findModelForUse(job.snapshot.modelRecordId, job.tenantId)
     if (!model) {
       throw new MediaJobError('MODEL_NOT_FOUND', '作业绑定的模型记录已删除，无法继续执行。', 404)
     }
@@ -860,6 +890,7 @@ export class MediaJobManager {
         const receipt = await submitFalVideoJob({
           snapshot: job.snapshot,
           apiKey: model.apiKey,
+          extraHeaders: model.extraHeaders,
           assets: this.assets,
           tenantId: job.tenantId,
           sessionId: job.sessionId,
@@ -920,6 +951,7 @@ export class MediaJobManager {
             snapshot: job.snapshot,
             upstream: job.upstream,
             apiKey: model.apiKey,
+            extraHeaders: model.extraHeaders,
             signal,
           })
           // Re-read latest row so concurrent cancel_requested / billingNote updates are preserved.
@@ -1016,6 +1048,7 @@ export class MediaJobManager {
           snapshot: job.snapshot,
           upstream: job.upstream,
           apiKey: model.apiKey,
+          extraHeaders: model.extraHeaders,
           assets: this.assets,
           signal,
         })
@@ -1069,6 +1102,7 @@ export class MediaJobManager {
         sessionId: job.sessionId,
         snapshot: job.snapshot,
         apiKey: model.apiKey,
+        extraHeaders: model.extraHeaders,
         assets: this.assets,
         signal,
       })
@@ -1120,6 +1154,7 @@ export class MediaJobManager {
         sessionId: job.sessionId,
         snapshot: job.snapshot,
         apiKey: model.apiKey,
+        extraHeaders: model.extraHeaders,
         assets: this.assets,
         signal,
       })
