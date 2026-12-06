@@ -7,6 +7,7 @@ import { verifyGeneratedImage, ImageOutputVerificationError } from './verified-o
 
 export interface ImageConnection {
   model: string
+  displayName?: string
   imageHostModel?: string | null
   baseUrl: string
   apiKey?: string

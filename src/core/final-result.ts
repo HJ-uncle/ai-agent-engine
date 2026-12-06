@@ -18,6 +18,12 @@ export interface FinalResultItem {
   producerArtifactId?: string
 }
 
+export interface FinalResultImageModel {
+  modelId: string
+  displayName?: string
+  imageHostModel?: string
+}
+
 export interface FinalResult {
   schemaVersion: 1
   presentation?: 'generated-image'
@@ -28,6 +34,8 @@ export interface FinalResult {
   text: string
   items: FinalResultItem[]
   imageInputs?: FinalResultItem[]
+  /** Actual image generation model executed for this turn (persisted for direct and delegated runs). */
+  imageModel?: FinalResultImageModel
   publishedAt: number
 }
 

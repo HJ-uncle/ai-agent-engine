@@ -110,7 +110,13 @@ const png = Buffer.from(
   'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAusB9Y9Z9Y8AAAAASUVORK5CYII=',
   'base64',
 )
-async function append(i: number, prompt: string, refs: ImageReference[] = [], name = 'frame-' + i + '.png') {
+async function append(
+  i: number,
+  prompt: string,
+  refs: ImageReference[] = [],
+  name = 'frame-' + i + '.png',
+  imageModel?: { modelId: string; displayName?: string; imageHostModel?: string }
+) {
   const file = path.join(workspace, name)
   await fs.writeFile(file, png)
   return store.appendGeneratedImage(
@@ -118,6 +124,7 @@ async function append(i: number, prompt: string, refs: ImageReference[] = [], na
     { path: file, expectedHash: 'sha256:' + createHash('sha256').update(png).digest('hex') },
     { index: i, prompt },
     refs,
+    imageModel,
   )
 }
 async function finish() {
@@ -151,8 +158,12 @@ it('按实际输入和精确 prompt 保存三帧，逐帧即可读取，普通�
       'base64',
     ),
   ).toEqual(png)
-  const two = await append(2, '同一机位：老人向镜头走来。', [next])
+  const two = await append(2, '同一机位：老人向镜头走来。', [next], 'frame-2.png', {
+    modelId: 'gpt-image-1',
+    displayName: '默认出图',
+  })
   const last = await append(3, 'A separate image, no reference.')
+  expect(last.imageModel).toEqual({ modelId: 'gpt-image-1', displayName: '默认出图' })
   expect(last.items.map((x) => x.imageFrame)).toEqual([
     {
       index: 1,
@@ -165,7 +176,9 @@ it('按实际输入和精确 prompt 保存三帧，逐帧即可读取，普通�
   expect(last.imageInputs!.map((x) => x.sourceImage)).toEqual([base.sourceImage, next.sourceImage])
   expect(two.items.map((x) => x.assetId)).toEqual(last.items.slice(0, 2).map((x) => x.assetId))
   await expect(append(4, 'over')).rejects.toThrow()
-  expect((await finish()).items).toEqual(last.items)
+  const finished = await finish()
+  expect(finished.items).toEqual(last.items)
+  expect(finished.imageModel).toEqual({ modelId: 'gpt-image-1', displayName: '默认出图' })
   store = new FinalResultStore()
   await admit()
   expect((await store.latestGeneratedImage(ctx)).sourceImage).toEqual({

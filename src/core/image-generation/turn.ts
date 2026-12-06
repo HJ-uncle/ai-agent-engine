@@ -148,11 +148,22 @@ export async function executeImageBatch(
       const generated = await generateWorkspaceImage(ctx, frame.prompt, currentConnection, binding, inputs)
       generated.guard.assertCurrent()
       check()
+      const cleanModelId = currentConnection.model.trim()
+      const cleanDisplayName = currentConnection.displayName?.trim()
+      const cleanHostModel = currentConnection.imageHostModel?.trim()
+      const imageModel = cleanModelId
+        ? {
+            modelId: cleanModelId,
+            ...(cleanDisplayName && cleanDisplayName !== cleanModelId ? { displayName: cleanDisplayName } : {}),
+            ...(cleanHostModel ? { imageHostModel: cleanHostModel } : {})
+          }
+        : undefined
       next = await finalResults.appendGeneratedImage(
         ctx,
         { path: generated.receipt.path, expectedHash: generated.receipt.expectedHash },
         { index, prompt: frame.prompt },
-        inputs
+        inputs,
+        imageModel
       )
       change = generated.change
     } catch (error) {

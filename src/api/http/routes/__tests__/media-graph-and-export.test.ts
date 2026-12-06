@@ -659,4 +659,65 @@ describe('MediaGraph validation, stale propagation, execution & FFmpeg plan', ()
     expect(rangeRes.rawPayload.length).toBe(1024)
     expect(rangeRes.headers['x-content-sha256']).toBe(exportedRec.sha256)
   }, 60_000)
+
+  it('discovers FFmpeg from managed tools/ffmpeg/config.json and tools/ffmpeg/bin without restarting engine', async () => {
+    const baseCaps = await probeFfmpegCapabilities()
+    if (!baseCaps.available || !baseCaps.ffmpegPath || !baseCaps.ffprobePath) {
+      return
+    }
+
+    const prevGlobal = process.env.AETHER_GLOBAL_DIR
+    const prevFf = process.env.AETHER_FFMPEG_PATH
+    const prevFp = process.env.AETHER_FFPROBE_PATH
+    const prevDisable = process.env.AETHER_FFMPEG_DISABLE_HOST_DISCOVERY
+    const isolatedGlobal = path.join(fixture, 'managed-global')
+
+    try {
+      delete process.env.AETHER_FFMPEG_PATH
+      delete process.env.AETHER_FFPROBE_PATH
+      process.env.AETHER_GLOBAL_DIR = isolatedGlobal
+      process.env.AETHER_FFMPEG_DISABLE_HOST_DISCOVERY = '1'
+
+      // 1. Before install: unavailable
+      const missingCaps = await probeFfmpegCapabilities()
+      expect(missingCaps.available).toBe(false)
+      expect(missingCaps.missingReasons.length).toBeGreaterThan(0)
+
+      // 2. After writing tools/ffmpeg/config.json: immediately available without engine restart
+      const toolsDir = path.join(isolatedGlobal, 'tools', 'ffmpeg')
+      fs.mkdirSync(toolsDir, { recursive: true })
+      fs.writeFileSync(path.join(toolsDir, 'config.json'), JSON.stringify({
+        ffmpegPath: baseCaps.ffmpegPath,
+        ffprobePath: baseCaps.ffprobePath,
+      }), 'utf8')
+
+      const configuredCaps = await probeFfmpegCapabilities()
+      expect(configuredCaps.available).toBe(true)
+      expect(configuredCaps.source).toBe('configured')
+      expect(configuredCaps.ffmpegPath).toBe(path.resolve(baseCaps.ffmpegPath))
+
+      // 3. Removing config.json and placing binaries under tools/ffmpeg/bin resolves as 'managed'
+      fs.rmSync(path.join(toolsDir, 'config.json'), { force: true })
+      const binDir = path.join(toolsDir, 'bin')
+      fs.mkdirSync(binDir, { recursive: true })
+      const ffName = process.platform === 'win32' ? 'ffmpeg.exe' : 'ffmpeg'
+      const fpName = process.platform === 'win32' ? 'ffprobe.exe' : 'ffprobe'
+      fs.copyFileSync(baseCaps.ffmpegPath, path.join(binDir, ffName))
+      fs.copyFileSync(baseCaps.ffprobePath, path.join(binDir, fpName))
+
+      const managedCaps = await probeFfmpegCapabilities()
+      expect(managedCaps.available).toBe(true)
+      expect(managedCaps.source).toBe('managed')
+      expect(managedCaps.ffmpegPath).toBe(path.resolve(path.join(binDir, ffName)))
+    } finally {
+      if (prevGlobal === undefined) delete process.env.AETHER_GLOBAL_DIR
+      else process.env.AETHER_GLOBAL_DIR = prevGlobal
+      if (prevFf === undefined) delete process.env.AETHER_FFMPEG_PATH
+      else process.env.AETHER_FFMPEG_PATH = prevFf
+      if (prevFp === undefined) delete process.env.AETHER_FFPROBE_PATH
+      else process.env.AETHER_FFPROBE_PATH = prevFp
+      if (prevDisable === undefined) delete process.env.AETHER_FFMPEG_DISABLE_HOST_DISCOVERY
+      else process.env.AETHER_FFMPEG_DISABLE_HOST_DISCOVERY = prevDisable
+    }
+  }, 30_000)
 })

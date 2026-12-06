@@ -1858,7 +1858,7 @@ export async function chatRoutes(fastify: FastifyInstance, options: ChatRouteOpt
         if (imageModel) {
           // A generation is one durable user turn with no ReAct loop or secondary model/utility call.
           await publishRun(await rootRunStore.update(tenantId, rootRun.runId, { actualModelId: imageModel.modelId }, attemptId))
-          const connection = { model: imageModel.modelId, imageHostModel: imageModel.imageHostModel, baseUrl: imageModel.baseUrl, apiFormat: imageModel.apiFormat,
+          const connection = { model: imageModel.modelId, ...(imageModel.displayName?.trim() ? { displayName: imageModel.displayName.trim() } : {}), imageHostModel: imageModel.imageHostModel, baseUrl: imageModel.baseUrl, apiFormat: imageModel.apiFormat,
             mediaConfig: (imageModel.mediaConfig ?? undefined) as any,
             apiKey: gatewayModel ? gatewayCredential?.apiKey : imageModel.apiKey, extraHeaders: gatewayModel ? gatewayCredential?.extraHeaders : modelInfo?.extraHeaders }
           yield* runImageTurn(ctx, messageText.trim(), connection, admittedInputContent ?? (keyedAdmission ? keyedAdmission.userContent : message) ?? messageText,

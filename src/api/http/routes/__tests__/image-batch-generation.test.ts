@@ -291,6 +291,7 @@ describe('one-turn image batches with actual providers and durable history', () 
       )
       .at(-1) as FinalResult
     expect(result.items).toHaveLength(3)
+    expect(result.imageModel).toEqual({ modelId: 'shared-image-slug' })
     expect(result.items.map((item) => item.imageFrame?.prompt)).toEqual([
       '老人弯腰放下可乐',
       '老人直起身走过来',
@@ -339,6 +340,12 @@ describe('one-turn image batches with actual providers and durable history', () 
     expect(calls.some((c) => c.url.includes('/chat/'))).toBe(false)
     expect(receivedReferences).toEqual([[cat]])
     expect(data.run.imageBatch.frames.map((f: { state: string }) => f.state)).toEqual(['succeeded', 'succeeded'])
+    const directResult = data.history
+      .flatMap((m: { metadata?: { finalResult?: FinalResult } }) =>
+        m.metadata?.finalResult ? [m.metadata.finalResult] : []
+      )
+      .at(-1) as FinalResult
+    expect(directResult.imageModel).toEqual({ modelId: 'shared-image-slug' })
   }, 60000)
   it.each(['duplicate', 'failed-retry'] as const)(
     'never purchases a replay of the same plan under another call ID (%s)',
@@ -465,7 +472,7 @@ describe('one-turn image batches with actual providers and durable history', () 
     expect(calls.filter((c) => c.url.startsWith('/image/')).map((c) => c.url)).toEqual(
       Array(2).fill('/image/images/edits')
     )
-    expect(receivedReferences).toEqual([[cat, merged], [cat]])
+    expect(receivedReferences).toEqual([[cat, merged], [bottle]])
     const userRow = next.data.history.find((m: { id: string }) => m.id === next.data.run.userMessageId)
     expect(userRow?.metadata?.imageEditBase).toEqual(base)
   }, 60000)

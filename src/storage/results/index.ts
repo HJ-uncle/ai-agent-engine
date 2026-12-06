@@ -518,7 +518,7 @@ export class FinalResultStore {
 
   /** Make one completed frame durable independently of the text closeout. It stays independent of the normal
    * document selection until closeout, so neither overwrites the other. */
-  async appendGeneratedImage(ctx: AgentContext, file: ChildArtifactFileInput, frame: {index: number; prompt: string}, references: readonly ImageReference[] = []): Promise<FinalResult> {
+  async appendGeneratedImage(ctx: AgentContext, file: ChildArtifactFileInput, frame: {index: number; prompt: string}, references: readonly ImageReference[] = [], imageModel?: FinalResult['imageModel']): Promise<FinalResult> {
     const scope = ownedScope(ctx), db = this.db, messageId = ctx.assistantMessageId
     if (!messageId || !Number.isInteger(frame.index) || frame.index < 1 || frame.index > 3 || !frame.prompt.trim() || frame.prompt.length > 32000) throw new Error('每批最多 3 张，每帧需要实际提交的提示词。')
     if (references.length > MAX_IMAGE_REFERENCES || references.reduce((n,ref) => n+ref.bytes.length,0) > MAX_IMAGE_REFERENCE_BYTES) throw new Error('无效的出图参考资料。')
@@ -560,8 +560,18 @@ export class FinalResultStore {
         imageInputs.push(input);return input.assetId
       })
       item.imageFrame = {index:frame.index,prompt:frame.prompt,inputAssetIds:selected}
+      const cleanModelId = imageModel?.modelId?.trim()
+      const cleanDisplayName = imageModel?.displayName?.trim()
+      const cleanHostModel = imageModel?.imageHostModel?.trim()
+      const normalizedModel = cleanModelId
+        ? {
+            modelId: cleanModelId.slice(0, 256),
+            ...(cleanDisplayName && cleanDisplayName !== cleanModelId ? { displayName: cleanDisplayName.slice(0, 256) } : {}),
+            ...(cleanHostModel ? { imageHostModel: cleanHostModel.slice(0, 256) } : {})
+          }
+        : prior?.imageModel
       const result: FinalResult = {schemaVersion:1,presentation:'generated-image',sessionId:scope.sessionId,turnId:scope.turnId,runId:scope.runId,assistantMessageId:messageId,
-        text:'',items:[...(prior?.items ?? []),item],...(imageInputs.length ? {imageInputs} : {}),publishedAt:Date.now()}
+        text:'',items:[...(prior?.items ?? []),item],...(imageInputs.length ? {imageInputs} : {}),...(normalizedModel ? {imageModel:normalizedModel} : {}),publishedAt:Date.now()}
       const args=[scope.tenantId,scope.sessionId,scope.runId,scope.turnId,scope.attemptId], serialized=JSON.stringify(result)
       ownedScope(ctx)
       await db.batch([
@@ -613,7 +623,8 @@ export class FinalResultStore {
         await this.saveBytes(scope.tenantId, ref.bytes, item); imageInputs.push(item)
       }
       ownedScope(ctx)
-      const result: FinalResult = { schemaVersion: 1, ...(imageInputs.length ? { imageInputs } : {}), ...(display ? { presentation: display } : {}), sessionId: scope.sessionId, turnId: scope.turnId, runId: scope.runId, assistantMessageId, text, items, publishedAt: Date.now() }
+      const imageModel = display === 'generated-image' ? preparedImage?.imageModel : undefined
+      const result: FinalResult = { schemaVersion: 1, ...(imageInputs.length ? { imageInputs } : {}), ...(imageModel ? { imageModel } : {}), ...(display ? { presentation: display } : {}), sessionId: scope.sessionId, turnId: scope.turnId, runId: scope.runId, assistantMessageId, text, items, publishedAt: Date.now() }
       await db.execute({ sql: `INSERT INTO final_result_manifests(tenant_id,session_id,run_id,turn_id,attempt_id,items,final_result)
         VALUES(?,?,?,?,?,?,?) ON CONFLICT(tenant_id,session_id,run_id) DO UPDATE SET
         turn_id=excluded.turn_id,attempt_id=excluded.attempt_id,items=excluded.items,final_result=excluded.final_result`,

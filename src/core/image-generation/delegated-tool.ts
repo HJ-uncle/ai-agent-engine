@@ -34,6 +34,7 @@ export async function resolveDelegatedImageConnection(
     if (!credential.apiKey && !Object.keys(credential.extraHeaders ?? {}).length) return undefined
     return {
       model: model.modelId,
+      ...(model.displayName?.trim() ? { displayName: model.displayName.trim() } : {}),
       baseUrl: model.baseUrl,
       imageHostModel: model.imageHostModel,
       apiFormat: model.apiFormat,
