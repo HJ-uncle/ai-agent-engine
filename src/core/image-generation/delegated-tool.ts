@@ -9,7 +9,7 @@ import { ModelsStore } from '../../storage/sqlite/models.js'
 import { executeImageBatch } from './turn.js'
 import { delegatedPlan } from './batch-plan.js'
 import { imageDeliveryReceipt } from './interrupted-answer.js'
-import { ImageGenerationError, type ImageConnection } from './client.js'
+import { ImageGenerationError, MAX_IMAGE_REFERENCES, type ImageConnection } from './client.js'
 import { isSupportedImageAttachment } from './references.js'
 import { assertOwnedDispatch } from '../collaboration/execution-owner.js'
 import { throwIfAborted } from '../utils/abort.js'
@@ -61,7 +61,7 @@ export function createDelegatedImageTool(
     displayName: '生成或编辑图片',
     executionMode: 'serial',
     description:
-      '用户要求生成、修改或合成图片时调用。只需一张时用 prompt；用户要多个动作、分镜或不同版本时，优先一次把全部 1–3 张的独立描述放入 frames，不要求用户拆成多条消息。超过 3 张只规划前 3 张并说明限制。连贯动作第二帧开始 useLastImage:true，逐帧以上一张实际成品为底图（1→2→3）；独立图省略。首帧只有用户要延续会话上一张图时才 useLastImage:true；已附底图无需设置。附件按顺序作为真实参考。只讨论或写提示词不调用。结果已登记，不要重复购买。',
+      '用户要求生成、修改或合成图片时调用。只需一张时用 prompt；用户要多个动作、分镜或不同版本时，优先一次把全部 1–3 张的独立描述放入 frames，不要求用户拆成多条消息。超过 3 张只规划前 3 张并说明限制。连贯动作第二帧开始 useLastImage:true，逐帧以上一张实际成品为底图（1→2→3）；独立图省略。首帧只有用户要延续会话上一张图时才 useLastImage:true；已附底图无需设置。省略 referencePaths 时默认附带本轮上传的图片附件；若跨轮次或连续多帧需要持续固定绑定工作区内的角色三视图/设定图/历史生成原图，请在 referencePaths 中传入对应工作区路径（最多 4 张，可与 useLastImage:true 联用；若用户本轮已固定底图则底图自动保留在首位）。只讨论或写提示词不调用。结果已登记，不要重复购买。',
     parameters: {
       type: 'object',
       additionalProperties: false,
@@ -73,6 +73,12 @@ export function createDelegatedImageTool(
           description: '单张图片的完整画面描述。与 frames 二选一。'
         },
         useLastImage: { type: 'boolean', description: '单张模式：以上一张实际生成的原图作为底图。' },
+        referencePaths: {
+          type: 'array',
+          maxItems: MAX_IMAGE_REFERENCES,
+          description: '单张模式可选：按顺序绑定当前工作区内的本地原图路径（如三视图或历史生成图，最多 4 张 PNG/JPEG/WebP）。省略时默认使用本轮图片附件。',
+          items: { type: 'string', minLength: 1, maxLength: 4096 }
+        },
         frames: {
           type: 'array',
           minItems: 1,
@@ -84,7 +90,13 @@ export function createDelegatedImageTool(
             required: ['prompt'],
             properties: {
               prompt: { type: 'string', minLength: 1, maxLength: 32000 },
-              useLastImage: { type: 'boolean', description: '引用紧邻上一张生成结果，连贯动作后续帧为 true。' }
+              useLastImage: { type: 'boolean', description: '引用紧邻上一张生成结果，连贯动作后续帧为 true。' },
+              referencePaths: {
+                type: 'array',
+                maxItems: MAX_IMAGE_REFERENCES,
+                description: '本帧可选：按顺序绑定当前工作区内的本地原图路径（如角色三视图，最多 4 张，可与 useLastImage:true 联用）。',
+                items: { type: 'string', minLength: 1, maxLength: 4096 }
+              }
             }
           }
         },

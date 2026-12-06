@@ -140,11 +140,12 @@ export async function executeImageBatch(
       const files = chainedFollowup ? [] : attachments
       const frameEditBase = chainedFollowup ? undefined : imageEditBase
       const frameUseLastImage = frameEditBase ? false : frame.useLastImage === true || shareOriginal
+      const frameReferencePaths = frame.referencePaths
       const inputs =
-        shareOriginal && originalInputs
+        shareOriginal && originalInputs && !frameReferencePaths?.length
           ? originalInputs
-          : await resolveImageInputs(ctx, binding, files, frameUseLastImage, frameEditBase)
-      if (shareOriginal) originalInputs = inputs
+          : await resolveImageInputs(ctx, binding, files, frameUseLastImage, frameEditBase, frameReferencePaths)
+      if (shareOriginal && !frameReferencePaths?.length) originalInputs = inputs
       const generated = await generateWorkspaceImage(ctx, frame.prompt, currentConnection, binding, inputs)
       generated.guard.assertCurrent()
       check()

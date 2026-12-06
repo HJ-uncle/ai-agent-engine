@@ -477,7 +477,7 @@ export class RootRunStore {
     if (!callId || plan.length < 1 || plan.length > MAX_IMAGE_BATCH) throw new Error('INVALID_IMAGE_PLAN')
     const digest = (value: string) => createHash('sha256').update(value).digest('hex'),
       call = digest(callId),
-      fingerprint = digest(JSON.stringify(plan.map((f) => [f.prompt, !!f.useLastImage])))
+      fingerprint = digest(JSON.stringify(plan.map((f) => [f.prompt, !!f.useLastImage, ...(f.referencePaths?.length ? [f.referencePaths] : [])])))
     const run = await this.imageTransaction(owner, (r) => {
       if (
         r.delegatedImageClaimed ||

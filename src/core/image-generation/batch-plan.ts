@@ -1,9 +1,10 @@
-import { ImageGenerationError } from './client.js'
+import { ImageGenerationError, MAX_IMAGE_REFERENCES } from './client.js'
 
 export const MAX_IMAGE_BATCH = 3
 export interface ImageFramePlan {
   prompt: string
   useLastImage?: boolean
+  referencePaths?: string[]
 }
 export type ImageFrameState = 'queued' | 'running' | 'succeeded' | 'failed' | 'cancelled' | 'skipped'
 export interface ImageBatchFrame extends ImageFramePlan {
@@ -30,26 +31,49 @@ function framePrompt(value: unknown): string {
   const prompt = typeof value === 'string' ? value.trim().replace(/\r\n|\r|\n/g, '\r\n') : ''
   return prompt && prompt.length <= 32000 ? prompt : fail('每张图需要 1 至 32000 字的画面描述。')
 }
+function frameReferencePaths(value: unknown): string[] | undefined {
+  if (value === undefined) return undefined
+  if (!Array.isArray(value) || value.length > MAX_IMAGE_REFERENCES)
+    return fail(`referencePaths 最多指定 ${MAX_IMAGE_REFERENCES} 张工作区参考图路径。`)
+  const normalized: string[] = []
+  for (const entry of value) {
+    if (typeof entry !== 'string') return fail('referencePaths 的每一项必须是工作区内的本地文件路径字符串。')
+    const trimmed = entry.trim()
+    if (!trimmed || trimmed.length > 4096 || /[\u0000-\u001f\u007f]/.test(trimmed))
+      return fail('referencePaths 包含无效的文件路径。')
+    if (/^(?:[a-z][a-z0-9+.-]*:\/\/|data:)/i.test(trimmed))
+      return fail('referencePaths 只允许当前工作区内的本地文件路径，不支持远程 URL 或 data URL。')
+    normalized.push(trimmed)
+  }
+  return normalized.length ? normalized : undefined
+}
 export function delegatedPlan(input: unknown): { frames: ImageFramePlan[]; only: boolean } {
   if (
     !record(input) ||
-    Object.keys(input).some((key) => !['prompt', 'frames', 'useLastImage', 'onlyRequestedDeliverable'].includes(key)) ||
+    Object.keys(input).some((key) => !['prompt', 'frames', 'useLastImage', 'referencePaths', 'onlyRequestedDeliverable'].includes(key)) ||
     (input.onlyRequestedDeliverable !== undefined && typeof input.onlyRequestedDeliverable !== 'boolean')
   )
     return fail('请提供一张图的 prompt，或按顺序提供 1 至 3 个 frames。')
-  if ('frames' in input && ('prompt' in input || 'useLastImage' in input))
-    return fail('批次请在每一帧内指定 prompt 和 useLastImage，不要与单图参数混用。')
-  const source = 'frames' in input ? input.frames : [{ prompt: input.prompt, useLastImage: input.useLastImage }]
+  if ('frames' in input && ('prompt' in input || 'useLastImage' in input || 'referencePaths' in input))
+    return fail('批次请在每一帧内指定 prompt、useLastImage 和 referencePaths，不要与单图参数混用。')
+  const source = 'frames' in input
+    ? input.frames
+    : [{ prompt: input.prompt, useLastImage: input.useLastImage, referencePaths: input.referencePaths }]
   if (!Array.isArray(source) || source.length < 1 || source.length > MAX_IMAGE_BATCH)
     return fail('一次最多生成 3 张图。请只提交本批的 1 至 3 个画面；未发送出图请求。')
   const frames = source.map((frame): ImageFramePlan => {
     if (
       !record(frame) ||
-      Object.keys(frame).some((key) => key !== 'prompt' && key !== 'useLastImage') ||
+      Object.keys(frame).some((key) => key !== 'prompt' && key !== 'useLastImage' && key !== 'referencePaths') ||
       (frame.useLastImage !== undefined && typeof frame.useLastImage !== 'boolean')
     )
-      return fail('每帧提供 prompt；要参考上一帧时将 useLastImage 设为 true。')
-    return { prompt: framePrompt(frame.prompt), ...(frame.useLastImage ? { useLastImage: true } : {}) }
+      return fail('每帧提供 prompt；要参考上一帧时将 useLastImage 设为 true，需要固定参考工作区原图时提供 referencePaths。')
+    const refs = frameReferencePaths(frame.referencePaths)
+    return {
+      prompt: framePrompt(frame.prompt),
+      ...(frame.useLastImage ? { useLastImage: true } : {}),
+      ...(refs ? { referencePaths: refs } : {})
+    }
   })
   return { frames, only: input.onlyRequestedDeliverable === true }
 }

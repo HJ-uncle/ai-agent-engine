@@ -3,7 +3,21 @@
 import { describe, expect, it, vi } from 'vitest'
 import type { AgentContext } from '../../../../core/agent-context/index.js'
 
-vi.mock('node:fs', () => ({ default: { existsSync: (path: string) => !path.includes('missing'), readFileSync: (path: string) => Buffer.from(path) } }))
+vi.mock('node:fs', () => ({
+  constants: { O_RDONLY: 0, O_NOFOLLOW: 0, R_OK: 4 },
+  default: {
+    constants: { O_RDONLY: 0, O_NOFOLLOW: 0, R_OK: 4 },
+    existsSync: (path: string) => !path.includes('missing'),
+    readFileSync: (path: string) => Buffer.from(path),
+    lstatSync: (path: string) => {
+      if (path.includes('missing')) throw Object.assign(new Error('ENOENT'), { code: 'ENOENT' })
+      return { isFile: () => true, size: path.length }
+    },
+    accessSync: (path: string) => {
+      if (path.includes('missing')) throw Object.assign(new Error('ENOENT'), { code: 'ENOENT' })
+    },
+  },
+}))
 vi.mock('../../../../workspace/index.js', () => ({ workspaceManager: { resolveSafePath: (_ctx: unknown, path: string) => path } }))
 vi.mock('../../../../tools/file/index.js', () => ({ readFileTool: { execute: async ({ path }: { path: string }) => ({ success: true, output: 'text of ' + path }) } }))
 vi.mock('../../../../tools/file/vision-proxy.js', () => ({ isVisionProxyConfigured: () => false, describeImageWithVisionProxy: vi.fn() }))
@@ -30,6 +44,26 @@ describe('attachment reference labels', () => {
       { type: 'image_url', image_url: { url: `data:image/png;base64,${Buffer.from('third.png').toString('base64')}` } },
       { type: 'text', text: expect.stringContaining('【图2（文件：missing.png）】\n附件读取失败') }
     ])
+  })
+
+  it('defers vision image pixel inlining to on-demand read_file while keeping labels and referencePaths guidance', async () => {
+    const result = await autoProcessAttachments(context, '绑定这个角色三视图', '绑定这个角色三视图', [
+      { name: '.ae/attachments/sheet.png', type: 'image/png', referenceLabel: '图1', attachmentId: 'sheet-1' },
+      { name: '.ae/attachments/missing.png', type: 'image/png', referenceLabel: '图2', attachmentId: 'missing-2' },
+    ], {
+      isVisionModel: true,
+      deferVisionImageInlining: true,
+      hasImageGeneration: true,
+      messageText: '绑定这个角色三视图',
+    })
+    expect(result.visionInlined).toBe(false)
+    expect(result.processedFiles).toEqual(['.ae/attachments/sheet.png'])
+    expect(typeof result.prompt).toBe('string')
+    expect(result.prompt).toContain('【图1（文件：.ae/attachments/sheet.png） 内容】')
+    expect(result.prompt).toContain('read_file({ path: ".ae/attachments/sheet.png" })')
+    expect(result.prompt).toContain('referencePaths')
+    expect(result.prompt).toContain('【图2（文件：.ae/attachments/missing.png）】\n附件读取失败')
+    expect(result.prompt).not.toContain('data:image/')
   })
 
   it('keeps labels in OCR and ordinary file text when native vision is unavailable', async () => {

@@ -1482,10 +1482,14 @@ export async function chatRoutes(fastify: FastifyInstance, options: ChatRouteOpt
     //   - 视觉模型 → 明确告知「已内嵌，禁止再用读图工具」，并明确「不要怀疑自己能否看到」
     //   - 非视觉模型 → 明确告知「你无法直接看图」，只依据实际提供的文字与描述，
     //                 并**明确封死**「自己动手解码图片」这条死路
-    const imageEditing = !modelCaps.vision && registry.has('generate_image')
+    const hasGenerateImage = registry.has('generate_image')
+    const deferVisionImageInlining = modelCaps.vision === true && modelCaps.toolCalling !== false && registry.has('read_file')
+    const imageEditing = !modelCaps.vision && hasGenerateImage
       ? registry.has('read_file') ? 'with-reader' : 'without-reader' : undefined
     const visionCapabilityNote = modelCaps.vision === true
-      ? `\n本机当前模型具备视觉能力：以上图片已内嵌到消息中，**你确实能够看到图片内容**。请直接基于看到的画面作答，不要怀疑自己的视觉能力，也不要再调用 \`read_file\` / \`smart_read\` 等工具重复读取。`
+      ? deferVisionImageInlining
+        ? `\n本机当前模型具备视觉能力：为避免多轮请求体超限，附件图片默认仅提供工作区路径而不直接内嵌像素。**你确实能够看到图片内容**——需要查看画面时，请直接调用 \`read_file\` 读取对应路径的无损原图（读完后旧轮次图片像素会自动从后续请求中卸载，需要再看时可再次调用 \`read_file\`）。`
+        : `\n本机当前模型具备视觉能力：以上图片已内嵌到消息中，**你确实能够看到图片内容**。请直接基于看到的画面作答，不要怀疑自己的视觉能力，也不要再调用 \`read_file\` / \`smart_read\` 等工具重复读取。`
       : `\n当前模型不具备视觉能力，附件像素不会进入你的上下文。如有提取的文字或描述，只依据实际提供的内容作答，不要猜测画面或自行解码图片。`
 
     // ── Thinking Mode 注入：根据能力 + 模型族 决定具体 thinking 参数 ────────
@@ -1559,8 +1563,8 @@ export async function chatRoutes(fastify: FastifyInstance, options: ChatRouteOpt
     }
 
     const officeExecutionPrompt = buildOfficeExecutionPrompt(toolProfile, registry, externalSkills)
-    const editNote = imageEditing && attachments?.some(isSupportedImageAttachment)
-      ? '\n用户要求编辑或合成图片时，直接调用 generate_image；它会读取、校验当前图片附件，无需先识图。' : ''
+    const editNote = (imageEditing || (deferVisionImageInlining && hasGenerateImage)) && attachments?.some(isSupportedImageAttachment)
+      ? '\n用户要求编辑或合成图片时，直接调用 generate_image；它会读取、校验当前图片附件，无需先识图。若后续轮次或连续多帧需继续固定引用某张角色/三视图或工作区原图，请在 generate_image 的 referencePaths 中传入其工作区路径。' : ''
     const baseNote = imageEditBase && registry.has('generate_image')
       ? '\n本轮用户已明确指定底图，generate_image 的首帧会固定以该底图为基准，其余图片附件按顺序作为参考。' : ''
     const attachmentPrompt = attachments?.length
@@ -1875,7 +1879,10 @@ export async function chatRoutes(fastify: FastifyInstance, options: ChatRouteOpt
           const { autoProcessAttachments } = await import('./attachment-auto-processor.js')
           const result = await autoProcessAttachments(ctx, message, messageText, attachments, {
             messageText,
-            isVisionModel, imageEditing,
+            isVisionModel,
+            deferVisionImageInlining,
+            hasImageGeneration: hasGenerateImage,
+            imageEditing,
           })
           prompt = result.prompt
           // 记录「图片是否真的进了多模态上下文」，便于线上排查视觉相关死循环

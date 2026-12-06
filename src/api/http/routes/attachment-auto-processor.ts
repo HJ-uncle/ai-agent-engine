@@ -40,6 +40,10 @@ export interface AutoProcessOptions {
   messageText: string
   /** Whether the current LLM supports vision natively */
   isVisionModel: boolean
+  /** Defer inlining image pixels when the vision model can read the original file on demand via read_file. */
+  deferVisionImageInlining?: boolean
+  /** Whether generate_image is available in this request for direct path-based reference binding. */
+  hasImageGeneration?: boolean
   /** Defer expensive pixel description only when the model can ask an allowed reader for it later. */
   imageEditing?: 'with-reader' | 'without-reader'
 }
@@ -77,6 +81,23 @@ const imageHandler: FileHandler = {
     const mime = MIME_MAP[ext] || 'image/png'
 
     if (opts.isVisionModel) {
+      if (opts.deferVisionImageInlining) {
+        try {
+          const st = fs.lstatSync(safePath)
+          if (!st.isFile()) return null
+          fs.accessSync(safePath, fs.constants.R_OK)
+          const sizeLabel = st.size > 0 ? `，大小 ${st.size} 字节` : ''
+          const canBindToImageGen = Boolean(opts.hasImageGeneration) && isSupportedImageAttachment(attachment ?? { name: fileName, type: mime })
+          const generateHint = canBindToImageGen
+            ? '若仅需将其作为生图底图/参考图，可直接调用 generate_image（本轮附件默认自动附带；后续轮次或连续多帧需持续固定引用时，在 referencePaths 中传入此路径），无需先读图。'
+            : ''
+          return {
+            text: `图片附件已就绪（路径：${fileName}，类型：${mime}${sizeLabel}）。为避免请求体过大，原图二进制未直接内嵌到消息中。需要查看画面内容时，调用 read_file({ path: ${JSON.stringify(fileName)} }) 按需读取无损原图。${generateHint}`,
+          }
+        } catch {
+          return null
+        }
+      }
       const buffer = fs.readFileSync(safePath)
       const base64 = buffer.toString('base64')
       return {

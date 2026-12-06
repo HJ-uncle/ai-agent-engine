@@ -682,6 +682,41 @@ export class FinalResultStore {
     } catch { return undefined }
   }
 
+  /** Match a bound workspace file back to this session's verified generated image lineage when its immutable bytes still match. */
+  async sourceForWorkspacePath(ctx: AgentContext, canonicalPath: string, bytes: Buffer): Promise<ImageReference['sourceImage']> {
+    const scope = ownedScope(ctx), db = this.db
+    await ready(db)
+    const targetHash = digest(bytes)
+    const normalize = (value: string) => {
+      const resolved = canonicalFilePathSync(value)
+      return process.platform === 'win32' ? resolved.toLowerCase() : resolved
+    }
+    const normalizedTarget = normalize(canonicalPath)
+    const rows = (await db.execute({ sql: `SELECT run_id,final_result FROM (
+      SELECT b.run_id,b.final_result,r.seq,1 AS checkpoint FROM generated_image_batches b JOIN root_runs r ON r.tenant_id=b.tenant_id AND r.session_id=b.session_id AND r.run_id=b.run_id
+      WHERE b.tenant_id=? AND b.session_id=? AND b.attempt_id=json_extract(r.state,'$.attemptId')
+      UNION ALL SELECT f.run_id,f.final_result,r.seq,0 FROM final_result_manifests f JOIN root_runs r ON r.tenant_id=f.tenant_id AND r.session_id=f.session_id AND r.run_id=f.run_id
+      WHERE f.tenant_id=? AND f.session_id=? AND json_extract(f.final_result,'$.presentation')='generated-image' AND json_extract(r.state,'$.status')='succeeded' AND f.attempt_id=json_extract(r.state,'$.attemptId'))
+      ORDER BY (run_id=?) DESC, seq DESC, checkpoint DESC`, args: [scope.tenantId, scope.sessionId, scope.tenantId, scope.sessionId, scope.runId] })).rows
+    for (const row of rows) {
+      const result: FinalResult | undefined = row?.final_result ? JSON.parse(String(row.final_result)) : undefined
+      if (!result?.items?.length) continue
+      for (let i = result.items.length - 1; i >= 0; i--) {
+        const candidate = result.items[i]
+        if (candidate.kind !== 'image' || candidate.size !== bytes.length || candidate.sha256 !== targetHash) continue
+        try {
+          if (normalize(candidate.path) !== normalizedTarget) continue
+          const { item } = await this.verifiedAsset(scope.tenantId, scope.sessionId, result.runId, candidate.assetId, ctx.history)
+          ownedScope(ctx)
+          if (item.kind === 'image' && item.size === bytes.length && item.sha256 === targetHash) {
+            return { runId: result.runId, assetId: item.assetId }
+          }
+        } catch { /* ignore revoked or unreadable historical entry */ }
+      }
+    }
+    return undefined
+  }
+
   private async verifiedAsset(tenantId: string, sessionId: string, runId: string, assetId: string, history: ConversationHistory): Promise<{ item: FinalResultItem; bytes: Buffer }> {
     if (![sessionId, runId, assetId].every(value => typeof value === 'string' && value.length > 0 && value.length <= 512)) throw new Error('Invalid result identity')
     const db = this.db

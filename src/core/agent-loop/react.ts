@@ -30,6 +30,7 @@ import { consumeEmptyOutputRecovery } from '../../storage/conversation/empty-out
 import { resolveCapabilities } from '../model-capabilities/index.js'
 import { ToolProgressTracker, toolFailureLimit } from './tool-progress.js'
 import { projectReadonlyHistory, readonlyHistoryNotice, type ReadonlyHistoryProjection } from './readonly-history.js'
+import { projectHistoricalImages } from './image-history.js'
 import { estimateModelHistoryTokens, estimateModelMessageTokens, modelMessageContent } from '../utils/model-context.js'
 import { createHash } from 'node:crypto'
 import { browserOutputFramePayload, browserOutputPresentation } from '../utils/browser-output.js'
@@ -284,7 +285,10 @@ async function requestHistory(ctx: AgentContext, recoveryToolInRequest: boolean)
   // Only load recovery when an actual completed payload is being projected.
   // Greetings and short writes keep the original small tool surface.
   if (writes.projectedCalls && !recoveryToolInRequest) ctx.tools.loadForModel?.(['search_history'])
-  return { ...projected, messages: pairToolHistory(writes.messages.map(message => projectModelMessage(message, searchHistoryAvailable))),
+  // Unload already-viewed image pixels before pairToolHistory reorders parallel
+  // tool results, so the active tool batch stays fully visible on the next call.
+  const modelMessages = projectHistoricalImages(writes.messages.map(message => projectModelMessage(message, searchHistoryAvailable))).messages
+  return { ...projected, messages: pairToolHistory(modelMessages),
     emptyRecoveryUsed: ctx.rootRunId !== undefined && all.some(message => isEmptyRecoverySegment(message)
       && message.metadata?.rootRunId === ctx.rootRunId && message.metadata?.turnId === ctx.turnId) }
 }
