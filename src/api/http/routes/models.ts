@@ -124,7 +124,7 @@ export async function modelsRoutes(fastify: FastifyInstance) {
   })
 
   // 3. POST /api/v1/models
-  fastify.post<{ Body: { provider: string; modelId: string; modelKind?: ModelKind; imageHostModel?: string | null; mediaConfig?: MediaModelConfig | null; apiKey?: string; extraHeaders?: unknown; baseUrl: string; apiFormat?: ApiFormatInput; displayName?: string; version?: string; capabilities?: CapabilityOverridePatch | null; capabilityOverrides?: CapabilityOverridePatch | null } }>(
+  fastify.post<{ Body: { provider: string; modelId: string; modelKind?: ModelKind; imageHostModel?: string | null; mediaConfig?: MediaModelConfig | null; apiKey?: string; extraHeaders?: unknown; baseUrl: string; apiFormat?: ApiFormatInput; displayName?: string; version?: string; capabilities?: CapabilityOverridePatch | null; capabilityOverrides?: CapabilityOverridePatch | null; copyFromId?: string } }>(
     '/api/v1/models',
     async (request, reply) => {
       const authContext = (request as any).authContext
@@ -151,13 +151,50 @@ export async function modelsRoutes(fastify: FastifyInstance) {
       if (!isValidChatCompletionsEndpoint(baseUrl)) {
         return reply.code(400).send(fail(40001, 'Invalid base URL. Use an http(s) URL without credentials or a fragment.'))
       }
-      if (apiKey !== undefined && (typeof apiKey !== 'string' || apiKey.length < 16) || apiKey === undefined && request.body.extraHeaders === undefined) {
+
+      // Copying reuses the stored (encrypted) credential of an existing record.
+      // The plaintext key never leaves the engine; the renderer only references it.
+      let copySource: ModelForUse | null = null
+      if (request.body.copyFromId !== undefined) {
+        if (typeof request.body.copyFromId !== 'string' || !request.body.copyFromId.trim()) {
+          return reply.code(400).send(fail(40001, 'copyFromId must be an existing model ID.'))
+        }
+        try {
+          copySource = await store.getModelById(request.body.copyFromId, tenantId)
+        } catch (error) { return modelReadFailure(error, request, reply) }
+        if (!copySource) return reply.code(404).send(fail(40400, 'Model not found.'))
+      }
+
+      const sameEndpoint = (left: string, right: string) => left.trim().replace(/\/+$/, '') === right.trim().replace(/\/+$/, '')
+      // A masked hint or an empty string is not a usable replacement credential.
+      const suppliedKey = typeof apiKey === 'string' && apiKey.trim() && !apiKey.startsWith('...') ? apiKey : undefined
+      const copiesCredential = Boolean(copySource) && sameEndpoint(baseUrl, copySource!.baseUrl)
+      if (copySource && suppliedKey === undefined && !copiesCredential) {
+        return reply.code(400).send(fail(40001, '复制模型时修改了服务地址，请重新填写 API Key。'))
+      }
+      // Stored headers belong to the source endpoint and image shape; copying
+      // them elsewhere would send a credential to a different host.
+      const copiesHeaders = copiesCredential
+        && modelKindOf({ modelId, modelKind }) === modelKindOf(copySource!)
+        && (request.body.imageHostModel ?? null) === (copySource!.imageHostModel ?? null)
+
+      let extraHeaders: Record<string, string> | undefined
+      try {
+        const headerPatch = readImageHeaderPatch(request.body.extraHeaders, false)
+        extraHeaders = headerPatch !== undefined
+          ? resolveImageHeaders({ modelId, modelKind, imageHostModel: request.body.imageHostModel, baseUrl }, suppliedKey ?? '', headerPatch)
+          : copiesHeaders ? copySource!.extraHeaders : undefined
+      } catch (error) { return modelWriteFailure(error, request, reply) }
+
+      const effectiveKey = suppliedKey ?? (copiesCredential ? copySource!.apiKey : undefined)
+      if (suppliedKey !== undefined && suppliedKey.length < 16) {
+        return reply.code(400).send(fail(40001, 'API key must be at least 16 characters long.'))
+      }
+      if (!effectiveKey && request.body.extraHeaders === undefined && !(copiesHeaders && Object.keys(extraHeaders ?? {}).length)) {
         return reply.code(400).send(fail(40001, 'API key must be at least 16 characters long.'))
       }
 
       try {
-        const headerPatch = readImageHeaderPatch(request.body.extraHeaders, false)
-        const extraHeaders = headerPatch && resolveImageHeaders({ modelId, modelKind, imageHostModel: request.body.imageHostModel, baseUrl }, apiKey ?? '', headerPatch)
         const resolvedKind = modelKindOf({ modelId, modelKind })
         const newModel = await store.createModel({
           tenantId,
@@ -166,7 +203,7 @@ export async function modelsRoutes(fastify: FastifyInstance) {
           modelKind,
           imageHostModel: request.body.imageHostModel,
           mediaConfig,
-          apiKey: apiKey ?? '',
+          apiKey: effectiveKey ?? '',
           extraHeaders,
           baseUrl,
           apiFormat,
