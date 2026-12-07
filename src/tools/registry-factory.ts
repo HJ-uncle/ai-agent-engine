@@ -3,6 +3,7 @@ import {
   isDelegatedVideoTool,
   isDelegatedAudioTtsTool,
   isDelegatedAudioTranscriptionTool,
+  isDelegatedAudioMusicTool,
 } from '../core/media-generation/delegated-tools.js'
 import { effectiveMemoryScopes } from '../middleware/memory/policy.js'
 /**
@@ -82,6 +83,7 @@ export interface RegistryFactoryOptions {
   delegatedVideoRequested?: boolean
   delegatedAudioTtsRequested?: boolean
   delegatedAudioTranscriptionRequested?: boolean
+  delegatedAudioMusicRequested?: boolean
   /** Project root used to resolve project-scoped MCP configuration. */
   workspaceRoot?: string
   /** general preserves service capabilities; code selects the IDE's executable programming tools. */
@@ -205,6 +207,8 @@ export async function createToolRegistry(opts: RegistryFactoryOptions = {}): Pro
     if (tool.name === 'generate_audio') return opts.delegatedAudioTtsRequested === true && isDelegatedAudioTtsTool(tool)
       && (!managementCeiling || managementCeiling.includes(tool.name)) && (!explicitAllowedTools || explicitAllowedTools.includes(tool.name))
     if (tool.name === 'transcribe_audio') return opts.delegatedAudioTranscriptionRequested === true && isDelegatedAudioTranscriptionTool(tool)
+      && (!managementCeiling || managementCeiling.includes(tool.name)) && (!explicitAllowedTools || explicitAllowedTools.includes(tool.name))
+    if (tool.name === 'generate_music') return opts.delegatedAudioMusicRequested === true && isDelegatedAudioMusicTool(tool)
       && (!managementCeiling || managementCeiling.includes(tool.name)) && (!explicitAllowedTools || explicitAllowedTools.includes(tool.name))
     if ((tool.source === 'plugin' || tool.name.startsWith('plugin_')) && !pluginImplementations.has(tool) && !managementImplementations.has(tool)) return false
     if (MANAGEMENT_TOOL_NAMES.has(tool.name) && !managementImplementations.has(tool)) return false

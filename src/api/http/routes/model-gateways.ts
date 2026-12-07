@@ -92,6 +92,7 @@ export async function modelGatewayRoutes(fastify: FastifyInstance) {
       delegatedVideoGeneration: true,
       delegatedAudioGeneration: true,
       delegatedAudioTranscription: true,
+      delegatedAudioMusicGeneration: true,
       imageReferenceEditing: true,
       imageEditBase: true,
       imageRequestHeaders: true,

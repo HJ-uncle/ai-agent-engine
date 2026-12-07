@@ -118,6 +118,7 @@ export interface SubmitMediaJobInput {
   }>
   params?: (Partial<VideoMediaConfig> | Partial<AudioMediaConfig>) & {
     seed?: number
+    lyrics?: string
   }
   graphRevision?: number
   nodeId?: string

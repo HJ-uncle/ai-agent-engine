@@ -76,6 +76,7 @@ export interface RootRunRequestConfig {
   videoGenerationModelRef?: string
   audioTtsModelRef?: string
   audioTranscriptionModelRef?: string
+  audioMusicModelRef?: string
   skills?: string[]
   mcpServers?: string[]
   knowledgeBases?: string[]
@@ -122,7 +123,7 @@ const recovered = new WeakMap<Client, Promise<void>>()
 /** Deliberately omit credentials; resume resolves the same model's stored connection. */
 export function resumableRequest(request: Record<string, unknown>): Record<string, unknown> {
   const allowed = ['automationRunId', 'cronJobId', 'cronTimeoutSeconds', 'agentId', 'systemPrompt', 'maxAskUserCount', 'thinkingMode', 'inheritContext', 'workspacePaths',
-    'model', 'modelRef', 'imageGenerationModelRef', 'videoGenerationModelRef', 'audioTtsModelRef', 'audioTranscriptionModelRef', 'subagentModel', 'utilityModel', 'modelBaseUrl', 'modelProvider', 'capabilities', 'skills', 'mcpServers',
+    'model', 'modelRef', 'imageGenerationModelRef', 'videoGenerationModelRef', 'audioTtsModelRef', 'audioTranscriptionModelRef', 'audioMusicModelRef', 'subagentModel', 'utilityModel', 'modelBaseUrl', 'modelProvider', 'capabilities', 'skills', 'mcpServers',
     'knowledgeBases', 'memoryScope', 'allowedTools', 'toolkits', 'inlineSkills', 'inlineAgents', 'inlineAgent', 'inlineKnowledgeBases', 'ragTopK', 'metadata', 'toolProfile']
   const clean = (value: unknown): unknown => {
     if (Array.isArray(value)) return value.map(clean)
@@ -153,7 +154,7 @@ export function resumableRequest(request: Record<string, unknown>): Record<strin
 export function publicRequestConfig(request: Record<string, unknown>): RootRunRequestConfig {
   const config: RootRunRequestConfig = {}
   if (request.modelKind === 'image') config.modelKind = 'image'
-  for (const key of ['automationRunId', 'cronJobId', 'agentId', 'subagentModel', 'utilityModel', 'imageGenerationModelRef', 'videoGenerationModelRef', 'audioTtsModelRef', 'audioTranscriptionModelRef'] as const) {
+  for (const key of ['automationRunId', 'cronJobId', 'agentId', 'subagentModel', 'utilityModel', 'imageGenerationModelRef', 'videoGenerationModelRef', 'audioTtsModelRef', 'audioTranscriptionModelRef', 'audioMusicModelRef'] as const) {
     if (typeof request[key] === 'string') config[key] = request[key]
   }
   for (const key of ['skills', 'mcpServers', 'knowledgeBases', 'toolkits'] as const) {

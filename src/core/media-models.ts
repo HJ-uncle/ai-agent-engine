@@ -1,12 +1,12 @@
 import { modelKindOf, type ModelKind } from './model-kind.js'
 
 export type VideoProtocol = 'fal-queue'
-export type AudioProtocol = 'elevenlabs-tts' | 'openai-audio-transcription'
+export type AudioProtocol = 'elevenlabs-tts' | 'openai-audio-transcription' | 'fal-queue'
 export type ImageProtocol = 'openai-images' | 'openai-responses'
 export type MediaProtocol = VideoProtocol | AudioProtocol | ImageProtocol
 
 export type VideoOperation = 'image-to-video' | 'text-to-video' | 'first-last-frame-to-video'
-export type AudioOperation = 'text-to-speech' | 'audio-transcription'
+export type AudioOperation = 'text-to-speech' | 'audio-transcription' | 'text-to-music'
 export type MediaOperation = VideoOperation | AudioOperation
 
 export type VideoDuration = string
@@ -36,6 +36,8 @@ export interface AudioMediaConfig {
   speed?: number
   responseFormat?: AudioTranscriptionFormat
   timestamps?: boolean
+  duration?: VideoDuration
+  seed?: number
   extraParams?: Record<string, unknown>
 }
 
@@ -117,7 +119,7 @@ export class MediaModelConfigError extends Error {
 
 const VIDEO_PROTOCOLS = new Set<VideoProtocol>(['fal-queue'])
 const VIDEO_OPERATIONS = new Set<VideoOperation>(['image-to-video', 'text-to-video', 'first-last-frame-to-video'])
-const AUDIO_PROTOCOLS = new Set<AudioProtocol>(['elevenlabs-tts', 'openai-audio-transcription'])
+const AUDIO_PROTOCOLS = new Set<AudioProtocol>(['elevenlabs-tts', 'openai-audio-transcription', 'fal-queue'])
 
 const FORBIDDEN_EXTRA_PARAM_KEYS = new Set([
   '__proto__',
@@ -266,6 +268,18 @@ export function getDeclaredMediaCapabilities(model: {
         }],
       }
     }
+    if (cfg.protocol === 'fal-queue') {
+      return {
+        kind: 'audio',
+        protocol: 'fal-queue',
+        operations: [{
+          operation: 'text-to-music',
+          durations: ['10s', '30s', '60s'],
+          outputFormats: ['mp3', 'wav', 'flac'],
+          supportsSeed: true,
+        }],
+      }
+    }
     return {
       kind: 'audio',
       protocol: 'elevenlabs-tts',
@@ -315,6 +329,13 @@ export function defaultVideoConfig(modelId: string): VideoMediaConfig {
 }
 
 export function defaultAudioConfig(provider: string, modelId: string): AudioMediaConfig {
+  const isMusic = provider === 'fal' || /music|ace-step|cassetteai|suno|udio/i.test(modelId)
+  if (isMusic) {
+    return {
+      protocol: 'fal-queue',
+      operation: 'text-to-music',
+    }
+  }
   const isTranscription = provider === 'openai' || /whisper|transcribe/i.test(modelId)
   if (isTranscription) {
     return {
@@ -387,15 +408,23 @@ export function checkedMediaConfig(
   }
 
   if (kind === 'audio') {
-    const allowed = new Set(['protocol', 'operation', 'voiceId', 'outputFormat', 'languageCode', 'speed', 'responseFormat', 'timestamps', 'extraParams'])
+    const allowed = new Set([
+      'protocol', 'operation', 'voiceId', 'outputFormat', 'languageCode', 'speed',
+      'responseFormat', 'timestamps', 'duration', 'seed', 'extraParams',
+    ])
     for (const key of Object.keys(value)) {
       if (!allowed.has(key)) throw new MediaModelConfigError(`未知的音频模型配置项：${key}`)
     }
-    const protocol = (value.protocol ?? 'elevenlabs-tts') as AudioProtocol
+    const protocol = (value.protocol ?? defaultAudioConfig(model.provider ?? '', model.modelId).protocol) as AudioProtocol
     if (!AUDIO_PROTOCOLS.has(protocol)) {
-      throw new MediaModelConfigError('音频模型协议仅支持 elevenlabs-tts 或 openai-audio-transcription。')
+      throw new MediaModelConfigError('音频模型协议仅支持 elevenlabs-tts、openai-audio-transcription 或 fal-queue。')
     }
-    const expectedOp: AudioOperation = protocol === 'elevenlabs-tts' ? 'text-to-speech' : 'audio-transcription'
+    const expectedOp: AudioOperation =
+      protocol === 'elevenlabs-tts'
+        ? 'text-to-speech'
+        : protocol === 'fal-queue'
+          ? 'text-to-music'
+          : 'audio-transcription'
     const operation = (value.operation ?? expectedOp) as AudioOperation
     if (operation !== expectedOp) {
       throw new MediaModelConfigError(`协议 ${protocol} 仅支持 ${expectedOp} 任务。`)
@@ -413,6 +442,21 @@ export function checkedMediaConfig(
           throw new MediaModelConfigError('语速须为 0.1 至 4.0 之间的有效数字。')
         }
         result.speed = Math.round(value.speed * 100) / 100
+      }
+    } else if (protocol === 'fal-queue') {
+      const duration = optionalCleanToken(
+        typeof value.duration === 'number' && Number.isFinite(value.duration) ? String(value.duration) : value.duration,
+        64,
+        '音乐时长',
+      )
+      if (duration !== undefined) result.duration = duration
+      const outputFormat = optionalCleanToken(value.outputFormat, 64, '音频输出格式')
+      if (outputFormat !== undefined) result.outputFormat = outputFormat
+      if (value.seed !== undefined && value.seed !== null && value.seed !== '') {
+        if (typeof value.seed !== 'number' || !Number.isInteger(value.seed) || value.seed < 0 || value.seed > 2147483647) {
+          throw new MediaModelConfigError('音乐 seed 必须是 0 至 2147483647 之间的整数。')
+        }
+        result.seed = value.seed
       }
     } else {
       const languageCode = optionalCleanToken(value.languageCode, 32, 'languageCode')
@@ -564,50 +608,54 @@ export async function probeMediaConnection(input: {
       }
     }
 
-    // openai-audio-transcription: read-only GET /models/{modelId}
-    const target = `${base}/models/${encodeURIComponent(input.modelId)}`
-    let response: Response
-    try {
-      response = await fetch(target, {
-        method: 'GET',
-        headers: {
-          Accept: 'application/json',
-          ...(input.apiKey ? { Authorization: `Bearer ${input.apiKey}` } : {}),
-        },
-        redirect: 'error',
-        signal,
-      })
-    } catch {
-      return { success: false, verification: 'unverified', error: '无法连接音频转写网关，请检查接口地址与网络。' }
-    }
-    if (response.status === 401 || response.status === 403) {
-      await response.body?.cancel()
-      return { success: false, verification: 'unverified', error: '转写服务凭据无效或无权访问该模型。' }
-    }
-    if (response.status === 404 || response.status === 405 || response.status === 501) {
-      await response.body?.cancel()
-      return {
-        success: false,
-        verification: 'unverified',
-        error: '网关未返回转写模型资料，未发起付费转写。请核对模型 ID 后在实际任务中验证。',
+    if (cfg.protocol === 'openai-audio-transcription') {
+      // openai-audio-transcription: read-only GET /models/{modelId}
+      const target = `${base}/models/${encodeURIComponent(input.modelId)}`
+      let response: Response
+      try {
+        response = await fetch(target, {
+          method: 'GET',
+          headers: {
+            Accept: 'application/json',
+            ...(input.apiKey ? { Authorization: `Bearer ${input.apiKey}` } : {}),
+          },
+          redirect: 'error',
+          signal,
+        })
+      } catch {
+        return { success: false, verification: 'unverified', error: '无法连接音频转写网关，请检查接口地址与网络。' }
       }
-    }
-    if (!response.ok) {
-      await response.body?.cancel()
-      return { success: false, verification: 'unverified', error: `音频转写网关返回状态 ${response.status}。` }
-    }
-    try {
-      const metadata = (await boundedJson(response, 256 * 1024)) as { id?: unknown }
-      if (!metadata || metadata.id !== input.modelId) {
-        return { success: false, verification: 'unverified', error: '网关返回的模型资料与所填模型 ID 不一致。' }
+      if (response.status === 401 || response.status === 403) {
+        await response.body?.cancel()
+        return { success: false, verification: 'unverified', error: '转写服务凭据无效或无权访问该模型。' }
       }
-      return { success: true, verification: 'media-metadata', latency: Date.now() - start }
-    } catch {
-      return { success: false, verification: 'unverified', error: '转写模型资料解析失败。' }
+      if (response.status === 404 || response.status === 405 || response.status === 501) {
+        await response.body?.cancel()
+        return {
+          success: false,
+          verification: 'unverified',
+          error: '网关未返回转写模型资料，未发起付费转写。请核对模型 ID 后在实际任务中验证。',
+        }
+      }
+      if (!response.ok) {
+        await response.body?.cancel()
+        return { success: false, verification: 'unverified', error: `音频转写网关返回状态 ${response.status}。` }
+      }
+      try {
+        const metadata = (await boundedJson(response, 256 * 1024)) as { id?: unknown }
+        if (!metadata || metadata.id !== input.modelId) {
+          return { success: false, verification: 'unverified', error: '网关返回的模型资料与所填模型 ID 不一致。' }
+        }
+        return { success: true, verification: 'media-metadata', latency: Date.now() - start }
+      } catch {
+        return { success: false, verification: 'unverified', error: '转写模型资料解析失败。' }
+      }
     }
   }
 
-  // Video: fal-queue read-only metadata check (never POST to queue!)
+  // Video or audio music: fal-queue read-only metadata check (never POST to queue!)
+  const isMusic = input.modelKind === 'audio'
+  const serviceLabel = isMusic ? '音乐' : '视频'
   const target = `${base}/models/${encodeURIComponent(input.modelId)}`
   let response: Response
   try {
@@ -621,23 +669,23 @@ export async function probeMediaConnection(input: {
       signal,
     })
   } catch {
-    return { success: false, verification: 'unverified', error: '无法连接视频服务，请检查接口地址与网络。' }
+    return { success: false, verification: 'unverified', error: `无法连接${serviceLabel}服务，请检查接口地址与网络。` }
   }
   if (response.status === 401 || response.status === 403) {
     await response.body?.cancel()
-    return { success: false, verification: 'unverified', error: '视频服务凭据被拒绝，请检查 API Key。' }
+    return { success: false, verification: 'unverified', error: `${serviceLabel}服务凭据被拒绝，请检查 API Key。` }
   }
   if (response.status === 404 || response.status === 405 || response.status === 501) {
     await response.body?.cancel()
     return {
       success: false,
       verification: 'unverified',
-      error: '该视频端点无只读模型探测接口，为避免计费未发起视频生成；连接地址可达，实际权限将在首次生成时核验。',
+      error: `该${serviceLabel}端点无只读模型探测接口，为避免计费未发起${serviceLabel}生成；连接地址可达，实际权限将在首次生成时核验。`,
     }
   }
   if (!response.ok) {
     await response.body?.cancel()
-    return { success: false, verification: 'unverified', error: `视频服务返回状态 ${response.status}，请检查端点与凭据。` }
+    return { success: false, verification: 'unverified', error: `${serviceLabel}服务返回状态 ${response.status}，请检查端点与凭据。` }
   }
   try {
     const metadata = (await boundedJson(response, 256 * 1024)) as { id?: unknown; endpoint_id?: unknown }
@@ -647,13 +695,13 @@ export async function probeMediaConnection(input: {
     return {
       success: false,
       verification: 'unverified',
-      error: '服务返回的信息未确认此视频端点 ID，请核对端点 ID 后在实际生成中验证。',
+      error: `服务返回的信息未确认此${serviceLabel}端点 ID，请核对端点 ID 后在实际生成中验证。`,
     }
   } catch {
     return {
       success: false,
       verification: 'unverified',
-      error: '该视频端点未返回结构化模型资料，未发起付费生成。',
+      error: `该${serviceLabel}端点未返回结构化模型资料，未发起付费生成。`,
     }
   }
 }

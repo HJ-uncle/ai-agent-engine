@@ -5,9 +5,11 @@ import {
   createDelegatedVideoTool,
   createDelegatedAudioTtsTool,
   createDelegatedAudioTranscriptionTool,
+  createDelegatedAudioMusicTool,
   resolveDelegatedVideoConnection,
   resolveDelegatedAudioTtsConnection,
   resolveDelegatedAudioTranscriptionConnection,
+  resolveDelegatedAudioMusicConnection,
 } from '../../../core/media-generation/delegated-tools.js'
 import { isSupportedImageAttachment, verifyImageEditBaseAttachment } from '../../../core/image-generation/references.js'
 import { trustBuiltinTool } from '../../../security/tool-policy.js'
@@ -150,10 +152,11 @@ interface ChatBody {
   requiredImageHostModel?: string
   /** Separate tenant-owned connection used only if the ordinary model calls generate_image. */
   imageGenerationModelRef?: string
-  /** Separate tenant-owned connections used only if the ordinary model calls generate_video / generate_audio / transcribe_audio. */
+  /** Separate tenant-owned connections used only if the ordinary model calls generate_video / generate_audio / transcribe_audio / generate_music. */
   videoGenerationModelRef?: string
   audioTtsModelRef?: string
   audioTranscriptionModelRef?: string
+  audioMusicModelRef?: string
   /** Explicit first-frame base attachment identity and exact byte digest for this turn. */
   imageEditBase?: ImageEditBase
   /**
@@ -647,6 +650,7 @@ export async function chatRoutes(fastify: FastifyInstance, options: ChatRouteOpt
           videoGenerationModelRef: { type: 'string', minLength: 1, maxLength: 256, pattern: '^[^\\s\\u0000-\\u001f\\u007f]+$' },
           audioTtsModelRef: { type: 'string', minLength: 1, maxLength: 256, pattern: '^[^\\s\\u0000-\\u001f\\u007f]+$' },
           audioTranscriptionModelRef: { type: 'string', minLength: 1, maxLength: 256, pattern: '^[^\\s\\u0000-\\u001f\\u007f]+$' },
+          audioMusicModelRef: { type: 'string', minLength: 1, maxLength: 256, pattern: '^[^\\s\\u0000-\\u001f\\u007f]+$' },
           requiredModelKind: { type: 'string', enum: ['image'] },
           requiredImageHostModel: { type: 'string', minLength: 1, maxLength: 256, pattern: '^[^\\s\\u0000-\\u001f\\u007f]+$' },
           subagentModel: { type: 'string' },
@@ -1121,6 +1125,7 @@ export async function chatRoutes(fastify: FastifyInstance, options: ChatRouteOpt
         delegatedVideoRequested: Boolean(request.body.videoGenerationModelRef),
         delegatedAudioTtsRequested: Boolean(request.body.audioTtsModelRef),
         delegatedAudioTranscriptionRequested: Boolean(request.body.audioTranscriptionModelRef),
+        delegatedAudioMusicRequested: Boolean(request.body.audioMusicModelRef),
         memoryScope: effectiveMemoryScope,
         memoryScopes: effectiveMemoryScopes,
         allowedSkills,
@@ -1496,6 +1501,15 @@ export async function chatRoutes(fastify: FastifyInstance, options: ChatRouteOpt
         if (registry.has(tool.name)) toolCategories.builtinTools.push(tool.name)
       }
     }
+    if (!imageModel && modelCaps.toolCalling !== false && request.body.audioMusicModelRef) {
+      const ref = request.body.audioMusicModelRef
+      const connection = await resolveDelegatedAudioMusicConnection(tenantId, ref)
+      if (connection) {
+        const tool = createDelegatedAudioMusicTool(tenantId, ref, connection, preparingWorkspace.snapshot)
+        registry.register(trustBuiltinTool(tool, 'serial'))
+        if (registry.has(tool.name)) toolCategories.builtinTools.push(tool.name)
+      }
+    }
     if (imageEditBase && !resumeRecord) {
       if (!imageModel && !registry.has('generate_image')) {
         return reply.code(409).send(fail(40900, '当前对话未启用可用的出图连接，无法使用已指定的本轮底图。请检查模型设置或解除底图。'))
@@ -1621,6 +1635,9 @@ export async function chatRoutes(fastify: FastifyInstance, options: ChatRouteOpt
     }
     if (registry.has('transcribe_audio')) {
       mediaToolNotes.push('本会话已配置默认音频转写模型并挂载 transcribe_audio 工具：当用户要求把音频转为文字或字幕时，直接调用 transcribe_audio。')
+    }
+    if (registry.has('generate_music')) {
+      mediaToolNotes.push('本会话已配置默认音乐模型并挂载 generate_music 工具：当用户要求生成音乐、歌曲、配乐或 BGM 纯音频时，必须直接调用 generate_music，切勿用视频模型或本地脚本合成替代；需要歌词时传入 lyrics，纯器乐可省略 lyrics 或按需传入 [Instrumental]。')
     }
     const mediaToolPrompt = mediaToolNotes.length ? '\n\n## 可用的默认媒体工具\n' + mediaToolNotes.map(line => '- ' + line).join('\n') : ''
     const attachmentPrompt = (attachments?.length

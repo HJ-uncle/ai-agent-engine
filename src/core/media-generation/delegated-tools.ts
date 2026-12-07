@@ -33,10 +33,12 @@ import { ImageGenerationError, type ImageReference } from '../image-generation/c
 const trustedVideo = new WeakSet<Tool>()
 const trustedAudioTts = new WeakSet<Tool>()
 const trustedAudioTranscription = new WeakSet<Tool>()
+const trustedAudioMusic = new WeakSet<Tool>()
 
 export const isDelegatedVideoTool = (tool: Tool): boolean => trustedVideo.has(tool)
 export const isDelegatedAudioTtsTool = (tool: Tool): boolean => trustedAudioTts.has(tool)
 export const isDelegatedAudioTranscriptionTool = (tool: Tool): boolean => trustedAudioTranscription.has(tool)
+export const isDelegatedAudioMusicTool = (tool: Tool): boolean => trustedAudioMusic.has(tool)
 
 export interface DelegatedMediaConnection {
   modelRecordId: string
@@ -57,6 +59,7 @@ export interface DelegatedMediaDeps {
 
 const VIDEO_WAIT_TIMEOUT_MS = 10 * 60_000
 const AUDIO_WAIT_TIMEOUT_MS = 3 * 60_000
+const MUSIC_WAIT_TIMEOUT_MS = 6 * 60_000
 const MAX_TRANSCRIPTION_BYTES = 25 * 1024 * 1024
 
 const AUDIO_ATTACHMENT_RE = /^audio\//i
@@ -88,18 +91,22 @@ function isContainedPath(base: string, target: string): boolean {
   return relative === '' || (!path.isAbsolute(relative) && relative !== '..' && !relative.startsWith('..' + path.sep))
 }
 
-function audioRoleOf(model: { provider?: string; modelId: string; mediaConfig?: unknown }): 'tts' | 'transcription' {
+function audioRoleOf(model: { provider?: string; modelId: string; mediaConfig?: unknown }): 'tts' | 'transcription' | 'music' {
   const cfg = model.mediaConfig && typeof model.mediaConfig === 'object' ? model.mediaConfig as Partial<AudioMediaConfig> : undefined
   if (cfg?.protocol === 'openai-audio-transcription' || cfg?.operation === 'audio-transcription') return 'transcription'
+  if (cfg?.protocol === 'fal-queue' || cfg?.operation === 'text-to-music') return 'music'
   if (cfg?.protocol === 'elevenlabs-tts' || cfg?.operation === 'text-to-speech') return 'tts'
-  return defaultAudioConfig(model.provider ?? '', model.modelId).protocol === 'openai-audio-transcription' ? 'transcription' : 'tts'
+  const inferred = defaultAudioConfig(model.provider ?? '', model.modelId).protocol
+  if (inferred === 'openai-audio-transcription') return 'transcription'
+  if (inferred === 'fal-queue') return 'music'
+  return 'tts'
 }
 
 async function resolveDelegatedMediaRecord(
   tenantId: string,
   ref: string,
   expectedKind: 'video' | 'audio',
-  expectedAudioRole?: 'tts' | 'transcription',
+  expectedAudioRole?: 'tts' | 'transcription' | 'music',
 ): Promise<DelegatedMediaConnection | undefined> {
   const gateways = new ModelGatewayStore()
   try {
@@ -136,6 +143,9 @@ export const resolveDelegatedAudioTtsConnection = (tenantId: string, ref: string
 
 export const resolveDelegatedAudioTranscriptionConnection = (tenantId: string, ref: string) =>
   resolveDelegatedMediaRecord(tenantId, ref, 'audio', 'transcription')
+
+export const resolveDelegatedAudioMusicConnection = (tenantId: string, ref: string) =>
+  resolveDelegatedMediaRecord(tenantId, ref, 'audio', 'music')
 
 function outputDirectory(ctx: AgentContext, binding: Readonly<WorkspaceBindingSnapshot>, folderName: string): string {
   const target = workspaceManager.resolveSafePathForSnapshot(ctx, binding, folderName)
@@ -734,6 +744,183 @@ export function createDelegatedAudioTtsTool(
     },
   }
   trustedAudioTts.add(tool)
+  return tool
+}
+
+export function createDelegatedAudioMusicTool(
+  tenantId: string,
+  ref: string,
+  connection: DelegatedMediaConnection,
+  binding: Readonly<WorkspaceBindingSnapshot>,
+  deps: DelegatedMediaDeps = {},
+): Tool {
+  const jobs = deps.jobs ?? mediaJobs
+  const assets = deps.assets ?? sessionMediaAssets
+  const results = deps.results ?? finalResults
+
+  const tool: Tool = {
+    name: 'generate_music',
+    displayName: '生成音乐',
+    executionMode: 'serial',
+    description:
+      '用户要求生成音乐、歌曲、配乐或 BGM 音频时调用，使用当前默认音乐模型生成纯音频文件并保存到工作区。调用完成后会自动登记为本轮可播放音频成果，无需再调用 deliver_files。',
+    parameters: {
+      type: 'object',
+      additionalProperties: false,
+      required: ['prompt'],
+      properties: {
+        prompt: {
+          type: 'string',
+          minLength: 1,
+          maxLength: 8000,
+          description: '音乐风格提示词（曲风、BPM、调性、乐器配器、人声音色、氛围与情绪等）。',
+        },
+        lyrics: {
+          type: 'string',
+          maxLength: 16000,
+          description: '可选，带段落标签（如 [Verse]、[Chorus]）的歌词；纯器乐可省略或按模型需要传入 [Instrumental]。',
+        },
+        duration: {
+          type: 'string',
+          minLength: 1,
+          maxLength: 64,
+          description: '可选，目标时长（如 "10s"、"30s"、"60s" 或秒数字符串 "10"）。',
+        },
+        outputFormat: {
+          type: 'string',
+          minLength: 1,
+          maxLength: 64,
+          description: '可选，音频输出格式（如 mp3、wav、flac）。',
+        },
+        seed: {
+          type: 'integer',
+          minimum: 0,
+          maximum: 2147483647,
+          description: '可选，随机种子。',
+        },
+      },
+    },
+    async execute(input: unknown, ctx: AgentContext): Promise<ToolResult> {
+      if (
+        ctx.tenantId !== tenantId ||
+        !ctx.executionOwner ||
+        ctx.parentSessionId ||
+        !ctx.rootRunId ||
+        !ctx.assistantMessageId
+      ) {
+        return failTool('MUSIC_GENERATION_FAILED', '没有可交付音乐的主会话。')
+      }
+      if (!ctx.currentToolCallId) {
+        return failTool('MUSIC_GENERATION_FAILED', '缺少本轮工具调用编号，未提交音乐生成请求。')
+      }
+      const raw = (input && typeof input === 'object' && !Array.isArray(input) ? input : {}) as Record<string, unknown>
+      const prompt = optionalTrimmedString(raw.prompt, 8000)
+      const lyrics = optionalTrimmedString(raw.lyrics, 16000)
+      if (!prompt && !lyrics) {
+        return failTool('MUSIC_GENERATION_FAILED', '请提供音乐风格提示词（prompt）或歌词（lyrics）。')
+      }
+
+      try {
+        throwIfAborted(ctx.signal)
+        assertOwnedDispatch(ctx.executionOwner)
+
+        const latest = await resolveDelegatedAudioMusicConnection(tenantId, ref)
+        if (!latest || latest.modelId !== connection.modelId || latest.baseUrl !== connection.baseUrl) {
+          return failTool('MUSIC_GENERATION_FAILED', '当前默认音乐模型已停用或发生变更，未发送音乐生成请求。')
+        }
+
+        const params: Partial<AudioMediaConfig> & { lyrics?: string } = {}
+        if (lyrics) params.lyrics = lyrics
+        const duration = typeof raw.duration === 'number' && Number.isFinite(raw.duration) && raw.duration > 0
+          ? String(raw.duration)
+          : optionalTrimmedString(raw.duration, 64)
+        if (duration) params.duration = duration
+        const outputFormat = optionalTrimmedString(raw.outputFormat, 64)
+        if (outputFormat) params.outputFormat = outputFormat
+        if (typeof raw.seed === 'number' && Number.isInteger(raw.seed) && raw.seed >= 0 && raw.seed <= 2147483647) {
+          params.seed = raw.seed
+        }
+
+        const idempotencyKey = `chat-audio-music:${ctx.rootRunId}:${ctx.currentToolCallId}`
+        const job = await jobs.submit({
+          tenantId,
+          sessionId: ctx.sessionId,
+          modelRecordId: latest.modelRecordId,
+          operation: 'text-to-music',
+          ...(prompt ? { prompt } : {}),
+          ...(Object.keys(params).length ? { params } : {}),
+          idempotencyKey,
+        })
+
+        let finished
+        try {
+          finished = await jobs.waitForTerminal(tenantId, ctx.sessionId, job.jobId, MUSIC_WAIT_TIMEOUT_MS, ctx.signal)
+        } catch (waitErr) {
+          if (ctx.signal?.aborted) {
+            await jobs.cancel(tenantId, ctx.sessionId, job.jobId).catch(() => {})
+            throwIfAborted(ctx.signal)
+          }
+          throw waitErr
+        }
+
+        if (finished.status !== 'succeeded' || !finished.outputAssetId) {
+          return failTool(
+            finished.errorCode || 'MUSIC_GENERATION_FAILED',
+            finished.errorMessage || `音乐生成未完成（状态：${finished.status}）。`,
+          )
+        }
+
+        const outputAsset = await assets.getById(tenantId, ctx.sessionId, finished.outputAssetId)
+        if (!outputAsset) {
+          return failTool('MUSIC_GENERATION_FAILED', '音乐已生成但无法读取归档资产。')
+        }
+
+        const saved = await copyMediaAssetToWorkspace(ctx, binding, assets, outputAsset, '生成音频', '音乐')
+        const deliverableId = randomUUID()
+        const deliverable: FinalResultItem = {
+          id: deliverableId,
+          assetId: deliverableId,
+          name: path.basename(saved.absolutePath),
+          path: saved.absolutePath,
+          mimeType: outputAsset.mimeType,
+          size: outputAsset.sizeBytes,
+          sha256: outputAsset.sha256,
+          kind: 'file',
+          mediaAssetId: outputAsset.assetId,
+          mediaJobId: finished.jobId,
+          ...(outputAsset.durationMs !== undefined ? { durationMs: outputAsset.durationMs } : {}),
+        }
+        const sourceChangeId = typeof saved.change.id === 'string' ? saved.change.id : null
+        await results.appendGeneratedMedia(ctx, deliverable, sourceChangeId)
+
+        return {
+          success: true,
+          output: JSON.stringify({
+            path: saved.relativePath,
+            absolutePath: saved.absolutePath,
+            mediaAssetId: outputAsset.assetId,
+            jobId: finished.jobId,
+            mimeType: outputAsset.mimeType,
+            sizeBytes: outputAsset.sizeBytes,
+            ...(outputAsset.durationMs !== undefined ? { durationMs: outputAsset.durationMs } : {}),
+            modelId: latest.modelId,
+            message: '音乐音频已生成并保存到工作区，已自动登记为本轮可播放成果，无需再调用 deliver_files。',
+          }),
+          change: saved.change,
+        }
+      } catch (err) {
+        throwIfAborted(ctx.signal)
+        if (err instanceof MediaJobError) {
+          return failTool('MUSIC_GENERATION_FAILED', err.message)
+        }
+        return failTool(
+          'MUSIC_GENERATION_FAILED',
+          err instanceof Error ? err.message : '音乐生成失败，请检查默认音乐模型配置及工作区。',
+        )
+      }
+    },
+  }
+  trustedAudioMusic.add(tool)
   return tool
 }
 

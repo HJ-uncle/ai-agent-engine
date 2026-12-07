@@ -272,7 +272,7 @@ export class MediaJobManager {
     } else {
       const defaults = defaultAudioConfig(model.provider, model.modelId)
       const stored = (model.mediaConfig ?? {}) as Partial<AudioMediaConfig>
-      const override = (input.params ?? {}) as Partial<AudioMediaConfig>
+      const override = (input.params ?? {}) as Partial<AudioMediaConfig> & { lyrics?: string }
       const mergedExtra = (stored.extraParams || override.extraParams)
         ? { ...(stored.extraParams ?? {}), ...(override.extraParams ?? {}) }
         : undefined
@@ -282,6 +282,9 @@ export class MediaJobManager {
       const speed = override.speed !== undefined ? override.speed : stored.speed
       const responseFormat = override.responseFormat !== undefined ? override.responseFormat : stored.responseFormat
       const timestamps = override.timestamps !== undefined ? override.timestamps : stored.timestamps
+      const duration = override.duration !== undefined ? override.duration : stored.duration
+      const seed = override.seed !== undefined ? override.seed : stored.seed
+      const lyrics = typeof override.lyrics === 'string' && override.lyrics.trim() ? override.lyrics.trim() : undefined
       const rawCandidate: Record<string, unknown> = {
         protocol: stored.protocol ?? defaults.protocol,
         operation: input.operation ?? override.operation ?? stored.operation ?? defaults.operation,
@@ -291,12 +294,17 @@ export class MediaJobManager {
         ...(speed !== undefined ? { speed } : {}),
         ...(responseFormat !== undefined && responseFormat !== '' ? { responseFormat } : {}),
         ...(timestamps !== undefined ? { timestamps } : {}),
+        ...(duration !== undefined && duration !== '' ? { duration } : {}),
+        ...(seed !== undefined ? { seed } : {}),
         ...(mergedExtra && Object.keys(mergedExtra).length ? { extraParams: mergedExtra } : {}),
       }
       const validated = checkedMediaConfig(model, rawCandidate) as AudioMediaConfig
       protocol = validated.protocol
       operation = validated.operation
-      mergedParams = { ...validated }
+      mergedParams = {
+        ...validated,
+        ...(operation === 'text-to-music' && lyrics ? { lyrics } : {}),
+      }
     }
 
     // 3. Validate & freeze session-authorized input assets
@@ -333,6 +341,12 @@ export class MediaJobManager {
     if (operation === 'text-to-speech') {
       if (!input.prompt?.trim()) throw new MediaJobError('MISSING_PROMPT', '配音必须提供文本内容。', 400)
       if (!mergedParams.voiceId) throw new MediaJobError('MISSING_VOICE_ID', '配音必须配置或指定音色 ID（voiceId）。', 400)
+    }
+    if (operation === 'text-to-music') {
+      const hasLyrics = typeof mergedParams.lyrics === 'string' && Boolean(mergedParams.lyrics.trim())
+      if (!input.prompt?.trim() && !hasLyrics) {
+        throw new MediaJobError('MISSING_PROMPT', '音乐生成必须提供音乐风格提示词或歌词。', 400)
+      }
     }
     if (operation === 'audio-transcription' && !frozenInputs.some(i => i.port === 'audio_source')) {
       throw new MediaJobError('MISSING_INPUT', '音频转写必须绑定输入音轨。', 400)
@@ -584,7 +598,7 @@ export class MediaJobManager {
             status: 'cancelled',
             upstream: { ...updated.upstream, lastUpstreamStatus: cancelRes.upstreamStatus ?? 'CANCELLED' },
             errorCode: 'CANCELLED_BY_USER',
-            errorMessage: '供应商已确认取消该视频作业。',
+            errorMessage: `供应商已确认取消该${updated.operation === 'text-to-music' ? '音乐' : '视频'}作业。`,
             finishedAt: Date.now(),
           })
         }
@@ -676,7 +690,7 @@ export class MediaJobManager {
 
     if (input.action === 'resume_with_request_id') {
       if (job.snapshot.protocol !== 'fal-queue') {
-        throw new MediaJobError('UNSUPPORTED_RECONCILE_ACTION', '只有队列型视频作业支持补录 request_id 续查。', 400)
+        throw new MediaJobError('UNSUPPORTED_RECONCILE_ACTION', '只有队列型媒体作业支持补录 request_id 续查。', 400)
       }
       const requestId = input.requestId?.trim()
       if (!requestId || requestId.length > 200 || /[\s/?#]/.test(requestId)) {
@@ -983,7 +997,7 @@ export class MediaJobManager {
             await this.transition(job, {
               status: 'cancelled',
               errorCode: 'CANCELLED_BY_UPSTREAM',
-              errorMessage: '上游视频作业已取消。',
+              errorMessage: `上游${job.operation === 'text-to-music' ? '音乐' : '视频'}作业已取消。`,
               finishedAt: Date.now(),
             })
             return
@@ -992,7 +1006,7 @@ export class MediaJobManager {
             await this.transition(job, {
               status: 'failed',
               errorCode: 'UPSTREAM_JOB_FAILED',
-              errorMessage: poll.errorMessage || '上游视频生成失败。',
+              errorMessage: poll.errorMessage || `上游${job.operation === 'text-to-music' ? '音乐' : '视频'}生成失败。`,
               finishedAt: Date.now(),
             })
             return
@@ -1026,7 +1040,7 @@ export class MediaJobManager {
         await this.transition(job, {
           status: 'failed',
           errorCode: 'POLL_TIMEOUT',
-          errorMessage: '视频生成轮询超时，可稍后检查状态。',
+          errorMessage: `${job.operation === 'text-to-music' ? '音乐' : '视频'}生成轮询超时，可稍后检查状态。`,
           finishedAt: Date.now(),
         })
         return
@@ -1063,7 +1077,7 @@ export class MediaJobManager {
           attempts: doneAttempts,
           finishedAt: Date.now(),
         })
-        logger.info({ jobId: job.jobId, assetId: asset.assetId, sizeBytes: asset.sizeBytes }, 'Video media job succeeded')
+        logger.info({ jobId: job.jobId, kind: job.kind, operation: job.operation, assetId: asset.assetId, sizeBytes: asset.sizeBytes }, 'Fal queue media job succeeded')
       } catch (err) {
         if (signal.aborted || this.shuttingDown) return
         const code = err instanceof MediaJobError ? err.code : 'DOWNLOAD_FAILED'

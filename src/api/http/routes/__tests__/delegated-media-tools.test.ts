@@ -43,11 +43,12 @@ let base: string
 let app: FastifyInstance
 let upstream: Server
 
-type Scenario = 'video-t2v' | 'video-flf' | 'audio-tts' | 'audio-stt' | 'plain'
+type Scenario = 'video-t2v' | 'video-flf' | 'audio-tts' | 'audio-stt' | 'audio-music' | 'plain'
 let scenario: Scenario = 'video-t2v'
 const observedChatTools: string[][] = []
 const observedVideoBodies: Record<string, unknown>[] = []
 const observedTtsBodies: Record<string, unknown>[] = []
+const observedMusicBodies: Record<string, unknown>[] = []
 let observedSttHits = 0
 
 async function setup() {
@@ -59,6 +60,7 @@ async function setup() {
   observedChatTools.length = 0
   observedVideoBodies.length = 0
   observedTtsBodies.length = 0
+  observedMusicBodies.length = 0
   observedSttHits = 0
 
   upstream = createServer(async (req, res) => {
@@ -91,6 +93,38 @@ async function setup() {
     }
     if (req.method === 'GET' && url === '/fal/files/out.mp4') {
       res.writeHead(200, { 'content-type': 'video/mp4', 'content-length': String(FAKE_MP4.length) }).end(FAKE_MP4)
+      return
+    }
+
+    // Custom fal-queue music endpoint (minimax/music-3)
+    if (req.method === 'GET' && url === '/fal/models/minimax%2Fmusic-3') {
+      res.writeHead(200, { 'content-type': 'application/json' }).end(JSON.stringify({ id: 'minimax/music-3' }))
+      return
+    }
+    if (req.method === 'POST' && url === '/fal/minimax/music-3') {
+      const body = JSON.parse(raw.toString() || '{}') as Record<string, unknown>
+      observedMusicBodies.push(body)
+      res.writeHead(200, { 'content-type': 'application/json' }).end(JSON.stringify({
+        request_id: 'req-music-1',
+        status: 'COMPLETED',
+        status_url: `${base}/fal/status/req-music-1`,
+        response_url: `${base}/fal/result/req-music-1`,
+      }))
+      return
+    }
+    if (req.method === 'GET' && url === '/fal/status/req-music-1') {
+      res.writeHead(200, { 'content-type': 'application/json' }).end(JSON.stringify({ status: 'COMPLETED' }))
+      return
+    }
+    if (req.method === 'GET' && url === '/fal/result/req-music-1') {
+      res.writeHead(200, { 'content-type': 'application/json' }).end(JSON.stringify({
+        audio: { url: `${base}/fal/files/out-music.mp3`, content_type: 'audio/mpeg' },
+        duration: 10.0,
+      }))
+      return
+    }
+    if (req.method === 'GET' && url === '/fal/files/out-music.mp3') {
+      res.writeHead(200, { 'content-type': 'audio/mpeg', 'content-length': String(FAKE_MP3.length) }).end(FAKE_MP3)
       return
     }
 
@@ -163,6 +197,23 @@ async function setup() {
             id: 'call-audio-tts',
             type: 'function',
             function: { name: 'generate_audio', arguments: JSON.stringify({ text: '欢迎来到新世界。' }) },
+          }],
+        }
+      } else if (scenario === 'audio-music') {
+        delta = {
+          role: 'assistant',
+          tool_calls: [{
+            index: 0,
+            id: 'call-audio-music',
+            type: 'function',
+            function: {
+              name: 'generate_music',
+              arguments: JSON.stringify({
+                prompt: '温暖钢琴与弦乐，62 BPM，电影感纯音乐',
+                lyrics: '[Instrumental]',
+                duration: '10s',
+              }),
+            },
           }],
         }
       } else {
@@ -300,7 +351,15 @@ async function createCatalog() {
     apiKey: 'whisper-stt-fixture-secret-key-12',
     mediaConfig: { protocol: 'openai-audio-transcription', operation: 'audio-transcription', responseFormat: 'verbose_json', timestamps: true },
   })
-  return { chat, video, tts, stt }
+  const music = await save({
+    modelId: 'minimax/music-3',
+    modelKind: 'audio',
+    provider: 'openai',
+    baseUrl: base + '/fal',
+    apiKey: 'fal-music-fixture-secret-key-1234',
+    mediaConfig: { protocol: 'fal-queue', operation: 'text-to-music', duration: '10s' },
+  })
+  return { chat, video, tts, stt, music }
 }
 
 describe('delegated video & audio chat tools', () => {
@@ -312,6 +371,7 @@ describe('delegated video & audio chat tools', () => {
       delegatedVideoGeneration: true,
       delegatedAudioGeneration: true,
       delegatedAudioTranscription: true,
+      delegatedAudioMusicGeneration: true,
     })
 
     const { chat, video } = await createCatalog()
@@ -384,8 +444,13 @@ describe('delegated video & audio chat tools', () => {
     expect(String(observedVideoBodies[1].last_frame_url)).toContain('data:image/png;base64,')
   }, 60000)
 
-  it('executes generate_audio (TTS) and transcribe_audio (STT), and enforces kind/role/allowedTools gates', async () => {
-    const { chat, video, tts, stt } = await createCatalog()
+  it('executes generate_audio (TTS), generate_music (fal-queue), and transcribe_audio (STT), and enforces kind/role/allowedTools gates', async () => {
+    const { chat, video, tts, stt, music } = await createCatalog()
+
+    // Probe read-only metadata on fal-queue music model (even when provider is openai)
+    const probeRes = await app.inject({ method: 'POST', url: `/api/v1/models/${music}/test`, payload: {} })
+    expect(probeRes.statusCode, probeRes.body).toBe(200)
+    expect(probeRes.json().data).toMatchObject({ success: true, verification: 'media-metadata' })
 
     // 1. TTS
     scenario = 'audio-tts'
@@ -441,6 +506,48 @@ describe('delegated video & audio chat tools', () => {
     expect(observedSttHits).toBe(1)
     expect(resStt.body).toContain('测试转写成功')
 
+    // 2.5 Music (fal-queue text-to-music)
+    scenario = 'audio-music'
+    observedChatTools.length = 0
+    const resMusic = await app.inject({
+      method: 'POST',
+      url: '/chat',
+      payload: {
+        message: '帮我出一段 10 秒的钢琴纯音乐',
+        sessionId: 'sess-audio-music',
+        model: chat,
+        audioMusicModelRef: music,
+        workspacePaths: [project],
+        memoryScope: 'off',
+        mcpServers: [],
+        thinkingMode: false,
+      },
+    })
+    expect(resMusic.statusCode, resMusic.body).toBe(200)
+    expect(observedChatTools[0]).toContain('generate_music')
+    expect(observedMusicBodies).toHaveLength(1)
+    expect(observedMusicBodies[0]).toMatchObject({
+      prompt: '温暖钢琴与弦乐，62 BPM，电影感纯音乐',
+      lyrics: '[Instrumental]',
+      duration: 10,
+    })
+
+    const snapMusic = (await app.inject('/chat/snapshot?sessionId=sess-audio-music')).json().data
+    const musicResults = (snapMusic.history as Array<{ metadata?: { finalResult?: FinalResult } }>)
+      .flatMap(m => m.metadata?.finalResult ? [m.metadata.finalResult] : [])
+    expect(musicResults).toHaveLength(1)
+    expect(musicResults[0].items[0]).toMatchObject({
+      mimeType: 'audio/mpeg',
+      durationMs: 10000,
+    })
+    expect(musicResults[0].items[0].mediaAssetId).toBeTruthy()
+    const streamMusic = await app.inject({
+      method: 'GET',
+      url: `/api/v1/media/assets/${musicResults[0].items[0].mediaAssetId}/stream?sessionId=sess-audio-music`,
+    })
+    expect(streamMusic.statusCode).toBe(200)
+    expect(streamMusic.rawPayload).toEqual(FAKE_MP3)
+
     // 3. Wrong role / disabled / allowedTools: [] do not expose tools
     scenario = 'plain'
     observedChatTools.length = 0
@@ -452,8 +559,9 @@ describe('delegated video & audio chat tools', () => {
         sessionId: 'sess-mismatch',
         model: chat,
         videoGenerationModelRef: chat,
-        audioTtsModelRef: stt,
+        audioTtsModelRef: music,
         audioTranscriptionModelRef: tts,
+        audioMusicModelRef: stt,
         workspacePaths: [project],
         memoryScope: 'off',
         mcpServers: [],
@@ -463,6 +571,7 @@ describe('delegated video & audio chat tools', () => {
     expect(observedChatTools[0]).not.toContain('generate_video')
     expect(observedChatTools[0]).not.toContain('generate_audio')
     expect(observedChatTools[0]).not.toContain('transcribe_audio')
+    expect(observedChatTools[0]).not.toContain('generate_music')
 
     observedChatTools.length = 0
     await app.inject({
@@ -475,6 +584,7 @@ describe('delegated video & audio chat tools', () => {
         videoGenerationModelRef: video,
         audioTtsModelRef: tts,
         audioTranscriptionModelRef: stt,
+        audioMusicModelRef: music,
         allowedTools: [],
         workspacePaths: [project],
         memoryScope: 'off',
@@ -485,5 +595,6 @@ describe('delegated video & audio chat tools', () => {
     expect(observedChatTools[0]).not.toContain('generate_video')
     expect(observedChatTools[0]).not.toContain('generate_audio')
     expect(observedChatTools[0]).not.toContain('transcribe_audio')
+    expect(observedChatTools[0]).not.toContain('generate_music')
   }, 60000)
 })

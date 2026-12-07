@@ -3,6 +3,7 @@ export const CLIENT_CAPABILITY_ACTIONS = ['artifact.open', 'workspace.context', 
 export const CLIENT_PREVIEW_FORMATS = [
   'pdf', 'docx', 'xlsx', 'pptx', 'csv', 'tsv', 'md', 'txt', 'json', 'html', 'htm',
   'png', 'jpg', 'jpeg', 'gif', 'webp', 'svg', 'bmp', 'ico', 'mp4', 'webm',
+  'mp3', 'wav', 'ogg', 'm4a', 'aac', 'flac',
 ] as const
 
 export interface ClientCapabilityManifest {

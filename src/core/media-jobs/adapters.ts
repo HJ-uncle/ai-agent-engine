@@ -175,9 +175,11 @@ export async function submitFalVideoJob(options: {
   signal?: AbortSignal
 }): Promise<FalSubmitReceipt> {
   const { snapshot, apiKey, extraHeaders, assets, tenantId, sessionId, signal } = options
+  const isMusic = snapshot.operation === 'text-to-music'
+  const mediaLabel = isMusic ? '音乐' : '视频'
   const hasExtraHeaders = Boolean(extraHeaders && Object.keys(extraHeaders).length > 0)
   if (!apiKey.trim() && !hasExtraHeaders) {
-    throw new MediaJobError('MISSING_CREDENTIAL', '视频模型缺少 API 密钥，请在模型设置中补充。', 400)
+    throw new MediaJobError('MISSING_CREDENTIAL', `${mediaLabel}模型缺少 API 密钥，请在模型设置中补充。`, 400)
   }
 
   const endpointUrl = buildFalEndpointUrl(snapshot.baseUrl, snapshot.modelId)
@@ -187,10 +189,29 @@ export async function submitFalVideoJob(options: {
   const payload: Record<string, unknown> = extraParams ? { ...extraParams } : {}
 
   if (snapshot.prompt?.trim()) payload.prompt = snapshot.prompt.trim()
-  if (typeof snapshot.params.duration === 'string' && snapshot.params.duration.trim()) payload.duration = snapshot.params.duration.trim()
-  if (typeof snapshot.params.aspectRatio === 'string' && snapshot.params.aspectRatio.trim()) payload.aspect_ratio = snapshot.params.aspectRatio.trim()
-  if (typeof snapshot.params.resolution === 'string' && snapshot.params.resolution.trim()) payload.resolution = snapshot.params.resolution.trim()
-  if (typeof snapshot.params.generateAudio === 'boolean') payload.generate_audio = snapshot.params.generateAudio
+  if (typeof snapshot.params.duration === 'number' && Number.isFinite(snapshot.params.duration) && snapshot.params.duration > 0) {
+    payload.duration = snapshot.params.duration
+  } else if (typeof snapshot.params.duration === 'string' && snapshot.params.duration.trim()) {
+    const rawDuration = snapshot.params.duration.trim()
+    if (isMusic) {
+      const numericMatch = /^(\d+(?:\.\d+)?)s?$/i.exec(rawDuration)
+      payload.duration = numericMatch ? Number(numericMatch[1]) : rawDuration
+    } else {
+      payload.duration = rawDuration
+    }
+  }
+  if (!isMusic) {
+    if (typeof snapshot.params.aspectRatio === 'string' && snapshot.params.aspectRatio.trim()) payload.aspect_ratio = snapshot.params.aspectRatio.trim()
+    if (typeof snapshot.params.resolution === 'string' && snapshot.params.resolution.trim()) payload.resolution = snapshot.params.resolution.trim()
+    if (typeof snapshot.params.generateAudio === 'boolean') payload.generate_audio = snapshot.params.generateAudio
+  } else {
+    if (typeof snapshot.params.lyrics === 'string' && snapshot.params.lyrics.trim()) {
+      payload.lyrics = snapshot.params.lyrics.trim()
+    }
+    if (typeof snapshot.params.outputFormat === 'string' && snapshot.params.outputFormat.trim()) {
+      payload.output_format = snapshot.params.outputFormat.trim()
+    }
+  }
   if (typeof snapshot.params.seed === 'number' && Number.isInteger(snapshot.params.seed)) payload.seed = snapshot.params.seed
 
   const toDataUri = async (assetId: string): Promise<string> => {
@@ -215,6 +236,11 @@ export async function submitFalVideoJob(options: {
     }
   } else if (snapshot.operation === 'text-to-video') {
     if (!snapshot.prompt?.trim()) throw new MediaJobError('MISSING_PROMPT', '文生视频需要提供描述词。', 400)
+  } else if (snapshot.operation === 'text-to-music') {
+    const hasLyrics = typeof snapshot.params.lyrics === 'string' && Boolean(snapshot.params.lyrics.trim())
+    if (!snapshot.prompt?.trim() && !hasLyrics) {
+      throw new MediaJobError('MISSING_PROMPT', '音乐生成需要提供音乐风格提示词或歌词。', 400)
+    }
   }
 
   let res: Response
@@ -236,7 +262,7 @@ export async function submitFalVideoJob(options: {
     const reason = err instanceof Error ? err.message : String(err)
     throw new MediaJobError(
       'SUBMIT_RECEIPT_LOST',
-      `提交视频请求后未收到回执（${reason}），作业已标记为待核对，不会自动重复提交。`,
+      `提交${mediaLabel}请求后未收到回执（${reason}），作业已标记为待核对，不会自动重复提交。`,
       504,
     )
   }
@@ -244,24 +270,24 @@ export async function submitFalVideoJob(options: {
   const body = await readBoundedJson(res)
   if (!res.ok) {
     if (res.status === 401 || res.status === 403) {
-      throw new MediaJobError('UPSTREAM_AUTH_FAILED', '视频服务拒绝了身份验证，请检查 fal API 密钥。', 401)
+      throw new MediaJobError('UPSTREAM_AUTH_FAILED', `${mediaLabel}服务拒绝了身份验证，请检查 fal API 密钥。`, 401)
     }
     if (res.status === 429) {
-      throw new MediaJobError('UPSTREAM_RATE_LIMITED', '视频服务触发限流，请稍后再试。', 429)
+      throw new MediaJobError('UPSTREAM_RATE_LIMITED', `${mediaLabel}服务触发限流，请稍后再试。`, 429)
     }
     if (res.status >= 500) {
       // 5xx on submit could have been accepted upstream on proxy timeout; treat 502/504 as needs_reconcile
       if (res.status === 502 || res.status === 504) {
         throw new MediaJobError(
           'SUBMIT_RECEIPT_LOST',
-          `视频服务返回网关异常（HTTP ${res.status}），无法确认是否已扣费入队，已标记为待核对。`,
+          `${mediaLabel}服务返回网关异常（HTTP ${res.status}），无法确认是否已扣费入队，已标记为待核对。`,
           504,
         )
       }
-      throw new MediaJobError('UPSTREAM_SERVER_ERROR', `视频服务暂时不可用（HTTP ${res.status}）。`, 502)
+      throw new MediaJobError('UPSTREAM_SERVER_ERROR', `${mediaLabel}服务暂时不可用（HTTP ${res.status}）。`, 502)
     }
     const detail = typeof body?.detail === 'string' ? body.detail : typeof body?.message === 'string' ? body.message : ''
-    throw new MediaJobError('UPSTREAM_REJECTED', `视频生成请求被拒绝（HTTP ${res.status}）${detail ? `：${detail}` : ''}。`, 400)
+    throw new MediaJobError('UPSTREAM_REJECTED', `${mediaLabel}生成请求被拒绝（HTTP ${res.status}）${detail ? `：${detail}` : ''}。`, 400)
   }
 
   const requestId = typeof body?.request_id === 'string' ? body.request_id.trim() : ''
@@ -335,6 +361,7 @@ export async function pollFalVideoStatus(options: {
     signal: withRequestTimeout(signal, 30_000),
   })
 
+  const mediaLabel = snapshot.operation === 'text-to-music' ? '音乐' : '视频'
   if (res.status === 429) {
     const retryAfterMs = parseRetryAfterMs(res.headers.get('retry-after'))
     await res.body?.cancel().catch(() => {})
@@ -342,11 +369,11 @@ export async function pollFalVideoStatus(options: {
   }
   if (res.status === 401 || res.status === 403) {
     await res.body?.cancel().catch(() => {})
-    throw new MediaJobError('UPSTREAM_AUTH_FAILED', '轮询视频状态时身份验证失败。', 401)
+    throw new MediaJobError('UPSTREAM_AUTH_FAILED', `轮询${mediaLabel}状态时身份验证失败。`, 401)
   }
   if (!res.ok) {
     await res.body?.cancel().catch(() => {})
-    throw new MediaJobError('UPSTREAM_POLL_FAILED', `轮询视频状态失败（HTTP ${res.status}）。`, 502)
+    throw new MediaJobError('UPSTREAM_POLL_FAILED', `轮询${mediaLabel}状态失败（HTTP ${res.status}）。`, 502)
   }
 
   const body = await readBoundedJson(res)
@@ -355,7 +382,7 @@ export async function pollFalVideoStatus(options: {
     return { upstreamStatus: status, state: 'completed' }
   }
   if (status === 'FAILED' || status === 'ERROR') {
-    const err = typeof body?.error === 'string' ? body.error : typeof body?.detail === 'string' ? body.detail : '上游视频任务失败'
+    const err = typeof body?.error === 'string' ? body.error : typeof body?.detail === 'string' ? body.detail : `上游${mediaLabel}任务失败`
     return { upstreamStatus: status, state: 'failed', errorMessage: err }
   }
   if (status === 'CANCELLED' || status === 'CANCELED') {
@@ -405,10 +432,13 @@ export async function fetchAndArchiveFalVideoResult(options: {
   signal?: AbortSignal
 }): Promise<{ asset: MediaAssetRecord; outputUrl: string }> {
   const { jobId, tenantId, sessionId, snapshot, upstream, apiKey, extraHeaders, assets, signal } = options
+  const isMusic = snapshot.operation === 'text-to-music'
+  const mediaLabel = isMusic ? '音乐' : '视频'
   if (!upstream.responseUrl) {
     throw new MediaJobError('MISSING_RESPONSE_URL', '作业缺少上游结果地址。', 500)
   }
 
+  let reportedDurationMs: number | undefined
   const fetchFreshOutputUrl = async (): Promise<string> => {
     const responseUrl = await assertTrustedProviderUrl(upstream.responseUrl!, snapshot.baseUrl, true, 'api')
     const res = await fetch(responseUrl, {
@@ -423,19 +453,39 @@ export async function fetchAndArchiveFalVideoResult(options: {
     })
     if (res.status === 404 || res.status === 410) {
       await res.body?.cancel().catch(() => {})
-      throw new MediaJobError('UPSTREAM_RESULT_EXPIRED', `视频结果已过期或不可用（HTTP ${res.status}）。`, 410)
+      throw new MediaJobError('UPSTREAM_RESULT_EXPIRED', `${mediaLabel}结果已过期或不可用（HTTP ${res.status}）。`, 410)
     }
     if (!res.ok) {
       await res.body?.cancel().catch(() => {})
-      throw new MediaJobError('UPSTREAM_RESULT_FAILED', `获取视频结果失败（HTTP ${res.status}）。`, 502)
+      throw new MediaJobError('UPSTREAM_RESULT_FAILED', `获取${mediaLabel}结果失败（HTTP ${res.status}）。`, 502)
     }
     const body = await readBoundedJson(res)
-    const candidate =
-      body?.video?.url ??
-      body?.data?.video?.url ??
-      (Array.isArray(body?.videos) ? body.videos[0]?.url : undefined)
+    const rawDuration =
+      typeof body?.duration === 'number' ? body.duration
+        : typeof body?.audio?.duration === 'number' ? body.audio.duration
+          : typeof body?.audio_file?.duration === 'number' ? body.audio_file.duration
+            : typeof body?.data?.duration === 'number' ? body.data.duration
+              : typeof body?.video?.duration === 'number' ? body.video.duration
+                : undefined
+    if (typeof rawDuration === 'number' && Number.isFinite(rawDuration) && rawDuration > 0) {
+      reportedDurationMs = Math.round(rawDuration * 1000)
+    }
+    const candidate = isMusic
+      ? (
+        body?.audio?.url ??
+        body?.audio_file?.url ??
+        body?.data?.audio?.url ??
+        body?.data?.audio_file?.url ??
+        (Array.isArray(body?.audios) ? body.audios[0]?.url : undefined) ??
+        (typeof body?.audio_url === 'string' ? body.audio_url : undefined)
+      )
+      : (
+        body?.video?.url ??
+        body?.data?.video?.url ??
+        (Array.isArray(body?.videos) ? body.videos[0]?.url : undefined)
+      )
     if (typeof candidate !== 'string' || !candidate.trim()) {
-      throw new MediaJobError('UPSTREAM_RESULT_EMPTY', '上游结果中未包含视频下载地址。', 502)
+      throw new MediaJobError('UPSTREAM_RESULT_EMPTY', `上游结果中未包含${mediaLabel}下载地址。`, 502)
     }
     return candidate.trim()
   }
@@ -452,7 +502,11 @@ export async function fetchAndArchiveFalVideoResult(options: {
     const trustedDownloadUrl = await assertTrustedProviderUrl(targetUrl, snapshot.baseUrl, true, 'media')
     return fetch(trustedDownloadUrl, {
       method: 'GET',
-      headers: { Accept: 'video/mp4, video/*, application/octet-stream' },
+      headers: {
+        Accept: isMusic
+          ? 'audio/mpeg, audio/wav, audio/*, application/octet-stream'
+          : 'video/mp4, video/*, application/octet-stream',
+      },
       redirect: 'manual',
       signal: withRequestTimeout(signal, 180_000),
     })
@@ -475,37 +529,65 @@ export async function fetchAndArchiveFalVideoResult(options: {
   }
   if (downloadRes.status === 403 || downloadRes.status === 404 || downloadRes.status === 410) {
     await downloadRes.body?.cancel().catch(() => {})
-    throw new MediaJobError('UPSTREAM_RESULT_EXPIRED', `视频下载链接已失效（HTTP ${downloadRes.status}）。`, 410)
+    throw new MediaJobError('UPSTREAM_RESULT_EXPIRED', `${mediaLabel}下载链接已失效（HTTP ${downloadRes.status}）。`, 410)
   }
   if (!downloadRes.ok || !downloadRes.body) {
     await downloadRes.body?.cancel().catch(() => {})
-    throw new MediaJobError('DOWNLOAD_FAILED', `下载生成的视频失败（HTTP ${downloadRes.status}）。`, 502)
+    throw new MediaJobError('DOWNLOAD_FAILED', `下载生成的${mediaLabel}失败（HTTP ${downloadRes.status}）。`, 502)
   }
 
   const contentLengthHeader = downloadRes.headers.get('content-length')
   const expectedLength = contentLengthHeader && /^\d+$/.test(contentLengthHeader) ? Number(contentLengthHeader) : undefined
-  const mimeType = downloadRes.headers.get('content-type')?.split(';', 1)[0]?.trim() || 'video/mp4'
+  const headerMime = downloadRes.headers.get('content-type')?.split(';', 1)[0]?.trim()
+  const inferAudioMimeFromUrl = (urlText: string): string => {
+    const pathname = (() => { try { return new URL(urlText).pathname.toLowerCase() } catch { return urlText.toLowerCase() } })()
+    if (pathname.endsWith('.wav')) return 'audio/wav'
+    if (pathname.endsWith('.flac')) return 'audio/flac'
+    if (pathname.endsWith('.ogg')) return 'audio/ogg'
+    if (pathname.endsWith('.m4a')) return 'audio/mp4'
+    if (pathname.endsWith('.aac')) return 'audio/aac'
+    return 'audio/mpeg'
+  }
+  const mimeType = isMusic
+    ? (headerMime && headerMime.startsWith('audio/') ? headerMime : inferAudioMimeFromUrl(outputUrl))
+    : (headerMime || 'video/mp4')
+  const audioExt = mimeType.includes('wav') ? '.wav'
+    : mimeType.includes('flac') ? '.flac'
+      : mimeType.includes('ogg') ? '.ogg'
+        : mimeType.includes('mp4') ? '.m4a'
+          : mimeType.includes('aac') ? '.aac'
+            : '.mp3'
   const stream = Readable.fromWeb(downloadRes.body as any)
 
   const asset = await assets.ingestStream(stream, {
     tenantId,
     sessionId,
-    kind: 'video',
+    kind: isMusic ? 'audio' : 'video',
     role: 'generated',
-    name: `video-${jobId.slice(-8)}.mp4`,
+    name: isMusic ? `music-${jobId.slice(-8)}${audioExt}` : `video-${jobId.slice(-8)}.mp4`,
     mimeType,
     expectedLength,
     sourceJobId: jobId,
     sourceNodeId: snapshot.nodeId,
-    metadata: {
-      provider: snapshot.provider,
-      modelId: snapshot.modelId,
-      operation: snapshot.operation,
-      upstreamRequestId: upstream.requestId,
-      duration: snapshot.params.duration,
-      aspectRatio: snapshot.params.aspectRatio,
-      resolution: snapshot.params.resolution,
-    },
+    ...(reportedDurationMs !== undefined ? { durationMs: reportedDurationMs } : {}),
+    metadata: isMusic
+      ? {
+          provider: snapshot.provider,
+          modelId: snapshot.modelId,
+          operation: snapshot.operation,
+          upstreamRequestId: upstream.requestId,
+          duration: snapshot.params.duration,
+          outputFormat: snapshot.params.outputFormat,
+        }
+      : {
+          provider: snapshot.provider,
+          modelId: snapshot.modelId,
+          operation: snapshot.operation,
+          upstreamRequestId: upstream.requestId,
+          duration: snapshot.params.duration,
+          aspectRatio: snapshot.params.aspectRatio,
+          resolution: snapshot.params.resolution,
+        },
   })
 
   return { asset, outputUrl }
