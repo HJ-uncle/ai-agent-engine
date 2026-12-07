@@ -193,4 +193,19 @@ describe('scoped on-demand builtin definitions', () => {
       expect(registry.listForRequest()).toEqual(registry.listForModel())
     }
   })
+
+  it('lists delegated media tools under the dedicated Media catalogue group', () => {
+    const registry = new ToolRegistry()
+    registry.register(trustBuiltinTool(loadToolsTool, 'readonly'), compactBuiltinToolDefinition(loadToolsTool))
+    const deferred: Tool = { name: 'office_inspect', description: 'Inspect office doc', parameters: { type: 'object' }, execute: vi.fn() }
+    registry.register(deferred, compactBuiltinToolDefinition(deferred))
+    for (const name of ['generate_image', 'generate_video', 'generate_audio', 'transcribe_audio', 'generate_music']) {
+      registry.register(trustBuiltinTool({ name, description: name, parameters: { type: 'object' }, execute: vi.fn() }, 'serial'))
+    }
+    const requestTools = registry.listForRequest()
+    const loader = requestTools.find(tool => tool.name === 'load_tools')!
+    expect(loader.description).toContain('Media: generate_image, generate_video, generate_audio, transcribe_audio, generate_music')
+    expect(loader.description).not.toContain('Other:')
+    expect(requestTools.map(tool => tool.name)).toContain('generate_music')
+  })
 })

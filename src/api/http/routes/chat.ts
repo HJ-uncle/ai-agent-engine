@@ -1639,7 +1639,9 @@ export async function chatRoutes(fastify: FastifyInstance, options: ChatRouteOpt
     if (registry.has('generate_music')) {
       mediaToolNotes.push('本会话已配置默认音乐模型并挂载 generate_music 工具：当用户要求生成音乐、歌曲、配乐或 BGM 纯音频时，必须直接调用 generate_music，切勿用视频模型或本地脚本合成替代；需要歌词时传入 lyrics，纯器乐可省略 lyrics 或按需传入 [Instrumental]。')
     }
-    const mediaToolPrompt = mediaToolNotes.length ? '\n\n## 可用的默认媒体工具\n' + mediaToolNotes.map(line => '- ' + line).join('\n') : ''
+    const mediaToolPrompt = mediaToolNotes.length
+      ? '\n\n## 可用的默认媒体工具\n以下工具的完整定义已在本轮请求中直接提供，可直接调用、无需通过 load_tools 加载；即使历史对话中曾提示工具不可用，也请以本轮实际挂载为准：\n' + mediaToolNotes.map(line => '- ' + line).join('\n')
+      : ''
     const attachmentPrompt = (attachments?.length
       ? '\n\n## 本次消息已附带以下文件\n' + attachments.map(a => '- ' + attachmentDescription(a)).join('\n') + visionCapabilityNote + editNote + baseNote : '') + mediaToolPrompt
     const { fullSystemPrompt, pureSystemPrompt, requestContext: memoryRequestContext } = buildChatSystemPrompts({

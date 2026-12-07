@@ -137,7 +137,9 @@ export function resumableRequest(request: Record<string, unknown>): Record<strin
   const hasDelegatedMediaRef =
     typeof request.imageGenerationModelRef === 'string'
     || typeof request.videoGenerationModelRef === 'string'
+    || typeof request.audioTtsModelRef === 'string'
     || typeof request.audioTranscriptionModelRef === 'string'
+    || typeof request.audioMusicModelRef === 'string'
   const imageFiles = hasDelegatedMediaRef && request.modelKind !== 'image' && Array.isArray(request.attachments)
     ? request.attachments.filter((file): file is ChatAttachmentInput => Boolean(file && typeof file === 'object' && typeof file.name === 'string'))
       .map(file => ({ ...attachmentHistoryMetadata(file), ...(file.content !== undefined || file.encoding !== undefined ? { encoding: 'base64' as const } : {}) })) : []

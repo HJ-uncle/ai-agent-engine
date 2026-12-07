@@ -13,4 +13,12 @@ it('resuming a parked edit preserves its selected connection and ordered sources
   expect(publicRequestConfig(resumed)).toEqual({ imageGenerationModelRef: 'studio-connection' })
   expect(resumableRequest({ model: 'text', attachments: [inline], imageEditBase })).not.toHaveProperty('imageEditBase')
   expect(resumableRequest({ model: 'text', attachments: [inline] })).not.toHaveProperty('attachments')
+
+  const resumedMusic = resumableRequest({ model: 'text', audioMusicModelRef: 'music-connection', attachments: [uploaded] })
+  expect(resumedMusic).toMatchObject({ audioMusicModelRef: 'music-connection', attachments: [uploaded] })
+  expect(publicRequestConfig(resumedMusic)).toEqual({ audioMusicModelRef: 'music-connection' })
+
+  const resumedTts = resumableRequest({ model: 'text', audioTtsModelRef: 'tts-connection', attachments: [uploaded] })
+  expect(resumedTts).toMatchObject({ audioTtsModelRef: 'tts-connection', attachments: [uploaded] })
+  expect(publicRequestConfig(resumedTts)).toEqual({ audioTtsModelRef: 'tts-connection' })
 })

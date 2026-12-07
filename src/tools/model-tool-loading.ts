@@ -30,6 +30,7 @@ const groups: ReadonlyArray<readonly [string, readonly string[]]> = [
   ['Code', ['code_diagnose', 'codegraph']],
   ['Browser', ['browser_tabs', 'browser_open', 'browser_navigate', 'browser_snapshot', 'browser_screenshot', 'browser_save_screenshot', 'browser_click', 'browser_fill', 'browser_scroll', 'browser_press_key', 'browser_wait', 'browser_console', 'browser_network', 'browser_network_request', 'browser_set_viewport', 'browser_close']],
   ['Workbench/results', ['workbench_context', 'workbench_open', 'workbench_render', 'deliver_files', 'report_artifacts']],
+  ['Media', ['generate_image', 'generate_video', 'generate_audio', 'transcribe_audio', 'generate_music']],
   ['Agent configuration', ['agent_list', 'agent_get', 'agent_create', 'agent_update', 'agent_delete']],
   ['Legacy jobs', ['task_list', 'task_status', 'task_cancel']],
 ]
