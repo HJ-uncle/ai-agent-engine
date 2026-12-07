@@ -227,6 +227,59 @@ for(const backend of ['sqlite','file']) describe(backend+' delegated image',()=>
    const forgedUser=forged.data.history.find((m:{id:string})=>m.id===forged.data.run.userMessageId)
    expect(forgedUser?.metadata?.imageEditBase).toBeUndefined()
  },60000)
+ it('reuses canonical published sourceAttachment across turns and canvas input snapshots while isolating forged or independent uploads',async()=>{
+   const {chat,image}=await catalog(), session='canonical-attachment-reuse'
+   strictText=true
+   const first=await conversation(session,chat,image); await assertPublishedOriginal(session,first.data.history,cat)
+   const currentResult=(history:Array<{metadata?:{finalResult?:FinalResult}}>,runId:string)=>history.map(m=>m.metadata?.finalResult).find(r=>r?.runId===runId)
+
+   // Turn 2: first upload of bottle.png establishes canonical sourceAttachment { messageId: turn2.userMessageId, attachmentId: 'att-bottle-1' }.
+   fs.writeFileSync(path.join(project,'bottle.png'),bottle)
+   scenario='edit'; calls.length=0
+   const turn2=await conversation(session,chat,image,{message:'加入瓶子素材',attachments:[{name:'bottle.png',type:'image/png',attachmentId:'att-bottle-1',displayName:'瓶子.png'}]})
+   expect(turn2.data.run.status).toBe('succeeded')
+   const res2=currentResult(turn2.data.history,turn2.data.run.runId)
+   const canonical={messageId:turn2.data.run.userMessageId,attachmentId:'att-bottle-1'}
+   const bottleInput2=res2?.imageInputs?.find(item=>item.sourceAttachment?.attachmentId==='att-bottle-1')
+   expect(bottleInput2?.sourceAttachment).toEqual(canonical)
+
+   // Turn 3: reusing the same attachment with its canonical sourceAttachment keeps the original messageId + attachmentId.
+   calls.length=0
+   const turn3=await conversation(session,chat,image,{message:'再次引用同一瓶子',attachments:[{name:'bottle.png',type:'image/png',attachmentId:'att-bottle-1',displayName:'瓶子.png',sourceAttachment:canonical}]})
+   expect(turn3.data.run.status).toBe('succeeded')
+   const res3=currentResult(turn3.data.history,turn3.data.run.runId)
+   const bottleInput3=res3?.imageInputs?.find(item=>!item.sourceImage)
+   expect(bottleInput3?.sourceAttachment).toEqual(canonical)
+   expect(bottleInput3?.sourceAttachment?.messageId).not.toBe(turn3.data.run.userMessageId)
+
+   // Turn 4: selecting the published input snapshot from canvas (sourceImage pointing at turn2's input) promotes back to canonical sourceAttachment.
+   fs.writeFileSync(path.join(project,'canvas-bottle.png'),bottle)
+   calls.length=0
+   const turn4=await conversation(session,chat,image,{message:'从画布参考卡再次加入会话',attachments:[{name:'canvas-bottle.png',type:'image/png',attachmentId:'att-canvas-pick',displayName:'瓶子.png',sourceImage:{runId:res2!.runId,assetId:bottleInput2!.assetId}}]})
+   expect(turn4.data.run.status).toBe('succeeded')
+   const res4=currentResult(turn4.data.history,turn4.data.run.runId)
+   const bottleInput4=res4?.imageInputs?.find(item=>!item.sourceImage)
+   expect(bottleInput4?.sourceAttachment).toEqual(canonical)
+
+   // Turn 5: forged sourceAttachment claiming mismatched bytes or independent byte-identical upload without sourceAttachment never merges with canonical.
+   fs.writeFileSync(path.join(project,'independent-bottle.png'),bottle)
+   fs.writeFileSync(path.join(project,'other-bytes.png'),cat)
+   calls.length=0
+   const turn5=await conversation(session,chat,image,{
+     message:'独立上传同像素图片与伪造来源测试',
+     attachments:[
+       {name:'independent-bottle.png',type:'image/png',attachmentId:'att-independent',displayName:'独立瓶子.png'},
+       {name:'other-bytes.png',type:'image/png',attachmentId:'att-forged',displayName:'伪造.png',sourceAttachment:canonical}
+     ]
+   })
+   expect(turn5.data.run.status).toBe('succeeded')
+   const res5=currentResult(turn5.data.history,turn5.data.run.runId)
+   const freshInputs=(res5?.imageInputs ?? []).filter(item=>!item.sourceImage)
+   expect(freshInputs.map(item=>item.sourceAttachment)).toEqual([
+     {messageId:turn5.data.run.userMessageId,attachmentId:'att-independent'},
+     {messageId:turn5.data.run.userMessageId,attachmentId:'att-forged'}
+   ])
+ },60000)
  it('does not automatically repeat an ambiguous failed image request, including a model retry with a new call ID',async()=>{
    const {chat,image}=await catalog();scenario='failure';const res=await conversation('image-failure',chat,image);expect(calls.filter(call=>call.url==='/image/images/generations')).toHaveLength(1);expect(res.raw).toContain('503');expect(res.raw).not.toContain('generated-image');expect(fs.existsSync(path.join(project,'生成图片'))).toBe(false)
  },60000)

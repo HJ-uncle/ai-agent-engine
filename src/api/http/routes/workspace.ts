@@ -5,6 +5,7 @@ import { getDb } from '../../../storage/sqlite/db.js'
 import fs from 'node:fs'
 import fsp from 'node:fs/promises'
 import path from 'node:path'
+import { createHash } from 'node:crypto'
 import { execFile } from 'node:child_process'
 import { promisify } from 'node:util'
 import { withFileLocks } from '../../../shared/file-version.js'
@@ -12,7 +13,18 @@ import { StringDecoder } from 'node:string_decoder'
 import { registerWorkspaceSearchRoutes } from '../../../workspace/search/routes.js'
 import { terminalManager } from '../../../terminal/index.js'
 import { commandJobs } from '../../../core/command-jobs/index.js'
+import { MAX_RESULT_ASSET_BYTES } from '../../../core/final-result.js'
+import { ImageThumbnailError, thumbnailMimeForPath, workspaceThumbnailCache } from '../../../storage/results/image-thumbnail.js'
 import type { WorkspaceBindingSnapshot } from '../../../workspace/manager.js'
+
+const workspaceThumbnailKey = (targetPath: string, stat: fs.BigIntStats): string =>
+  createHash('sha256').update(JSON.stringify({
+    path: process.platform === 'win32' ? path.resolve(targetPath).toLowerCase() : path.resolve(targetPath),
+    size: stat.size.toString(),
+    mtimeNs: stat.mtimeNs.toString(),
+    ctimeNs: stat.ctimeNs.toString(),
+    ino: stat.ino.toString(),
+  })).digest('hex')
 
 const execFileAsync = promisify(execFile)
 
@@ -382,6 +394,59 @@ export async function workspaceRoutes(fastify: FastifyInstance) {
     }
   })
 
+  // GET /workspace/file/thumbnail - 返回有界 WebP 缩略图，避免普通浏览拉取整张原图
+  fastify.get<{ Querystring: { sessionId?: string; path?: string; expectedRoot?: string; bindingEpoch?: string } }>('/workspace/file/thumbnail', async (request, reply) => {
+    const tenantId = getTenantId(request)
+    const sessionId = request.query.sessionId || 'default'
+    const reqPath = request.query.path
+    if (!reqPath) return reply.code(400).send(fail(40001, 'path is required'))
+
+    try {
+      const { context, binding } = captureWorkspace(tenantId, sessionId, request, expectedBinding(request, {
+        root: request.query.expectedRoot,
+        epoch: request.query.bindingEpoch,
+      }))
+      const safePath = workspaceManager.resolveSafePathForSnapshot(context, binding.snapshot, reqPath)
+      const mimeType = thumbnailMimeForPath(safePath)
+      if (!mimeType) return reply.code(422).send(fail(42200, '此图片格式暂不支持生成缩略图，可选择查看原图'))
+
+      const stat = await fsp.lstat(safePath, { bigint: true }).catch(() => undefined)
+      if (!stat || !stat.isFile() || stat.isSymbolicLink()) return reply.code(404).send(fail(40400, 'File not found'))
+      if (stat.size <= 0n || stat.size > BigInt(MAX_RESULT_ASSET_BYTES)) {
+        return reply.code(422).send(fail(42200, '图片大小超过缩略图处理限制，可选择查看原图'))
+      }
+      binding.assertCurrent()
+      const cacheHash = workspaceThumbnailKey(safePath, stat)
+      const thumb = await workspaceThumbnailCache.getOrCreate(tenantId, cacheHash, mimeType, async () => {
+        binding.assertCurrent()
+        const currentStat = await fsp.lstat(safePath, { bigint: true })
+        if (!currentStat.isFile() || currentStat.isSymbolicLink() || currentStat.size > BigInt(MAX_RESULT_ASSET_BYTES)) {
+          throw new Error('File changed or unavailable')
+        }
+        return await fsp.readFile(safePath)
+      })
+      binding.assertCurrent()
+      return reply
+        .code(200)
+        .header('Content-Type', thumb.mimeType)
+        .header('Cache-Control', 'private, no-store')
+        .header('X-Content-Type-Options', 'nosniff')
+        .header('X-Image-Width', String(thumb.width))
+        .header('X-Image-Height', String(thumb.height))
+        .header('X-Thumb-Width', String(thumb.thumbWidth))
+        .header('X-Thumb-Height', String(thumb.thumbHeight))
+        .send(thumb.bytes)
+    } catch (error: any) {
+      if (error instanceof ImageThumbnailError) {
+        const status = error.reason === 'decoder_unavailable' ? 503 : 422
+        return reply.code(status).send(fail(status * 100, error.message))
+      }
+      const message = error instanceof Error ? error.message : String(error)
+      const status = /binding|mismatch|stale|outside|traversal/i.test(message) ? 409 : 404
+      return reply.code(status).send(fail(status * 100, `Failed to read thumbnail: ${message}`))
+    }
+  })
+
   // GET /workspace/image - 直接返回图片二进制流，用于 <img src="..."> 展示
   fastify.get<{ Querystring: { sessionId?: string; path: string } }>('/workspace/image', async (request, reply) => {
     const tenantId = getTenantId(request)
@@ -474,6 +539,7 @@ export async function workspaceRoutes(fastify: FastifyInstance) {
     try {
       const { context, binding } = captureWorkspace(tenantId, sessionId, request)
       const buffer = encoding === 'base64' ? Buffer.from(content, 'base64') : Buffer.from(content, 'utf-8')
+      let writtenTarget: string | undefined
       await workspaceManager.withBindingLease(context, binding.snapshot, async lease => {
         const safePath = workspaceManager.resolveSafePathForSnapshot(context, lease.snapshot, filePath)
         await withFileLocks([safePath], async ([target]) => {
@@ -481,9 +547,17 @@ export async function workspaceRoutes(fastify: FastifyInstance) {
           lease.assertCurrent()
           fs.mkdirSync(path.dirname(target), { recursive: true })
           fs.writeFileSync(target, buffer)
+          writtenTarget = target
         })
         lease.assertCurrent()
       })
+      const mimeType = writtenTarget ? thumbnailMimeForPath(writtenTarget) : undefined
+      if (writtenTarget && mimeType && buffer.length > 0 && buffer.length <= MAX_RESULT_ASSET_BYTES) {
+        const stat = await fsp.lstat(writtenTarget, { bigint: true }).catch(() => undefined)
+        if (stat?.isFile() && !stat.isSymbolicLink()) {
+          await workspaceThumbnailCache.warm(tenantId, workspaceThumbnailKey(writtenTarget, stat), mimeType, buffer)
+        }
+      }
       return reply.code(200).send(success({ path: filePath, size: buffer.length }))
     } catch (e: any) {
       return reply.code(200).send(fail(50000, `Failed to write file: ${e.message}`))
@@ -537,6 +611,7 @@ export async function workspaceRoutes(fastify: FastifyInstance) {
         chunks.push(chunk)
       }
       const buffer = Buffer.concat(chunks)
+      let writtenTarget: string | undefined
       await workspaceManager.withBindingLease(context, binding.snapshot, async lease => {
         const safePath = workspaceManager.resolveSafePathForSnapshot(context, lease.snapshot, uploadPath)
         await withFileLocks([safePath], async ([target]) => {
@@ -544,9 +619,17 @@ export async function workspaceRoutes(fastify: FastifyInstance) {
           lease.assertCurrent()
           fs.mkdirSync(path.dirname(target), { recursive: true })
           fs.writeFileSync(target, buffer)
+          writtenTarget = target
         })
         lease.assertCurrent()
       })
+      const mimeType = writtenTarget ? thumbnailMimeForPath(writtenTarget) : undefined
+      if (writtenTarget && mimeType && buffer.length > 0 && buffer.length <= MAX_RESULT_ASSET_BYTES) {
+        const stat = await fsp.lstat(writtenTarget, { bigint: true }).catch(() => undefined)
+        if (stat?.isFile() && !stat.isSymbolicLink()) {
+          await workspaceThumbnailCache.warm(tenantId, workspaceThumbnailKey(writtenTarget, stat), mimeType, buffer)
+        }
+      }
       return reply.code(200).send(success({ path: uploadPath, size: buffer.length, filename: data.filename }))
     } catch (e: any) {
       return reply.code(200).send(fail(50000, `Failed to upload file: ${e.message}`))

@@ -432,6 +432,68 @@ it('does not adopt old child files outside the current parent binding even in fu
     artifactId: report.items[0].assetId }])).rejects.toThrow('outside the current parent workspace')
 })
 
+it('pre-generates independent result image thumbnails, backfills legacy images, preserves original bytes, and enforces authorization and revocation', async () => {
+  const { createCanvas } = await import('@napi-rs/canvas')
+  const canvas = createCanvas(960, 540)
+  const ctx2d = canvas.getContext('2d')
+  ctx2d.fillStyle = '#3366cc'
+  ctx2d.fillRect(0, 0, 960, 540)
+  const largePng = await canvas.encode('png')
+  canvas.width = canvas.height = 1
+
+  const file = write('hero-render.png', largePng)
+  const [item] = await store.stage(ctx, [{ path: file }])
+  expect(item.sha256).toBe(createHash('sha256').update(largePng).digest('hex'))
+  expect(item.size).toBe(largePng.length)
+  await complete()
+
+  // Pre-generated thumbnail sits in sibling private directory without altering original asset
+  const thumbFile = path.join(dir, 'result-thumbnails', createHash('sha256').update(tenant).digest('hex'), item.sha256.slice(0, 2), `${item.sha256}.v1.thumb`)
+  expect(fs.existsSync(thumbFile)).toBe(true)
+
+  const app = Fastify()
+  app.decorateRequest('authContext', null)
+  app.addHook('onRequest', async request => { Object.assign(request, { authContext: { tenantId: tenant } }) })
+  try {
+    await app.register(conversationRoutes)
+
+    const pregenRes = await app.inject({ method: 'GET', url: `/conversation/result-asset/thumbnail?sessionId=${ctx.sessionId}&runId=${root.runId}&assetId=${item.assetId}` })
+    expect(pregenRes.statusCode).toBe(200)
+    expect(pregenRes.headers['content-type']).toBe('image/webp')
+    expect(pregenRes.headers['cache-control']).toBe('private, no-store')
+    expect(pregenRes.headers['x-image-width']).toBe('960')
+    expect(pregenRes.headers['x-image-height']).toBe('540')
+    expect(pregenRes.headers['x-thumb-width']).toBe('512')
+    expect(pregenRes.headers['x-thumb-height']).toBe('288')
+    expect(pregenRes.rawPayload.length).toBeGreaterThan(0)
+    expect(pregenRes.rawPayload.length).toBeLessThan(largePng.length)
+
+    // Backfill path: remove cached thumbnail to simulate legacy image published before thumbnail support
+    fs.unlinkSync(thumbFile)
+    expect(fs.existsSync(thumbFile)).toBe(false)
+    const backfilledRes = await app.inject({ method: 'GET', url: `/conversation/result-asset/thumbnail?sessionId=${ctx.sessionId}&runId=${root.runId}&assetId=${item.assetId}` })
+    expect(backfilledRes.statusCode).toBe(200)
+    expect(backfilledRes.headers['x-image-width']).toBe('960')
+    expect(backfilledRes.headers['x-image-height']).toBe('540')
+    expect(fs.existsSync(thumbFile)).toBe(true)
+
+    // Original asset bytes stay untouched
+    const originalRes = await app.inject({ method: 'GET', url: `/conversation/result-asset?sessionId=${ctx.sessionId}&runId=${root.runId}&assetId=${item.assetId}` })
+    expect(originalRes.statusCode).toBe(200)
+    const decodedOriginal = Buffer.from(originalRes.json().data.content, 'base64')
+    expect(decodedOriginal.equals(largePng)).toBe(true)
+
+    // Cross-tenant access must be rejected even though thumbnail exists on disk
+    await expect(store.readAssetThumbnail('other-tenant', ctx.sessionId, root.runId, item.assetId, history)).rejects.toThrow()
+
+    // Deleting the archived final assistant message revokes both original and thumbnail
+    await history.clear(ctx)
+    const revokedRes = await app.inject({ method: 'GET', url: `/conversation/result-asset/thumbnail?sessionId=${ctx.sessionId}&runId=${root.runId}&assetId=${item.assetId}` })
+    expect(revokedRes.statusCode).toBe(404)
+  } finally { await app.close() }
+})
+
+
 it('inherits authenticated parent files only through a live child owner and revokes stale workspace access', async () => {
   vi.stubEnv('AUTH_ENABLED', 'true')
   write('shared-source.txt', 'parent project')

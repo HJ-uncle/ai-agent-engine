@@ -2,7 +2,7 @@ import { createHash } from 'node:crypto'
 import { constants, promises as fs } from 'node:fs'
 import path from 'node:path'
 import type { AgentContext } from '../agent-context/types.js'
-import type { ChatAttachmentInput } from '../attachment-input.js'
+import { normalizedAttachmentSource, type ChatAttachmentInput } from '../attachment-input.js'
 import { INVALID_IMAGE_EDIT_BASE, type ImageEditBase } from '../model-kind.js'
 import { canonicalFilePathSync } from '../../shared/file-version.js'
 import { workspaceManager } from '../../workspace/index.js'
@@ -159,15 +159,32 @@ export async function resolveImageInputs(
     if (isExplicitBase && sha256 !== imageEditBase!.sha256) return error(INVALID_IMAGE_EDIT_BASE)
     // A canvas selection identifies a particular immutable original. Identical bytes from a disk upload
     // or a different generation are independent references, even if their pixels happen to match.
-    const sourceImage = file.sourceImage && await finalResults.sourceForImageReference(ctx, file.sourceImage, bytes)
+    const verifiedCanvas = file.sourceImage && await finalResults.verifiedImageReference(ctx, file.sourceImage, bytes)
     check()
-    if (file.sourceImage && !sourceImage) return error('所选画布原图已变化或不可读取，请从画布重新加入原图。')
+    if (file.sourceImage && !verifiedCanvas) return error('所选画布原图已变化或不可读取，请从画布重新加入原图。')
+    const reusableCanvasAttachment = verifiedCanvas?.isInput && verifiedCanvas.sourceAttachment &&
+      verifiedCanvas.sourceImage.runId === file.sourceImage?.runId && verifiedCanvas.sourceImage.assetId === file.sourceImage?.assetId
+      ? verifiedCanvas.sourceAttachment
+      : undefined
+    const sourceImage = reusableCanvasAttachment ? undefined : verifiedCanvas?.sourceImage
     if (sourceImage && result.some(entry => entry.sourceImage?.runId === sourceImage.runId && entry.sourceImage.assetId === sourceImage.assetId && entry.bytes.equals(bytes))) return
-    if (result.length >= MAX_IMAGE_REFERENCES || total + bytes.length > MAX_IMAGE_REFERENCE_BYTES) return error('包括上一张图在内，最多使用 4 张参考图，合计不能超过 32 MiB。')
     // The original bytes just validated belong to this message and this one admitted attachment. An
     // ambiguous/reused client ID is not proof, even if display names and hashes happen to match.
-    const id = file.attachmentId, sourceAttachment = ctx.userMessageId && typeof id === 'string' && id.length > 0 && id.length <= 4096 && !/[\u0000-\u001f\u007f]/.test(id) && files.filter(f => f.attachmentId === id).length === 1
-      ? { messageId: ctx.userMessageId, attachmentId: id } : undefined
+    const id = file.attachmentId
+    const hasUniqueId = typeof id === 'string' && id.length > 0 && id.length <= 4096 && !/[\u0000-\u001f\u007f]/.test(id) && files.filter(f => f.attachmentId === id).length === 1
+    let sourceAttachment: ImageReference['sourceAttachment']
+    if (reusableCanvasAttachment) {
+      sourceAttachment = reusableCanvasAttachment
+    } else if (hasUniqueId && !sourceImage) {
+      const claimed = normalizedAttachmentSource(file.sourceAttachment)
+      const reusable = claimed && await finalResults.sourceForAttachmentReference(ctx, claimed, bytes, mimeType)
+      check()
+      sourceAttachment = reusable ?? (ctx.userMessageId ? { messageId: ctx.userMessageId, attachmentId: id } : undefined)
+    } else if (hasUniqueId && ctx.userMessageId) {
+      sourceAttachment = { messageId: ctx.userMessageId, attachmentId: id }
+    }
+    if (!sourceImage && sourceAttachment && result.some(entry => !entry.sourceImage && entry.sourceAttachment?.messageId === sourceAttachment.messageId && entry.sourceAttachment.attachmentId === sourceAttachment.attachmentId && entry.bytes.equals(bytes))) return
+    if (result.length >= MAX_IMAGE_REFERENCES || total + bytes.length > MAX_IMAGE_REFERENCE_BYTES) return error('包括上一张图在内，最多使用 4 张参考图，合计不能超过 32 MiB。')
     total += bytes.length; result.push({ name, bytes, mimeType, ...(sourceImage ? { sourceImage } : {}), ...(sourceAttachment ? { sourceAttachment } : {}) })
   }
 
@@ -222,10 +239,22 @@ export async function resolveImageInputs(
       )
       const sourceImage = await finalResults.sourceForWorkspacePath(ctx, canonical, bytes)
       check()
+      const sourceAttachment = sourceImage
+        ? undefined
+        : await finalResults.sourceAttachmentForWorkspacePath(ctx, canonical, bytes, mimeType, async rawHistoryPath => {
+            try {
+              const resolved = workspaceManager.resolveSafePathForSnapshot(ctx, guard.snapshot, rawHistoryPath)
+              return await fs.realpath(resolved).catch(() => canonicalFilePathSync(resolved))
+            } catch {
+              return undefined
+            }
+          })
+      check()
       if (sourceImage && result.some(entry => entry.sourceImage?.runId === sourceImage.runId && entry.sourceImage.assetId === sourceImage.assetId && entry.bytes.equals(bytes))) continue
+      if (sourceAttachment && result.some(entry => entry.sourceAttachment?.messageId === sourceAttachment.messageId && entry.sourceAttachment.attachmentId === sourceAttachment.attachmentId && entry.bytes.equals(bytes))) continue
       if (result.length >= MAX_IMAGE_REFERENCES || total + bytes.length > MAX_IMAGE_REFERENCE_BYTES) return error('包括上一张图在内，最多使用 4 张参考图，合计不能超过 32 MiB。')
       total += bytes.length
-      result.push({ name, bytes, mimeType, ...(sourceImage ? { sourceImage } : {}) })
+      result.push({ name, bytes, mimeType, ...(sourceImage ? { sourceImage } : {}), ...(sourceAttachment ? { sourceAttachment } : {}) })
     }
     check(); return result
   }

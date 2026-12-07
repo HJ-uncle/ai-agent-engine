@@ -29,6 +29,7 @@ beforeEach(async () => {
   fs.mkdirSync(project)
   fs.mkdirSync(other)
   vi.stubEnv('AUTH_ENABLED', 'false')
+  vi.stubEnv('DATA_DIR', path.join(fixture, 'data', 'agent.db'))
   vi.stubEnv('AETHER_ALLOWED_WORKSPACE_ROOTS', fixture)
   vi.stubEnv('AETHER_WORKSPACE_BINDINGS_FILE', path.join(fixture, 'state', 'bindings.json'))
   manager = new WorkspaceManager(path.join(fixture, 'private'))
@@ -82,3 +83,63 @@ it('rejects a stale multipart attachment before it can write the newly selected 
   expect(fs.existsSync(path.join(project, '.ae/attachments/stale.txt'))).toBe(false)
   expect(fs.existsSync(path.join(other, '.ae/attachments/stale.txt'))).toBe(false)
 })
+
+it('pre-generates private workspace image thumbnails on upload, refreshes after overwrite, and rejects stale bindings', async () => {
+  const { createCanvas } = await import('@napi-rs/canvas')
+  const makePng = async (w: number, h: number, color: string): Promise<Buffer> => {
+    const c = createCanvas(w, h)
+    const g = c.getContext('2d')
+    g.fillStyle = color
+    g.fillRect(0, 0, w, h)
+    const buf = await c.encode('png')
+    c.width = c.height = 1
+    return buf
+  }
+  const firstPng = await makePng(800, 400, '#cc3344')
+  const snapshot = manager.getBindingSnapshot(identity)
+  const req = multipart({
+    sessionId: identity.sessionId,
+    path: '.ae/attachments/photo.png',
+    expectedRoot: snapshot.root,
+    bindingEpoch: snapshot.epoch,
+  }, { data: firstPng, filename: 'photo.png' })
+  const uploadRes = await app.inject({ method: 'POST', url: '/api/v1/workspace/upload', headers: { 'content-type': req.contentType }, payload: req.body })
+  expect(uploadRes.json()).toMatchObject({ code: 200, data: { path: '.ae/attachments/photo.png', size: firstPng.length } })
+
+  // Original file bytes preserved; no thumbnail written into user workspace
+  expect(fs.readFileSync(path.join(project, '.ae/attachments/photo.png')).equals(firstPng)).toBe(true)
+  expect(fs.readdirSync(path.join(project, '.ae/attachments'))).toEqual(['photo.png'])
+
+  const thumbQuery = new URLSearchParams({
+    sessionId: identity.sessionId,
+    path: '.ae/attachments/photo.png',
+    expectedRoot: snapshot.root,
+    bindingEpoch: snapshot.epoch,
+  })
+  const thumb1 = await app.inject({ method: 'GET', url: `/api/v1/workspace/file/thumbnail?${thumbQuery}` })
+  expect(thumb1.statusCode).toBe(200)
+  expect(thumb1.headers['content-type']).toBe('image/webp')
+  expect(thumb1.headers['x-image-width']).toBe('800')
+  expect(thumb1.headers['x-image-height']).toBe('400')
+  expect(thumb1.headers['x-thumb-width']).toBe('512')
+  expect(thumb1.headers['x-thumb-height']).toBe('256')
+
+  // Overwriting the workspace file invalidates cache key and returns updated dimensions
+  const secondPng = await makePng(600, 900, '#22aa66')
+  const target = path.join(project, '.ae/attachments/photo.png')
+  fs.writeFileSync(target, secondPng)
+  const later = new Date(Date.now() + 2000)
+  fs.utimesSync(target, later, later)
+  const thumb2 = await app.inject({ method: 'GET', url: `/api/v1/workspace/file/thumbnail?${thumbQuery}` })
+  expect(thumb2.statusCode).toBe(200)
+  expect(thumb2.headers['x-image-width']).toBe('600')
+  expect(thumb2.headers['x-image-height']).toBe('900')
+  expect(thumb2.headers['x-thumb-width']).toBe('341')
+  expect(thumb2.headers['x-thumb-height']).toBe('512')
+
+  // Switching workspace binding rejects stale snapshot thumbnail read
+  manager.bind(identity, other)
+  const staleRes = await app.inject({ method: 'GET', url: `/api/v1/workspace/file/thumbnail?${thumbQuery}` })
+  expect(staleRes.statusCode).toBe(409)
+})
+

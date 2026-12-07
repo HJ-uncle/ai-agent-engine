@@ -21,6 +21,7 @@ import type { CreateAdapterOptions } from '../../../core/llm-adapter/factory.js'
 import { compressionSplitIndex } from '../../../storage/conversation/compression.js'
 import { DisplayHistoryAnchorNotFoundError } from '../../../storage/conversation/display-history.js'
 import { finalResults } from '../../../storage/results/index.js'
+import { ImageThumbnailError } from '../../../storage/results/image-thumbnail.js'
 import { ChangeStore, type RevertBatchResult } from '../../../storage/changes/index.js'
 import { RollbackJournal } from '../../../storage/changes/rollback-journal.js'
 
@@ -100,6 +101,29 @@ export async function conversationRoutes(fastify: FastifyInstance) {
     if (!sessionId || !runId || !assetId) return reply.code(200).send(fail(40001, 'sessionId, runId and assetId are required'))
     try { return reply.code(200).send(success(await finalResults.readAsset(getTenantId(request), sessionId, runId, assetId, history))) }
     catch { return reply.code(200).send(fail(40400, 'Final result asset is unavailable or no longer belongs to this conversation')) }
+  })
+  fastify.get<{ Querystring: { sessionId?: string; runId?: string; assetId?: string } }>('/conversation/result-asset/thumbnail', async (request, reply) => {
+    const { sessionId, runId, assetId } = request.query
+    if (!sessionId || !runId || !assetId) return reply.code(400).send(fail(40001, 'sessionId, runId and assetId are required'))
+    try {
+      const thumb = await finalResults.readAssetThumbnail(getTenantId(request), sessionId, runId, assetId, history)
+      return reply
+        .code(200)
+        .header('Content-Type', thumb.mimeType)
+        .header('Cache-Control', 'private, no-store')
+        .header('X-Content-Type-Options', 'nosniff')
+        .header('X-Image-Width', String(thumb.width))
+        .header('X-Image-Height', String(thumb.height))
+        .header('X-Thumb-Width', String(thumb.thumbWidth))
+        .header('X-Thumb-Height', String(thumb.thumbHeight))
+        .send(thumb.bytes)
+    } catch (error) {
+      if (error instanceof ImageThumbnailError) {
+        const status = error.reason === 'decoder_unavailable' ? 503 : 422
+        return reply.code(status).send(fail(status * 100, error.message))
+      }
+      return reply.code(404).send(fail(40400, 'Final result asset is unavailable or no longer belongs to this conversation'))
+    }
   })
   await subagentRoutes(fastify)
 

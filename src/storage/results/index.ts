@@ -13,6 +13,7 @@ import { rootRunStore } from '../root-runs/index.js'
 import { sessionMediaAssets } from '../media-assets/index.js'
 import { withHistoryLock } from '../conversation/serialization.js'
 import { resultAssetIsBinary, resultAssetMimeType } from './content-type.js'
+import { ImageThumbnailCache, ImageThumbnailError, supportsThumbnailMime, type StoredImageThumbnail } from './image-thumbnail.js'
 import { resultImageExtension, resultToolImages } from './tool-images.js'
 import { SubagentStore } from '../../core/subagent/store.js'
 import type { CollaborationBinding } from '../../core/collaboration/types.js'
@@ -86,7 +87,10 @@ function hasPublishedInput(result: FinalResult, available: FinalResultItem[], as
 
 /** Source files may be replaced or deleted after delivery; only these private bytes are served. */
 export class FinalResultStore {
-  constructor(private readonly options: { db?: Client; root?: string } = {}) {}
+  private readonly thumbnails: ImageThumbnailCache
+  constructor(private readonly options: { db?: Client; root?: string } = {}) {
+    this.thumbnails = new ImageThumbnailCache(() => path.join(path.dirname(this.root), 'result-thumbnails'))
+  }
   private get db(): Client { return this.options.db ?? getDb() }
   private get root(): string { return this.options.root ?? path.join(path.dirname(path.resolve(process.env.DATA_DIR ?? './data/agent.db')), 'result-assets') }
 
@@ -247,6 +251,9 @@ export class FinalResultStore {
         try { await directory.sync() } finally { await directory.close() }
       }
     } finally { await fs.unlink(temporary).catch(() => {}) }
+    if (item.kind === 'image' && supportsThumbnailMime(item.mimeType)) {
+      await this.thumbnails.warm(tenantId, item.sha256, item.mimeType, bytes)
+    }
   }
 
   /** Bounded process evidence may outlive text truncation without becoming a deliverable. */
@@ -733,33 +740,140 @@ export class FinalResultStore {
 
   /** An attachment may carry a canvas hint, but only this session's published immutable bytes establish lineage. */
   async sourceForImageReference(ctx: AgentContext, locator: NonNullable<ImageReference['sourceImage']>, bytes: Buffer): Promise<ImageReference['sourceImage']> {
+    const resolved = await this.verifiedImageReference(ctx, locator, bytes)
+    return resolved?.sourceImage
+  }
+
+  /** Verify a canvas reference and also return any canonical sourceAttachment already published on that verified input snapshot. */
+  async verifiedImageReference(
+    ctx: AgentContext,
+    locator: NonNullable<ImageReference['sourceImage']>,
+    bytes: Buffer
+  ): Promise<{ sourceImage: NonNullable<ImageReference['sourceImage']>; sourceAttachment?: NonNullable<ImageReference['sourceAttachment']>; isInput: boolean } | undefined> {
     const scope = ownedScope(ctx)
     try {
-      const { item } = await this.verifiedAsset(scope.tenantId, scope.sessionId, locator.runId, locator.assetId, ctx.history)
+      const { result, item } = await this.authorizeAsset(scope.tenantId, scope.sessionId, locator.runId, locator.assetId, ctx.history)
+      const verified = await this.verifiedAsset(scope.tenantId, scope.sessionId, locator.runId, locator.assetId, ctx.history)
       ownedScope(ctx)
-      return item.kind === 'image' && item.size === bytes.length && item.sha256 === digest(bytes) ? { ...(item.sourceImage ?? locator) } : undefined
+      if (verified.item.kind !== 'image' || verified.item.size !== bytes.length || verified.item.sha256 !== digest(bytes)) return undefined
+      const isInput = !result.items.some(output => output.assetId === item.assetId)
+      return {
+        sourceImage: { ...(verified.item.sourceImage ?? locator) },
+        ...(verified.item.sourceAttachment ? { sourceAttachment: { ...verified.item.sourceAttachment } } : {}),
+        isInput
+      }
     } catch { return undefined }
   }
 
-  /** Match a bound workspace file back to this session's verified generated image lineage when its immutable bytes still match. */
-  async sourceForWorkspacePath(ctx: AgentContext, canonicalPath: string, bytes: Buffer): Promise<ImageReference['sourceImage']> {
-    const scope = ownedScope(ctx), db = this.db
+  private async publishedImageResults(scope: Scope): Promise<FinalResult[]> {
+    const db = this.db
     await ready(db)
-    const targetHash = digest(bytes)
-    const normalize = (value: string) => {
-      const resolved = canonicalFilePathSync(value)
-      return process.platform === 'win32' ? resolved.toLowerCase() : resolved
-    }
-    const normalizedTarget = normalize(canonicalPath)
     const rows = (await db.execute({ sql: `SELECT run_id,final_result FROM (
       SELECT b.run_id,b.final_result,r.seq,1 AS checkpoint FROM generated_image_batches b JOIN root_runs r ON r.tenant_id=b.tenant_id AND r.session_id=b.session_id AND r.run_id=b.run_id
       WHERE b.tenant_id=? AND b.session_id=? AND b.attempt_id=json_extract(r.state,'$.attemptId')
       UNION ALL SELECT f.run_id,f.final_result,r.seq,0 FROM final_result_manifests f JOIN root_runs r ON r.tenant_id=f.tenant_id AND r.session_id=f.session_id AND r.run_id=f.run_id
       WHERE f.tenant_id=? AND f.session_id=? AND json_extract(f.final_result,'$.presentation')='generated-image' AND json_extract(r.state,'$.status')='succeeded' AND f.attempt_id=json_extract(r.state,'$.attemptId'))
       ORDER BY (run_id=?) DESC, seq DESC, checkpoint DESC`, args: [scope.tenantId, scope.sessionId, scope.tenantId, scope.sessionId, scope.runId] })).rows
+    const seen = new Set<string>(), results: FinalResult[] = []
     for (const row of rows) {
-      const result: FinalResult | undefined = row?.final_result ? JSON.parse(String(row.final_result)) : undefined
-      if (!result?.items?.length) continue
+      const runId = String(row?.run_id ?? '')
+      if (!runId || seen.has(runId) || !row?.final_result) continue
+      seen.add(runId)
+      try {
+        results.push(JSON.parse(String(row.final_result)) as FinalResult)
+      } catch { /* ignore malformed historical record */ }
+    }
+    return results
+  }
+
+  private async verifiedPublishedAttachmentIdentity(
+    ctx: AgentContext,
+    scope: Scope,
+    matcher: (binding: NonNullable<FinalResultItem['sourceAttachment']>) => boolean,
+    bytes: Buffer,
+    mimeType: string
+  ): Promise<ImageReference['sourceAttachment']> {
+    const targetHash = digest(bytes)
+    const results = await this.publishedImageResults(scope)
+    let canonical: NonNullable<ImageReference['sourceAttachment']> | undefined
+    for (const result of results) {
+      for (const candidate of result.imageInputs ?? []) {
+        const binding = candidate.sourceAttachment
+        if (!binding || !matcher(binding)) continue
+        try {
+          const { item } = await this.verifiedAsset(scope.tenantId, scope.sessionId, result.runId, candidate.assetId, ctx.history)
+          ownedScope(ctx)
+          if (!item.sourceAttachment) continue
+          if (item.kind !== 'image' || item.size !== bytes.length || item.mimeType !== mimeType || item.sha256 !== targetHash) {
+            return undefined
+          }
+          if (!canonical) {
+            canonical = { ...item.sourceAttachment }
+          } else if (canonical.messageId !== item.sourceAttachment.messageId || canonical.attachmentId !== item.sourceAttachment.attachmentId) {
+            return undefined
+          }
+        } catch { /* ignore revoked or unreadable historical entry */ }
+      }
+    }
+    return canonical
+  }
+
+  private async messageOwnsUniqueAttachment(
+    ctx: AgentContext,
+    scope: Scope,
+    messageId: string,
+    attachmentId: string
+  ): Promise<boolean> {
+    const message = await ctx.history.getMessageById(messageId, scope.tenantId, scope.sessionId)
+    ownedScope(ctx)
+    if (message?.role !== 'user' || !Array.isArray(message.metadata?.attachments)) return false
+    const matches = message.metadata.attachments.filter(
+      (entry: unknown): entry is { attachmentId?: unknown } =>
+        Boolean(entry && typeof entry === 'object' && (entry as { attachmentId?: unknown }).attachmentId === attachmentId)
+    )
+    return matches.length === 1
+  }
+
+  /** Reuse a canonical published sourceAttachment only after verifying immutable bytes against this session's published inputs. */
+  async sourceForAttachmentReference(
+    ctx: AgentContext,
+    claim: NonNullable<ImageReference['sourceAttachment']>,
+    bytes: Buffer,
+    mimeType: string
+  ): Promise<ImageReference['sourceAttachment']> {
+    const scope = ownedScope(ctx)
+    const exact = await this.verifiedPublishedAttachmentIdentity(
+      ctx,
+      scope,
+      binding => binding.messageId === claim.messageId && binding.attachmentId === claim.attachmentId,
+      bytes,
+      mimeType
+    )
+    if (exact) return exact
+    if (!(await this.messageOwnsUniqueAttachment(ctx, scope, claim.messageId, claim.attachmentId))) {
+      return undefined
+    }
+    return await this.verifiedPublishedAttachmentIdentity(
+      ctx,
+      scope,
+      binding => binding.attachmentId === claim.attachmentId,
+      bytes,
+      mimeType
+    )
+  }
+
+  /** Match a bound workspace file back to this session's verified generated image lineage when its immutable bytes still match. */
+  async sourceForWorkspacePath(ctx: AgentContext, canonicalPath: string, bytes: Buffer): Promise<ImageReference['sourceImage']> {
+    const scope = ownedScope(ctx)
+    const targetHash = digest(bytes)
+    const normalize = (value: string) => {
+      const resolved = canonicalFilePathSync(value)
+      return process.platform === 'win32' ? resolved.toLowerCase() : resolved
+    }
+    const normalizedTarget = normalize(canonicalPath)
+    const results = await this.publishedImageResults(scope)
+    for (const result of results) {
+      if (!result.items?.length) continue
       for (let i = result.items.length - 1; i >= 0; i--) {
         const candidate = result.items[i]
         if (candidate.kind !== 'image' || candidate.size !== bytes.length || candidate.sha256 !== targetHash) continue
@@ -776,47 +890,118 @@ export class FinalResultStore {
     return undefined
   }
 
-  private async verifiedAsset(tenantId: string, sessionId: string, runId: string, assetId: string, history: ConversationHistory): Promise<{ item: FinalResultItem; bytes: Buffer }> {
+  /** Match a cross-turn workspace referencePath back to a session attachment's canonical sourceAttachment without guessing on ambiguous or legacy records. */
+  async sourceAttachmentForWorkspacePath(
+    ctx: AgentContext,
+    canonicalPath: string,
+    bytes: Buffer,
+    mimeType: string,
+    resolveHistoryPath: (rawPath: string) => Promise<string | undefined>
+  ): Promise<ImageReference['sourceAttachment']> {
+    const scope = ownedScope(ctx)
+    const normalize = (value: string) => {
+      const resolved = canonicalFilePathSync(value)
+      return process.platform === 'win32' ? resolved.toLowerCase() : resolved
+    }
+    const normalizedTarget = normalize(canonicalPath)
+    const messages = await ctx.history.getFullHistory(ctx)
+    ownedScope(ctx)
+    const matchedAttachments = new Map<string, { messageId: string; attachmentId: string }>()
+    for (const message of messages) {
+      if (message.role !== 'user' || !message.id || !Array.isArray(message.metadata?.attachments)) continue
+      const list = message.metadata.attachments as Array<{
+        name?: unknown
+        attachmentId?: unknown
+        sourceImage?: unknown
+        sourceAttachment?: { messageId?: unknown; attachmentId?: unknown }
+      }>
+      for (const entry of list) {
+        if (!entry || entry.sourceImage || typeof entry.name !== 'string' || !entry.name.trim()) continue
+        const resolved = await resolveHistoryPath(entry.name)
+        ownedScope(ctx)
+        if (!resolved || normalize(resolved) !== normalizedTarget) continue
+        const rawId = typeof entry.attachmentId === 'string' && entry.attachmentId.length > 0 && entry.attachmentId.length <= 4096 && !/[\u0000-\u001f\u007f]/.test(entry.attachmentId)
+          ? entry.attachmentId
+          : undefined
+        if (!rawId) return undefined
+        if (list.filter(other => other?.attachmentId === rawId).length !== 1) return undefined
+        const claimed = entry.sourceAttachment
+        const key = claimed && typeof claimed.messageId === 'string' && typeof claimed.attachmentId === 'string'
+          ? claimed.attachmentId
+          : rawId
+        if (!matchedAttachments.has(key)) {
+          matchedAttachments.set(key, {
+            messageId: claimed && typeof claimed.messageId === 'string' && claimed.messageId.length > 0 && claimed.messageId.length <= 512
+              ? claimed.messageId
+              : message.id,
+            attachmentId: key
+          })
+        }
+      }
+    }
+    if (matchedAttachments.size !== 1) return undefined
+    const candidate = matchedAttachments.values().next().value!
+    const published = await this.sourceForAttachmentReference(ctx, candidate, bytes, mimeType)
+    if (published) return published
+    // Only bind a never-published historical attachment when that attachmentId has no conflicting published receipt.
+    const results = await this.publishedImageResults(scope)
+    for (const result of results) {
+      for (const input of result.imageInputs ?? []) {
+        if (input.sourceAttachment?.attachmentId !== candidate.attachmentId) continue
+        try {
+          await this.verifiedAsset(scope.tenantId, scope.sessionId, result.runId, input.assetId, ctx.history)
+          ownedScope(ctx)
+          return undefined
+        } catch { /* ignore revoked entry */ }
+      }
+    }
+    return (await this.messageOwnsUniqueAttachment(ctx, scope, candidate.messageId, candidate.attachmentId))
+      ? candidate
+      : undefined
+  }
+
+  private async authorizeAsset(tenantId: string, sessionId: string, runId: string, assetId: string, history: ConversationHistory): Promise<{ result: FinalResult; item: FinalResultItem }> {
     if (![sessionId, runId, assetId].every(value => typeof value === 'string' && value.length > 0 && value.length <= 512)) throw new Error('Invalid result identity')
     const db = this.db
     await ready(db)
-    const authorize = async (): Promise<{ result: FinalResult; item: FinalResultItem }> => {
-      const run = await rootRunStore.get(tenantId, runId)
-      if (!run || run.sessionId !== sessionId) throw new Error('Final result is not available')
-      const args=[tenantId,sessionId,runId]
-      const manifest=(await db.execute({sql:'SELECT final_result,attempt_id FROM final_result_manifests WHERE tenant_id=? AND session_id=? AND run_id=?',args})).rows[0]
-      let result:FinalResult|undefined
-      if (run.status==='succeeded' && manifest?.final_result && manifest.attempt_id===run.attemptId) {
-        const prepared:FinalResult=JSON.parse(String(manifest.final_result))
-        if (prepared.items.some(i=>i.assetId===assetId) || prepared.imageInputs?.some(i=>i.assetId===assetId)) {
-          const message=await history.getMessageById(prepared.assistantMessageId,tenantId,sessionId)
-          if (message?.role==='assistant' && JSON.stringify(message.metadata?.finalResult)===JSON.stringify(prepared)) result=prepared
-        }
+    const run = await rootRunStore.get(tenantId, runId)
+    if (!run || run.sessionId !== sessionId) throw new Error('Final result is not available')
+    const args=[tenantId,sessionId,runId]
+    const manifest=(await db.execute({sql:'SELECT final_result,attempt_id FROM final_result_manifests WHERE tenant_id=? AND session_id=? AND run_id=?',args})).rows[0]
+    let result:FinalResult|undefined
+    if (run.status==='succeeded' && manifest?.final_result && manifest.attempt_id===run.attemptId) {
+      const prepared:FinalResult=JSON.parse(String(manifest.final_result))
+      if (prepared.items.some(i=>i.assetId===assetId) || prepared.imageInputs?.some(i=>i.assetId===assetId)) {
+        const message=await history.getMessageById(prepared.assistantMessageId,tenantId,sessionId)
+        if (message?.role==='assistant' && JSON.stringify(message.metadata?.finalResult)===JSON.stringify(prepared)) result=prepared
       }
-      if (!result) {
-        if (run.status === 'succeeded') throw new Error('Final result is no longer in this conversation')
-        // Only the trusted image-output path writes this receipt. Generic deliver_files candidates
-        // still require a matching archived assistant answer and successful root completion.
-        const saved=(await db.execute({sql:'SELECT final_result,attempt_id,user_message_id FROM generated_image_batches WHERE tenant_id=? AND session_id=? AND run_id=?',args})).rows[0]
-        if (!saved?.final_result || saved.attempt_id!==run.attemptId || run.userMessageId!==saved.user_message_id) throw new Error('Final result is not available')
-        const batch:FinalResult=JSON.parse(String(saved.final_result))
-        const anchor=await history.getMessageById(run.userMessageId,tenantId,sessionId)
-        if (anchor?.role!=='user') throw new Error('Final result is no longer in this conversation')
-        result=batch
-      }
-      if (result.sessionId!==sessionId || result.runId!==runId || result.turnId!==run.turnId) throw new Error('Final result identity mismatch')
-      const output=result.items.find(i=>i.assetId===assetId), item=output ?? result.imageInputs?.find(i=>i.assetId===assetId)
-      if (!item) throw new Error('Result asset does not belong to this final result')
-      const revoked=(await this.revokedAssets(tenantId,[result])).get(runId)
-      if (revoked?.has(assetId) || (!output && !hasPublishedInput(result, result.items.filter(entry => !revoked?.has(entry.assetId)), assetId))) throw new Error('Result asset was withdrawn by file rollback')
-      return { result, item }
     }
-    const { item } = await authorize()
+    if (!result) {
+      if (run.status === 'succeeded') throw new Error('Final result is no longer in this conversation')
+      // Only the trusted image-output path writes this receipt. Generic deliver_files candidates
+      // still require a matching archived assistant answer and successful root completion.
+      const saved=(await db.execute({sql:'SELECT final_result,attempt_id,user_message_id FROM generated_image_batches WHERE tenant_id=? AND session_id=? AND run_id=?',args})).rows[0]
+      if (!saved?.final_result || saved.attempt_id!==run.attemptId || run.userMessageId!==saved.user_message_id) throw new Error('Final result is not available')
+      const batch:FinalResult=JSON.parse(String(saved.final_result))
+      const anchor=await history.getMessageById(run.userMessageId,tenantId,sessionId)
+      if (anchor?.role!=='user') throw new Error('Final result is no longer in this conversation')
+      result=batch
+    }
+    if (result.sessionId!==sessionId || result.runId!==runId || result.turnId!==run.turnId) throw new Error('Final result identity mismatch')
+    const output=result.items.find(i=>i.assetId===assetId), item=output ?? result.imageInputs?.find(i=>i.assetId===assetId)
+    if (!item) throw new Error('Result asset does not belong to this final result')
+    const revoked=(await this.revokedAssets(tenantId,[result])).get(runId)
+    if (revoked?.has(assetId) || (!output && !hasPublishedInput(result, result.items.filter(entry => !revoked?.has(entry.assetId)), assetId))) throw new Error('Result asset was withdrawn by file rollback')
+    return { result, item }
+  }
+
+  private async verifiedAsset(tenantId: string, sessionId: string, runId: string, assetId: string, history: ConversationHistory): Promise<{ item: FinalResultItem; bytes: Buffer }> {
+    const { item } = await this.authorizeAsset(tenantId, sessionId, runId, assetId, history)
     const bytes = item.mediaAssetId
       ? (await sessionMediaAssets.readVerifiedBuffer(tenantId, sessionId, item.mediaAssetId, MAX_RESULT_ASSET_BYTES)).bytes
       : await this.readBytes(tenantId, item)
     // A concurrent history deletion or run replacement must not complete an old read.
-    const current = await authorize()
+    const current = await this.authorizeAsset(tenantId, sessionId, runId, assetId, history)
     if (current.item.sha256 !== item.sha256) throw new Error('Result asset changed during reading')
     return { item, bytes }
   }
@@ -826,6 +1011,22 @@ export class FinalResultStore {
   }> {
     const { item, bytes } = await this.verifiedAsset(tenantId, sessionId, runId, assetId, history)
     return { path: item.path, content: bytes.toString('base64'), isBinary: resultAssetIsBinary(bytes, item.path, item.mimeType, item.kind), totalSize: bytes.length, tooLarge: false, truncated: false, mimeType: item.mimeType, encoding: 'base64', sha256: item.sha256 }
+  }
+
+  async readAssetThumbnail(tenantId: string, sessionId: string, runId: string, assetId: string, history: ConversationHistory): Promise<StoredImageThumbnail> {
+    const { item } = await this.authorizeAsset(tenantId, sessionId, runId, assetId, history)
+    if (item.kind !== 'image') {
+      throw new ImageThumbnailError('此成果不是图片，无法生成缩略图', 'unsupported')
+    }
+    const thumb = await this.thumbnails.getOrCreate(tenantId, item.sha256, item.mimeType, async () => (
+      item.mediaAssetId
+        ? (await sessionMediaAssets.readVerifiedBuffer(tenantId, sessionId, item.mediaAssetId, MAX_RESULT_ASSET_BYTES)).bytes
+        : await this.readBytes(tenantId, item)
+    ))
+    // Re-authorize after reading/generating so concurrent deletion or rollback cannot leak a thumbnail.
+    const current = await this.authorizeAsset(tenantId, sessionId, runId, assetId, history)
+    if (current.item.sha256 !== item.sha256) throw new Error('Result asset changed during reading')
+    return thumb
   }
 }
 
