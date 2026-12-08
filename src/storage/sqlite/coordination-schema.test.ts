@@ -38,6 +38,11 @@ describe('coordination-only SQLite schema', () => {
     expect(initial).not.toContain('models')
     expect(initial).not.toContain('conversations')
     expect(initial).not.toContain('system_config')
+    // 桌面账号模块直接查询内置引擎的账号表；轻量档案缺表会让 /auth/account/* 返回 500。
+    for (const table of ['users', 'account_profiles', 'account_sessions', 'account_refresh_tokens',
+      'account_identities', 'account_auth_attempts', 'account_access_tokens', 'account_activation_codes',
+      'account_children', 'account_child_quotas', 'account_child_sessions', 'account_child_passwords',
+      'account_admin_audit_outbox', 'account_external_flows']) expect(initial).toContain(table)
     expect(fs.existsSync(path.join(root, 'legacy-agent.db'))).toBe(false)
     expect(fs.existsSync(path.join(root, 'associations.db'))).toBe(true)
 

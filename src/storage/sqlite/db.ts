@@ -20,7 +20,7 @@ import { repairLegacyCronTimeoutSchema } from './schema-compatibility.js'
 import { LocalSqliteProcessClient, SqliteCloseLedger, getLocalSqliteEpoch, type SqliteDatabaseCloseReceipt } from './local-process-client.js'
 import path from 'node:path'
 import fs from 'node:fs'
-import { up } from './migrations/001_initial.js'
+import { up, userTableSql } from './migrations/001_initial.js'
 import { up as up2 } from './migrations/002_add_message_id.js'
 import { up as up3 } from './migrations/003_drop_deleted_at.js'
 import { up as up4 } from './migrations/004_add_agents.js'
@@ -152,6 +152,20 @@ async function initializeSchema(db: Client): Promise<void> {
     // Reconnection reads session-scoped tasks even if no plan tool was used.
     await ensureTodoSchema(db)
     await up28(db)
+    // 账号身份同样属于跨请求协调事实：桌面客户端会用内置引擎的 /auth/account
+    // 路由登录与续期，因此轻量档案也必须创建账号表，否则账号请求会因缺表直接 500。
+    // users 是这些迁移唯一引用的旧表，up13 补齐 name/external_id 列。
+    await db.execute(userTableSql)
+    await up13(db)
+    await up21(db)
+    await up22(db)
+    await up23(db)
+    await up24(db)
+    await up33(db)
+    await up34(db)
+    await up35(db)
+    await up36(db)
+    await up38(db)
     return
   }
   // 运行完整迁移（所有 CREATE TABLE IF NOT EXISTS，幂等）

@@ -965,7 +965,8 @@ export class FinalResultStore {
     const db = this.db
     await ready(db)
     const run = await rootRunStore.get(tenantId, runId)
-    if (!run || run.sessionId !== sessionId) throw new Error('Final result is not available')
+    if (!run) return this.authorizeOrphanedAsset(tenantId, sessionId, runId, assetId, history)
+    if (run.sessionId !== sessionId) throw new Error('Final result is not available')
     const args=[tenantId,sessionId,runId]
     const manifest=(await db.execute({sql:'SELECT final_result,attempt_id FROM final_result_manifests WHERE tenant_id=? AND session_id=? AND run_id=?',args})).rows[0]
     let result:FinalResult|undefined
@@ -988,6 +989,52 @@ export class FinalResultStore {
       result=batch
     }
     if (result.sessionId!==sessionId || result.runId!==runId || result.turnId!==run.turnId) throw new Error('Final result identity mismatch')
+    return this.finishAssetAuthorization(tenantId, runId, assetId, result)
+  }
+
+  /**
+   * A missing root run is lost administrative bookkeeping (rollback truncation or
+   * regeneration cleanup), not proof the publication was withdrawn — the durable
+   * conversation evidence decides, because it is exactly what the replayed history
+   * still shows. The manifest path requires the assistant message to still carry the
+   * identical finalResult; the trusted image-output path requires its turn's user
+   * anchor and answer message to survive. File-rollback revocation still applies via
+   * finishAssetAuthorization, and a turn deleted together with its run loses its
+   * messages too, so it stays unavailable.
+   */
+  private async authorizeOrphanedAsset(tenantId: string, sessionId: string, runId: string, assetId: string, history: ConversationHistory): Promise<{ result: FinalResult; item: FinalResultItem }> {
+    const db = this.db
+    await ready(db)
+    const args=[tenantId,sessionId,runId]
+    const manifest=(await db.execute({sql:'SELECT final_result,turn_id FROM final_result_manifests WHERE tenant_id=? AND session_id=? AND run_id=?',args})).rows[0]
+    if (manifest?.final_result) {
+      const prepared:FinalResult=JSON.parse(String(manifest.final_result))
+      if (prepared.items.some(i=>i.assetId===assetId) || prepared.imageInputs?.some(i=>i.assetId===assetId)) {
+        const message=await history.getMessageById(prepared.assistantMessageId,tenantId,sessionId)
+        if (message?.role==='assistant' && JSON.stringify(message.metadata?.finalResult)===JSON.stringify(prepared)
+          && manifest.turn_id===prepared.turnId && prepared.sessionId===sessionId && prepared.runId===runId) {
+          return this.finishAssetAuthorization(tenantId, runId, assetId, prepared)
+        }
+      }
+    }
+    const saved=(await db.execute({sql:'SELECT final_result,turn_id,user_message_id,assistant_message_id FROM generated_image_batches WHERE tenant_id=? AND session_id=? AND run_id=?',args})).rows[0]
+    if (saved?.final_result) {
+      const batch:FinalResult=JSON.parse(String(saved.final_result))
+      if (batch.items.some(i=>i.assetId===assetId) || batch.imageInputs?.some(i=>i.assetId===assetId)) {
+        const [anchor, answer]=await Promise.all([
+          history.getMessageById(String(saved.user_message_id),tenantId,sessionId),
+          history.getMessageById(String(saved.assistant_message_id),tenantId,sessionId),
+        ])
+        if (anchor?.role==='user' && answer?.role==='assistant' && batch.turnId===String(saved.turn_id)
+          && batch.sessionId===sessionId && batch.runId===runId) {
+          return this.finishAssetAuthorization(tenantId, runId, assetId, batch)
+        }
+      }
+    }
+    throw new Error('Final result is not available')
+  }
+
+  private async finishAssetAuthorization(tenantId: string, runId: string, assetId: string, result: FinalResult): Promise<{ result: FinalResult; item: FinalResultItem }> {
     const output=result.items.find(i=>i.assetId===assetId), item=output ?? result.imageInputs?.find(i=>i.assetId===assetId)
     if (!item) throw new Error('Result asset does not belong to this final result')
     const revoked=(await this.revokedAssets(tenantId,[result])).get(runId)

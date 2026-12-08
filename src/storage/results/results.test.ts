@@ -136,6 +136,33 @@ it('withdraws successful rollback assets even when another file conflicts and th
   expect((await new FinalResultStore().projectHistory(tenant, original))[0].metadata?.finalResult.items).toEqual([retained])
 })
 
+it('serves a published asset from the surviving answer after its root run row is deleted', async () => {
+  const [item] = await store.stage(ctx, [{ path: write('orphaned.txt', 'orphan final bytes') }])
+  await complete()
+  await db.execute({ sql: 'DELETE FROM root_runs WHERE tenant_id=? AND run_id=?', args: [tenant, root.runId] })
+  const value = await store.readAsset(tenant, ctx.sessionId, root.runId, item.assetId, history)
+  expect(Buffer.from(value.content, 'base64').toString()).toBe('orphan final bytes')
+})
+
+it('keeps an orphaned asset unavailable when its answer message was deleted with the run', async () => {
+  const [item] = await store.stage(ctx, [{ path: write('orphan-gone.txt', 'gone final bytes') }])
+  await complete()
+  await db.execute({ sql: 'DELETE FROM root_runs WHERE tenant_id=? AND run_id=?', args: [tenant, root.runId] })
+  await history.deleteMessage(root.assistantMessageId, tenant)
+  await expect(store.readAsset(tenant, ctx.sessionId, root.runId, item.assetId, history)).rejects.toThrow('not available')
+})
+
+it('serves an orphaned image frame while its turn evidence survives root run deletion', async () => {
+  await history.append({ id: root.userMessageId, role: 'user', content: 'draw a frame' }, ctx)
+  const file = write('frame.png')
+  const result = await store.appendGeneratedImage(ctx, { path: file }, { index: 1, prompt: 'first frame' })
+  await history.append({ id: root.assistantMessageId, role: 'assistant', content: '', metadata: { rootRunId: root.runId, turnId: root.turnId } }, ctx)
+  await db.execute({ sql: 'DELETE FROM root_runs WHERE tenant_id=? AND run_id=?', args: [tenant, root.runId] })
+  const item = result.items[0]
+  const value = await store.readAsset(tenant, ctx.sessionId, root.runId, item.assetId, history)
+  expect(value.totalSize).toBe(item.size)
+})
+
 it('does not revoke an earlier delivered version when a later turn restores it', async () => {
   const first = await trackedWrite('versioned.txt', 'first')
   const [earlier] = await store.stage(ctx, [{ path: first.file }]); const previous = await complete()
