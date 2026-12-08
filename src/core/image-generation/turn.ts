@@ -67,9 +67,12 @@ export async function generateWorkspaceImage(ctx: AgentContext, prompt: string, 
 
 const guardMessages: Record<string, string> = {
   DUPLICATE_IMAGE_PLAN: '这一出图请求已经处理或提交过，不会重复收费。请使用已有成果，勿重试。',
-  IMAGE_BATCH_LIMIT: '本批最多 3 张，未提交更多出图请求。请使用本批已有成果。',
   IMAGE_PLAN_CLOSED: '本批已有未完成的图片，不会自动重复购买。已成功的图片仍然可用。',
   IMAGE_PLAN_IN_FLIGHT: '本批还有正在生成的图片，未重复提交。'
+}
+function summarizeErrors(errors: readonly string[]): string {
+  if (errors.length <= 6) return errors.join('；')
+  return errors.slice(0, 5).join('；') + `；其余 ${errors.length - 5} 帧未完成。`
 }
 interface ImageBatchExecution {
   result?: FinalResult
@@ -236,9 +239,9 @@ export async function* runImageTurn(
     imageEditBase
   )
   for (const change of output.changes) yield '\x00__file_change__' + JSON.stringify(change)
-  if (!output.result) throw new ImageGenerationError(output.errors.join('；') || '没有生成图片。')
+  if (!output.result) throw new ImageGenerationError(summarizeErrors(output.errors) || '没有生成图片。')
   const text = output.errors.length
-    ? '本批已生成 ' + output.completed + ' / ' + frames.length + ' 张。' + output.errors.join('；')
+    ? '本批已生成 ' + output.completed + ' / ' + frames.length + ' 张。' + summarizeErrors(output.errors)
     : frames.length === 1
       ? '图片已生成，原图已保存到工作区。'
       : '本批 ' + frames.length + ' 张图片已生成，原图已保存到工作区。'

@@ -531,7 +531,7 @@ export class FinalResultStore {
    * document selection until closeout, so neither overwrites the other. */
   async appendGeneratedImage(ctx: AgentContext, file: ChildArtifactFileInput, frame: {index: number; prompt: string}, references: readonly ImageReference[] = [], imageModel?: FinalResult['imageModel']): Promise<FinalResult> {
     const scope = ownedScope(ctx), db = this.db, messageId = ctx.assistantMessageId
-    if (!messageId || !Number.isInteger(frame.index) || frame.index < 1 || frame.index > 3 || !frame.prompt.trim() || frame.prompt.length > 32000) throw new Error('每批最多 3 张，每帧需要实际提交的提示词。')
+    if (!messageId || !Number.isSafeInteger(frame.index) || frame.index < 1 || !frame.prompt.trim() || frame.prompt.length > 32000) throw new Error('每帧需要有效的序号与实际提交的提示词。')
     if (references.length > MAX_IMAGE_REFERENCES || references.reduce((n,ref) => n+ref.bytes.length,0) > MAX_IMAGE_REFERENCE_BYTES) throw new Error('无效的出图参考资料。')
     await ready(db)
     const { item, bytes, sourceChangeId } = await this.captureFile(ctx, file)
@@ -559,7 +559,7 @@ export class FinalResultStore {
         if (priorFrame.path===item.path && priorFrame.sha256===item.sha256 && priorFrame.imageFrame!.prompt===frame.prompt && recorded.length===inputItems.length && recorded.every((v,i)=>from(v)===from(inputItems[i]))) return prior!
         throw new Error('该帧已交付，不能用其他图片或提示词覆盖。')
       }
-      if ((prior?.items.at(-1)?.imageFrame?.index ?? 0) >= frame.index || (prior?.items.length ?? 0) >= 3) throw new Error('图片帧顺序不正确。')
+      if ((prior?.items.at(-1)?.imageFrame?.index ?? 0) >= frame.index) throw new Error('图片帧顺序不正确。')
       const imageInputs = [...(prior?.imageInputs ?? [])]
       const selected = inputItems.map(input=>{
         // Sibling variants from the same admitted upload share a single source card. Two independent
@@ -677,7 +677,7 @@ export class FinalResultStore {
         }
       }
       ownedScope(ctx)
-      if (display === 'generated-image' && (batch ? !frames.length || frames.length > 3 : !items.length || items.length > 3 || items.some(i => i.kind !== 'image'))) throw new Error('出图结果必须包含一至三张已保存的图片。')
+      if (display === 'generated-image' && (batch ? !frames.length : !items.length || items.some(i => i.kind !== 'image'))) throw new Error('出图结果必须包含至少一张已保存的图片。')
       if (references.length && (presentation !== 'generated-image' || references.length > MAX_IMAGE_REFERENCES || references.reduce((n, ref) => n + ref.bytes.length, 0) > MAX_IMAGE_REFERENCE_BYTES)) throw new Error('无效的出图参考资料。')
       // Preserve exactly what the provider received independently of later changes to an upload or workspace path.
       const imageInputs: FinalResultItem[] = [...(preparedImage?.imageInputs ?? [])]
@@ -1027,6 +1027,79 @@ export class FinalResultStore {
     const current = await this.authorizeAsset(tenantId, sessionId, runId, assetId, history)
     if (current.item.sha256 !== item.sha256) throw new Error('Result asset changed during reading')
     return thumb
+  }
+
+  /** Read active (non-revoked) published final_result_manifests for selected source runs. */
+  async listPublishedForFork(tenantId: string, sessionId: string, runIds: string[]): Promise<Map<string, FinalResult>> {
+    const out = new Map<string, FinalResult>()
+    if (!runIds.length) return out
+    const db = this.db
+    await ready(db)
+    const rows = await db.execute({
+      sql: `SELECT run_id, final_result FROM final_result_manifests
+            WHERE tenant_id = ? AND session_id = ? AND final_result IS NOT NULL
+              AND run_id IN (SELECT value FROM json_each(?))`,
+      args: [tenantId, sessionId, JSON.stringify(runIds)],
+    })
+    const parsed: FinalResult[] = []
+    for (const row of rows.rows) {
+      if (!row.final_result) continue
+      try {
+        const result = JSON.parse(String(row.final_result)) as FinalResult
+        if (result?.schemaVersion === 1 && Array.isArray(result.items)) parsed.push(result)
+      } catch {
+        /* ignore malformed manifest */
+      }
+    }
+    const revoked = await this.revokedAssets(tenantId, parsed)
+    for (const result of parsed) {
+      const assets = revoked.get(result.runId)
+      if (!assets?.size) {
+        out.set(result.runId, result)
+        continue
+      }
+      const items = result.items.filter(item => !assets.has(item.assetId))
+      const imageInputs = result.imageInputs?.filter(input => hasPublishedInput(result, items, input.assetId))
+      out.set(result.runId, {
+        ...result,
+        items,
+        ...(result.imageInputs ? { imageInputs: imageInputs?.length ? imageInputs : undefined } : {}),
+      })
+    }
+    return out
+  }
+
+  async insertClonedManifest(
+    tenantId: string,
+    sessionId: string,
+    runId: string,
+    turnId: string,
+    attemptId: string,
+    finalResult: FinalResult,
+  ): Promise<void> {
+    const db = this.db
+    await ready(db)
+    await db.execute({
+      sql: `INSERT INTO final_result_manifests(tenant_id, session_id, run_id, turn_id, attempt_id, items, final_result)
+            VALUES(?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(tenant_id, session_id, run_id) DO UPDATE SET
+              turn_id = excluded.turn_id,
+              attempt_id = excluded.attempt_id,
+              items = excluded.items,
+              final_result = excluded.final_result`,
+      args: [tenantId, sessionId, runId, turnId, attemptId, JSON.stringify(finalResult.items), JSON.stringify(finalResult)],
+    })
+  }
+
+  async deleteForSession(tenantId: string, sessionId: string): Promise<void> {
+    const db = this.db
+    await ready(db)
+    await db.batch([
+      { sql: 'DELETE FROM final_result_manifests WHERE tenant_id = ? AND session_id = ?', args: [tenantId, sessionId] },
+      { sql: 'DELETE FROM generated_image_batches WHERE tenant_id = ? AND session_id = ?', args: [tenantId, sessionId] },
+      { sql: 'DELETE FROM generated_media_items WHERE tenant_id = ? AND session_id = ?', args: [tenantId, sessionId] },
+      { sql: 'DELETE FROM result_asset_sources WHERE tenant_id = ? AND session_id = ?', args: [tenantId, sessionId] },
+    ], 'write')
   }
 }
 

@@ -344,6 +344,69 @@ export class SQLiteConversationHistory implements ConversationHistory {
     return this.getRawMessages(ctx)
   }
 
+  async hasSessionHistory(ctx: Ctx): Promise<boolean> {
+    const db = getDb()
+    await ensureUsageArchive(db)
+    const [conv, archive] = await Promise.all([
+      db.execute({ sql: 'SELECT 1 FROM conversations WHERE tenant_id = ? AND session_id = ? LIMIT 1', args: [ctx.tenantId, ctx.sessionId] }),
+      db.execute({ sql: 'SELECT 1 FROM conversation_usage_archive WHERE tenant_id = ? AND session_id = ? LIMIT 1', args: [ctx.tenantId, ctx.sessionId] }),
+    ])
+    return conv.rows.length > 0 || archive.rows.length > 0
+  }
+
+  async writeForkedSession(ctx: Ctx, messages: Array<Message & { conversationId?: string }>): Promise<void> {
+    const db = getDb()
+    await ensureUsageArchive(db)
+    await ensureSQLiteDeliverySchema(db)
+    sessionTombstones.delete(tombstoneKey(ctx.tenantId, ctx.sessionId))
+    const tx = await db.transaction('write')
+    try {
+      const existing = await tx.execute({
+        sql: `SELECT 1 FROM conversations WHERE tenant_id = ? AND session_id = ?
+              UNION ALL
+              SELECT 1 FROM conversation_usage_archive WHERE tenant_id = ? AND session_id = ?
+              LIMIT 1`,
+        args: [ctx.tenantId, ctx.sessionId, ctx.tenantId, ctx.sessionId],
+      })
+      if (existing.rows.length > 0) {
+        throw Object.assign(new Error('Target session already exists'), { statusCode: 409 })
+      }
+      for (const message of messages) {
+        const messageId = message.id ?? uuidv4()
+        const createdAt = messageTimeSeconds(message)
+        await tx.execute({
+          sql: `INSERT INTO conversations
+                  (tenant_id, session_id, conversation_id, message_id, role, content, reasoning_content, tool_call_id, tool_call_name, tool_name, tool_args, tokens, token_usage, model_id, metadata, created_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+          args: [
+            ctx.tenantId,
+            ctx.sessionId,
+            message.conversationId ?? null,
+            messageId,
+            message.role,
+            typeof message.content === 'string' ? message.content : JSON.stringify(message.content),
+            message.reasoningContent ?? null,
+            message.toolCallId ?? message.toolCall?.id ?? null,
+            message.toolCall?.name ?? null,
+            message.toolName ?? null,
+            message.toolCall ? JSON.stringify(message.toolCall.args) : null,
+            message.tokens ?? 0,
+            message.usage ? JSON.stringify(message.usage) : null,
+            message.modelId ?? null,
+            serializeMessageMetadata(message.toolCall?.thoughtSignature ? { ...message, metadata: { ...message.metadata, providerToolSignature: message.toolCall.thoughtSignature } } : message),
+            createdAt,
+          ],
+        })
+      }
+      await tx.commit()
+    } catch (error) {
+      if (!tx.closed) await tx.rollback()
+      throw error
+    } finally {
+      tx.close()
+    }
+  }
+
   async getActiveToolCallAnchor(ctx: Ctx, key: ConversationToolCallAnchor): Promise<ConversationToolCallAnchor | null> {
     return findActiveToolCallAnchor(getDb(), ctx, key)
   }

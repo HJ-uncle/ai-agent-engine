@@ -19,8 +19,11 @@ vi.hoisted(() => {
 const root = path.resolve('.e2e-tmp/image-batch/engine-integration')
 let fixture: string, project: string, base: string, app: FastifyInstance, upstream: Server
 type Scenario =
-  'independent' | 'sequence' | 'plan' | 'four' | 'fail-second' | 'plan-four' | 'direct' | 'duplicate' | 'failed-retry'
+  'independent' | 'sequence' | 'plan' | 'four' | 'fail-second' | 'plan-four' | 'long-batch' | 'cancel-mid-batch' | 'direct' | 'duplicate' | 'failed-retry'
 let scenario: Scenario = 'independent'
+let onSecondFrameEnter: (() => void) | undefined
+let releaseSecondFrame: (() => void) | undefined
+let secondFrameGate: Promise<void> | undefined
 const calls: { url: string; args?: string }[] = []
 const receivedReferences: Buffer[][] = []
 // Small distinguishable silhouettes let us check both original byte order and that the rendered edit is a new asset.
@@ -55,6 +58,9 @@ async function setup(backend: string) {
   project = path.join(fixture, 'project')
   fs.mkdirSync(project)
   scenario = 'independent'
+  onSecondFrameEnter = undefined
+  releaseSecondFrame = undefined
+  secondFrameGate = undefined
   calls.length = 0
   receivedReferences.length = 0
   upstream = createServer(async (req, res) => {
@@ -75,6 +81,10 @@ async function setup(backend: string) {
       )
       calls.push({ url, args: String(form.get('prompt')) })
       const imageCount = calls.filter((c) => c.url.startsWith('/image/')).length
+      if (scenario === 'cancel-mid-batch' && imageCount === 2 && secondFrameGate) {
+        onSecondFrameEnter?.()
+        await secondFrameGate
+      }
       res
         .writeHead(scenario === 'fail-second' && imageCount === 2 ? 503 : 200, { 'content-type': 'application/json' })
         .end(JSON.stringify({ data: [{ b64_json: (imageCount === 2 ? merged : bottle).toString('base64') }] }))
@@ -93,18 +103,23 @@ async function setup(backend: string) {
       return
     }
     const previous = body.messages.filter((m: { role: string }) => m.role === 'tool').length
-    const seq = ['老人弯腰放下可乐', '老人直起身走过来', '老人停在镜头前', '不要购买的第四帧']
+    const seq = ['老人弯腰放下可乐', '老人直起身走过来', '老人停在镜头前', '老人挥手告别第四帧']
     const retry = scenario === 'duplicate' || scenario === 'failed-retry'
     const count = scenario === 'four' ? 4 : scenario === 'sequence' ? 3 : retry ? 2 : 1
     const args =
-      scenario === 'plan' || scenario === 'independent' || scenario === 'fail-second' || scenario === 'plan-four'
+      scenario === 'long-batch'
         ? {
-            frames: seq
-              .slice(0, scenario === 'plan-four' ? 4 : 3)
-              .map((prompt, i) => ({ prompt, useLastImage: i > 0 && scenario !== 'independent' })),
+            frames: Array.from({ length: 20 }, (_, i) => ({ prompt: `长分镜第 ${i + 1} 帧`, useLastImage: i > 0 })),
             onlyRequestedDeliverable: true
           }
-        : { prompt: seq[retry ? 0 : previous], useLastImage: !retry && previous > 0 }
+        : scenario === 'plan' || scenario === 'independent' || scenario === 'fail-second' || scenario === 'plan-four' || scenario === 'cancel-mid-batch'
+          ? {
+              frames: seq
+                .slice(0, scenario === 'plan-four' || scenario === 'cancel-mid-batch' ? 4 : 3)
+                .map((prompt, i) => ({ prompt, useLastImage: i > 0 && scenario !== 'independent' })),
+              onlyRequestedDeliverable: true
+            }
+          : { prompt: seq[retry ? 0 : previous], useLastImage: !retry && previous > 0 }
     const delta =
       previous < count
         ? {
@@ -304,30 +319,148 @@ describe('one-turn image batches with actual providers and durable history', () 
     })
   }, 60000)
   it.each(['plan', 'four', 'fail-second', 'plan-four'] as const)(
-    'whole plan reservations, maximum three and partial failure (%s)',
+    'whole plan reservations, batches beyond three, and partial failure (%s)',
     async (mode) => {
       scenario = mode
       const { chat, image } = await catalog()
-      const { data } = await conversation('case-' + mode, chat, image, { message: '请生成三个连续的画面' })
+      const { data } = await conversation('case-' + mode, chat, image, { message: '请生成连续的分镜画面' })
       const requested = calls.filter((c) => c.url.startsWith('/image/'))
-      if (mode === 'plan-four') {
-        expect(requested).toHaveLength(0)
-        return
-      }
-      expect(requested).toHaveLength(mode === 'fail-second' ? 2 : 3)
+      const expectedTotal = mode === 'four' || mode === 'plan-four' ? 4 : 3
+      expect(requested).toHaveLength(mode === 'fail-second' ? 2 : expectedTotal)
       const result = data.history
         .flatMap((m: { metadata?: { finalResult?: FinalResult } }) =>
           m.metadata?.finalResult ? [m.metadata.finalResult] : []
         )
         .at(-1) as FinalResult
-      expect(result.items.length).toBe(mode === 'fail-second' ? 1 : 3)
+      expect(result.items.length).toBe(mode === 'fail-second' ? 1 : expectedTotal)
       expect(data.run.imageBatch.frames.map((f: { state: string }) => f.state)).toEqual(
-        mode === 'fail-second' ? ['succeeded', 'failed', 'skipped'] : ['succeeded', 'succeeded', 'succeeded']
+        mode === 'fail-second' ? ['succeeded', 'failed', 'skipped'] : Array(expectedTotal).fill('succeeded')
       )
-      if (mode !== 'fail-second') expect(receivedReferences).toEqual([[cat], [merged]])
+      if (mode === 'plan') expect(receivedReferences).toEqual([[cat], [merged]])
+      if (mode === 'four' || mode === 'plan-four') expect(receivedReferences).toEqual([[cat], [merged], [bottle]])
     },
     60000
   )
+  it('supports long multi-frame delegated batches in one turn and keeps bounded tool summary with full durable results', async () => {
+    scenario = 'long-batch'
+    const { chat, image } = await catalog()
+    const { data } = await conversation('long-batch-20', chat, image, { message: '请按剧情把 20 帧全部分镜连续出图' })
+    const requested = calls.filter((c) => c.url.startsWith('/image/'))
+    expect(requested).toHaveLength(20)
+    expect(data.run.status).toBe('succeeded')
+    expect(data.run.imageBatch.frames).toHaveLength(20)
+    expect(data.run.imageBatch.frames.every((f: { state: string }) => f.state === 'succeeded')).toBe(true)
+    const result = data.history
+      .flatMap((m: { metadata?: { finalResult?: FinalResult } }) =>
+        m.metadata?.finalResult ? [m.metadata.finalResult] : []
+      )
+      .at(-1) as FinalResult
+    expect(result.items).toHaveLength(20)
+    expect(result.items[19].imageFrame?.index).toBe(20)
+  }, 60000)
+  it('mid-batch cancel stops remaining frames while preserving already saved deliverables', async () => {
+    scenario = 'cancel-mid-batch'
+    let markEntered!: () => void
+    const entered = new Promise<void>((resolve) => {
+      markEntered = resolve
+    })
+    onSecondFrameEnter = markEntered
+    secondFrameGate = new Promise<void>((resolve) => {
+      releaseSecondFrame = resolve
+    })
+    const { chat, image } = await catalog()
+    const chatRequest = app.inject({
+      method: 'POST',
+      url: '/chat',
+      payload: {
+        message: '请按顺序生成四帧连贯画面',
+        sessionId: 'cancel-mid-batch',
+        model: chat,
+        imageGenerationModelRef: image,
+        workspacePaths: [project],
+        memoryScope: 'off',
+        mcpServers: [],
+        thinkingMode: false
+      }
+    })
+    await entered
+    const cancelRes = await app.inject({
+      method: 'POST',
+      url: '/chat/cancel',
+      payload: { sessionId: 'cancel-mid-batch' }
+    })
+    expect(cancelRes.statusCode, cancelRes.body).toBe(200)
+    releaseSecondFrame?.()
+    await chatRequest
+    const snapshot = await app.inject('/chat/snapshot?sessionId=cancel-mid-batch')
+    expect(snapshot.statusCode, snapshot.body).toBe(200)
+    const data = snapshot.json().data
+    expect(calls.filter((c) => c.url.startsWith('/image/'))).toHaveLength(2)
+    expect(data.run.status).toBe('cancelled')
+    expect(data.run.imageBatch.frames.map((f: { state: string }) => f.state)).toEqual([
+      'succeeded',
+      'cancelled',
+      'skipped',
+      'skipped'
+    ])
+    const result = data.history
+      .flatMap((m: { metadata?: { finalResult?: FinalResult } }) =>
+        m.metadata?.finalResult ? [m.metadata.finalResult] : []
+      )
+      .at(-1) as FinalResult
+    expect(result.items).toHaveLength(1)
+    expect(result.items[0].imageFrame?.index).toBe(1)
+  }, 60000)
+  it('direct image model executes explicit count > 3, expands numbered storyboards for all frames, and clarifies when count/list is missing', async () => {
+    scenario = 'direct'
+    const { image } = await catalog()
+    const direct = { modelRef: image, requiredModelKind: 'image' }
+    const explicit = await conversation('direct-four', 'shared-image-slug', undefined, {
+      ...direct,
+      message: '画四张不同姿势的小猫',
+      imageBatch: { count: 4, mode: 'independent' }
+    })
+    expect(calls.filter((c) => c.url.startsWith('/image/'))).toHaveLength(4)
+    expect(explicit.data.run.imageBatch.frames).toHaveLength(4)
+
+    calls.length = 0
+    receivedReferences.length = 0
+    const storyboard = await conversation('direct-storyboard-all', 'shared-image-slug', undefined, {
+      ...direct,
+      message: [
+        '按剧情把全部分镜都出出来：',
+        '第1帧：雨夜街头主角撑伞出场',
+        '第2帧：主角停在便利店门口',
+        '第3帧：推门进入温暖灯光下',
+        '第4帧：拿起货架上的热饮',
+        '第5帧：转身看向窗外雨幕'
+      ].join('\n')
+    })
+    expect(calls.filter((c) => c.url.startsWith('/image/'))).toHaveLength(5)
+    expect(receivedReferences).toHaveLength(4)
+    expect(storyboard.data.run.imageBatch.frames.map((f: { state: string }) => f.state)).toEqual(
+      Array(5).fill('succeeded')
+    )
+
+    calls.length = 0
+    const unclear = await app.inject({
+      method: 'POST',
+      url: '/chat',
+      payload: {
+        message: '按照剧情把全部分镜都出出来',
+        sessionId: 'direct-storyboard-unclear',
+        model: 'shared-image-slug',
+        modelRef: image,
+        requiredModelKind: 'image',
+        workspacePaths: [project],
+        memoryScope: 'off',
+        mcpServers: [],
+        thinkingMode: false
+      }
+    })
+    expect(unclear.statusCode).toBe(400)
+    expect(calls.filter((c) => c.url.startsWith('/image/'))).toHaveLength(0)
+  }, 60000)
   it('direct image model without a planner derives two explicit action frames and sends the first original into the second request', async () => {
     scenario = 'direct'
     const { image } = await catalog()

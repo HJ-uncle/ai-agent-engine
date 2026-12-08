@@ -33,14 +33,52 @@ describe('direct image model: count intended deliverables, not inputs or subject
   ] as const)('%s: only explicit prior-image references', (prompt, expected) =>
     expect(!!directPlan(prompt)[0].useLastImage).toBe(expected)
   )
-  it('honors explicit direct controls and never executes a batch over three', () => {
-    expect(directPlan('小猫钓鱼', { count: 3, mode: 'independent' }).map((f) => f.useLastImage)).toEqual([
+  it('honors explicit direct controls, compound counts, and storyboard lists without a 3-image cap', () => {
+    expect(directPlan('小猫钓鱼', { count: 5, mode: 'independent' }).map((f) => f.useLastImage)).toEqual([
+      undefined,
+      undefined,
       undefined,
       undefined,
       undefined
     ])
-    expect(() => directPlan('画四张小猫图')).toThrow('最多 3')
-    expect(() => delegatedPlan({ frames: Array(4).fill({ prompt: '猫' }) })).toThrow('最多生成 3')
+    expect(directPlan('画四张小猫图')).toHaveLength(4)
+    expect(directPlan('生成十二张不同视角的小猫')).toHaveLength(12)
+    expect(directPlan('输出二十五帧连贯分镜')).toHaveLength(25)
+    expect(directPlan('出两百零五帧完整剧情分镜')).toHaveLength(205)
+    expect(directPlan('Generate twenty-five consecutive frames of the scene')).toHaveLength(25)
+    expect(directPlan('画一只小猫坐在窗边')).toHaveLength(1)
+    expect(directPlan('用三张参考图把主角画成水彩风')).toHaveLength(1)
+    expect(delegatedPlan({ frames: Array.from({ length: 4 }, (_, i) => ({ prompt: `猫 ${i + 1}` })) }).frames).toHaveLength(4)
+    expect(delegatedPlan({ frames: Array.from({ length: 205 }, (_, i) => ({ prompt: `分镜 ${i + 1}` })) }).frames).toHaveLength(205)
+    expect(() => delegatedPlan({ frames: [] })).toThrow('至少提供一个')
+    expect(() => directPlan('小猫钓鱼', { count: 0 })).toThrow('大于等于 1')
+  })
+
+  it('expands explicit storyboard lists for "all frames" and clarifies when direct mode has no list', () => {
+    const script = [
+      '按剧情把全部分镜都出出来：',
+      '第1帧：主角推开木门走进雨夜。',
+      '第2帧：主角撑开黑伞回头张望。',
+      '第3帧：巷口路灯下出现陌生人的背影。',
+      '第4帧：主角快步追上前去。',
+      '第5帧：两人在雨中停下对视。'
+    ].join('\n')
+    const frames = directPlan(script)
+    expect(frames).toHaveLength(5)
+    expect(frames.map((f) => !!f.useLastImage)).toEqual([false, true, true, true, true])
+    expect(frames[0].prompt).toContain('第1帧：主角推开木门走进雨夜。')
+    expect(frames[4].prompt).toContain('第5帧：两人在雨中停下对视。')
+
+    const numbered = [
+      '请把下面全部分镜按顺序画出来：',
+      '1. 雨滴落在玻璃窗上',
+      '2. 桌上台灯点亮',
+      '3. 人物翻开笔记本',
+      '4. 窗外闪电划过'
+    ].join('\n')
+    expect(directPlan(numbered)).toHaveLength(4)
+
+    expect(() => directPlan('按照剧情把所有分镜都出出来')).toThrow('无法从无清单文本自动推断分镜总数')
   })
 
   it('validates referencePaths on single and batched delegated plans and rejects remote or mixed inputs', () => {

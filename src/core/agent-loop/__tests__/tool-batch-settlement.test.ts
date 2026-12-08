@@ -339,6 +339,105 @@ describe('D3 batch side effects and terminal evidence', () => {
     expect(f.history.filter(message => message.role === 'tool').map(message => message.toolCallId)).toEqual(['before', 'after'])
   })
 
+  it('derives a non-empty summary question and preserves questions[] for multi-question ask_user calls', async () => {
+    const questions = [
+      { id: 'q1', header: '格式', question: '希望使用哪种导出格式？', options: [{ label: 'HTML' }, { label: 'PDF' }] },
+      { id: 'q2', header: '范围', question: '包含哪些章节？', options: [{ label: '摘要' }, { label: '明细' }], multiSelect: true },
+    ]
+    const f = fixture([{ id: 'ask-batch', name: 'ask_user', args: { questions } }])
+    const frames = await f.run()
+    expect(f.ctx.tools.execute).not.toHaveBeenCalled()
+    expect(f.ctx.onPending).toHaveBeenCalledWith(expect.objectContaining({
+      kind: 'ask',
+      requestId: 'ask-batch',
+      question: '希望使用哪种导出格式？（共 2 个问题）',
+      args: { questions },
+    }))
+    const permissionFrame = frames.find(frame => frame.startsWith('\x00__permission_request__'))
+    expect(permissionFrame).toBeDefined()
+    expect(JSON.parse(permissionFrame!.slice('\x00__permission_request__'.length))).toMatchObject({
+      kind: 'ask',
+      toolName: 'ask_user',
+      question: '希望使用哪种导出格式？（共 2 个问题）',
+      args: { questions },
+    })
+    expect(f.outcomes.at(-1)).toMatchObject({
+      status: 'blocked',
+      stopReason: 'needs_user',
+      error: { code: 'NEEDS_USER', message: '希望使用哪种导出格式？（共 2 个问题）' },
+    })
+  })
+
+  it('parks every waiting permission and ask_user call in one batch without dropping waiting siblings', async () => {
+    const f = fixture([
+      call('approve-cmd', 'execute_cmd'),
+      { id: 'ask-single', name: 'ask_user', args: { question: '选择构建模式？', options: [{ label: '开发' }, { label: '生产' }] } },
+      { id: 'ask-multi', name: 'ask_user', args: { question: '选择目标平台？', options: [{ label: 'macOS' }, { label: 'Windows' }], multiSelect: true } },
+      call('unstarted-read', 'read_file'),
+    ])
+    const stagedBatches: Pending[][] = []
+    const committedBatches: Pending[][] = []
+    f.ctx.tools.preflight = vi.fn(async name => name === 'execute_cmd'
+      ? { success: false, output: 'approval required', needsConfirmation: true, pendingAction: { type: 'exec_policy' } }
+      : undefined)
+    f.ctx.onPendingBatch = vi.fn(async list => { stagedBatches.push(list) })
+    f.ctx.commitPendingBatch = vi.fn(async list => { committedBatches.push(list) })
+
+    const frames = await f.run()
+    expect(f.ctx.tools.execute).not.toHaveBeenCalled()
+    expect(stagedBatches).toHaveLength(1)
+    expect(stagedBatches[0].map(item => [item.requestId, item.kind])).toEqual([
+      ['approve-cmd', 'permission'],
+      ['ask-single', 'ask'],
+      ['ask-multi', 'ask'],
+    ])
+    expect(committedBatches).toHaveLength(1)
+    expect(committedBatches[0].map(item => item.requestId)).toEqual(['approve-cmd', 'ask-single', 'ask-multi'])
+    expect(toolResults(frames).map(frame => frame.status)).toEqual(['waiting', 'waiting', 'waiting', 'interrupted'])
+    expect(f.history.filter(message => message.role === 'tool').map(message => message.toolCallId)).toEqual(['unstarted-read'])
+    const permissionFrames = frames
+      .filter(frame => frame.startsWith('\x00__permission_request__'))
+      .map(frame => JSON.parse(frame.slice('\x00__permission_request__'.length)))
+    expect(permissionFrames.map(frame => frame.requestId)).toEqual(['approve-cmd', 'ask-single', 'ask-multi'])
+    expect(f.outcomes.at(-1)).toMatchObject({ status: 'blocked', stopReason: 'permission' })
+  })
+
+  it('resumes every answered call in resumeToolCalls in order with per-item approval context', async () => {
+    const f = fixture([])
+    const observedApprovals: Array<{ currentToolCallId?: string; approvedToolCallId?: string; resumeId?: string }> = []
+    f.ctx.tools.execute = vi.fn(async (_name, _args, invocation) => {
+      observedApprovals.push({
+        currentToolCallId: invocation.currentToolCallId,
+        approvedToolCallId: invocation.approvedToolCallId,
+        resumeId: invocation.resumeToolCall?.toolCall.id,
+      })
+      return { success: true, output: `ran:${invocation.currentToolCallId}` }
+    })
+    f.ctx.resumeToolCalls = [
+      { toolCall: { id: 'cmd-1', name: 'execute_cmd', args: { command: 'echo 1' } }, messageId: 'm-1', decision: 'approved', output: 'approved' },
+      { toolCall: { id: 'ask-1', name: 'ask_user', args: { question: 'Q1' } }, messageId: 'm-2', decision: 'answered', output: '开发' },
+      { toolCall: { id: 'cmd-2', name: 'execute_cmd', args: { command: 'rm -rf .' } }, messageId: 'm-3', decision: 'rejected', output: 'rejected' },
+      { toolCall: { id: 'cmd-3', name: 'execute_cmd', args: { command: 'echo 3' } }, messageId: 'm-4', decision: 'approved', output: 'approved' },
+    ]
+    f.ctx.resumeToolCall = f.ctx.resumeToolCalls[0]
+
+    const frames = await f.run(null)
+    expect(observedApprovals).toEqual([
+      { currentToolCallId: 'cmd-1', approvedToolCallId: 'cmd-1', resumeId: 'cmd-1' },
+      { currentToolCallId: 'cmd-3', approvedToolCallId: 'cmd-3', resumeId: 'cmd-3' },
+    ])
+    expect(toolResults(frames).map(frame => [frame.toolCallId, frame.status, frame.output])).toEqual([
+      ['cmd-1', 'succeeded', 'ran:cmd-1'],
+      ['ask-1', 'succeeded', '开发'],
+      ['cmd-2', 'interrupted', '用户拒绝此操作，未执行'],
+      ['cmd-3', 'succeeded', 'ran:cmd-3'],
+    ])
+    expect(f.history.filter(message => message.role === 'tool').map(message => message.toolCallId)).toEqual([
+      'cmd-1', 'ask-1', 'cmd-2', 'cmd-3',
+    ])
+    expect(f.outcomes.at(-1)).toMatchObject({ status: 'succeeded' })
+  })
+
   it('only proven read-only calls overlap and unknown tools execute one by one', async () => {
     const f = fixture([call('r1', 'read_file'), call('r2', 'read_file'), call('w1'), call('w2')])
     f.ctx.tools.executionMode = name => name === 'read_file' ? 'readonly' : 'serial'

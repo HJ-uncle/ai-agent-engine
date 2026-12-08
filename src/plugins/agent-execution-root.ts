@@ -54,7 +54,7 @@ export async function assertPluginAgentController(tenantId: string, root: Awaite
 export async function executePluginAgentRoot(input: {
   root: RootRun; context: AgentContext; access: CapabilityAccess; boundSessionId: string;
   workspaceContext: NonNullable<PluginExecutionContext['workspaceContext']>; workspace: Readonly<WorkspaceBindingSnapshot>;
-  execution?: PluginExecutionContext; resumedPending?: RootPending;
+  execution?: PluginExecutionContext; resumedPending?: RootPending | RootPending[];
   onPending(pending: ReturnType<typeof publicPending>): Promise<void>;
   run(context: AgentContext): Promise<void>;
 }): Promise<void> {
@@ -80,22 +80,38 @@ export async function executePluginAgentRoot(input: {
     const seed = await readAdmissionSeed(getDb(), ctx, root.runId)
     ctx.history = admissionProjectingHistory(ctx.history, seed.anchor)
     installProductionCollaborationBoundary(ctx)
-    if (input.resumedPending) {
-      const pending = input.resumedPending
-      const sourceChoice = pending.pendingAction?.type === 'source_change' && resolveSourceChangeChoice(pending.pendingAction, pending.output) !== undefined
-      ctx.resumeToolCall = { toolCall: { id: pending.toolCallId, name: pending.toolName, args: pending.args }, messageId: pending.messageId ?? '',
-        decision: pending.kind === 'permission' ? pending.output === 'approved' || sourceChoice ? 'approved' : 'rejected' : 'answered',
-        output: pending.output, pendingAction: pending.pendingAction }
+    const resumedList = Array.isArray(input.resumedPending)
+      ? input.resumedPending
+      : input.resumedPending
+        ? [input.resumedPending]
+        : []
+    if (resumedList.length) {
+      ctx.resumeToolCalls = resumedList.map(pending => {
+        const sourceChoice = pending.pendingAction?.type === 'source_change' && resolveSourceChangeChoice(pending.pendingAction, pending.output) !== undefined
+        return {
+          toolCall: { id: pending.toolCallId, name: pending.toolName, args: pending.args },
+          messageId: pending.messageId ?? '',
+          decision: pending.kind === 'permission' ? pending.output === 'approved' || sourceChoice ? 'approved' : 'rejected' : 'answered',
+          output: pending.output,
+          pendingAction: pending.pendingAction,
+        }
+      })
+      ctx.resumeToolCall = ctx.resumeToolCalls[0]
     }
-    let candidate: Pending | undefined
-    ctx.onPending = pending => { candidate = structuredClone(pending) }
-    ctx.commitPending = async pending => {
-      if (!candidate || candidate.requestId !== pending.requestId) throw new Error('PENDING_CANDIDATE_MISMATCH')
-      const value = await rootRunStore.finishOwned(owner!, { status: 'waiting' }, candidate)
+    let candidates: Pending[] = []
+    ctx.onPending = pending => { candidates = [structuredClone(pending)] }
+    ctx.onPendingBatch = pendingList => { candidates = pendingList.map(item => structuredClone(item)) }
+    const commitPendingList = async (pendingList: Pending[]) => {
+      if (candidates.length !== pendingList.length || pendingList.some((item, index) => candidates[index]?.requestId !== item.requestId)) {
+        throw new Error('PENDING_CANDIDATE_MISMATCH')
+      }
+      const value = await rootRunStore.finishOwned(owner!, { status: 'waiting' }, candidates)
       parked = value.status === 'waiting'; settled = true
       if (!parked) throw new Error('PENDING_EXECUTION_CANCELLED')
-      await input.onPending(publicPending(candidate))
+      for (const candidate of candidates) await input.onPending(publicPending(candidate))
     }
+    ctx.commitPending = pending => commitPendingList([pending])
+    ctx.commitPendingBatch = pendingList => commitPendingList(pendingList)
     const observer = ctx.runObserver
     ctx.runObserver = { ...observer, onOutcome: async outcome => {
       if (!settled) {

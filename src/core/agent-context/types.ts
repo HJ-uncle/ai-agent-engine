@@ -158,6 +158,13 @@ export interface ConversationHistory {
   getHistory(ctx: Pick<AgentContext, 'tenantId' | 'sessionId' | 'inheritContext'>): Promise<Message[]>
   /** Returns ALL stored messages without any windowing/truncation. */
   getFullHistory(ctx: Pick<AgentContext, 'tenantId' | 'sessionId'>): Promise<Message[]>
+  /** Whether the target session already contains durable history rows. */
+  hasSessionHistory?(ctx: Pick<AgentContext, 'tenantId' | 'sessionId'>): Promise<boolean>
+  /** Atomically populate a brand-new forked session with remapped messages. Rejects if target already has history. */
+  writeForkedSession?(
+    ctx: Pick<AgentContext, 'tenantId' | 'sessionId'>,
+    messages: Array<Message & { conversationId?: string }>,
+  ): Promise<void>
   /** Only current model-projection anchors qualify; archived or deleted dispatches do not. */
   getActiveToolCallAnchor?(ctx: Pick<AgentContext, 'tenantId' | 'sessionId'>,
     key: ConversationToolCallAnchor): Promise<ConversationToolCallAnchor | null>
@@ -358,6 +365,8 @@ export interface AgentContext {
   jsonlDelivery?: import('../collaboration/jsonl-react-boundary.js').JSONLReActBoundary
   /** Candidate notification is separate from the answerable durable commit. */
   commitPending?: (pending: Pending) => void | Promise<void>
+  /** Atomic batch commit when multiple calls in one batch wait for user input. */
+  commitPendingBatch?: (pending: Pending[]) => void | Promise<void>
   /** A current trusted HTTP authority snapshot; not persisted in continuation profiles. */
   browserAuthority?: import('../browser-authority.js').BrowserHostAuthority
   /** Native host routing uses server authentication; never accept this from model/user args. */
@@ -373,7 +382,9 @@ export interface AgentContext {
   userMessageId?: string
   assistantMessageId?: string
   onPending?: (pending: Pending) => void | Promise<void>
+  onPendingBatch?: (pending: Pending[]) => void | Promise<void>
   resumeToolCall?: ResumeToolCall
+  resumeToolCalls?: ResumeToolCall[]
   approvedToolCallId?: string
   cwd?: string
   projectRoot?: string
@@ -432,6 +443,7 @@ export interface CreateAgentContextOptions {
   executionAttemptId?: string
   executionContinuation?: Readonly<ExecutionContinuation>
   commitPending?: (pending: Pending) => void | Promise<void>
+  commitPendingBatch?: (pending: Pending[]) => void | Promise<void>
   browserAuthority?: import('../browser-authority.js').BrowserHostAuthority
   browserPrincipal?: Readonly<BrowserPrincipal>
   managementPrincipal?: Readonly<AuthContext>
@@ -442,7 +454,9 @@ export interface CreateAgentContextOptions {
   userMessageId?: string
   assistantMessageId?: string
   onPending?: (pending: Pending) => void | Promise<void>
+  onPendingBatch?: (pending: Pending[]) => void | Promise<void>
   resumeToolCall?: ResumeToolCall
+  resumeToolCalls?: ResumeToolCall[]
   approvedToolCallId?: string
   cwd?: string
   projectRoot?: string

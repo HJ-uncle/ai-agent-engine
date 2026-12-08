@@ -534,6 +534,67 @@ export class SessionMediaAssetStore {
     return result.rows.length ? rowToRecord(result.rows[0]) : null
   }
 
+  async cloneRecordForSession(
+    tenantId: string,
+    sourceSessionId: string,
+    sourceAssetId: string,
+    targetSessionId: string,
+    overrides: { sourceResultRunId?: string; sourceResultAssetId?: string } = {},
+  ): Promise<MediaAssetRecord | null> {
+    await ready(this.db)
+    const source = await this.getById(tenantId, sourceSessionId, sourceAssetId)
+    if (!source) return null
+    const assetId = randomUUID()
+    const createdAt = Date.now()
+    const sourceResultRunId = overrides.sourceResultRunId ?? source.sourceResultRunId
+    const sourceResultAssetId = overrides.sourceResultAssetId ?? source.sourceResultAssetId
+    await this.db.execute({
+      sql: `INSERT INTO session_media_assets (
+        asset_id, tenant_id, session_id, kind, role, name, mime_type, size_bytes, sha256,
+        duration_ms, width, height, fps, has_audio, source_job_id, source_node_id,
+        source_result_run_id, source_result_asset_id, metadata, created_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      args: [
+        assetId,
+        tenantId,
+        targetSessionId,
+        source.kind,
+        source.role,
+        source.name,
+        source.mimeType,
+        source.sizeBytes,
+        source.sha256,
+        source.durationMs ?? null,
+        source.width ?? null,
+        source.height ?? null,
+        source.fps ?? null,
+        source.hasAudio === undefined ? null : Number(source.hasAudio),
+        source.sourceJobId ?? null,
+        source.sourceNodeId ?? null,
+        sourceResultRunId ?? null,
+        sourceResultAssetId ?? null,
+        source.metadata ? JSON.stringify(source.metadata) : null,
+        createdAt,
+      ],
+    })
+    return {
+      ...source,
+      assetId,
+      sessionId: targetSessionId,
+      ...(sourceResultRunId ? { sourceResultRunId } : {}),
+      ...(sourceResultAssetId ? { sourceResultAssetId } : {}),
+      createdAt,
+    }
+  }
+
+  async deleteForSession(tenantId: string, sessionId: string): Promise<void> {
+    await ready(this.db)
+    await this.db.execute({
+      sql: `DELETE FROM session_media_assets WHERE tenant_id = ? AND session_id = ?`,
+      args: [tenantId, sessionId],
+    })
+  }
+
   async resolveLocalFile(tenantId: string, sessionId: string, assetId: string): Promise<{ record: MediaAssetRecord; filePath: string }> {
     const record = await this.getById(tenantId, sessionId, assetId)
     if (!record) {

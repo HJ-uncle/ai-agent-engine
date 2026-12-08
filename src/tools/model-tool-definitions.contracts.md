@@ -40,7 +40,7 @@ MCP、用户工具、同名扩展、输出 schema、执行函数、preflight、�
 | execute_cmd | command 仅程序/路径；args 逐项原文、不额外 shell 引号；源码跟 -e/-c，管道/重定向须明确 shell；默认前台，watch 后台；jobId 不是成功；timeout/cwd 默认和策略；changes 有界且可能含并发编辑，不代表所有副作用可撤回；重启不接管/重跑。 |
 | command_output | 本会话 jobId；cursor=0 后将 nextCursor/nextOffset 原样作为 cursor/cursorOffset 续读；UTF-8 字节偏移不按 JS 字符数换算；序列化回执受调用总预算约束；输出不代表退出，运行中不重复启动。 |
 | cancel_command | 本会话 jobId、可追踪子进程；等待核实终态，已结束任务不重跑。 |
-| ask_user | 复杂任务的必要关键选择；至少两个具体可执行选项；不能只给其他/继续；普通/开放问题用正常正文。 |
+| ask_user | 复杂任务的必要关键选择；至少两个具体可执行选项；不能只给其他/继续；同轮多个独立问题合并为单次 `questions` 数组（1–8 题）调用，与顶层 `question`/`options`/`multiSelect` 互斥；普通/开放问题用正常正文。 |
 | remember | 当前记忆范围；完整简洁内容、原类型枚举、3–5 tags、情感效价 -1..1 与触发情境。 |
 | recall | 当前记忆范围、按 tags 检索；可选 keyword 字面区分大小写筛选、limit/offset 分页，真实ID及scope，hasMore/nextOffset，独立副本不隐藏。 |
 | list_memories | 当前范围近期更新节点、默认数量 10；可选 keyword/offset，分页直到末页；删除一批后从0重查，不跳过移动到前页的节点。 |

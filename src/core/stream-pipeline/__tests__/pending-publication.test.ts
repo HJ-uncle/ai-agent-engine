@@ -43,6 +43,8 @@ describe('public pending display versus private approval authority', () => {
     expect(publicPending(ask)).toEqual(expected)
     expect(publicPending(permission())).toEqual({ ...permission(), pendingAction: undefined })
     expect(Object.hasOwn(publicPending(permission()), 'pendingAction')).toBe(false)
+    const tagged = { ...permission(), parkedAttemptId: 'attempt-internal' }
+    expect(Object.hasOwn(publicPending(tagged), 'parkedAttemptId')).toBe(false)
     const wire = pendingWireFrames(permission(), { sessionId: 'session' })
     expect(wire.join('')).not.toContain('sealed body')
     expect(JSON.parse(wire[0].slice('\x00__ask_user__'.length))).not.toHaveProperty('command')

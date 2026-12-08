@@ -48,8 +48,8 @@ function displayArgs(args: Record<string, unknown>, limit: number): { args: Reco
 
 /** Preserve every interaction and all ordinary questions/answers. Only permission
  * display bodies are summarized; never send private pendingAction over SSE/HTTP. */
-export function publicPending(pending: Pending & { description?: string }): DisplayPending {
-  const { pendingAction: _privateAction, ...display } = pending
+export function publicPending(pending: Pending & { description?: string; parkedAttemptId?: string }): DisplayPending {
+  const { pendingAction: _privateAction, parkedAttemptId: _parkedAttemptId, ...display } = pending
   if (pending.kind === 'ask') return structuredClone(display)
   const answered = pending.status === 'answered'
   const args = displayArgs(pending.args, answered ? 2048 : 12288)

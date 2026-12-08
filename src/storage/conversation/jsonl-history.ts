@@ -969,6 +969,78 @@ export class JSONLConversationHistory implements ConversationHistory {
     return state.messages
   }
 
+  async hasSessionHistory(ctx: Ctx): Promise<boolean> {
+    const state = await this.loadSession(ctx)
+    return state.messages.length > 0 || state.archiveIds.size > 0
+  }
+
+  async writeForkedSession(ctx: Ctx, messages: Array<Message & { conversationId?: string }>): Promise<void> {
+    const key = this.sessionKey(ctx)
+    const file = this.filePath(ctx)
+    const migrated = this.migratedPath(ctx)
+    return this.enqueue(key, async () => {
+      this.tombstones.delete(key)
+      const existing = await this.loadSession(ctx)
+      if (existing.messages.length > 0 || existing.archiveIds.size > 0) {
+        throw Object.assign(new Error('Target session already exists'), { statusCode: 409 })
+      }
+      await fs.promises.mkdir(path.dirname(file), { recursive: true })
+      const tmp = `${file}.${crypto.randomUUID()}.tmp`
+      this.assertNotSymbolicLink(tmp, 'Conversation fork temporary file')
+      const isSidechain = ctx.sessionId.startsWith('subagent-') || Boolean((ctx as Partial<AgentContext>).parentSessionId)
+      const lines: string[] = []
+      let seq = 1
+      let parentUuid: string | null = null
+      for (const msg of messages) {
+        const isCompactSummary = msg.role === 'system' && msg.metadata?.isCompactSummary === true
+        if (isCompactSummary) {
+          const rawContent = typeof msg.content === 'string' ? msg.content : JSON.stringify(msg.content)
+          const summaryText = rawContent.replace(/^【历史上下文摘要】/, '')
+          const summaryRow: JsonlRow = {
+            uuid: msg.id || crypto.randomUUID(),
+            parentUuid: null,
+            type: 'summary',
+            timestamp: new Date(msg.createdAt ?? Date.now()).toISOString(),
+            sessionId: ctx.sessionId,
+            tenantId: ctx.tenantId,
+            isSidechain,
+            dbSeq: seq++,
+            summary: summaryText,
+            leafSeq: 0,
+            transcriptPath: file,
+          }
+          lines.push(JSON.stringify(summaryRow))
+          continue
+        }
+        const uuid = msg.id || crypto.randomUUID()
+        const convId = msg.conversationId
+        const row: JsonlRow = {
+          uuid,
+          parentUuid,
+          type: msg.role,
+          timestamp: new Date(msg.createdAt ?? Date.now()).toISOString(),
+          sessionId: ctx.sessionId,
+          tenantId: ctx.tenantId,
+          isSidechain,
+          dbSeq: seq++,
+          payload: this.messageToPayload({ ...msg, id: uuid }),
+          ...(typeof convId === 'string' ? { conversationId: convId } : {}),
+        }
+        lines.push(await this.blobs.encode(row))
+        parentUuid = uuid
+      }
+      try {
+        await fs.promises.writeFile(tmp, lines.length ? lines.join('\n') + '\n' : '', 'utf8')
+        await fs.promises.rename(tmp, file)
+        await fs.promises.rm(migrated, { force: true }).catch(() => {})
+      } catch (error) {
+        await fs.promises.rm(tmp, { force: true }).catch(() => {})
+        throw error
+      }
+      this.invalidate(ctx)
+    })
+  }
+
   async getActiveToolCallAnchor(ctx: Ctx, key: ConversationToolCallAnchor): Promise<ConversationToolCallAnchor | null> {
     if (!key.messageId || !key.toolCallId || typeof key.conversationId !== 'string') return null
     const file = this.filePath(ctx)

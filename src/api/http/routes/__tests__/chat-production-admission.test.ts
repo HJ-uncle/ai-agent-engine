@@ -310,4 +310,162 @@ describe.each(['jsonl', 'sqlite'])('%s actual production creator admission', bac
       expect(replay.statusCode).toBe(200); expect(calls).toHaveLength(4)
     } else expect(JSON.parse(seed.receiptJson).provenance).toMatchObject(mode === 'cron' ? { kind: 'cron', runId: occurrenceId } : { kind: 'legacy-chat' })
   })
+
+  it('parks multiple waiting calls in one /chat batch, receipts partial answers, and resumes once all are answered', async () => {
+    vi.stubEnv('HISTORY_BACKEND', backend)
+    vi.stubEnv('DEFAULT_SECURITY_MODE', 'safe')
+    const parseSseRuns = (raw: string) => raw
+      .split('\n')
+      .filter(line => line.startsWith('data: ') && line !== 'data: [DONE]')
+      .map(line => JSON.parse(line.slice(6)))
+      .filter(payload => payload && typeof payload === 'object' && 'run' in payload)
+      .map(payload => payload.run)
+    const markerFile = path.join(directory, 'approved-cmd-marker.txt')
+    let turnCall = 0
+    vi.mocked(modelResolver.createAdapterFromResolved).mockImplementation(config => ({
+      provider: 'fixture',
+      model: config.model,
+      countTokens: text => Math.ceil(text.length / 4),
+      complete: async () => { throw new Error('UNEXPECTED_COMPLETION') },
+      async *stream(messages, options) {
+        if (!options?.tools?.some(tool => tool.name === 'execute_cmd')) {
+          yield { done: true, finishReason: 'tool_calls', toolCalls: [{ id: 'load-exec', index: 0, name: 'load_tools', args: JSON.stringify({ names: ['execute_cmd'] }) }] }
+          return
+        }
+        calls.push(messages)
+        turnCall += 1
+        if (turnCall === 1) {
+          yield {
+            done: true,
+            finishReason: 'tool_calls',
+            toolCalls: [
+              {
+                id: 'batch-cmd-1',
+                index: 0,
+                name: 'execute_cmd',
+                args: JSON.stringify({
+                  command: 'node',
+                  args: ['-e', `require('node:fs').writeFileSync(${JSON.stringify(markerFile)}, 'ran-after-all-answers')`],
+                }),
+              },
+              {
+                id: 'batch-ask-1',
+                index: 1,
+                name: 'ask_user',
+                args: JSON.stringify({
+                  question: '选择环境？',
+                  options: [{ label: '测试' }, { label: '生产' }],
+                }),
+              },
+              {
+                id: 'batch-ask-2',
+                index: 2,
+                name: 'ask_user',
+                args: JSON.stringify({
+                  question: '需要哪些检查？',
+                  options: [{ label: '单测' }, { label: '构建' }],
+                  multiSelect: true,
+                }),
+              },
+            ],
+          }
+          return
+        }
+        const toolMessages = messages.filter(message => message.role === 'tool')
+        expect(toolMessages.map(message => message.toolCallId)).toEqual(['batch-cmd-1', 'batch-ask-1', 'batch-ask-2'])
+        expect(toolMessages.find(message => message.toolCallId === 'batch-ask-1')?.content).toBe('测试')
+        expect(toolMessages.find(message => message.toolCallId === 'batch-ask-2')?.content).toBe('单测,构建')
+        yield { done: true, finishReason: 'stop', content: 'MULTI_PENDING_RESUMED_OK' }
+      },
+    }))
+
+    await app.register(chatRoutes, { liveChildRecovery: true, newStreamPublication: true, durableChildRecovery: true })
+    const sessionId = `multi-pending-${backend}`
+    workspaceManager.bind({ tenantId: tenant, sessionId }, directory)
+
+    const initialResponse = await app.inject({
+      method: 'POST',
+      url: '/chat',
+      headers,
+      payload: {
+        sessionId,
+        message: '执行命令并确认两项配置',
+        model: 'scripted-only',
+        workspacePaths: [directory],
+        memoryScope: 'off',
+        thinkingMode: false,
+        skills: [],
+        mcpServers: [],
+        knowledgeBases: [],
+      },
+    })
+    expect(initialResponse.statusCode, initialResponse.body).toBe(200)
+    expect(fs.existsSync(markerFile)).toBe(false)
+    expect(calls).toHaveLength(1)
+
+    const parked = (await rootRunStore.list(tenant, sessionId))[0]
+    expect(parked.status).toBe('waiting')
+    expect(parked.pending.map(item => [item.requestId, item.kind, item.status])).toEqual([
+      ['batch-cmd-1', 'permission', 'pending'],
+      ['batch-ask-1', 'ask', 'pending'],
+      ['batch-ask-2', 'ask', 'pending'],
+    ])
+    const parkedAttemptId = parked.attemptId
+
+    const answer1 = await app.inject({
+      method: 'POST',
+      url: '/chat',
+      headers,
+      payload: {
+        sessionId,
+        message: '',
+        toolResponse: { runId: parked.runId, requestId: 'batch-ask-1', toolCallId: 'batch-ask-1', name: 'ask_user', output: '测试' },
+      },
+    })
+    expect(answer1.statusCode, answer1.body).toBe(200)
+    expect(fs.existsSync(markerFile)).toBe(false)
+    expect(calls).toHaveLength(1)
+    const runAfter1 = parseSseRuns(answer1.body).at(-1)
+    expect(runAfter1).toMatchObject({ runId: parked.runId, status: 'waiting', attemptId: parkedAttemptId })
+    expect(runAfter1.pending.map((item: { requestId: string; status: string }) => [item.requestId, item.status])).toEqual([
+      ['batch-cmd-1', 'pending'],
+      ['batch-ask-1', 'answered'],
+      ['batch-ask-2', 'pending'],
+    ])
+
+    const answer2 = await app.inject({
+      method: 'POST',
+      url: '/chat',
+      headers,
+      payload: {
+        sessionId,
+        message: '',
+        toolResponse: { runId: parked.runId, requestId: 'batch-cmd-1', toolCallId: 'batch-cmd-1', name: 'execute_cmd', output: 'approved' },
+      },
+    })
+    expect(answer2.statusCode, answer2.body).toBe(200)
+    expect(fs.existsSync(markerFile)).toBe(false)
+    expect(calls).toHaveLength(1)
+    const runAfter2 = parseSseRuns(answer2.body).at(-1)
+    expect(runAfter2).toMatchObject({ runId: parked.runId, status: 'waiting', attemptId: parkedAttemptId })
+
+    const answer3 = await app.inject({
+      method: 'POST',
+      url: '/chat',
+      headers,
+      payload: {
+        sessionId,
+        message: '',
+        toolResponse: { runId: parked.runId, requestId: 'batch-ask-2', toolCallId: 'batch-ask-2', name: 'ask_user', output: '单测,构建' },
+      },
+    })
+    expect(answer3.statusCode, answer3.body).toBe(200)
+    expect(answer3.body).toContain('MULTI_PENDING_RESUMED_OK')
+    expect(calls).toHaveLength(2)
+    expect(fs.existsSync(markerFile)).toBe(true)
+    expect(fs.readFileSync(markerFile, 'utf8')).toBe('ran-after-all-answers')
+    const finished = (await rootRunStore.list(tenant, sessionId))[0]
+    expect(finished.status).toBe('succeeded')
+    expect(finished.attemptId).not.toBe(parkedAttemptId)
+  })
 })

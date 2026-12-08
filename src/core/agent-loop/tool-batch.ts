@@ -15,6 +15,7 @@ export interface RegisteredToolCall {
 export interface BatchExecution {
   results: ToolResult[]
   pending?: Pending
+  pendingList?: Pending[]
   yieldedForUserInput?: boolean
   /** Propagate after all announced calls have durable terminal receipts. */
   inputCheckError?: unknown
@@ -37,10 +38,24 @@ function invocationContext(ctx: AgentContext, item: RegisteredToolCall): AgentCo
   return { ...ctx, currentToolCallId: item.call.id, currentMessageId: item.messageId }
 }
 
+function askQuestionSummary(args: Record<string, unknown>): string {
+  if (typeof args.question === 'string' && args.question.trim()) return args.question
+  if (Array.isArray(args.questions)) {
+    const prompts = args.questions
+      .map(entry => (entry && typeof entry === 'object' && !Array.isArray(entry) && typeof (entry as Record<string, unknown>).question === 'string')
+        ? String((entry as Record<string, unknown>).question).trim()
+        : '')
+      .filter(Boolean)
+    if (prompts.length === 1) return prompts[0]
+    if (prompts.length > 1) return `${prompts[0]}（共 ${prompts.length} 个问题）`
+  }
+  return ''
+}
+
 function pendingFor(item: RegisteredToolCall, result: ToolResult): Pending {
   const { call, messageId } = item
   const ask = call.name === 'ask_user'
-  const question = ask ? String(call.args.question ?? '')
+  const question = ask ? askQuestionSummary(call.args)
     : result.pendingAction?.type === 'source_change'
       ? String(result.pendingAction.reason ?? result.output)
       : `安全策略拦截了此操作，是否允许执行？\n原因：${result.pendingAction?.reason ?? result.output}`
@@ -135,12 +150,20 @@ export async function executeToolBatch(items: RegisteredToolCall[], ctx: AgentCo
     }
   }
 
+  const collectWaitingIndexes = (): number[] => {
+    const indexes: number[] = []
+    for (let index = 0; index < items.length; index++) {
+      if (results[index]?.status === 'waiting') indexes.push(index)
+    }
+    return indexes
+  }
+
   // Preflight awaits may admit steering while preparing an old approval. No
   // operation has run yet, so defer that approval with the unstarted batch.
   const afterPreflight = await deferUnstarted()
   if (afterPreflight) return afterPreflight
-  let waitingIndex = results.findIndex(result => result?.status === 'waiting')
-  if (waitingIndex === -1) {
+  let waitingIndexes = collectWaitingIndexes()
+  if (waitingIndexes.length === 0) {
     let deliveryStaged = false
     for (let index = 0; index < items.length;) {
       if (results[index]) { index++; continue }
@@ -166,19 +189,20 @@ export async function executeToolBatch(items: RegisteredToolCall[], ctx: AgentCo
         && results[i]?.success && Array.isArray(items[i].call.args.items)) {
         deliveryStaged = (items[i].call.args.items as unknown[]).length > 0
       }
-      waitingIndex = results.findIndex(result => result?.status === 'waiting')
-      if (waitingIndex !== -1) break
+      waitingIndexes = collectWaitingIndexes()
+      if (waitingIndexes.length > 0) break
     }
   }
 
-  if (waitingIndex !== -1 && !ctx.signal?.aborted) {
-    const pending = pendingFor(items[waitingIndex], results[waitingIndex]!)
+  if (waitingIndexes.length > 0 && !ctx.signal?.aborted) {
+    const waitingSet = new Set(waitingIndexes)
+    const pendingList = waitingIndexes.map(index => pendingFor(items[index], results[index]!))
     for (let index = 0; index < items.length; index++) {
-      if (index !== waitingIndex && (!results[index] || results[index]?.status === 'waiting')) {
+      if (!waitingSet.has(index) && !results[index]) {
         results[index] = statusResult('interrupted', '本轮等待用户应答，此工具未执行；继续后可重新规划')
       }
     }
-    return { results: results as ToolResult[], pending }
+    return { results: results as ToolResult[], pending: pendingList[0], pendingList }
   }
   return {
     results: items.map((_item, index) => results[index]?.status === 'waiting'

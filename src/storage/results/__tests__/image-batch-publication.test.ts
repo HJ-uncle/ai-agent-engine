@@ -141,7 +141,7 @@ async function finish() {
   await roots.finishOwned(ctx.executionOwner!, { status: 'succeeded', stopReason: 'completed' })
   return result
 }
-it('按实际输入和精确 prompt 保存三帧，逐帧即可读取，普通文本收尾与重启不覆盖身份', async () => {
+it('按实际输入和精确 prompt 保存超过三帧，逐帧即可读取，普通文本收尾与重启不覆盖身份', async () => {
   const elder = await append(1, 'original actor')
   await finish()
   await admit()
@@ -162,7 +162,9 @@ it('按实际输入和精确 prompt 保存三帧，逐帧即可读取，普通�
     modelId: 'gpt-image-1',
     displayName: '默认出图',
   })
-  const last = await append(3, 'A separate image, no reference.')
+  const third = await append(3, 'A separate image, no reference.')
+  const fourth = await append(4, '第四帧：老人转身望向海面。', [await store.latestGeneratedImage(ctx)], 'frame-4.png')
+  const last = await append(5, '第五帧：夕阳落在栈桥尽头。', [], 'frame-5.png')
   expect(last.imageModel).toEqual({ modelId: 'gpt-image-1', displayName: '默认出图' })
   expect(last.items.map((x) => x.imageFrame)).toEqual([
     {
@@ -172,10 +174,17 @@ it('按实际输入和精确 prompt 保存三帧，逐帧即可读取，普通�
     },
     { index: 2, prompt: '同一机位：老人向镜头走来。', inputAssetIds: [last.imageInputs![1].assetId] },
     { index: 3, prompt: 'A separate image, no reference.', inputAssetIds: [] },
+    { index: 4, prompt: '第四帧：老人转身望向海面。', inputAssetIds: [last.imageInputs![2].assetId] },
+    { index: 5, prompt: '第五帧：夕阳落在栈桥尽头。', inputAssetIds: [] },
   ])
-  expect(last.imageInputs!.map((x) => x.sourceImage)).toEqual([base.sourceImage, next.sourceImage])
+  expect(last.imageInputs!.map((x) => x.sourceImage)).toEqual([
+    base.sourceImage,
+    next.sourceImage,
+    { runId: run.runId, assetId: third.items[2].assetId },
+  ])
   expect(two.items.map((x) => x.assetId)).toEqual(last.items.slice(0, 2).map((x) => x.assetId))
-  await expect(append(4, 'over')).rejects.toThrow()
+  expect(fourth.items).toHaveLength(4)
+  await expect(append(0, 'invalid index')).rejects.toThrow()
   const finished = await finish()
   expect(finished.items).toEqual(last.items)
   expect(finished.imageModel).toEqual({ modelId: 'gpt-image-1', displayName: '默认出图' })
@@ -183,7 +192,7 @@ it('按实际输入和精确 prompt 保存三帧，逐帧即可读取，普通�
   await admit()
   expect((await store.latestGeneratedImage(ctx)).sourceImage).toEqual({
     runId: last.runId,
-    assetId: last.items[2].assetId,
+    assetId: last.items[4].assetId,
   })
 })
 it.each(['failed', 'cancelled'] as const)(

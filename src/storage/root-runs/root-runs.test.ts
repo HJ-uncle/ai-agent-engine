@@ -195,6 +195,51 @@ describe('durable root run identity and pending claims', () => {
     expect(await store.update('tenant', run.runId, { status: 'waiting' })).toBeNull()
     expect((await store.get('tenant', run.runId))!.status).toBe('cancelled')
   })
+
+  it('records multi-pending answers step-by-step and resumes only the current parked batch once all items are answered', async () => {
+    const run = await store.create('tenant', 'multi-pending-session', 'model-A', ['workspace-A'], { model: 'model-A' })
+    const initialAttempt = (await store.get('tenant', run.runId))!.attemptId
+    const p1 = { ...pending, requestId: 'cmd-1', toolCallId: 'cmd-1' }
+    const p2 = { requestId: 'ask-1', toolCallId: 'ask-1', kind: 'ask' as const, toolName: 'ask_user', args: { question: 'Q1', options: [{ label: 'A' }, { label: 'B' }] }, question: 'Q1' }
+    const p3 = { requestId: 'ask-2', toolCallId: 'ask-2', kind: 'ask' as const, toolName: 'ask_user', args: { question: 'Q2', options: [{ label: 'C' }, { label: 'D' }] }, question: 'Q2' }
+
+    const parked = await store.pending('tenant', run.runId, [p1, p2, p3], initialAttempt)
+    expect(parked?.status).toBe('waiting')
+    expect(parked?.pending.map(item => item.requestId)).toEqual(['cmd-1', 'ask-1', 'ask-2'])
+    expect(parked?.pending.every(item => !Object.hasOwn(item, 'parkedAttemptId'))).toBe(true)
+
+    const prepared = vi.fn()
+    const first = await store.answer('tenant', 'multi-pending-session', run.runId, 'ask-2', 'ask-2', 'ask_user', 'C', undefined, prepared)
+    expect(first).toMatchObject({ duplicate: false, readyToResume: false, batchAnswers: [], run: { status: 'waiting', attemptId: initialAttempt } })
+    expect(prepared).not.toHaveBeenCalled()
+
+    const duplicateFirst = await store.answer('tenant', 'multi-pending-session', run.runId, 'ask-2', 'ask-2', 'ask_user', 'C', undefined, prepared)
+    expect(duplicateFirst).toMatchObject({ duplicate: true, readyToResume: false, batchAnswers: [], run: { status: 'waiting', attemptId: initialAttempt } })
+
+    const second = await store.answer('tenant', 'multi-pending-session', run.runId, 'cmd-1', 'cmd-1', 'execute_cmd', 'approved', undefined, prepared)
+    expect(second).toMatchObject({ duplicate: false, readyToResume: false, batchAnswers: [], run: { status: 'waiting', attemptId: initialAttempt } })
+    expect(prepared).not.toHaveBeenCalled()
+
+    const final = await store.answer('tenant', 'multi-pending-session', run.runId, 'ask-1', 'ask-1', 'ask_user', 'A', undefined, prepared)
+    expect(final.duplicate).toBe(false)
+    expect(final.readyToResume).toBe(true)
+    expect(final.run.status).toBe('running')
+    expect(final.run.attemptId).not.toBe(initialAttempt)
+    expect(prepared).toHaveBeenCalledWith(run.runId, final.run.attemptId)
+    expect(final.batchAnswers.map(item => [item.requestId, item.output])).toEqual([
+      ['cmd-1', 'approved'],
+      ['ask-1', 'A'],
+      ['ask-2', 'C'],
+    ])
+
+    // Parking a second batch on the resumed attempt must isolate batchAnswers to the new batch only.
+    const nextAttempt = (await store.get('tenant', run.runId))!.attemptId
+    const p4 = { requestId: 'ask-3', toolCallId: 'ask-3', kind: 'ask' as const, toolName: 'ask_user', args: { question: 'Q3', options: [{ label: 'X' }, { label: 'Y' }] }, question: 'Q3' }
+    await store.pending('tenant', run.runId, [p4], nextAttempt)
+    const secondBatchFinal = await store.answer('tenant', 'multi-pending-session', run.runId, 'ask-3', 'ask-3', 'ask_user', 'X')
+    expect(secondBatchFinal.readyToResume).toBe(true)
+    expect(secondBatchFinal.batchAnswers.map(item => [item.requestId, item.output])).toEqual([['ask-3', 'X']])
+  })
 })
 
 describe('history serialization across instances', () => {

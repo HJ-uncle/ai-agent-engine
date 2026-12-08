@@ -1,5 +1,5 @@
 import { createHash, randomUUID } from 'node:crypto'
-import { MAX_IMAGE_BATCH, type ImageBatchProgress, type ImageFramePlan, type ImageFrameState } from '../../core/image-generation/batch-plan.js'
+import type { ImageBatchProgress, ImageFramePlan, ImageFrameState } from '../../core/image-generation/batch-plan.js'
 
 import type { Client } from '@libsql/client'
 import { getDb, getDbEpoch } from '../sqlite/db.js'
@@ -60,6 +60,8 @@ export interface RootPending {
   options?: unknown[]
   status: 'pending' | 'answered'
   output?: string
+  /** Private attempt tag grouping items parked together in one tool batch; stripped by publicPending(). */
+  parkedAttemptId?: string
 }
 /** Public composer settings only; inline definitions and connection secrets stay private. */
 export interface RootRunRequestConfig {
@@ -116,7 +118,7 @@ export interface RootRun {
   serverAdmissionReceipt?: ServerAdmissionReceipt
   continuationReceipt?: RootContinuationReceipt
 }
-interface StoredRun extends RootRun { request: Record<string, unknown>; attemptId: string; delegatedImageClaimed?: boolean; imageClaims?: Array<{ call: string; plan: string; attempt: string }> }
+export interface StoredRun extends RootRun { request: Record<string, unknown>; attemptId: string; delegatedImageClaimed?: boolean; imageClaims?: Array<{ call: string; plan: string; attempt: string }> }
 const schemas = new WeakMap<Client, Promise<void>>()
 const recovered = new WeakMap<Client, Promise<void>>()
 
@@ -238,6 +240,35 @@ export class RootRunStore {
     const db = await this.ready()
     const rows = await db.execute({ sql: 'SELECT seq,state FROM root_runs WHERE tenant_id=? AND session_id=? ORDER BY seq', args: [tenantId, sessionId] })
     return rows.rows.map(row => this.public({ ...JSON.parse(String(row.state)), seq: Number(row.seq) }))
+  }
+
+  async listStored(tenantId: string, sessionId: string): Promise<StoredRun[]> {
+    const db = await this.ready()
+    const rows = await db.execute({ sql: 'SELECT seq,state FROM root_runs WHERE tenant_id=? AND session_id=? ORDER BY seq', args: [tenantId, sessionId] })
+    return rows.rows.map(row => ({ ...JSON.parse(String(row.state)), seq: Number(row.seq) }))
+  }
+
+  async hasSessionRuns(tenantId: string, sessionId: string): Promise<boolean> {
+    const db = await this.ready()
+    const rows = await db.execute({ sql: 'SELECT 1 FROM root_runs WHERE tenant_id=? AND session_id=? LIMIT 1', args: [tenantId, sessionId] })
+    return rows.rows.length > 0
+  }
+
+  async insertClonedRuns(tenantId: string, sessionId: string, runs: StoredRun[]): Promise<void> {
+    if (!runs.length) return
+    const db = await this.ready()
+    await withCronWrite(db, async tx => {
+      const existing = await tx.execute({ sql: 'SELECT 1 FROM root_runs WHERE tenant_id=? AND session_id=? LIMIT 1', args: [tenantId, sessionId] })
+      if (existing.rows.length > 0) {
+        throw Object.assign(new Error('Target session already has runs'), { statusCode: 409 })
+      }
+      for (const run of runs) {
+        await tx.execute({
+          sql: 'INSERT INTO root_runs(tenant_id,session_id,run_id,turn_id,state) VALUES(?,?,?,?,?)',
+          args: [tenantId, sessionId, run.runId, run.turnId, JSON.stringify(run)],
+        })
+      }
+    })
   }
 
   /**
@@ -484,7 +515,7 @@ export class RootRunStore {
     callId: string,
     plan: readonly ImageFramePlan[]
   ): Promise<{ run: RootRun; first: number }> {
-    if (!callId || plan.length < 1 || plan.length > MAX_IMAGE_BATCH) throw new Error('INVALID_IMAGE_PLAN')
+    if (!callId || plan.length < 1) throw new Error('INVALID_IMAGE_PLAN')
     const digest = (value: string) => createHash('sha256').update(value).digest('hex'),
       call = digest(callId),
       fingerprint = digest(JSON.stringify(plan.map((f) => [f.prompt, !!f.useLastImage, ...(f.referencePaths?.length ? [f.referencePaths] : [])])))
@@ -497,7 +528,6 @@ export class RootRunStore {
       const frames = r.imageBatch?.frames ?? []
       if (frames.some((f) => f.state === 'failed' || f.state === 'cancelled' || f.state === 'skipped'))
         throw new Error('IMAGE_PLAN_CLOSED')
-      if (frames.length + plan.length > MAX_IMAGE_BATCH) throw new Error('IMAGE_BATCH_LIMIT')
       if (frames.some((f) => f.state !== 'succeeded')) throw new Error('IMAGE_PLAN_IN_FLIGHT')
       r.imageClaims = [...(r.imageClaims ?? []), { call, plan: fingerprint, attempt: r.attemptId }]
       r.imageBatch = {
@@ -597,7 +627,8 @@ export class RootRunStore {
 
   /** Drain proof and the exact private attempt are rechecked inside one physical write transaction. */
   async settleOwned(tenantId: string, runId: string, owner: ExecutionOwner, proof: DrainEvidence,
-    change: Partial<Pick<RootRun, 'status' | 'error' | 'stopReason'>>, pending?: Omit<RootPending, 'status'>): Promise<RootRun> {
+    change: Partial<Pick<RootRun, 'status' | 'error' | 'stopReason'>>, pending?: Omit<RootPending, 'status'> | Array<Omit<RootPending, 'status'>>): Promise<RootRun> {
+    const pendingItems = Array.isArray(pending) ? pending : pending ? [pending] : []
     const service = serviceForOwner(owner)
     const db = await this.ready()
     const scope = service.assertSettlement(owner, proof, db)
@@ -616,10 +647,16 @@ export class RootRunStore {
       const settlement = service.assertSettlement(owner, proof, db)
       const intent = settlement.intent
       const status = settlement.cancellationRequested ? 'cancelled' : intent === 'park' ? 'waiting' : change.status
-      if (!status || status === 'running' || status === 'waiting' && (!pending || intent !== 'park')) throw new Error('ROOT_SETTLEMENT_INVALID_OUTCOME')
+      if (!status || status === 'running' || status === 'waiting' && (pendingItems.length === 0 || intent !== 'park')) throw new Error('ROOT_SETTLEMENT_INVALID_OUTCOME')
       Object.assign(run, change, { status, version: run.version + 1, updatedAt: Date.now() })
       delete run.activity
-      if (status === 'waiting') run.pending = [...run.pending.filter(item => item.requestId !== pending!.requestId), { ...pending!, status: 'pending' }]
+      if (status === 'waiting') {
+        const incomingIds = new Set(pendingItems.map(item => item.requestId))
+        run.pending = [
+          ...run.pending.filter(item => !incomingIds.has(item.requestId)),
+          ...pendingItems.map(item => ({ ...item, status: 'pending' as const, parkedAttemptId: run.attemptId })),
+        ]
+      }
       else run.finishedAt = run.updatedAt
       await tx.execute({ sql: 'UPDATE root_runs SET state=? WHERE tenant_id=? AND run_id=?', args: [JSON.stringify(run), tenantId, runId] })
       await projectAutomationRoot(tx, tenantId, run)
@@ -627,10 +664,11 @@ export class RootRunStore {
     }))
   }
 
-  finishOwned(owner: ExecutionOwner, change: Partial<Pick<RootRun, 'status' | 'error' | 'stopReason'>>, pending?: Omit<RootPending, 'status'>): Promise<RootRun> {
+  finishOwned(owner: ExecutionOwner, change: Partial<Pick<RootRun, 'status' | 'error' | 'stopReason'>>, pending?: Omit<RootPending, 'status'> | Array<Omit<RootPending, 'status'>>): Promise<RootRun> {
     const service = serviceForOwner(owner)
     const binding = service.record(owner).binding
-    const intent = pending ? 'park' : change.status === 'succeeded' ? 'finish' : 'cancel'
+    const hasPending = Array.isArray(pending) ? pending.length > 0 : Boolean(pending)
+    const intent = hasPending ? 'park' : change.status === 'succeeded' ? 'finish' : 'cancel'
     return service.settle(owner, intent, async proof => {
       try { return await this.settleOwned(binding.tenantId, binding.rootRunId, owner, proof, change, pending) }
       catch (error) {
@@ -684,15 +722,23 @@ export class RootRunStore {
     return cancelled
   }
 
-  async pending(tenantId: string, runId: string, pending: Omit<RootPending, 'status'>, expectedAttemptId?: string): Promise<RootRun | null> {
+  async pending(tenantId: string, runId: string, pending: Omit<RootPending, 'status'> | Array<Omit<RootPending, 'status'>>, expectedAttemptId?: string): Promise<RootRun | null> {
+    const pendingItems = Array.isArray(pending) ? pending : [pending]
     return withHistoryLock(tenantId, async () => {
       const run = await this.get(tenantId, runId)
       if (!run) return null
-      return this.update(tenantId, runId, { status: 'waiting', pending: [...run.pending.filter(p => p.requestId !== pending.requestId), { ...pending, status: 'pending' }] }, expectedAttemptId)
+      const incomingIds = new Set(pendingItems.map(item => item.requestId))
+      return this.update(tenantId, runId, {
+        status: 'waiting',
+        pending: [
+          ...run.pending.filter(p => !incomingIds.has(p.requestId)),
+          ...pendingItems.map(item => ({ ...item, status: 'pending' as const, parkedAttemptId: run.attemptId })),
+        ],
+      }, expectedAttemptId)
     })
   }
 
-  async answer(tenantId: string, sessionId: string, runId: string, requestId: string, toolCallId: string, toolName: string, output: string, signal?: AbortSignal, onPrepared?: (runId: string, attemptId: string) => void, actor?: ControllerSubject): Promise<{ run: RootRun; pending: RootPending; duplicate: boolean }> {
+  async answer(tenantId: string, sessionId: string, runId: string, requestId: string, toolCallId: string, toolName: string, output: string, signal?: AbortSignal, onPrepared?: (runId: string, attemptId: string) => void, actor?: ControllerSubject): Promise<{ run: RootRun; pending: RootPending; duplicate: boolean; readyToResume: boolean; batchAnswers: RootPending[] }> {
     return withHistoryLock(tenantId, async () => {
       signal?.throwIfAborted()
       if (isSessionHistoryMutating(tenantId, sessionId)) throw Object.assign(new Error('Session history is being changed'), { statusCode: 409 })
@@ -703,7 +749,7 @@ export class RootRunStore {
       }
       if (pending.status === 'answered') {
         if (pending.output !== output) throw Object.assign(new Error('Request already answered differently'), { statusCode: 409 })
-        return { run: this.public(stored), pending, duplicate: true }
+        return { run: this.public(stored), pending, duplicate: true, readyToResume: false, batchAnswers: [] }
       }
       const cancelledPending = stored.status === 'cancelled'
       if (stored.status !== 'waiting' && !cancelledPending) throw Object.assign(new Error('Run is no longer waiting'), { statusCode: 409 })
@@ -728,6 +774,28 @@ export class RootRunStore {
       }
       const previousAttemptId = stored.attemptId, previousAttempt = JSON.stringify(this.public(stored))
       pending.status = 'answered'; pending.output = output
+      if (stored.pending.some(item => item.status === 'pending')) {
+        Object.assign(stored, { updatedAt: Date.now(), version: stored.version + 1 })
+        const db = await this.ready()
+        await withCronWrite(db, async tx => {
+          if (cancelledPending) {
+            const latest = (await tx.execute({ sql: 'SELECT state FROM root_runs WHERE tenant_id=? AND session_id=? ORDER BY seq DESC LIMIT 1', args: [tenantId, sessionId] })).rows[0]
+            const current = latest ? JSON.parse(String(latest.state)) as StoredRun : undefined
+            if (!current || current.runId !== runId || current.attemptId !== previousAttemptId || current.status !== 'cancelled'
+              || current.version !== stored.version - 1) throw Object.assign(new Error('CONTINUATION_PREDECESSOR_CHANGED'), { statusCode: 409 })
+            await assertRootContinuationSubject(tx, tenantId, current, actor)
+            const active = await tx.execute({ sql: "SELECT 1 FROM root_runs WHERE tenant_id=? AND session_id=? AND json_extract(state,'$.status') IN ('running','waiting') LIMIT 1", args: [tenantId, sessionId] })
+            if (active.rows.length) throw Object.assign(new Error('CONTINUATION_SESSION_BUSY'), { statusCode: 409 })
+          }
+          await tx.execute({ sql: 'UPDATE root_runs SET state=? WHERE tenant_id=? AND run_id=?', args: [JSON.stringify(stored), tenantId, runId] })
+          await projectAutomationRoot(tx, tenantId, stored)
+        })
+        return { run: this.public(stored), pending, duplicate: false, readyToResume: false, batchAnswers: [] }
+      }
+      const matchedBatch = pending.parkedAttemptId
+        ? stored.pending.filter(item => item.status === 'answered' && item.parkedAttemptId === pending.parkedAttemptId)
+        : [pending]
+      const batchAnswers = matchedBatch.length ? matchedBatch : [pending]
       Object.assign(stored, { status: 'running', attemptId: randomUUID(), error: undefined, stopReason: undefined,
         updatedAt: Date.now(), version: stored.version + 1 })
       delete stored.activity
@@ -748,7 +816,7 @@ export class RootRunStore {
         await tx.execute({ sql: 'UPDATE root_runs SET state=? WHERE tenant_id=? AND run_id=?', args: [JSON.stringify(stored), tenantId, runId] })
         await projectAutomationRoot(tx, tenantId, stored)
       })
-      return { run: this.public(stored), pending, duplicate: false }
+      return { run: this.public(stored), pending, duplicate: false, readyToResume: true, batchAnswers }
     })
   }
 

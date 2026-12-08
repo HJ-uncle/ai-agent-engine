@@ -1,5 +1,6 @@
 import type { FastifyInstance, FastifyRequest } from 'fastify'
 import { createConversationHistory } from '../../../storage/conversation/factory.js'
+import { forkLineageStore } from '../../../storage/session/fork-lineage.js'
 import { SessionStore } from '../../../storage/session/index.js'
 import { effectiveContextWindow } from '../../../core/context-budget.js'
 import { success, fail, paginateArray, successWithPagination } from '../response.js'
@@ -24,6 +25,7 @@ import { finalResults } from '../../../storage/results/index.js'
 import { ImageThumbnailError } from '../../../storage/results/image-thumbnail.js'
 import { ChangeStore, type RevertBatchResult } from '../../../storage/changes/index.js'
 import { RollbackJournal } from '../../../storage/changes/rollback-journal.js'
+import { registerConversationForkRoute } from './conversation-fork.js'
 
 // ── Helpers ──────────────────────────────────────────────────────────────────
 const getTenantId = (req: FastifyRequest) => (req as any).authContext?.tenantId ?? 'default'
@@ -187,8 +189,22 @@ export async function conversationRoutes(fastify: FastifyInstance) {
   fastify.get<{ Querystring: { current?: number; pageSize?: number } }>('/conversation/sessions', async (request, reply) => {
     const tenantId = getTenantId(request)
     const { current, pageSize } = request.query
-    const sessions = await history.listSessions(tenantId)
-    return reply.code(200).send(paginateArray(sessions, current, pageSize))
+    const [sessions, lineage] = await Promise.all([
+      history.listSessions(tenantId),
+      forkLineageStore.listForTenant(tenantId),
+    ])
+    const existingIds = new Set(sessions.map(item => item.sessionId))
+    const enriched = sessions.map(item => {
+      const origin = lineage.origins.get(item.sessionId)
+      const children = lineage.childrenBySource.get(item.sessionId)
+      const forkCount = children ? children.filter(child => existingIds.has(child.sessionId)).length : 0
+      return {
+        ...item,
+        ...(origin ? { forkOrigin: { ...origin, sourceExists: existingIds.has(origin.sourceSessionId) } } : {}),
+        ...(forkCount > 0 ? { forkCount } : {}),
+      }
+    })
+    return reply.code(200).send(paginateArray(enriched, current, pageSize))
   })
 
   // GET /conversation/history?sessionId=xxx  — 查询 session 的所有历史消息
@@ -337,6 +353,7 @@ export async function conversationRoutes(fastify: FastifyInstance) {
         await history.clear({ tenantId, sessionId })
         await rootRunStore.deleteTurns(tenantId, sessionId)
         await new SessionStore().clearBinding(sessionId, tenantId)
+        await forkLineageStore.deleteForSession(tenantId, sessionId)
 
         // Keep the lease through workspace removal so a new root cannot use it mid-delete.
         if (keepWorkspace !== 'true') {
@@ -506,5 +523,7 @@ export async function conversationRoutes(fastify: FastifyInstance) {
     if (removed === null) return reply.code(404).send(fail(40400, 'Message not found in this session'))
     return reply.code(200).send(success({ success: true, removedFrom: messageId }))
   })
+
+  await registerConversationForkRoute(fastify, history, getTenantId)
 
 }

@@ -43,6 +43,7 @@ export interface StreamBusOptions {
   }
   maxReplayEvents?: number
   maxReplayBytes?: number
+  maxPublicationBytes?: number
   maxSubscriberEvents?: number
   /** Maximum bytes queued for one subscriber before it must reload a snapshot. */
   maxSubscriberBytes?: number
@@ -112,7 +113,7 @@ export class StreamBus {
     this.publication = options.publication
     this.childSequenceSource = options.childSequenceSource ?? 'legacy-memory'
     if (this.childSequenceSource === 'published-store' && !this.publication) throw new Error('SQL child sequences require ordered publication')
-    this.publications = new BoundedPublicationQueue(options.publication?.maxEvents, options.publication?.maxBytes)
+    this.publications = new BoundedPublicationQueue(options.publication?.maxEvents, options.publication?.maxBytes ?? options.maxPublicationBytes)
     this.projection = new CurrentTurnProjection(structuredClone(options.initialProjection ?? []), options.initialSubagentWatermarks, options.initialProjectionTruncated, this.childSequenceSource)
     if (this.publication && this.projection.hasChildEvidence) throw new Error('A new published stream cannot seed unadmitted child evidence')
   }

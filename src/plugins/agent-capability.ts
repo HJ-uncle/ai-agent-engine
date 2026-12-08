@@ -248,12 +248,20 @@ async function invokeAgentOperation(access: CapabilityAccess, tenantId: string, 
     metadata: { conversationId: runId, childSessionId, pluginId: access.id, boundSessionId: sessionId, pluginRevision: access.revision } }, parent)
   const handle: { tenantId: string; pluginId: string; scope: string; controller: AbortController; completion?: Promise<unknown> } = { tenantId, pluginId: access.id, scope, controller }
   await liveAccess(); signal?.throwIfAborted()
-  let rootRun: RootRun, resumedPending: RootPending | undefined
+  let rootRun: RootRun, resumedPending: RootPending[] | undefined
   if (response) {
     await assertPluginAgentController(tenantId, priorRoot!, execution, priorHeader?.continuation?.pluginRootAttemptId)
     const pending = priorRoot!.pending.find(item => item.requestId === response.requestId && item.toolCallId === response.toolCallId)
     if (!pending) throw new PluginError('PLUGIN_AGENT_PENDING', '此待回复请求不存在', 404)
     const answered = await rootRunStore.answer(tenantId, childSessionId, priorRoot!.runId, response.requestId, response.toolCallId, pending.toolName, response.output, signal)
+    if (answered.duplicate && answered.run.status === 'waiting' && answered.run.attemptId === priorRoot!.attemptId) {
+      const value = await present(await owned(previous!.runId), access.id, sessionId)
+      if (streaming) {
+        signal?.throwIfAborted()
+        for (const item of value.pending) await emit({ type: 'pending', runId: value.runId, childSessionId: value.childSessionId, pending: item })
+      }
+      return value
+    }
     if (answered.duplicate) {
       const db = await rootRunStore.admissionDatabase()
       const match = (await db.execute({ sql: "SELECT run_id FROM subagent_records WHERE tenant_id=? AND json_extract(record,'$.parentSessionId')=? AND json_extract(record,'$.continuation.pluginRootRunId')=? AND json_extract(record,'$.continuation.pluginResponseRequestId')=? ORDER BY json_extract(record,'$.createdAt') DESC LIMIT 1",
@@ -277,7 +285,15 @@ async function invokeAgentOperation(access: CapabilityAccess, tenantId: string, 
       }
       return value
     }
-    rootRun = answered.run; resumedPending = answered.pending
+    if (!answered.readyToResume) {
+      const value = await present(await owned(previous!.runId), access.id, sessionId)
+      if (streaming) {
+        signal?.throwIfAborted()
+        for (const item of value.pending) await emit({ type: 'pending', runId: value.runId, childSessionId: value.childSessionId, pending: item })
+      }
+      return value
+    }
+    rootRun = answered.run; resumedPending = answered.batchAnswers
   } else rootRun = await createPluginAgentRoot(access, tenantId, childSessionId, sessionId, model.id, workspace.snapshot.root, args.task, signal)
   const rootAttemptId = (await rootRunStore.get(tenantId, rootRun.runId))!.attemptId
   const abortStream = () => controller.abort(signal?.reason)
@@ -322,7 +338,7 @@ async function invokeAgentOperation(access: CapabilityAccess, tenantId: string, 
       await executePluginAgentRoot({ root: rootRun, context: child, access, boundSessionId: sessionId, workspaceContext,
         workspace: workspace.snapshot, execution, resumedPending,
         onPending: pending => emit({ type: 'pending', runId, childSessionId: snapshot.childSessionId, pending }),
-        run: async context => { for await (const chunk of strategy.run(resumedPending ? null : args.task, context)) {
+        run: async context => { for await (const chunk of strategy.run(resumedPending?.length ? null : args.task, context)) {
         // ReAct emits public text as plain chunks and reasoning/internal frames with NUL prefixes.
         // Tool lifecycle comes from the actual observer, not unvalidated model tool-call fragments.
         // ReAct's post-failure notices can contain private provider diagnostics. The

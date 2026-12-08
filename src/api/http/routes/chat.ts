@@ -47,6 +47,7 @@ import { getRequestToolProfile, getRequestRunLifetime } from '../tool-profile.js
 import { createToolRegistry } from '../../../tools/registry-factory.js'
 import { assertToolkitPermissions, normalizeToolkits, TOOLKIT_IDS } from '../../../tools/toolkits.js'
 import { normalizeToolName } from '../../../tools/tool-profile.js'
+import { forkLineageStore, type SessionForkOrigin } from '../../../storage/session/fork-lineage.js'
 import { getSessionToolkits } from '../../../storage/session/toolkits.js'
 import { resolveOSMMode } from '../../../core/osm.js'
 import { success, fail } from '../response.js'
@@ -645,7 +646,7 @@ export async function chatRoutes(fastify: FastifyInstance, options: ChatRouteOpt
           ragTopK: { type: 'number' },
           model: { type: 'string' },
           modelRef: { type: 'string' },
-          imageBatch: { type: 'object', additionalProperties:false,required:['count'],properties:{count:{type:'integer',minimum:1,maximum:3},mode:{type:'string',enum:['independent','sequence']}} },
+          imageBatch: { type: 'object', additionalProperties:false,required:['count'],properties:{count:{type:'integer',minimum:1},mode:{type:'string',enum:['independent','sequence']}} },
           imageGenerationModelRef: { type: 'string', minLength: 1, maxLength: 256, pattern: '^[^\\s\\u0000-\\u001f\\u007f]+$' },
           videoGenerationModelRef: { type: 'string', minLength: 1, maxLength: 256, pattern: '^[^\\s\\u0000-\\u001f\\u007f]+$' },
           audioTtsModelRef: { type: 'string', minLength: 1, maxLength: 256, pattern: '^[^\\s\\u0000-\\u001f\\u007f]+$' },
@@ -1153,6 +1154,7 @@ export async function chatRoutes(fastify: FastifyInstance, options: ChatRouteOpt
     const newStreamEvidence = options.newStreamPublication === true && (!toolResponse || durableChildren)
     const streamBus = new StreamBus(abortController, {
       retainOnDisconnect: runLifetime === 'durable',
+      maxPublicationBytes: 8 * 1024 * 1024,
       ...(newStreamEvidence && durableChildren ? { childSequenceSource: 'published-store' as const } : {}),
       ...(newStreamEvidence ? { publication: {
         beforeAppend: async (sequence: number, chunk: string, streamId: string) => {
@@ -1676,14 +1678,14 @@ export async function chatRoutes(fastify: FastifyInstance, options: ChatRouteOpt
     let attemptId = ''
     let executionOwner: ExecutionOwner | undefined
     let admittedInputContent: import('../../../core/agent-context/types.js').Message['content'] | undefined
-    let pendingCandidate: Omit<RootPending, 'status'> | undefined
-    const finishRoot = (change: Partial<Pick<RootRun, 'status' | 'error' | 'stopReason'>>, pending?: Omit<RootPending, 'status'>): Promise<RootRun> => {
+    let pendingCandidates: Array<Omit<RootPending, 'status'>> = []
+    const finishRoot = (change: Partial<Pick<RootRun, 'status' | 'error' | 'stopReason'>>, pending?: Omit<RootPending, 'status'> | Array<Omit<RootPending, 'status'>>): Promise<RootRun> => {
       if (!executionOwner) throw new Error('ROOT_EXECUTION_OWNER_MISSING')
       return rootRunStore.finishOwned(executionOwner, change, pending)
     }
     let conversationId = ''
     let precedingTurnUsage: Record<string, number> = {}
-    let resumedPending: RootPending | undefined
+    let resumedPendingBatch: RootPending[] = []
     const publishRun = async (run: RootRun | null): Promise<void> => {
       if (!run) return
       // Execution state advances from its durable receipt even if the viewer
@@ -1712,7 +1714,15 @@ export async function chatRoutes(fastify: FastifyInstance, options: ChatRouteOpt
           const accepted = await rootRunStore.answer(tenantId, sessionId, toolResponse.runId, toolResponse.requestId, toolResponse.toolCallId, toolResponse.name, toolResponse.output, abortController.signal, registerRootPreparation, controllerSubjectFromRequest(request))
           rootRun = accepted.run
           if (accepted.duplicate) return 'receipt' as const
-          resumedPending = accepted.pending
+          if (!accepted.readyToResume) {
+            publishRootAgentEvent(tenantId, rootRun)
+            const prior = activeStreams.get(makeAbortKey(tenantId, sessionId))
+            if (prior?.currentRunId === rootRun.runId) {
+              await observePublication(prior, () => prior.publishRunStateOrdered(rootRun))
+            }
+            return 'receipt' as const
+          }
+          resumedPendingBatch = accepted.batchAnswers
           if (resumeRecord?.status === 'cancelled' && rootRun.attemptId) ctx.executionContinuation = {
             kind: 'root', previousAttemptId: resumeRecord.attemptId, attemptId: rootRun.attemptId,
           }
@@ -1753,26 +1763,40 @@ export async function chatRoutes(fastify: FastifyInstance, options: ChatRouteOpt
           admittedInputContent = seed.message.content
           installProductionCollaborationBoundary(ctx)
         }
-        if (resumedPending) {
+        if (resumedPendingBatch.length) {
           // Validate the original pending identity above; only execution maps old
           // names to canonical tools. Stored receipts keep their original identity.
-          const sourceChoice = resumedPending.pendingAction?.type === 'source_change'
-            ? resolveSourceChangeChoice(resumedPending.pendingAction, resumedPending.output) !== undefined : false
-          ctx.resumeToolCall = { toolCall: { id: resumedPending.toolCallId, name: normalizeToolName(resumedPending.toolName), args: resumedPending.args },
-            messageId: resumedPending.messageId ?? '', decision: resumedPending.kind === 'permission' ? (resumedPending.output === 'approved' || sourceChoice ? 'approved' : 'rejected') : 'answered', output: resumedPending.output,
-            pendingAction: resumedPending.pendingAction }
+          ctx.resumeToolCalls = resumedPendingBatch.map(resumedPending => {
+            const sourceChoice = resumedPending.pendingAction?.type === 'source_change'
+              ? resolveSourceChangeChoice(resumedPending.pendingAction, resumedPending.output) !== undefined : false
+            return {
+              toolCall: { id: resumedPending.toolCallId, name: normalizeToolName(resumedPending.toolName), args: resumedPending.args },
+              messageId: resumedPending.messageId ?? '',
+              decision: resumedPending.kind === 'permission' ? (resumedPending.output === 'approved' || sourceChoice ? 'approved' : 'rejected') : 'answered',
+              output: resumedPending.output,
+              pendingAction: resumedPending.pendingAction,
+            }
+          })
+          ctx.resumeToolCall = ctx.resumeToolCalls[0]
         }
-        ctx.onPending = pending => { pendingCandidate = structuredClone(pending) }
-        ctx.commitPending = async pending => {
-          if (!pendingCandidate || pendingCandidate.requestId !== pending.requestId) throw new Error('PENDING_CANDIDATE_MISMATCH')
-          const parked = await finishRoot({ status: 'waiting' }, pendingCandidate)
+        ctx.onPending = pending => { pendingCandidates = [structuredClone(pending)] }
+        ctx.onPendingBatch = pendingList => { pendingCandidates = pendingList.map(item => structuredClone(item)) }
+        const commitPendingList = async (pendingList: Array<import('../../../core/agent-context/types.js').Pending>) => {
+          if (pendingCandidates.length !== pendingList.length || pendingList.some((item, index) => pendingCandidates[index]?.requestId !== item.requestId)) {
+            throw new Error('PENDING_CANDIDATE_MISMATCH')
+          }
+          const parked = await finishRoot({ status: 'waiting' }, pendingCandidates)
           await publishRun(parked)
           if (parked.status !== 'waiting') throw new Error('PENDING_EXECUTION_CANCELLED')
-          const wait = pending.pendingAction?.type === 'source_change' &&
-            pending.pendingAction.wait && typeof pending.pendingAction.wait === 'object'
-          if (wait) scheduleSourceChangeContinuation({ app: fastify, tenantId, sessionId, runId: parked.runId,
-            requestId: pending.requestId, auth: continuationAuth })
+          for (const pending of pendingList) {
+            const wait = pending.pendingAction?.type === 'source_change' &&
+              pending.pendingAction.wait && typeof pending.pendingAction.wait === 'object'
+            if (wait) scheduleSourceChangeContinuation({ app: fastify, tenantId, sessionId, runId: parked.runId,
+              requestId: pending.requestId, auth: continuationAuth })
+          }
         }
+        ctx.commitPending = pending => commitPendingList([pending])
+        ctx.commitPendingBatch = pendingList => commitPendingList(pendingList)
         ctx.runObserver = {
           onCompaction: async compaction => {
             const key = makeAbortKey(tenantId, sessionId)
@@ -2269,6 +2293,15 @@ export async function chatRoutes(fastify: FastifyInstance, options: ChatRouteOpt
     const { sessionId } = request.query
     if (!sessionId) return reply.code(400).send(fail(40001, 'sessionId is required'))
     const tenantId = getTenantId(request)
+    const loadForkOrigin = async (): Promise<(SessionForkOrigin & { sourceExists: boolean }) | undefined> => {
+      const origin = await forkLineageStore.getOrigin(tenantId, sessionId)
+      if (!origin) return undefined
+      const [sourceHistory, sourceRuns] = await Promise.all([
+        snapshotHistory.getFullHistory({ tenantId, sessionId: origin.sourceSessionId }).catch(() => []),
+        rootRunStore.list(tenantId, origin.sourceSessionId).catch(() => []),
+      ])
+      return { ...origin, sourceExists: sourceHistory.length > 0 || sourceRuns.length > 0 }
+    }
     const key = makeAbortKey(tenantId, sessionId)
     const earlyBus = activeStreams.get(key)
     if (earlyBus?.disconnectTimeout) { clearTimeout(earlyBus.disconnectTimeout); earlyBus.disconnectTimeout = null }
@@ -2281,9 +2314,9 @@ export async function chatRoutes(fastify: FastifyInstance, options: ChatRouteOpt
           if (isSessionHistoryMutating(tenantId, sessionId)) requireChildRecovery('history_mutating')
           const bus = activeStreams.get(key), authority = bus && liveChildAuthorities.get(bus)
           if (durableChildren) {
-            const [storedHistory,runs,todos,changes,jobs] = await Promise.all([
+            const [storedHistory,runs,todos,changes,jobs,forkOrigin] = await Promise.all([
               cached ? Promise.resolve(cached.history) : snapshotHistory.getFullHistory({tenantId,sessionId}),
-              rootRunStore.list(tenantId,sessionId),new TodoStore().list(tenantId,sessionId),new ChangeStore().list(tenantId,sessionId),commandJobs.list({tenantId,sessionId}),
+              rootRunStore.list(tenantId,sessionId),new TodoStore().list(tenantId,sessionId),new ChangeStore().list(tenantId,sessionId),commandJobs.list({tenantId,sessionId}),loadForkOrigin(),
             ])
             const latest = runs.at(-1), owned = latest && await rootRunStore.get(tenantId,latest.runId)
             if (!owned) requireChildRecovery('bootstrap_unavailable')
@@ -2313,6 +2346,7 @@ export async function chatRoutes(fastify: FastifyInstance, options: ChatRouteOpt
               source:'persisted-published',sessionId,run,executionRun:rootRunStore.public(stillOwned!),
               runs:[...runs.filter(item=>item.runId!==run.runId),run].sort((a,b)=>a.seq-b.seq),history:await publicSessionHistoryMessages(tenantId, storedHistory, sessionId),
               historySource:cached?'pre-compaction-cache':'current-history',historyCompacted:storedHistory.some(item=>item.role==='system' && item.metadata?.isCompactSummary===true),
+              ...(forkOrigin ? { forkOrigin } : {}),
               todos,changes,commandJobs:jobs,sessionUsage:sessionUsageAtWatermark(totals.sessionUsage,totals.turnUsage,publishedUsage),
               currentTurnComplete:checkpoint.currentTurnComplete,bootstrap:{checkpointId:checkpoint.checkpointId,fence,currentTurnComplete:checkpoint.currentTurnComplete},
               subagentRecovery:{source:'persisted-published',...recovery.recovery.data},
@@ -2322,10 +2356,10 @@ export async function chatRoutes(fastify: FastifyInstance, options: ChatRouteOpt
           // Persisted/legacy buses and resumed attempts need their own durable
           // bootstrap. Never synthesize an old published prefix from child latest.
           if (!bus || !authority) requireChildRecovery('live_owner_unavailable')
-          const [storedHistory, runs, todos, changes, jobs] = await Promise.all([
+          const [storedHistory, runs, todos, changes, jobs, forkOrigin] = await Promise.all([
             cached ? Promise.resolve(cached.history) : snapshotHistory.getFullHistory({ tenantId, sessionId }),
             rootRunStore.list(tenantId, sessionId), new TodoStore().list(tenantId, sessionId),
-            new ChangeStore().list(tenantId, sessionId), commandJobs.list({ tenantId, sessionId }),
+            new ChangeStore().list(tenantId, sessionId), commandJobs.list({ tenantId, sessionId }), loadForkOrigin(),
           ])
           const { snapshot, recovery } = await authority.captureSnapshot(bus)
           const run = snapshot.projection.find(frame => frame.run)?.run as RootRun | undefined
@@ -2345,6 +2379,7 @@ export async function chatRoutes(fastify: FastifyInstance, options: ChatRouteOpt
           return checkedChildEnvelope(success({ ...header, projection, projectionIndices, source: 'live', sessionId, run, executionRun: rootRunStore.public(owned!),
             runs: [...runs.filter(item => item.runId !== run.runId), run].sort((a, b) => a.seq - b.seq),
             history: await publicSessionHistoryMessages(tenantId, storedHistory, sessionId), historyCompacted: storedHistory.some(message => message.role === 'system' && message.metadata?.isCompactSummary === true),
+            ...(forkOrigin ? { forkOrigin } : {}),
             todos, changes, commandJobs: jobs, sessionUsage: sessionUsageAtWatermark(totals.sessionUsage, totals.turnUsage, publishedUsage),
             subagentRecovery: { source: 'live-published', ...recovery.data },
             subagentProjectionArchive: { protocolVersion: 1, snapshotId: recovery.data.snapshotId, totalCount: entries.length,
@@ -2364,9 +2399,9 @@ export async function chatRoutes(fastify: FastifyInstance, options: ChatRouteOpt
       const cache = compactionSnapshots.get(key)
       const currentBus = activeStreams.get(key)
       if (cache && currentBus && !isSessionHistoryMutating(tenantId, sessionId)) {
-        const [runs, todos, changes, jobs, childRuns] = await Promise.all([
+        const [runs, todos, changes, jobs, childRuns, forkOrigin] = await Promise.all([
           rootRunStore.list(tenantId, sessionId), new TodoStore().list(tenantId, sessionId),
-          new ChangeStore().list(tenantId, sessionId), commandJobs.list({ tenantId, sessionId }), (subagentProtocol === 2 ? snapshotSubagents.listRunViewsForParent(tenantId, sessionId) : snapshotSubagents.listRunsForParent(tenantId, sessionId)),
+          new ChangeStore().list(tenantId, sessionId), commandJobs.list({ tenantId, sessionId }), (subagentProtocol === 2 ? snapshotSubagents.listRunViewsForParent(tenantId, sessionId) : snapshotSubagents.listRunsForParent(tenantId, sessionId)), loadForkOrigin(),
         ])
         const snapshot = currentBus.snapshot()
         const run = snapshot.projection.find(payload => payload.run)?.run as RootRun | undefined
@@ -2384,6 +2419,7 @@ export async function chatRoutes(fastify: FastifyInstance, options: ChatRouteOpt
           const projection = subagentProjectionForViewer(snapshot.projection, publishedChildren, subagentProtocol)
           return reply.send(success({ ...snapshot, projection, source: 'live', sessionId, run, executionRun: runs.find(item => item.runId === run.runId), runs: projectedRuns,
             history: await publicSessionHistoryMessages(tenantId, cache.history, sessionId), historyCompacted: cache.history.some(message => message.role === 'system' && message.metadata?.isCompactSummary === true),
+            ...(forkOrigin ? { forkOrigin } : {}),
             todos, changes, commandJobs: jobs, subagentRuns,
             sessionUsage: sessionUsageAtWatermark(cache.totals.sessionUsage, cache.totals.turnUsage, publishedUsage),
             sessionSubagentUsage: sessionSubagentUsage(subagentRuns, { tenantId, sessionId }) }))
@@ -2394,10 +2430,10 @@ export async function chatRoutes(fastify: FastifyInstance, options: ChatRouteOpt
         // An admission can begin while this reader was queued for the history lock.
         if (pendingAdmissions.get(key)?.size) return null
         await projectTerminalAdmissionUsers(await rootRunStore.admissionDatabase(), snapshotHistory, { tenantId, sessionId })
-        const [storedHistory, runs, todos, changes, jobs, childRuns] = await Promise.all([
+        const [storedHistory, runs, todos, changes, jobs, childRuns, forkOrigin] = await Promise.all([
           snapshotHistory.getFullHistory({ tenantId, sessionId }), rootRunStore.list(tenantId, sessionId),
           new TodoStore().list(tenantId, sessionId), new ChangeStore().list(tenantId, sessionId),
-          commandJobs.list({ tenantId, sessionId }), (subagentProtocol === 2 ? snapshotSubagents.listRunViewsForParent(tenantId, sessionId) : snapshotSubagents.listRunsForParent(tenantId, sessionId)),
+          commandJobs.list({ tenantId, sessionId }), (subagentProtocol === 2 ? snapshotSubagents.listRunViewsForParent(tenantId, sessionId) : snapshotSubagents.listRunsForParent(tenantId, sessionId)), loadForkOrigin(),
         ])
         const latestTurnId = runs.at(-1)?.turnId
         const totals = latestTurnId && snapshotHistory.getUsageTotals
@@ -2430,13 +2466,13 @@ export async function chatRoutes(fastify: FastifyInstance, options: ChatRouteOpt
             // Publication can stop at a bounded prefix while the owned task
             // continues. Keep that prefix/cursor exact and expose execution
             // separately so recovery can observe its eventual terminal state.
-            return { ...snapshot, projection, source: 'live', sessionId, run, executionRun: runs.find(item => item.runId === run.runId), runs: projectedRuns, history, historyCompacted, todos, changes, commandJobs: jobs,
+            return { ...snapshot, projection, source: 'live', sessionId, run, executionRun: runs.find(item => item.runId === run.runId), runs: projectedRuns, history, historyCompacted, ...(forkOrigin ? { forkOrigin } : {}), todos, changes, commandJobs: jobs,
               sessionUsage: sessionUsageAtWatermark(totals.sessionUsage, totals.turnUsage, publishedUsage),
               sessionSubagentUsage: sessionSubagentUsage(subagentRuns, { tenantId, sessionId }), subagentRuns }
           }
         }
         return { schemaVersion: 1, source: 'persisted', sessionId, eventId: null, finished: true,
-          projection: [], run: runs.at(-1), runs, history, historyCompacted, todos, changes, commandJobs: jobs,
+          projection: [], run: runs.at(-1), runs, history, historyCompacted, ...(forkOrigin ? { forkOrigin } : {}), todos, changes, commandJobs: jobs,
           sessionUsage: totals.sessionUsage, sessionSubagentUsage: sessionSubagentUsage(childRuns, { tenantId, sessionId }),
           subagentRuns: publishedSubagentRuns(childRuns, [], { tenantId, sessionId }, subagentProtocol) }
       })

@@ -95,7 +95,10 @@ export class ParentPublicationAuthority {
       const snapshot = prepare()
       await this.ready(snapshot.streamId)
       await this.transaction(tx => advancePublicationBoundary(tx, this.scope(snapshot.streamId), sequence))
-      await new PublishedTurnBootstraps(this.db).capture(this.scope(snapshot.streamId), snapshot, this.projectionOptions)
+      const { error, ...header } = snapshot
+      const store = new PublishedTurnBootstraps(this.db)
+      const checkpoint = await store.capture(this.scope(snapshot.streamId), { ...header, finished: false }, this.projectionOptions)
+      if (snapshot.finished) await store.closeCheckpoint(this.scope(snapshot.streamId), checkpoint.checkpointId, error)
       this.checkpointSequence = sequence; this.checkpointAt = now
     },
     beforeClose: async snapshot => {

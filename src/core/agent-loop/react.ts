@@ -645,7 +645,7 @@ export class ReActStrategy implements LoopStrategy {
     let finalTextPrefix = ''
     let deferredTextPrefix = ''
     let savedImage: 'only' | 'part' | undefined
-    let hasOtherWork = Boolean(this.options.delegatedTools?.length || ctx.executionContinuation || ctx.resumeToolCall)
+    let hasOtherWork = Boolean(this.options.delegatedTools?.length || ctx.executionContinuation || ctx.resumeToolCall || ctx.resumeToolCalls?.length)
     const sealFinalInput = () => ctx.sqliteDelivery ? sealSQLiteReActInput(ctx.sqliteDelivery, ctx)
       : ctx.jsonlDelivery ? sealJSONLReActInput(ctx.jsonlDelivery, ctx) : true
     let answeredAfterCollaboration = false
@@ -683,21 +683,31 @@ export class ReActStrategy implements LoopStrategy {
     // ★ 会话待办初始帧：每轮开始时推送现有清单，客户端据此恢复任务托盘
     yield* yieldTodoFrame(ctx)
 
-    if (ctx.resumeToolCall) {
-      const resume = ctx.resumeToolCall
+    const resumedCalls = ctx.resumeToolCalls?.length
+      ? ctx.resumeToolCalls
+      : ctx.resumeToolCall
+        ? [ctx.resumeToolCall]
+        : []
+    for (const resume of resumedCalls) {
       const item: RegisteredToolCall = { call: resume.toolCall, messageId: resume.messageId ?? uuidv4() }
-      const result = resume.decision === 'approved'
-        ? await executeRegisteredTool(item, { ...ctx, approvedToolCallId: resume.toolCall.id })
-        : resume.decision === 'answered'
-          ? { success: true, status: 'succeeded' as const, output: resume.output ?? '', durationMs: 0 }
-          : { success: false, status: 'interrupted' as const, output: '用户拒绝此操作，未执行', durationMs: 0 }
+      const result: ToolResult = ctx.signal?.aborted
+        ? { success: false, status: 'cancelled', output: 'Tool execution cancelled before start', error: 'Cancelled', durationMs: 0 }
+        : resume.decision === 'approved'
+          ? await executeRegisteredTool(item, {
+            ...ctx,
+            resumeToolCall: resume,
+            approvedToolCallId: resume.toolCall.id,
+          })
+          : resume.decision === 'answered'
+            ? { success: true, status: 'succeeded', output: resume.output ?? '', durationMs: 0 }
+            : { success: false, status: 'interrupted', output: '用户拒绝此操作，未执行', durationMs: 0 }
       // A claimed approval cannot become a second pending approval for this ID.
       const settled = yield* this.settleTool(item, result.needsConfirmation
         ? { ...result, needsConfirmation: false, status: 'failed', success: false, output: '审批后策略仍未允许执行：' + result.output }
         : result, ctx)
       if (settled.failedToPersist) throw new Error('Approved tool result could not be persisted; execution will not be repeated automatically')
-      if (ctx.signal?.aborted) return
     }
+    if (resumedCalls.length > 0 && ctx.signal?.aborted) return
 
     yield* this.launchDelegations(this.options.delegatedTools ?? [], ctx)
     if (ctx.signal?.aborted) return
@@ -1846,16 +1856,32 @@ export class ReActStrategy implements LoopStrategy {
           ctx.tools.listForRequest || deliveryCloseout.phase ? new Set(effectiveTools.map(tool => tool.name)) : undefined,
           ctx.sqliteDelivery ? () => hasPendingSQLiteControllerInput(ctx.sqliteDelivery!, ctx)
             : ctx.jsonlDelivery ? () => hasPendingJSONLControllerInput(ctx.jsonlDelivery!, ctx) : undefined)
+        let pendingList = batch.pendingList?.length ? [...batch.pendingList] : batch.pending ? [batch.pending] : []
         let failedToPersist = false
-        if (batch.pending) {
+        if (pendingList.length) {
           try {
-            // Persist before emitting a request users can answer.
-            await ctx.onPending?.(batch.pending)
+            // Persist before emitting requests users can answer.
+            if (ctx.onPendingBatch) {
+              await ctx.onPendingBatch(pendingList)
+            } else if (ctx.onPending) {
+              for (const pending of pendingList) await ctx.onPending(pending)
+            }
           } catch (error) {
-            const index = registered.findIndex(item => item.call.id === batch.pending!.toolCallId)
-            batch.results[index] = { success: false, status: 'failed', output: `等待请求保存失败: ${error instanceof Error ? error.message : String(error)}`,
-              error: 'PENDING_PERSIST_FAILED', durationMs: 0 }
+            for (const pending of pendingList) {
+              const index = registered.findIndex(item => item.call.id === pending.toolCallId)
+              if (index !== -1) {
+                batch.results[index] = {
+                  success: false,
+                  status: 'failed',
+                  output: `等待请求保存失败: ${error instanceof Error ? error.message : String(error)}`,
+                  error: 'PENDING_PERSIST_FAILED',
+                  durationMs: 0,
+                }
+              }
+            }
+            pendingList = []
             batch.pending = undefined
+            batch.pendingList = undefined
             failedToPersist = true
           }
         }
@@ -1873,7 +1899,7 @@ export class ReActStrategy implements LoopStrategy {
           failedToPersist ||= settled.failedToPersist
           blocked ||= Boolean(result.metadata?.blocked)
         }
-        hasOtherWork ||= registered.some(item => item.call.name !== 'generate_image') || Boolean(batch.pending || batch.yieldedForUserInput)
+        hasOtherWork ||= registered.some(item => item.call.name !== 'generate_image') || Boolean(pendingList.length || batch.yieldedForUserInput)
         if (!failedToPersist) for (const [i, result] of batch.results.entries()) {
           if (registered[i].call.name !== 'generate_image') continue
           // Only a confirmed final image delivery may recover a subsequently truncated text reply.
@@ -1898,14 +1924,28 @@ export class ReActStrategy implements LoopStrategy {
             error: { code: 'DELIVERY_CLOSEOUT_UNRESOLVED', message: 'Final delivery closeout requires a final answer; no further tools were executed.', retryable: false } })
           return
         }
-        if (batch.pending) {
-          const pending = batch.pending
+        if (pendingList.length) {
           // Only now are every sibling result and its history anchor durable.
           // Parking before this point allows an answer to race old tool receipts.
-          await ctx.commitPending?.(pending)
-          yield* pendingWireFrames(pending, ctx)
-          await ctx.runObserver?.onOutcome?.({ status: 'blocked', stopReason: pending.kind === 'ask' ? 'needs_user' : 'permission',
-            error: { retryable: false, code: pending.kind === 'ask' ? 'NEEDS_USER' : 'PERMISSION_REQUIRED', message: publicPending(pending).question ?? 'User input required' } })
+          if (ctx.commitPendingBatch) {
+            await ctx.commitPendingBatch(pendingList)
+          } else if (ctx.commitPending) {
+            for (const pending of pendingList) await ctx.commitPending(pending)
+          }
+          for (const pending of pendingList) {
+            yield* pendingWireFrames(pending, ctx)
+          }
+          const primary = pendingList.find(item => item.kind === 'permission') ?? pendingList[0]
+          const hasPermission = primary.kind === 'permission'
+          await ctx.runObserver?.onOutcome?.({
+            status: 'blocked',
+            stopReason: hasPermission ? 'permission' : 'needs_user',
+            error: {
+              retryable: false,
+              code: hasPermission ? 'PERMISSION_REQUIRED' : 'NEEDS_USER',
+              message: publicPending(primary).question || 'User input required',
+            },
+          })
           return
         }
         if (ctx.parentSessionId && ctx.runId) {

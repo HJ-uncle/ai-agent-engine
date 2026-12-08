@@ -63,6 +63,11 @@ export function getSecurityMode(tenantId: string, sessionId: string): SecurityMo
   return sessionSecurityModes.get(sessionKey(tenantId, sessionId)) ?? getDefaultSecurityMode()
 }
 
+export function getExplicitSecurityMode(tenantId: string, sessionId: string): SecurityMode | undefined {
+  if (isManagedChildTenant(tenantId)) return undefined
+  return sessionSecurityModes.get(sessionKey(tenantId, sessionId))
+}
+
 export function setSecurityMode(tenantId: string, sessionId: string, mode: SecurityMode): void {
   sessionSecurityModes.set(sessionKey(tenantId, sessionId), mode)
 }
