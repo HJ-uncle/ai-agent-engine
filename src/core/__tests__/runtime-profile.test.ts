@@ -1,7 +1,7 @@
 import fs from 'node:fs'
 import path from 'node:path'
 import { describe, expect, it } from 'vitest'
-import { applyRuntimeProfileDefaults, bootstrapRuntimeEnvironment, resolveRuntimeInstructionPolicy, resolveRuntimeLaunchConfig, resolveRuntimeWorkspaceRoot, runtimeFeatures, runtimeLaunchSummary } from '../runtime-profile.js'
+import { applyManagedRuntimeEnvironment, applyRuntimeProfileDefaults, bootstrapRuntimeEnvironment, MANAGED_KEYS, resolveRuntimeInstructionPolicy, resolveRuntimeLaunchConfig, resolveRuntimeWorkspaceRoot, runtimeFeatures, runtimeLaunchSummary } from '../runtime-profile.js'
 
 describe('runtime profile', () => {
   it('keeps legacy SQLite adapters in memory while retaining a minimal association store', () => {
@@ -363,6 +363,65 @@ describe('runtime profile', () => {
       ]))
       expect(diagnostics.every(item => !item.message.includes('do-not-print'))).toBe(true)
       expect(launch.environmentSummary.warnings.some(message => message.includes('UNKNOWN_FILE_ENV'))).toBe(true)
+    } finally {
+      fs.rmSync(base, { recursive: true, force: true })
+    }
+  })
+
+  it('respects managedRequirement vs managed default for keys inside managed.env and tracks MANAGED_KEYS only on process.env', () => {
+    const base = fs.mkdtempSync(path.resolve('.e2e-tmp', 'runtime-managed-env-policy-'))
+    const project = path.join(base, 'project')
+    const globalDir = path.join(base, 'global')
+    const programData = path.join(base, 'program-data')
+    fs.mkdirSync(project, { recursive: true })
+    fs.mkdirSync(path.join(programData, 'Aether'), { recursive: true })
+    fs.writeFileSync(path.join(programData, 'Aether', 'settings.json'), JSON.stringify({
+      env: {
+        OSM_MODE: 'off',
+        DEFAULT_SECURITY_MODE: 'safe',
+        AETHER_INSTANCE_TOKEN: 'managed-token',
+      },
+    }), 'utf8')
+    const beforeManaged = new Set(MANAGED_KEYS)
+    try {
+      const env: NodeJS.ProcessEnv = {
+        AETHER_GLOBAL_DIR: globalDir,
+        PROGRAMDATA: programData,
+        OSM_MODE: 'max',
+        DEFAULT_SECURITY_MODE: 'full-access',
+        AETHER_INSTANCE_TOKEN: 'inherited-token',
+      }
+      const launch = resolveRuntimeLaunchConfig({ workspaceRoot: project, env })
+      // OSM_MODE has no managedRequirement, so explicit env wins over managed.env default.
+      expect(env.OSM_MODE).toBe('max')
+      expect(launch.sources.osmMode.source).toBe('explicit')
+      // DEFAULT_SECURITY_MODE is an operator-requirement and overrides explicit env.
+      expect(env.DEFAULT_SECURITY_MODE).toBe('safe')
+      expect(launch.sources.defaultSecurityMode).toMatchObject({ source: 'managed', locked: true })
+      // Non-ENV_SOURCE_FIELDS operator env key still overrides inherited value.
+      expect(env.AETHER_INSTANCE_TOKEN).toBe('managed-token')
+      // Resolving against an isolated env object must not mutate process-global MANAGED_KEYS.
+      expect([...MANAGED_KEYS]).toEqual([...beforeManaged])
+
+      // Applying against process.env records managed keys.
+      const prevProgramData = process.env.PROGRAMDATA
+      const prevSec = process.env.DEFAULT_SECURITY_MODE
+      const prevToken = process.env.AETHER_INSTANCE_TOKEN
+      try {
+        process.env.PROGRAMDATA = programData
+        applyManagedRuntimeEnvironment(launch)
+        expect(MANAGED_KEYS.has('DEFAULT_SECURITY_MODE')).toBe(true)
+        expect(MANAGED_KEYS.has('AETHER_INSTANCE_TOKEN')).toBe(true)
+      } finally {
+        MANAGED_KEYS.clear()
+        for (const k of beforeManaged) MANAGED_KEYS.add(k)
+        if (prevProgramData === undefined) delete process.env.PROGRAMDATA
+        else process.env.PROGRAMDATA = prevProgramData
+        if (prevSec === undefined) delete process.env.DEFAULT_SECURITY_MODE
+        else process.env.DEFAULT_SECURITY_MODE = prevSec
+        if (prevToken === undefined) delete process.env.AETHER_INSTANCE_TOKEN
+        else process.env.AETHER_INSTANCE_TOKEN = prevToken
+      }
     } finally {
       fs.rmSync(base, { recursive: true, force: true })
     }

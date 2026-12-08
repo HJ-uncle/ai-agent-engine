@@ -85,7 +85,7 @@ describe('executable tool profiles', () => {
   it('rejects unavailable toolkit IDs, Code use, and either request or bound Agent ceilings', async () => {
     for (const raw of ['agent-management', null, ['unknown'], ['agent-management', 'agent-management']])
       expect(() => normalizeToolkits(raw)).toThrow('toolkits')
-    await expect(createToolRegistry({ toolProfile: 'code', toolkits: ['agent-management'] })).rejects.toThrow('Work')
+    await expect(createToolRegistry({ toolProfile: 'code', toolkits: ['agent-management'] })).rejects.toThrow('general')
     await expect(createToolRegistry({ toolkits: ['agent-management'], allowedTools: [] })).rejects.toThrow('白名单')
     await expect(createToolRegistry({ toolkits: ['agent-management'], allowedTools: [...AGENT_MANAGEMENT_TOOLS], toolkitAllowedTools: ['read_file'] })).rejects.toThrow('白名单')
     const permitted = (await createToolRegistry({ toolkits: ['agent-management'], allowedTools: [...AGENT_MANAGEMENT_TOOLS], toolkitAllowedTools: [...AGENT_MANAGEMENT_TOOLS] })).registry

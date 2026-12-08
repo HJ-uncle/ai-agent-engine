@@ -2,6 +2,7 @@
 import Fastify from 'fastify'
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest'
 import { securityRoutes } from '../security.js'
+import { MANAGED_KEYS } from '../../../../core/runtime-profile.js'
 import { clearSecurityMode, getSecurityMode, policyEngine, setSecurityMode } from '../../../../security/policy-engine.js'
 import { closeDb, initDb } from '../../../../storage/sqlite/db.js'
 
@@ -21,6 +22,7 @@ describe('security mode defaults', () => {
     await app.close()
     clearSecurityMode('default', sessionId)
     clearSecurityMode('another-tenant', sessionId)
+    MANAGED_KEYS.delete('DEFAULT_SECURITY_MODE')
     vi.unstubAllEnvs()
   })
 
@@ -74,5 +76,28 @@ describe('security mode defaults', () => {
     vi.stubEnv('DEFAULT_SECURITY_MODE', 'safe')
     expect(await readMode()).toBe(mode)
     expect(getSecurityMode('another-tenant', sessionId)).toBe('safe')
+  })
+
+  it('blocks runtime mode changes when DEFAULT_SECURITY_MODE is locked by managed settings', async () => {
+    vi.stubEnv('AUTH_ENABLED', 'false')
+    vi.stubEnv('DEFAULT_SECURITY_MODE', 'safe')
+    MANAGED_KEYS.add('DEFAULT_SECURITY_MODE')
+
+    const denied = await app.inject({
+      method: 'PUT',
+      url: '/security/mode',
+      payload: { sessionId, mode: 'standard' },
+    })
+    expect(denied.statusCode).toBe(403)
+    expect(denied.json().code).toBe(40300)
+    expect(getSecurityMode('default', sessionId)).toBe('safe')
+
+    const sameMode = await app.inject({
+      method: 'PUT',
+      url: '/security/mode',
+      payload: { sessionId, mode: 'safe' },
+    })
+    expect(sameMode.statusCode).toBe(200)
+    expect(sameMode.json().data).toEqual({ sessionId, mode: 'safe' })
   })
 })

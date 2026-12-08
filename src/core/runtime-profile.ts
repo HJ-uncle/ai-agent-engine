@@ -41,6 +41,9 @@ export const RUNTIME_LAUNCH_CONTRACT_VERSION = AETHER_CONFIG_CONTRACT_VERSION
  */
 const derivedEnvironmentValues = new WeakMap<object, Map<string, string>>()
 
+/** Keys currently applied and locked by operator-managed settings in process.env. */
+export const MANAGED_KEYS = new Set<string>()
+
 function markDerived(env: NodeJS.ProcessEnv, key: string, value: string): void {
   env[key] = value
   let values = derivedEnvironmentValues.get(env)
@@ -507,11 +510,20 @@ function applyManagedLaunchOverrides(config: BootstrapConfig, env: NodeJS.Proces
     const field = ENV_SOURCE_FIELDS[key]
     return field ? RUNTIME_CONFIG_FIELD_POLICIES[field].managedRequirement : undefined
   }
+  const trackManaged = env === process.env
+  const appliedTopLevel = new Set<string>()
   for (const [key, value] of Object.entries(values)) {
     const shouldApply = managedRequirement(key) !== undefined || !present(env[key]) || isDerivedRuntimeValue(env, key)
     if (!shouldApply) continue
-    if (typeof value === 'string' && value.trim()) markDerived(env, key, value)
-    else if (typeof value === 'number' && Number.isFinite(value)) markDerived(env, key, String(value))
+    if (typeof value === 'string' && value.trim()) {
+      markDerived(env, key, value)
+      appliedTopLevel.add(key)
+      if (trackManaged) MANAGED_KEYS.add(key)
+    } else if (typeof value === 'number' && Number.isFinite(value)) {
+      markDerived(env, key, String(value))
+      appliedTopLevel.add(key)
+      if (trackManaged) MANAGED_KEYS.add(key)
+    }
   }
   // Only launch-safe bootstrap keys may cross this seam. In particular, a
   // managed file must not silently redirect its own global/state directory.
@@ -519,7 +531,13 @@ function applyManagedLaunchOverrides(config: BootstrapConfig, env: NodeJS.Proces
   // but it is never returned by the diagnostics summary and is only copied into
   // the child process at this explicit boundary.
   for (const [key, value] of Object.entries(config.env ?? {})) {
-    if (typeof value === 'string' && value.trim() && isManagedConfigEnvKeyAllowed(key)) markDerived(env, key, value)
+    if (typeof value !== 'string' || !value.trim() || !isManagedConfigEnvKeyAllowed(key)) continue
+    if (appliedTopLevel.has(key)) continue
+    const isKnownSourceField = Object.prototype.hasOwnProperty.call(ENV_SOURCE_FIELDS, key)
+    const shouldApply = !isKnownSourceField || managedRequirement(key) !== undefined || !present(env[key]) || isDerivedRuntimeValue(env, key)
+    if (!shouldApply) continue
+    markDerived(env, key, value)
+    if (trackManaged) MANAGED_KEYS.add(key)
   }
 }
 
@@ -1021,6 +1039,7 @@ export function bootstrapRuntimeEnvironment(
   // and keeps direct Engine startup equal to CLI/Desktop startup.
   const managedFile = resolveRuntimeConfigFiles(resolvedProjectRoot, userDir, env).managed
   const managed = readJson(managedFile)
+  if (env === process.env) MANAGED_KEYS.clear()
   if (managed) applyManagedLaunchOverrides(managed, env)
   const config = configFor(resolvedProjectRoot, userDir, env)
   applyResolvedFileConfig(config, env)
@@ -1179,6 +1198,7 @@ export function applyManagedRuntimeEnvironment(
   env: NodeJS.ProcessEnv = process.env,
 ): void {
   const managed = readJson(config.configFiles.managed)
+  if (env === process.env) MANAGED_KEYS.clear()
   if (managed) applyManagedLaunchOverrides(managed, env)
 }
 
@@ -1215,6 +1235,7 @@ export function resolveRuntimeLaunchConfig(options: {
     ? path.resolve(env.AETHER_GLOBAL_DIR)
     : path.join(os.homedir(), '.aether')
   const managed = readJson(resolveRuntimeConfigFiles(projectConfigRoot, globalDir, env).managed)
+  if (env === process.env) MANAGED_KEYS.clear()
   if (managed) applyManagedLaunchOverrides(managed, env)
   // First apply launcher arguments so the shared bootstrap can discover the
   // requested profile. Managed launch fields are then re-applied as the final

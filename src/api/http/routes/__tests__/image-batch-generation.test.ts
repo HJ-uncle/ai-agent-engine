@@ -312,6 +312,10 @@ describe('one-turn image batches with actual providers and durable history', () 
       '老人直起身走过来',
       '老人停在镜头前'
     ])
+    expect(result.items.map((item) => item.imageFrame?.durationMs)).toEqual([
+      expect.any(Number), expect.any(Number), expect.any(Number)
+    ])
+    for (const item of result.items) expect(item.imageFrame!.durationMs!).toBeGreaterThan(0)
     const frame3 = result.items[2].imageFrame!
     expect(result.imageInputs?.find((x) => x.assetId === frame3.inputAssetIds[0])?.sourceImage).toEqual({
       runId: result.runId,

@@ -37,7 +37,7 @@ export function normalizeToolkits(raw: unknown, profile: ToolProfile = 'general'
   if (!Array.isArray(raw) || raw.length > 32 || new Set(raw).size !== raw.length || raw.some(id => typeof id !== 'string' || (!TOOLKIT_IDS.includes(id as BuiltinToolkitId) && !parsePluginToolkit(id))))
     throw Object.assign(new Error(`toolkits 必须为已知工具包 ID 的数组：${TOOLKIT_IDS.join(', ')}`), { statusCode: 400 })
   if (profile !== 'general' && raw.length)
-    throw Object.assign(new Error('管理工具包仅适用于 Work 模式，Code 模式不可启用'), { statusCode: 400 })
+    throw Object.assign(new Error('管理工具包仅适用于 general 工具档位，code 工具档位不可启用'), { statusCode: 400 })
   const plugins = raw.flatMap(id => { const plugin = parsePluginToolkit(id); return plugin ? [plugin.id] : [] })
   if (new Set(plugins).size !== plugins.length) throw Object.assign(new Error('同一插件只能选择一个发布版本'), { statusCode: 400 })
   // Registry/schema order is independent of the order of UI selections.

@@ -141,4 +141,38 @@ describe('settings reflect actual runtime limits', () => {
     expect(await systemConfigStore.get('CONTEXT_WINDOW_BUDGET')).toBeNull()
     expect(await systemConfigStore.get('TOOL_CONCURRENCY_LIMIT')).toBeNull()
   })
+
+  it('defaults OPENAI_BASE_URL to OpenAI official endpoint and validates TOOL_CONCURRENCY_LIMIT within 1..64', async () => {
+    vi.stubEnv('OPENAI_BASE_URL', undefined)
+    vi.stubEnv('TOOL_CONCURRENCY_LIMIT', undefined)
+    expect(await settings()).toMatchObject({
+      OPENAI_BASE_URL: 'https://api.openai.com/v1',
+      TOOL_CONCURRENCY_LIMIT: 8,
+    })
+
+    for (const bad of [0, -2, 65, 1.5, 'abc', '999']) {
+      const res = await app.inject({ method: 'PUT', url: '/settings', payload: { TOOL_CONCURRENCY_LIMIT: bad } })
+      expect(res.statusCode).toBe(400)
+    }
+
+    const ok = await app.inject({ method: 'PUT', url: '/settings', payload: { TOOL_CONCURRENCY_LIMIT: 32 } })
+    expect(ok.statusCode).toBe(200)
+    expect(await systemConfigStore.get('TOOL_CONCURRENCY_LIMIT')).toBe('32')
+    expect((await settings()).TOOL_CONCURRENCY_LIMIT).toBe(32)
+  })
+
+  it.each([
+    'AETHER_PROJECT_CONFIG_MODE',
+    'AETHER_WORKSPACE_RUNTIME',
+    'AETHER_WORKSPACE_IMAGE',
+    'AETHER_DOCKER_BINARY',
+    'AETHER_ALLOWED_WORKSPACE_ROOTS',
+    'AETHER_WORKSPACE_BINDINGS_FILE',
+    'DEFAULT_SECURITY_MODE',
+    'SUBAGENT_ENABLED',
+  ])('rejects runtime mutation of trust-boundary startup key %s', async key => {
+    const res = await app.inject({ method: 'PUT', url: '/settings', payload: { [key]: 'tampered' } })
+    expect(res.statusCode).toBe(400)
+    expect(await systemConfigStore.get(key)).toBeNull()
+  })
 })

@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { parseCliArgs } from '../args.js'
+import { CLI_INTERACTIVE_COMMANDS, CLI_USAGE, isRemoteAbsolutePath, parseCliArgs } from '../args.js'
 
 describe('CLI argument parser', () => {
   it('parses a one-shot prompt and local engine settings', () => {
@@ -29,4 +29,21 @@ describe('CLI argument parser', () => {
     expect(() => parseCliArgs(['models', 'export'])).toThrow('必须提供 --from-sqlite')
   })
 
+  it('preserves remote --cwd verbatim regardless of flag ordering when --url is supplied', () => {
+    const cwdBeforeUrl = parseCliArgs(['--cwd', '/srv/aether/project', '--url', 'http://10.0.0.2:12323'])
+    const urlBeforeCwd = parseCliArgs(['--url', 'http://10.0.0.2:12323', '--cwd', '/srv/aether/project'])
+    expect(cwdBeforeUrl.cwd).toBe('/srv/aether/project')
+    expect(urlBeforeCwd.cwd).toBe('/srv/aether/project')
+    expect(isRemoteAbsolutePath('/srv/aether/project')).toBe(true)
+    expect(isRemoteAbsolutePath('C:\\work\\repo')).toBe(true)
+    expect(isRemoteAbsolutePath('\\\\server\\share\\repo')).toBe(true)
+    expect(isRemoteAbsolutePath('relative/path')).toBe(false)
+  })
+
+  it('keeps --help interactive command list aligned with shared interactive help text', () => {
+    expect(CLI_USAGE).toContain(CLI_INTERACTIVE_COMMANDS)
+    for (const cmd of ['/help', '/config', '/models', '/model', '/jobs', '/job ', '/job-output', '/job-cancel', '/workspace', '/engine', '/session', '/cancel', '/exit']) {
+      expect(CLI_INTERACTIVE_COMMANDS).toContain(cmd)
+    }
+  })
 })

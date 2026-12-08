@@ -60,9 +60,14 @@ function commandAlternatives(value: unknown): string[] {
     .map(item => item.trim().toLowerCase()))].slice(0, 32)
 }
 
-function parseRule(value: unknown, sourceFile: string, sourceIndex: number): ProjectPolicyRule | undefined {
-  if (!isRecord(value)) return undefined
+type ParsedRuleResult =
+  | { rule: ProjectPolicyRule }
+  | { error: string }
+
+function parseRule(value: unknown, sourceFile: string, sourceIndex: number): ParsedRuleResult {
+  if (!isRecord(value)) return { error: `rule[${sourceIndex}]: expected an object` }
   const name = typeof value.name === 'string' ? value.name.trim() : ''
+  const label = name ? `rule "${name}"` : `rule[${sourceIndex}]`
   const command = typeof value.command === 'string' ? value.command.trim().toLowerCase() : '*'
   const commandPrefix = value.commandPrefix === undefined || value.commandPrefix === null ? null : String(value.commandPrefix).trim().toLowerCase()
   const commands = commandAlternatives(value.commands)
@@ -73,27 +78,37 @@ function parseRule(value: unknown, sourceFile: string, sourceIndex: number): Pro
   const justification = value.justification === undefined || value.justification === null ? null : typeof value.justification === 'string' ? value.justification.trim() : ''
   const match = parseExamples(value.match)
   const notMatch = parseExamples(value.notMatch)
-  if (!name || name.length > 128 || !validCommand(command) || commandPrefix !== null && !validCommandPrefix(commandPrefix) || value.commands !== undefined && commands.length === 0 || !action || !Number.isSafeInteger(priority) || priority < -10_000 || priority > 10_000) return undefined
-  if (argPattern !== null && (argPattern.length > 2048 || !isValidRegExp(argPattern))) return undefined
-  if (description !== null && description.length > 1024 || value.justification !== undefined && (!justification || justification.length > 1024)) return undefined
-  if (match === undefined || notMatch === undefined) return undefined
+  if (!name || name.length > 128) return { error: `${label}: invalid name` }
+  if (!validCommand(command) || commandPrefix !== null && !validCommandPrefix(commandPrefix) || value.commands !== undefined && commands.length === 0) {
+    return { error: `${label}: invalid command matcher` }
+  }
+  if (!action) return { error: `${label}: invalid action` }
+  if (!Number.isSafeInteger(priority) || priority < -10_000 || priority > 10_000) return { error: `${label}: invalid priority` }
+  if (argPattern !== null && (argPattern.length > 2048 || !isValidRegExp(argPattern))) return { error: `${label}: invalid argPattern` }
+  if (description !== null && description.length > 1024 || value.justification !== undefined && (!justification || justification.length > 1024)) {
+    return { error: `${label}: invalid description or justification` }
+  }
+  if (match === undefined || notMatch === undefined) return { error: `${label}: invalid match/notMatch examples` }
   const candidate = { command, commandPrefix, commands, argPattern }
-  if (match?.some(example => !matchesExample(candidate, example)) || notMatch?.some(example => matchesExample(candidate, example))) return undefined
+  if (match?.some(example => !matchesExample(candidate, example))) return { error: `${label}: match self-test failed` }
+  if (notMatch?.some(example => matchesExample(candidate, example))) return { error: `${label}: notMatch self-test failed` }
   return {
-    name,
-    command,
-    ...(commandPrefix ? { commandPrefix } : {}),
-    ...(commands.length ? { commands } : {}),
-    argPattern,
-    ...(justification ? { justification } : {}),
-    ...(match?.length ? { match } : {}),
-    ...(notMatch?.length ? { notMatch } : {}),
-    action,
-    priority,
-    enabled: value.enabled === undefined ? true : value.enabled === true,
-    description,
-    sourceFile,
-    sourceIndex,
+    rule: {
+      name,
+      command,
+      ...(commandPrefix ? { commandPrefix } : {}),
+      ...(commands.length ? { commands } : {}),
+      argPattern,
+      ...(justification ? { justification } : {}),
+      ...(match?.length ? { match } : {}),
+      ...(notMatch?.length ? { notMatch } : {}),
+      action,
+      priority,
+      enabled: value.enabled === undefined ? true : value.enabled === true,
+      description,
+      sourceFile,
+      sourceIndex,
+    },
   }
 }
 
@@ -184,12 +199,24 @@ export function loadProjectPolicyRules(options: {
       const document = JSON.parse(fs.readFileSync(file, 'utf8')) as RuleDocument
       if (!isRecord(document) || (document.version !== undefined && document.version !== 1) || !Array.isArray(document.rules)) throw new Error('expected {version:1,rules:[]}')
       const start = rules.length
-      for (const item of document.rules) {
-        if (rules.length - start >= MAX_RULES) break
-        const parsed = parseRule(item, file, rules.length - start)
-        if (parsed) rules.push(parsed)
+      const warnings: string[] = []
+      let truncatedByLimit = false
+      for (let index = 0; index < document.rules.length; index += 1) {
+        if (rules.length >= MAX_RULES) {
+          truncatedByLimit = true
+          break
+        }
+        const parsed = parseRule(document.rules[index], file, index)
+        if ('rule' in parsed) rules.push(parsed.rule)
+        else warnings.push(parsed.error)
       }
-      sources.push({ file, ruleCount: rules.length - start, bytes: stat.size })
+      if (truncatedByLimit) warnings.push(`truncated after reaching workspace limit of ${MAX_RULES} rules`)
+      sources.push({
+        file,
+        ruleCount: rules.length - start,
+        bytes: stat.size,
+        ...(warnings.length ? { warning: warnings.join('; ') } : {}),
+      })
     } catch (error) {
       sources.push({ file, ruleCount: 0, bytes: 0, warning: error instanceof Error ? error.message : String(error) })
     }

@@ -4,7 +4,7 @@ import { loadSecurityConfig, saveSecurityConfig, WebFetchConfig } from '../../..
 import { systemConfigStore, SECRET_KEYS, BOOT_PATH_KEYS, isTrustedStartupSetting } from '../../../storage/sqlite/system-config.js'
 import { requireRoles, hasRoleAccess } from '../../../auth/guards.js'
 import type { AuthContext } from '../../../auth/types.js'
-import { setGlobalToolPoolLimit } from '../../../core/utils/concurrency-pool.js'
+import { clampToolConcurrency, DEFAULT_TOOL_CONCURRENCY, MAX_TOOL_CONCURRENCY, MIN_TOOL_CONCURRENCY, setGlobalToolPoolLimit } from '../../../core/utils/concurrency-pool.js'
 import { resolveOSMMode, isValidMode, OSM_MODES, getOSMCompressRatio } from '../../../core/osm.js'
 import { logger as engineLogger } from '../../../observability/index.js'
 import { MANAGED_KEYS } from '../../../core/aether-config.js'
@@ -69,7 +69,7 @@ export async function settingsRoutes(fastify: FastifyInstance) {
       AUTO_COMPACT_TOKEN_LIMIT: parseInt(getStr('AUTO_COMPACT_TOKEN_LIMIT', '500000'), 10),
       REASONING_EFFORT: getStr('REASONING_EFFORT', 'medium'),
       OPENAI_API_KEY:    mask(getStr('OPENAI_API_KEY',     '')),
-      OPENAI_BASE_URL:   getStr('OPENAI_BASE_URL',    'https://api.deepseek.com'),
+      OPENAI_BASE_URL:   getStr('OPENAI_BASE_URL',    'https://api.openai.com/v1'),
       ANTHROPIC_API_KEY: mask(getStr('ANTHROPIC_API_KEY',  '')),
       OLLAMA_BASE_URL:   getStr('OLLAMA_BASE_URL',    'http://localhost:11434'),
       // ── DeepSeek 专有通道 ────────────────────────────────────────────────
@@ -114,7 +114,7 @@ export async function settingsRoutes(fastify: FastifyInstance) {
       EMBEDDING_DIMENSIONS: parseInt(getStr('EMBEDDING_DIMENSIONS', '1536') || '1536', 10),
       EMBEDDING_SEND_DIMENSIONS: getStr('EMBEDDING_SEND_DIMENSIONS', 'false') === 'true',
       // ── Performance ──────────────────────────────────────────────────────
-      TOOL_CONCURRENCY_LIMIT: parseInt(getStr('TOOL_CONCURRENCY_LIMIT', '8'),      10),
+      TOOL_CONCURRENCY_LIMIT: clampToolConcurrency(parseInt(getStr('TOOL_CONCURRENCY_LIMIT', String(DEFAULT_TOOL_CONCURRENCY)), 10)),
       // Runtime queue capacity only. It is intentionally not a model field,
       // launch contract, or persisted setting.
       subagentConcurrency: {
@@ -196,6 +196,19 @@ export async function settingsRoutes(fastify: FastifyInstance) {
       if (!reset && parseContextWindowBudget(budget) === undefined) {
         return reply.code(400).send(fail(400, 'CONTEXT_WINDOW_BUDGET must be a positive safe integer, or null to restore the default'))
       }
+    }
+
+    if (Object.prototype.hasOwnProperty.call(updates, 'TOOL_CONCURRENCY_LIMIT')) {
+      const rawLimit = updates.TOOL_CONCURRENCY_LIMIT
+      const parsedLimit = typeof rawLimit === 'number'
+        ? rawLimit
+        : typeof rawLimit === 'string' && /^\d+$/.test(rawLimit.trim())
+          ? Number(rawLimit.trim())
+          : NaN
+      if (!Number.isSafeInteger(parsedLimit) || parsedLimit < MIN_TOOL_CONCURRENCY || parsedLimit > MAX_TOOL_CONCURRENCY) {
+        return reply.code(400).send(fail(400, `TOOL_CONCURRENCY_LIMIT must be an integer between ${MIN_TOOL_CONCURRENCY} and ${MAX_TOOL_CONCURRENCY}`))
+      }
+      updates.TOOL_CONCURRENCY_LIMIT = parsedLimit
     }
 
     if (updates.EMBEDDING_DIMENSIONS !== undefined) {
@@ -301,7 +314,7 @@ export async function settingsRoutes(fastify: FastifyInstance) {
     }
 
     // 立即应用：工具并发池大小可热更
-    if (updates['TOOL_CONCURRENCY_LIMIT'] !== undefined) {
+    if (updates['TOOL_CONCURRENCY_LIMIT'] !== undefined && !MANAGED_KEYS.has('TOOL_CONCURRENCY_LIMIT')) {
       const n = parseInt(String(updates['TOOL_CONCURRENCY_LIMIT']), 10)
       if (!isNaN(n)) setGlobalToolPoolLimit(n)
     }

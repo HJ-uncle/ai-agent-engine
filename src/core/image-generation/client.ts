@@ -14,6 +14,9 @@ export interface ImageConnection {
   apiFormat?: string
   extraHeaders?: Record<string, string>
   mediaConfig?: ImageMediaConfig | null
+  /** Internal frame index; excludes reference preparation and workspace persistence. */
+  frameIndex?: number
+  onFrameDuration?: (index: number, durationMs: number) => void
 }
 export const MAX_IMAGE_REFERENCES = 4
 export const MAX_IMAGE_REFERENCE_BYTES = 32 * 1024 * 1024
@@ -252,6 +255,7 @@ export async function generateImage(connection: ImageConnection, prompt: string,
       ...(seed !== undefined ? { seed } : {}),
       ...(/^dall-e-(2|3)$/i.test(connection.model) ? { response_format: 'b64_json' } : {}),
     })
+    const requestStartedAt = Date.now()
     const response = await fetch(target, { method: 'POST', headers: requestHeaders, redirect: 'error', signal: deadline, body })
     if (!response.ok) {
       if (response.status === 413) {
@@ -282,6 +286,7 @@ export async function generateImage(connection: ImageConnection, prompt: string,
     if (!extension) return fail('出图服务返回的文件不是受支持的 PNG、JPEG 或 WebP 图片。')
     await verifyGeneratedImage(bytes, extension)
     deadline.throwIfAborted()
+    if (connection.frameIndex !== undefined) connection.onFrameDuration?.(connection.frameIndex, Math.max(1, Date.now() - requestStartedAt))
     return { bytes, extension }
   } catch (error) {
     if (signal?.aborted) throw signal.reason

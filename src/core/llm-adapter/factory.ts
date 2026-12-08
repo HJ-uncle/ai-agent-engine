@@ -196,12 +196,18 @@ export async function resolveAdapterOptionsWithDbConfig(overrides?: CreateAdapte
     ?? dbBaseUrl
     ?? process.env.OPENAI_BASE_URL
 
+  const rawDsAutoThinking = dsAutoThinking ?? process.env.DEEPSEEK_AUTO_THINKING
+  const rawDsThinkingEffort = dsThinkingEffort ?? process.env.DEEPSEEK_THINKING_EFFORT
+  const rawDsDefaultJson = dsDefaultJson ?? process.env.DEEPSEEK_DEFAULT_JSON_MODE
+  const rawDsIncludeUsage = dsIncludeUsage ?? process.env.DEEPSEEK_INCLUDE_STREAM_USAGE
+  const rawDsLogCache = dsLogCache ?? process.env.DEEPSEEK_LOG_CACHE_HITS
+
   const deepseekOptions: DeepSeekAdapterOptions = {
-    autoThinking:        dsAutoThinking == null ? true  : dsAutoThinking !== 'false',
-    thinkingEffort:     (dsThinkingEffort as any) ?? 'medium',
-    defaultJsonMode:     dsDefaultJson === 'true',
-    includeStreamUsage:  dsIncludeUsage == null ? true  : dsIncludeUsage !== 'false',
-    logCacheHits:        dsLogCache == null     ? true  : dsLogCache !== 'false',
+    autoThinking:        rawDsAutoThinking == null || rawDsAutoThinking === '' ? true  : rawDsAutoThinking !== 'false',
+    thinkingEffort:     (rawDsThinkingEffort || 'medium') as any,
+    defaultJsonMode:     rawDsDefaultJson === 'true',
+    includeStreamUsage:  rawDsIncludeUsage == null || rawDsIncludeUsage === '' ? true  : rawDsIncludeUsage !== 'false',
+    logCacheHits:        rawDsLogCache == null || rawDsLogCache === '' ? true  : rawDsLogCache !== 'false',
     ...(overrides?.deepseek ?? {}),
   }
 

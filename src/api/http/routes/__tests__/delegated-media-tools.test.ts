@@ -362,6 +362,27 @@ async function createCatalog() {
   return { chat, video, tts, stt, music }
 }
 
+function expectIncrementalMediaDelivery(body: string, mimeType: string): FinalResult {
+  const frames = body.split('\n').filter(line => line.startsWith('data: {'))
+    .map(line => JSON.parse(line.slice(6)) as Record<string, unknown>)
+  const resultIndexes = frames.flatMap((frame, index) => frame.finalResult ? [index] : [])
+  expect(resultIndexes.length).toBeGreaterThanOrEqual(2)
+  const incremental = frames[resultIndexes[0]].finalResult as FinalResult
+  expect(incremental).toMatchObject({ schemaVersion: 1, text: '', incremental: 'generated-media' })
+  expect(incremental.items[0].toolCallId).toBeTruthy()
+  expect(incremental.items).toHaveLength(1)
+  expect(incremental.items[0]).toMatchObject({ mimeType })
+  expect(incremental.items[0].mediaAssetId).toBeTruthy()
+  expect(incremental.assistantMessageId).toBeTruthy()
+  expect(incremental.publishedAt).toEqual(expect.any(Number))
+  const toolEndIndex = frames.findIndex(frame => frame.toolEnd)
+  expect(toolEndIndex).toBeGreaterThan(resultIndexes[0])
+  const final = frames[resultIndexes.at(-1)!].finalResult as FinalResult
+  expect(final.text).not.toBe('')
+  expect(final.items).toEqual(incremental.items)
+  return incremental
+}
+
 describe('delegated video & audio chat tools', () => {
   beforeEach(() => setup())
 
@@ -393,6 +414,7 @@ describe('delegated video & audio chat tools', () => {
       },
     })
     expect(res1.statusCode, res1.body).toBe(200)
+    const streamedVideo = expectIncrementalMediaDelivery(res1.body, 'video/mp4')
     expect(observedChatTools[0]).toContain('generate_video')
     expect(observedVideoBodies).toHaveLength(1)
     expect(observedVideoBodies[0]).toMatchObject({ prompt: '海浪拍打沙滩，航拍镜头缓慢推近', duration: '5s' })
@@ -410,6 +432,7 @@ describe('delegated video & audio chat tools', () => {
     expect(results1).toHaveLength(1)
     const videoItem = results1[0].items.find(i => i.mimeType === 'video/mp4')
     expect(videoItem?.mediaAssetId).toBeTruthy()
+    expect(videoItem).toEqual(streamedVideo.items[0])
 
     // Verify streaming delivery via /api/v1/media/assets/:assetId/stream
     const streamRes = await app.inject({
@@ -469,6 +492,7 @@ describe('delegated video & audio chat tools', () => {
       },
     })
     expect(resTts.statusCode, resTts.body).toBe(200)
+    expectIncrementalMediaDelivery(resTts.body, 'audio/mpeg')
     expect(observedChatTools[0]).toContain('generate_audio')
     expect(observedTtsBodies).toHaveLength(1)
     expect(observedTtsBodies[0]).toMatchObject({ text: '欢迎来到新世界。', model_id: 'eleven_multilingual_v2' })
@@ -524,6 +548,7 @@ describe('delegated video & audio chat tools', () => {
       },
     })
     expect(resMusic.statusCode, resMusic.body).toBe(200)
+    expectIncrementalMediaDelivery(resMusic.body, 'audio/mpeg')
     expect(observedChatTools[0]).toContain('generate_music')
     expect(observedMusicBodies).toHaveLength(1)
     expect(observedMusicBodies[0]).toMatchObject({

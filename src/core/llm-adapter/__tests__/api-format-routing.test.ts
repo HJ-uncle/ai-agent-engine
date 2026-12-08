@@ -122,4 +122,35 @@ describe('explicit API format routing', () => {
       rmSync(fixture, { recursive: true, force: true })
     }
   })
+
+  it('falls back to process.env for DeepSeek options when system_config has no entries', async () => {
+    vi.stubEnv('DEEPSEEK_AUTO_THINKING', 'false')
+    vi.stubEnv('DEEPSEEK_THINKING_EFFORT', 'high')
+    vi.stubEnv('DEEPSEEK_DEFAULT_JSON_MODE', 'true')
+    vi.stubEnv('DEEPSEEK_INCLUDE_STREAM_USAGE', 'false')
+    vi.stubEnv('DEEPSEEK_LOG_CACHE_HITS', 'false')
+
+    const resolvedFromEnv = await resolveAdapterOptionsWithDbConfig({ provider: 'deepseek', model: 'deepseek-chat' })
+    expect(resolvedFromEnv.deepseek).toEqual({
+      autoThinking: false,
+      thinkingEffort: 'high',
+      defaultJsonMode: true,
+      includeStreamUsage: false,
+      logCacheHits: false,
+    })
+
+    mocks.setting.mockImplementation(async key => ({
+      DEEPSEEK_AUTO_THINKING: 'true',
+      DEEPSEEK_THINKING_EFFORT: 'low',
+      DEEPSEEK_DEFAULT_JSON_MODE: 'false',
+    }[key] ?? null))
+    const resolvedWithDb = await resolveAdapterOptionsWithDbConfig({ provider: 'deepseek', model: 'deepseek-chat' })
+    expect(resolvedWithDb.deepseek).toEqual({
+      autoThinking: true,
+      thinkingEffort: 'low',
+      defaultJsonMode: false,
+      includeStreamUsage: false,
+      logCacheHits: false,
+    })
+  })
 })

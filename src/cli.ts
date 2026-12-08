@@ -2,8 +2,8 @@
 import { createInterface, type Interface } from 'node:readline/promises'
 import { stdin as input, stdout as output } from 'node:process'
 import { stat } from 'node:fs/promises'
-import { isAbsolute, resolve } from 'node:path'
-import { CLI_USAGE, CliUsageError, parseCliArgs, type CliOptions } from './cli/args.js'
+import { resolve } from 'node:path'
+import { CLI_INTERACTIVE_COMMANDS, CLI_USAGE, CliUsageError, isRemoteAbsolutePath, parseCliArgs, type CliOptions } from './cli/args.js'
 import { connectEngine, randomSessionId, type EngineConnection } from './cli/engine.js'
 import { listModels, chooseModel, readRuntimeModel, publicModel, type CliModel } from './cli/models.js'
 import { configureModel, type ModelPrompt } from './cli/model-config.js'
@@ -195,7 +195,7 @@ function printModels(models: readonly CliModel[], writer: Pick<NodeJS.WriteStrea
 }
 
 function printInteractiveHelp(): void {
-  process.stderr.write('\n命令：/help 帮助，/config 查看生效配置，/models 刷新模型，/model add 配置模型，/model [ID|default] 切换模型，/workspace 查看或切换工作区，/engine 查看引擎地址，/session 查看会话，/exit 退出。\n')
+  process.stderr.write(`\n${CLI_INTERACTIVE_COMMANDS}\n`)
 }
 
 async function printConfigSummary(connection: EngineConnection, options: Pick<CliOptions, 'cwd' | 'globalDir' | 'runtimeProfile' | 'modelStore' | 'configProfile' | 'projectConfigMode'> & { sessionId?: string }): Promise<void> {
@@ -310,7 +310,7 @@ async function validateLocalWorkspace(workspaceRoot: string): Promise<string> {
 }
 
 async function switchSessionWorkspace(connection: EngineConnection, sessionId: string, requestedRoot: string): Promise<WorkspaceBinding> {
-  const target = resolve(requestedRoot)
+  const target = connection.local ? resolve(requestedRoot) : requestedRoot
   if (connection.switchWorkspace) return connection.switchWorkspace(sessionId, target)
   if (connection.bindWorkspace) return connection.bindWorkspace(sessionId, target)
   return readWorkspace(connection, sessionId)
@@ -352,7 +352,7 @@ async function runInteractive(connection: EngineConnection, options: Interactive
 
   const changeWorkspace = async (requested: string) => {
     if (active || client.activeRunId) {
-      process.stderr.write('当前任务正在运行，请先输入 /cancel，再切换工作区。\n')
+      process.stderr.write('当前任务正在运行，请先按 Ctrl+C 取消当前任务，再切换工作区。\n')
       return
     }
     const target = quoteTrimmedPath(requested)
@@ -360,7 +360,7 @@ async function runInteractive(connection: EngineConnection, options: Interactive
       process.stderr.write('用法：/workspace use <目录>\n')
       return
     }
-    if (!connection.local && !isAbsolute(target)) {
+    if (!connection.local && !isRemoteAbsolutePath(target)) {
       process.stderr.write('连接远程引擎时必须使用引擎所在机器上的绝对路径。\n')
       return
     }
@@ -430,8 +430,8 @@ async function runInteractive(connection: EngineConnection, options: Interactive
         process.stderr.write(`当前工作区：${options.cwd}\n用法：/workspace use <目录>\n本地 CLI 会重启轻量 Engine 并重新绑定当前会话；远程 Engine 会在原进程内完成绑定。\n`)
         continue
       }
-      if (text.startsWith('/workspace use ')) {
-        await changeWorkspace(text.slice('/workspace use '.length))
+      if (text === '/workspace use' || text.startsWith('/workspace use ')) {
+        await changeWorkspace(text.slice('/workspace use'.length))
         continue
       }
       if (text === '/jobs') {
@@ -439,7 +439,7 @@ async function runInteractive(connection: EngineConnection, options: Interactive
         catch (error) { process.stderr.write(`命令任务读取失败：${error instanceof Error ? error.message : String(error)}\n`) }
         continue
       }
-      if (text.startsWith('/job-output ')) {
+      if (text === '/job-output' || text.startsWith('/job-output ')) {
         const parts = text.split(/\s+/)
         const jobId = parts[1]
         if (!jobId || parts.length > 3 || parts.slice(2).some(part => part !== '--tail')) {
@@ -450,8 +450,8 @@ async function runInteractive(connection: EngineConnection, options: Interactive
         catch (error) { process.stderr.write(`命令输出读取失败：${error instanceof Error ? error.message : String(error)}\n`) }
         continue
       }
-      if (text.startsWith('/job-cancel ')) {
-        const jobId = text.slice('/job-cancel '.length).trim()
+      if (text === '/job-cancel' || text.startsWith('/job-cancel ')) {
+        const jobId = text.slice('/job-cancel'.length).trim()
         if (!jobId || /\s/.test(jobId)) {
           process.stderr.write('用法：/job-cancel <jobId>\n')
           continue
@@ -460,8 +460,8 @@ async function runInteractive(connection: EngineConnection, options: Interactive
         catch (error) { process.stderr.write(`命令取消失败：${error instanceof Error ? error.message : String(error)}\n`) }
         continue
       }
-      if (text.startsWith('/job ')) {
-        const jobId = text.slice('/job '.length).trim()
+      if (text === '/job' || text.startsWith('/job ')) {
+        const jobId = text.slice('/job'.length).trim()
         if (!jobId || /\s/.test(jobId)) {
           process.stderr.write('用法：/job <jobId>\n')
           continue
@@ -529,7 +529,11 @@ async function runInteractive(connection: EngineConnection, options: Interactive
         continue
       }
       if (text === '/cancel') {
-        await stop()
+        if (active || client.activeRunId) {
+          await stop()
+        } else {
+          process.stderr.write('当前没有正在运行的任务（任务执行中可按 Ctrl+C 取消；退出请输入 /exit、/quit 或 :q）。\n')
+        }
         continue
       }
       active = true
@@ -560,7 +564,7 @@ async function execute(options: CliOptions): Promise<number> {
   }
 
   if (!options.url) options.cwd = await validateLocalWorkspace(options.cwd)
-  else if (!isAbsolute(options.cwd)) throw new Error('连接远程引擎时 --cwd 必须是引擎所在机器上的绝对路径')
+  else if (!isRemoteAbsolutePath(options.cwd)) throw new Error('连接远程引擎时 --cwd 必须是引擎所在机器上的绝对路径')
 
   const connection = await connectEngine(options)
   try {

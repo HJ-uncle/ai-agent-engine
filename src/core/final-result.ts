@@ -11,10 +11,12 @@ export interface FinalResultItem {
   sourceImage?: { runId: string; assetId: string }
   sourceAttachment?: { messageId: string; attachmentId: string }
   /** The exact prompt sent for this output, and only the immutable inputs consumed by it. Indices are 1-based. */
-  imageFrame?: { index: number; prompt: string; inputAssetIds: string[] }
+  imageFrame?: { index: number; prompt: string; inputAssetIds: string[]; durationMs?: number }
   /** Session media asset reference for streaming video/audio deliverables without 32 MiB base64 copies. */
   mediaAssetId?: string
   mediaJobId?: string
+  /** Exact ordinary-chat invocation, used to settle its canvas placeholder on replay. */
+  toolCallId?: string
   durationMs?: number
   width?: number
   height?: number
@@ -33,6 +35,8 @@ export interface FinalResultImageModel {
 export interface FinalResult {
   schemaVersion: 1
   presentation?: 'generated-image'
+  /** Verified per-file media publication, before the root's final delivery. */
+  incremental?: 'generated-media'
   sessionId: string
   turnId: string
   runId: string

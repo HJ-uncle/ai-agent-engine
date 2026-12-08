@@ -27,24 +27,36 @@ const BUILT_IN_MODELS = ['deepseek-chat', 'deepseek-reasoner', 'deepseek-v4-flas
 let modelsCache: { data: string[]; expiry: number } | null = null
 
 async function buildAdapter(): Promise<DeepSeekAdapter> {
-  const [apiKey, baseUrl, model, autoThinking, defaultJson] = await Promise.all([
+  const [apiKey, baseUrl, model, autoThinking, thinkingEffort, defaultJson, includeUsage, logCache] = await Promise.all([
     systemConfigStore.get('DEEPSEEK_API_KEY'),
     systemConfigStore.get('DEEPSEEK_BASE_URL'),
     systemConfigStore.get('LLM_PRIMARY_MODEL'),
     systemConfigStore.get('DEEPSEEK_AUTO_THINKING'),
+    systemConfigStore.get('DEEPSEEK_THINKING_EFFORT'),
     systemConfigStore.get('DEEPSEEK_DEFAULT_JSON_MODE'),
+    systemConfigStore.get('DEEPSEEK_INCLUDE_STREAM_USAGE'),
+    systemConfigStore.get('DEEPSEEK_LOG_CACHE_HITS'),
   ])
 
   const finalKey = apiKey || process.env.DEEPSEEK_API_KEY || process.env.OPENAI_API_KEY
   if (!finalKey) throw new Error('DeepSeek API Key 未配置，请在设置 → DeepSeek 中填写')
 
+  const rawAutoThinking = autoThinking ?? process.env.DEEPSEEK_AUTO_THINKING
+  const rawThinkingEffort = thinkingEffort ?? process.env.DEEPSEEK_THINKING_EFFORT
+  const rawDefaultJson = defaultJson ?? process.env.DEEPSEEK_DEFAULT_JSON_MODE
+  const rawIncludeUsage = includeUsage ?? process.env.DEEPSEEK_INCLUDE_STREAM_USAGE
+  const rawLogCache = logCache ?? process.env.DEEPSEEK_LOG_CACHE_HITS
+
   return new DeepSeekAdapter(
-    model || 'deepseek-chat',
+    model || process.env.LLM_PRIMARY_MODEL || 'deepseek-chat',
     finalKey,
-    baseUrl || 'https://api.deepseek.com',
+    baseUrl || process.env.DEEPSEEK_BASE_URL || 'https://api.deepseek.com',
     {
-      autoThinking: autoThinking !== 'false',
-      defaultJsonMode: defaultJson === 'true',
+      autoThinking: rawAutoThinking == null || rawAutoThinking === '' ? true : rawAutoThinking !== 'false',
+      thinkingEffort: (rawThinkingEffort || 'medium') as any,
+      defaultJsonMode: rawDefaultJson === 'true',
+      includeStreamUsage: rawIncludeUsage == null || rawIncludeUsage === '' ? true : rawIncludeUsage !== 'false',
+      logCacheHits: rawLogCache == null || rawLogCache === '' ? true : rawLogCache !== 'false',
     },
   )
 }

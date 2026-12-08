@@ -38,6 +38,24 @@ export class CliUsageError extends Error {
   }
 }
 
+export const CLI_INTERACTIVE_COMMANDS = `交互命令：
+  /help                  显示交互命令帮助
+  /config [show]         查看当前引擎实际采用的配置层、存储后端和优先级
+  /models                刷新并列出模型；引擎可先启动、后配置模型
+  /model [show|ID|default]  查看或切换当前模型
+  /model add             在引擎启动后通过 CLI 配置并启用模型（也可写 /model configure，API Key 不回显）
+  /jobs                  列出当前会话的后台命令任务
+  /job <jobId>           查看命令任务结构化状态
+  /job-output <jobId> [--tail]  分页或追踪读取命令 stdout/stderr
+  /job-cancel <jobId>    取消后台命令任务
+  /engine                显示引擎和管理端地址
+  /workspace [show]      显示当前工作区
+  /workspace list        显示工作区切换帮助
+  /workspace use <目录>  切换当前会话工作区
+  /session               显示当前会话 ID
+  /cancel                取消当前运行中任务（任务执行中请直接按 Ctrl+C）
+  /exit, /quit, :q       退出交互式 CLI`
+
 export const CLI_USAGE = `用法：aether [chat] [选项] [消息]
        aether models [选项]
        aether models export --from-sqlite <文件> [--apply]
@@ -49,7 +67,7 @@ export const CLI_USAGE = `用法：aether [chat] [选项] [消息]
 
 聊天选项：
   --data <文件>        引擎关联状态文件（默认 ~/.aether/state/associations.db）
-  --cwd <目录>         工作区目录（默认当前目录）
+  --cwd <目录>         工作区目录（默认当前目录；配合 --url 时保留远端绝对路径）
   --tenant <租户>      租户 ID（默认 default）
   --model <模型>       模型 ID 或模型记录 ID；默认先选启用模型，否则交给引擎运行时配置
   --model-store <类型>  本地引擎使用 sqlite、file 或 file-fallback（cli-lite 默认 file）
@@ -72,19 +90,7 @@ export const CLI_USAGE = `用法：aether [chat] [选项] [消息]
   --dry-run             明确执行预览，不写入文件
   -h, --help           显示帮助
 
-交互命令：
-  /models              刷新并列出模型；引擎可先启动、后配置模型
-  /config              查看当前引擎实际采用的配置层、存储后端和优先级
-  /model add           在引擎启动后通过 CLI 配置并启用模型（API Key 不回显）
-  /model [ID|default]  查看或切换当前模型
-  /jobs                列出当前会话的后台命令任务
-  /job <jobId>         查看命令任务结构化状态
-  /job-output <jobId>  分页读取命令 stdout/stderr（可加 --tail）
-  /job-cancel <jobId>  取消后台命令任务
-  /engine              显示引擎和管理端地址
-  /workspace           显示当前工作区
-  /workspace list      显示工作区切换帮助
-  /workspace use <目录>  切换当前会话工作区
+${CLI_INTERACTIVE_COMMANDS}
 
 环境：
   ENCRYPTION_KEY       启动本地引擎读取加密模型配置所需的 64 位 hex 密钥
@@ -94,6 +100,15 @@ export const CLI_USAGE = `用法：aether [chat] [选项] [消息]
   AETHER_SQLITE_SCHEMA     关联库 schema：coordination-only 或 full
   AETHER_PROJECT_CONFIG_MODE  项目配置模式；不影响 AE.md/AGENTS.md 指令加载
 `
+
+/**
+ * Determine whether a workspace path is absolute on either POSIX or Windows
+ * hosts so a client on one OS can pass an absolute path to a remote engine on
+ * another OS without local path resolution mangling it.
+ */
+export function isRemoteAbsolutePath(target: string): boolean {
+  return target.startsWith('/') || /^[A-Za-z]:[\\/]/.test(target) || /^\\\\[^\\]/.test(target)
+}
 
 function value(args: readonly string[], index: number, flag: string): string {
   const next = args[index + 1]
@@ -114,7 +129,7 @@ function joinPrompt(parts: string[]): string | undefined {
 export function parseCliArgs(argv: readonly string[]): CliOptions {
   let command: CliCommand = 'chat'
   let dataDir = resolveDataDir(undefined)
-  let cwd = path.resolve(process.cwd())
+  let rawCwd: string | undefined
   let tenantId = 'default'
   let model: string | undefined
   let modelStore: CliModelStore | undefined
@@ -161,7 +176,7 @@ export function parseCliArgs(argv: readonly string[]): CliOptions {
       dataDir = resolveDataDir(value(argv, index, arg)); index += 1; continue
     }
     if (arg === '--cwd') {
-      cwd = path.resolve(value(argv, index, arg)); index += 1; continue
+      rawCwd = value(argv, index, arg); index += 1; continue
     }
     if (arg === '--tenant' || arg === '--tenant-id') {
       tenantId = value(argv, index, arg); index += 1; continue
@@ -240,6 +255,8 @@ export function parseCliArgs(argv: readonly string[]): CliOptions {
     if (arg.startsWith('-')) throw new CliUsageError(`未知选项：${arg}`)
     positional.push(arg)
   }
+
+  const cwd = url && rawCwd !== undefined ? rawCwd : path.resolve(rawCwd ?? process.cwd())
 
   if (command === 'help') return { command, dataDir, cwd, tenantId, modelStore, runtimeProfile, configProfile, projectConfigMode, globalDir, sourceSqlite, apply, profile, showThinking, noTools, json, url, instanceToken, apiKey }
   if (command === 'models-export') {

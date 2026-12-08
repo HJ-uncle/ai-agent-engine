@@ -92,6 +92,8 @@ export async function executeImageBatch(
   shareOriginal = false,
   imageEditBase?: ImageEditBase
 ): Promise<ImageBatchExecution> {
+  const frameDurations: Record<number, number> = {}
+  const provider = { ...connection, onFrameDuration: (index: number, durationMs: number) => { frameDurations[index] = durationMs } }
   const owner = ctx.executionOwner
   if (!owner || !ctx.assistantMessageId) throw new ImageGenerationError('没有可交付图片的主会话。')
   const check = () => {
@@ -135,7 +137,8 @@ export async function executeImageBatch(
     await update(index, 'running')
     let next: FinalResult, change: Record<string, unknown>
     try {
-      const currentConnection = checkConnection ? await checkConnection() : connection
+      const verifiedConnection = checkConnection ? await checkConnection() : connection
+      const currentConnection = { ...verifiedConnection, frameIndex: index, onFrameDuration: provider.onFrameDuration }
       check()
       // After frame 1 a sequence sends just the real preceding output, which already incorporates the originals.
       // Reuploading all four originals here would exceed the provider input limit and obscure the real lineage.
@@ -165,7 +168,7 @@ export async function executeImageBatch(
       next = await finalResults.appendGeneratedImage(
         ctx,
         { path: generated.receipt.path, expectedHash: generated.receipt.expectedHash },
-        { index, prompt: frame.prompt },
+        { index, prompt: frame.prompt, ...(frameDurations[index] !== undefined ? { durationMs: frameDurations[index] } : {}) },
         inputs,
         imageModel
       )

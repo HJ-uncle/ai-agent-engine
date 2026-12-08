@@ -529,7 +529,7 @@ export class FinalResultStore {
 
   /** Make one completed frame durable independently of the text closeout. It stays independent of the normal
    * document selection until closeout, so neither overwrites the other. */
-  async appendGeneratedImage(ctx: AgentContext, file: ChildArtifactFileInput, frame: {index: number; prompt: string}, references: readonly ImageReference[] = [], imageModel?: FinalResult['imageModel']): Promise<FinalResult> {
+  async appendGeneratedImage(ctx: AgentContext, file: ChildArtifactFileInput, frame: {index: number; prompt: string; durationMs?: number}, references: readonly ImageReference[] = [], imageModel?: FinalResult['imageModel']): Promise<FinalResult> {
     const scope = ownedScope(ctx), db = this.db, messageId = ctx.assistantMessageId
     if (!messageId || !Number.isSafeInteger(frame.index) || frame.index < 1 || !frame.prompt.trim() || frame.prompt.length > 32000) throw new Error('每帧需要有效的序号与实际提交的提示词。')
     if (references.length > MAX_IMAGE_REFERENCES || references.reduce((n,ref) => n+ref.bytes.length,0) > MAX_IMAGE_REFERENCE_BYTES) throw new Error('无效的出图参考资料。')
@@ -570,7 +570,7 @@ export class FinalResultStore {
         if(existing)return existing.assetId
         imageInputs.push(input);return input.assetId
       })
-      item.imageFrame = {index:frame.index,prompt:frame.prompt,inputAssetIds:selected}
+      item.imageFrame = {index:frame.index,prompt:frame.prompt,inputAssetIds:selected,...(frame.durationMs !== undefined ? {durationMs:frame.durationMs} : {})}
       const cleanModelId = imageModel?.modelId?.trim()
       const cleanDisplayName = imageModel?.displayName?.trim()
       const cleanHostModel = imageModel?.imageHostModel?.trim()
@@ -632,6 +632,36 @@ export class FinalResultStore {
       ], 'write')
       ownedScope(ctx)
       return item
+    })
+  }
+
+  /** Publish this attempt's registered media without creating the final manifest or settling the run. */
+  async prepareMedia(ctx: AgentContext, assistantMessageId: string): Promise<FinalResult> {
+    const scope = ownedScope(ctx), db = this.db
+    await ready(db)
+    return withHistoryLock(scope.tenantId, async () => {
+      ownedScope(ctx)
+      const run = await rootRunStore.get(scope.tenantId, scope.runId)
+      ownedScope(ctx)
+      if (!run || run.status !== 'running' || run.sessionId !== scope.sessionId || run.turnId !== scope.turnId || run.attemptId !== scope.attemptId) {
+        throw new Error('Final result attempt is no longer active')
+      }
+      const row = (await db.execute({
+        sql: 'SELECT items FROM generated_media_items WHERE tenant_id=? AND session_id=? AND run_id=? AND turn_id=? AND attempt_id=?',
+        args: [scope.tenantId, scope.sessionId, scope.runId, scope.turnId, scope.attemptId],
+      })).rows[0]
+      ownedScope(ctx)
+      return {
+        schemaVersion: 1,
+        incremental: 'generated-media',
+        sessionId: scope.sessionId,
+        turnId: scope.turnId,
+        runId: scope.runId,
+        assistantMessageId,
+        text: '',
+        items: row ? JSON.parse(String(row.items)) as FinalResultItem[] : [],
+        publishedAt: Date.now(),
+      }
     })
   }
 

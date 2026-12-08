@@ -39,7 +39,13 @@ describe('project policy rules', () => {
     const result = loadProjectPolicyRules({ workspaceRoot: root })
     expect(result.rules).toHaveLength(1)
     expect(result.rules[0]).toMatchObject({ name: 'deny-node-version', sourceFile: file, sourceIndex: 0 })
-    expect(result.sources).toEqual([{ file, ruleCount: 1, bytes: expect.any(Number) }])
+    expect(result.sources).toEqual([{
+      file,
+      ruleCount: 1,
+      bytes: expect.any(Number),
+      warning: expect.stringContaining('invalid-command'),
+    }])
+    expect(result.sources[0].warning).toContain('invalid-regex')
   })
 
   it('does not load project rules outside trusted mode', () => {
@@ -81,6 +87,8 @@ describe('project policy rules', () => {
 
     const loaded = loadProjectPolicyRules({ workspaceRoot: root })
     expect(loaded.rules).toHaveLength(1)
+    expect(loaded.sources[0].warning).toContain('invalid-example')
+    expect(loaded.sources[0].warning).toContain('match self-test failed')
     expect(loaded.rules[0]).toMatchObject({
       name: 'deny-git-push',
       justification: '推送前必须人工确认远端目标。',
@@ -146,5 +154,24 @@ describe('project policy rules', () => {
     const hard = await policyEngine.check({ command: 'rm', args: ['fixture.txt'], tenantId, sessionId, workspaceRoot: root })
     expect(hard.hardBoundary).toBe('delete-command')
     expect(hard.decision.action).toBe('deny')
+  })
+
+  it('enforces a cumulative 512-rule cap across multiple rule files', () => {
+    const makeRules = (prefix: string, count: number) => Array.from({ length: count }, (_, idx) => ({
+      name: `${prefix}-${idx}`,
+      command: 'echo',
+      argPattern: `^${prefix}-${idx}$`,
+      action: 'ask',
+    }))
+    fs.writeFileSync(path.join(root, '.ae', 'rules', '01-first.json'), JSON.stringify({ version: 1, rules: makeRules('first', 300) }), 'utf8')
+    fs.writeFileSync(path.join(root, '.ae', 'rules', '02-second.json'), JSON.stringify({ version: 1, rules: makeRules('second', 300) }), 'utf8')
+
+    const loaded = loadProjectPolicyRules({ workspaceRoot: root })
+    expect(loaded.rules).toHaveLength(512)
+    expect(loaded.sources).toHaveLength(2)
+    expect(loaded.sources[0].ruleCount).toBe(300)
+    expect(loaded.sources[0].warning).toBeUndefined()
+    expect(loaded.sources[1].ruleCount).toBe(212)
+    expect(loaded.sources[1].warning).toContain('512')
   })
 })

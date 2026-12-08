@@ -26,7 +26,7 @@ import path from 'node:path'
 import os from 'node:os'
 import { logger } from '../observability/index.js'
 import { firstExistingProjectDataPath, projectDataPath } from './project-storage.js'
-import { DEFAULT_PROJECT_DOC_FALLBACK_FILENAMES } from './runtime-profile.js'
+import { DEFAULT_PROJECT_DOC_FALLBACK_FILENAMES, MANAGED_KEYS } from './runtime-profile.js'
 import type { ProjectConfigMode, RuntimeConfigStore, RuntimeHistoryBackend, RuntimeModelStore, RuntimeProfile, RuntimeSqliteSchema, SqliteMode } from './runtime-profile.js'
 import { isFileConfigEnvKeyAllowed, isManagedConfigEnvKeyAllowed, restrictProjectConfig, restrictProjectEnv, restrictUserEnv } from './config-policy.js'
 
@@ -194,8 +194,8 @@ export function loadAetherConfig(projectRoot = process.cwd(), userDir = getUserA
  * 将 aether.json 的显式字段写入 process.env（覆盖 .env，被 DB 同步覆盖）。
  * 必须在 skillsRegistry.start() 与 systemConfigStore DB 同步之前调用。
  */
-/** 记录受管配置覆盖了哪些键，防止 UI 篡改 */
-export const MANAGED_KEYS = new Set<string>()
+/** 记录受管配置覆盖了哪些键，防止 UI 篡改（与 runtime-profile 共享同一集合） */
+export { MANAGED_KEYS }
 
 export function applyAetherConfigToEnv(cfg: Partial<AetherConfig>, isManaged = false): string[] {
   const applied: string[] = []

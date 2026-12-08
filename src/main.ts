@@ -33,7 +33,7 @@ import { skillsRegistry } from './skills/index.js'
 import { initDb, closeDb, getDb } from './storage/sqlite/db.js'
 import { initMemoryDb, closeMemoryDb, MEMORY_SCHEMA, MemoryConsolidator } from './storage/memory/index.js'
 import { systemConfigStore, isTrustedStartupSetting } from './storage/sqlite/system-config.js'
-import { applyManagedRuntimeEnvironment, resolveRuntimeLaunchConfig, resolveRuntimeWorkspaceRoot, resolveStartupProjectConfigRoot } from './core/runtime-profile.js'
+import { MANAGED_KEYS, applyManagedRuntimeEnvironment, resolveRuntimeLaunchConfig, resolveRuntimeWorkspaceRoot, resolveStartupProjectConfigRoot } from './core/runtime-profile.js'
 import { networkInterfaces } from 'node:os'
 import { isAbsolute, relative, sep } from 'node:path'
 import { fileURLToPath } from 'node:url'
@@ -96,7 +96,7 @@ async function main() {
       // Authentication and instance identity are deployment trust settings.
       // A mutable UI/database value must not silently replace the process
       // startup contract (or turn a running server into an anonymous one).
-      if (isTrustedStartupSetting(key)) continue
+      if (isTrustedStartupSetting(key) || MANAGED_KEYS.has(key)) continue
       if (value !== null && value !== '') {
         process.env[key] = value
       }

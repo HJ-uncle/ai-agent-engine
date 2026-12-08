@@ -1,6 +1,7 @@
 import type { FastifyInstance, FastifyRequest } from 'fastify'
 import { success, fail, paginateArray } from '../response.js'
-import { policyEngine, type PolicyRule, type SecurityMode, getSecurityMode, setSecurityMode } from '../../../security/policy-engine.js'
+import { policyEngine, type PolicyRule, type SecurityMode, getDefaultSecurityMode, getSecurityMode, setSecurityMode } from '../../../security/policy-engine.js'
+import { MANAGED_KEYS } from '../../../core/runtime-profile.js'
 import { auditLogStore, type AuditCategory, type AuditDecision } from '../../../security/audit-log.js'
 import {
   loadNetworkPolicy, saveNetworkPolicy, DEFAULT_NETWORK_POLICY, type NetworkPolicy,
@@ -175,6 +176,12 @@ export async function securityRoutes(fastify: FastifyInstance) {
     if (!sessionId) return reply.code(200).send(fail(40001, 'sessionId is required'))
     if (!mode || !VALID_MODES.includes(mode)) {
       return reply.code(200).send(fail(40001, `mode must be one of: ${VALID_MODES.join(', ')}`))
+    }
+    if (MANAGED_KEYS.has('DEFAULT_SECURITY_MODE')) {
+      const managedMode = getDefaultSecurityMode()
+      if (mode !== managedMode) {
+        return reply.code(403).send(fail(40300, `安全模式已被托管配置锁定为 ${managedMode}，无法在运行期修改`))
+      }
     }
     const auth = (request as FastifyRequest & { authContext?: { roles?: string[]; method?: string } }).authContext
     if (mode === 'full-access' && auth?.method !== 'none' && !auth?.roles?.includes('admin') && !canUseDesktopSessionFullAccess(request)) {

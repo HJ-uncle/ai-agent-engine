@@ -39,8 +39,17 @@ export function createPool(limit: number): Pool {
   return api
 }
 
+export const MIN_TOOL_CONCURRENCY = 1
+export const MAX_TOOL_CONCURRENCY = 64
+export const DEFAULT_TOOL_CONCURRENCY = 8
+
+export function clampToolConcurrency(limit: number): number {
+  if (!Number.isFinite(limit)) return DEFAULT_TOOL_CONCURRENCY
+  return Math.max(MIN_TOOL_CONCURRENCY, Math.min(MAX_TOOL_CONCURRENCY, Math.floor(limit)))
+}
+
 let globalToolPool: Pool | null = null
 export function getGlobalToolPool(): Pool {
-  return globalToolPool ??= createPool(parseInt(process.env.TOOL_CONCURRENCY_LIMIT ?? '8', 10))
+  return globalToolPool ??= createPool(clampToolConcurrency(parseInt(process.env.TOOL_CONCURRENCY_LIMIT ?? String(DEFAULT_TOOL_CONCURRENCY), 10)))
 }
-export function setGlobalToolPoolLimit(limit: number): void { getGlobalToolPool().resize(limit) }
+export function setGlobalToolPoolLimit(limit: number): void { getGlobalToolPool().resize(clampToolConcurrency(limit)) }

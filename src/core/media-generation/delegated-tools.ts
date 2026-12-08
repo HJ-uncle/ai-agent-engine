@@ -538,12 +538,14 @@ export function createDelegatedVideoTool(
           kind: 'file',
           mediaAssetId: outputAsset.assetId,
           mediaJobId: finished.jobId,
+          ...(ctx.currentToolCallId ? { toolCallId: ctx.currentToolCallId } : {}),
           ...(outputAsset.durationMs !== undefined ? { durationMs: outputAsset.durationMs } : {}),
           ...(outputAsset.width !== undefined ? { width: outputAsset.width } : {}),
           ...(outputAsset.height !== undefined ? { height: outputAsset.height } : {}),
         }
         const sourceChangeId = typeof saved.change.id === 'string' ? saved.change.id : null
         await results.appendGeneratedMedia(ctx, deliverable, sourceChangeId)
+        await ctx.emitImageResult?.(await results.prepareMedia(ctx, ctx.assistantMessageId))
 
         return {
           success: true,
@@ -712,10 +714,12 @@ export function createDelegatedAudioTtsTool(
           kind: 'file',
           mediaAssetId: outputAsset.assetId,
           mediaJobId: finished.jobId,
+          ...(ctx.currentToolCallId ? { toolCallId: ctx.currentToolCallId } : {}),
           ...(outputAsset.durationMs !== undefined ? { durationMs: outputAsset.durationMs } : {}),
         }
         const sourceChangeId = typeof saved.change.id === 'string' ? saved.change.id : null
         await results.appendGeneratedMedia(ctx, deliverable, sourceChangeId)
+        await ctx.emitImageResult?.(await results.prepareMedia(ctx, ctx.assistantMessageId))
 
         return {
           success: true,
@@ -888,10 +892,12 @@ export function createDelegatedAudioMusicTool(
           kind: 'file',
           mediaAssetId: outputAsset.assetId,
           mediaJobId: finished.jobId,
+          ...(ctx.currentToolCallId ? { toolCallId: ctx.currentToolCallId } : {}),
           ...(outputAsset.durationMs !== undefined ? { durationMs: outputAsset.durationMs } : {}),
         }
         const sourceChangeId = typeof saved.change.id === 'string' ? saved.change.id : null
         await results.appendGeneratedMedia(ctx, deliverable, sourceChangeId)
+        await ctx.emitImageResult?.(await results.prepareMedia(ctx, ctx.assistantMessageId))
 
         return {
           success: true,
