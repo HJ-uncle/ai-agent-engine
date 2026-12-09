@@ -229,7 +229,7 @@ export async function cancelSubagent(tenantId: string, sessionId: string, toolCa
 export const subagentTool: Tool = {
   name: 'subagent',
   displayName: '子代理',
-  description: '创建子代理，builtinRole 选择调研、执行或通用模板，同模板可创建多个独立实例；agentId 选择已配置的自定义 Agent。优先查看已有子代理并用 resumeRunId 继续合适的上下文（包括已完成或中断的子代理）。task 必须写清项目路径、目标、文件分工与验收。未指定角色或 Agent 默认只读；权限受授权范围限制。子代理没有直接提问或审批通道。',
+  description: '创建子代理，builtinRole 选择调研、执行或通用模板，同模板可创建多个独立实例；agentId 选择已配置的自定义 Agent。若上下文中已有相关历史子代理快照，可直接用 resumeRunId 续用（包括已完成或中断的子代理），无需先查目录。task 必须写清项目路径、目标、文件分工与验收。未指定角色或 Agent 默认只读；权限受授权范围限制。子代理没有直接提问或审批通道。',
   parameters: {
     type: 'object',
     properties: {
@@ -250,7 +250,7 @@ export const subagentTool: Tool = {
 
 export const subagentStartTool: Tool = {
   ...subagentTool, name: 'subagent_start', displayName: '启动子代理',
-  description: '异步启动子代理，接纳后返回runId/childSessionId，不代表完成。先用plan_update登记后续步骤wakeWhen依赖；taskKey与task:键绑定，收齐由系统唤醒，无需轮询。subagent_cancel取消；无钩子的旧调用可subagent_wait观察。子代理禁止递归启动。',
+  description: '异步启动子代理，接纳后返回runId/childSessionId（不代表完成）。直接记录并复用这些ID进行后续等待/取消/补充，无需调用subagent_directory轮询。优先用plan_update登记wakeWhen依赖（taskKey与task:键绑定）由系统唤醒，或用subagent_wait(runIds/all:true)批量收集；subagent_cancel按ID或all:true取消；subagent_followup按childSessionId或runId补充。子代理禁止递归启动。',
   parameters: { ...subagentTool.parameters, properties: { ...subagentTool.parameters.properties,
     taskKey: { type: 'string', pattern: '^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$', description: '本轮唯一任务键；对应plan_update.wakeWhen.allSucceeded中的task:<key>。重试不能换任务或挪绑到新run。' },
   } },
@@ -546,7 +546,10 @@ export async function executeSubagent(rawArgs: unknown, ctx: AgentContext, optio
         const projectContext = getProjectContextBlock(child.projectRoot)
         const strategy = new ReActStrategy(llm, {
           maxIterations: maxSteps,
-          temperature: continuation.agent?.temperature,
+          temperature: continuation.agent?.temperature ?? resolved.capabilities.defaultTemperature,
+          modelMaxOutputTokens: resolved.capabilities.maxOutputTokens,
+          includeStreamUsage: resolved.capabilities.streamUsage,
+          extraParams: resolved.capabilities.extraParams,
           finalizeOnLimit: true,
           unboundedCode: ctx.toolProfile === 'code',
           thinkingEnabled: resolved.thinkingEnabled,

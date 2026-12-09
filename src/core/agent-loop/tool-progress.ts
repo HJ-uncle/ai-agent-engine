@@ -101,8 +101,10 @@ function outcomeFingerprint(call: Pick<ToolCall, 'name' | 'args'>, result: ToolR
     status: result.status, output: evidenceOutput(call, result), error: result.error })).digest('hex')
 }
 
-export function waitingOnActiveWork(call: Pick<ToolCall, 'name'>, result: ToolResult): boolean {
+export function waitingOnActiveWork(call: Pick<ToolCall, 'name'> & { args?: Record<string, unknown> }, result: ToolResult): boolean {
   if (call.name === 'subagent_wait' && result.success && result.status !== 'failed') {
+    // Repeated zero-timeout busy-polls spend model turns without actually waiting.
+    if (call.args?.timeoutMs === 0) return false
     const observation = result.metadata?.subagentObservation as { state?: string } | undefined
     return observation?.state === 'pending'
   }

@@ -2,6 +2,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest'
 import { FallbackAdapter } from '../retry.js'
 import { OpenAIAdapter } from '../openai.js'
 import { OllamaAdapter } from '../ollama.js'
+import { createConnectionTestAdapter } from '../factory.js'
 import { createAdapterFromResolved, type ResolvedModelConfig } from '../resolve-model.js'
 import { BudgetExceededError, RequestBudget } from '../../subagent/budget.js'
 import type { LLMAdapter, LLMAdapterOptions, LLMRequestAttemptEvent, LLMStreamChunk } from '../types.js'
@@ -45,6 +46,18 @@ function successResponse(model = 'fallback-server-model') {
 }
 
 describe('D5 stream fallback delivery boundary', () => {
+  it('checks only the selected connection without retrying or switching to a fallback', async () => {
+    vi.stubEnv('LLM_FALLBACK_MODEL', 'fallback-model')
+    const fetchMock = vi.fn(async (_input: RequestInfo | URL, _init?: RequestInit) => new Response(JSON.stringify({ error: { message: 'Provider unavailable', type: 'server_error' } }), {
+      status: 503, headers: { 'content-type': 'application/json' },
+    }))
+    vi.stubGlobal('fetch', fetchMock)
+    const adapter = createConnectionTestAdapter({ provider: 'openai', model: 'primary-model', apiKey: 'fixture-only', baseUrl: 'http://model.invalid' })
+    await expect(collect(adapter, { ...options, model: 'primary-model' })).rejects.toMatchObject({ status: 503 })
+    expect(fetchMock).toHaveBeenCalledTimes(1)
+    expect(JSON.parse(String(fetchMock.mock.calls[0][1]?.body))).toMatchObject({ model: 'primary-model', stream: true })
+  })
+
   it.each(['stream', 'complete'] as const)('uses the actual fallback capacity and adjusts code output reservation (%s)', async mode => {
     const primary = fixtureAdapter('primary', unavailable())
     const fallback = fixtureAdapter('fallback')

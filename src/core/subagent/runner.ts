@@ -30,7 +30,15 @@ export interface SubagentWaitOptions { timeoutMs?: number; signal?: AbortSignal 
 export type OwnedSubagentState = { runId: string; state: 'running' }
   | { runId: string; state: 'joined'; run: SubagentRunView }
   | { runId: string; state: 'failed'; error: unknown }
-interface OwnedCompletion { runner: SubagentRunner; start: SubagentStart; observation?: OwnedSubagentState }
+export interface OwnedSubagentSummary {
+  runId: string
+  childSessionId: string
+  description: string
+  state: 'running' | 'completed' | 'failed'
+  status?: SubagentRunView['status']
+  stopReason?: string
+}
+interface OwnedCompletion { runner: SubagentRunner; start: SubagentStart; description: string; observation?: OwnedSubagentState }
 // A second runner instance cannot reinterpret readable durable IDs as a new
 // executor. Ephemeral owner keys release the receipts with the canonical root.
 const ownedCompletions = new WeakMap<ExecutionOwner, Map<string, OwnedCompletion>>()
@@ -147,7 +155,7 @@ export class SubagentRunner {
     if (parent.executionOwner) {
       let runs = ownedCompletions.get(parent.executionOwner)
       if (!runs) { runs = new Map(); ownedCompletions.set(parent.executionOwner, runs) }
-      const entry: OwnedCompletion = { runner: owned?.runner ?? this, start }
+      const entry: OwnedCompletion = { runner: owned?.runner ?? this, start, description: snapshot.description.slice(0, 120) }
       runs.set(snapshot.runId, entry)
       const owner = parent.executionOwner
       changed(owner)
@@ -178,6 +186,38 @@ export class SubagentRunner {
     await service.collaboration.store.assertProducer(service.db, binding, true)
     service.producerForExecution(parent.executionOwner)
     return owned
+  }
+
+  /** Lightweight snapshot of child runs started by this canonical root attempt. */
+  ownedRunSummaries(parent: AgentContext): OwnedSubagentSummary[] {
+    if (!parent.executionOwner || parent.parentSessionId) return []
+    const entries = [...(ownedCompletions.get(parent.executionOwner)?.values() ?? [])]
+    return entries.map(entry => {
+      if (entry.observation?.state === 'joined') {
+        return {
+          runId: entry.start.runId,
+          childSessionId: entry.start.childSessionId,
+          description: entry.description,
+          state: 'completed' as const,
+          status: entry.observation.run.status,
+          ...(entry.observation.run.stopReason ? { stopReason: entry.observation.run.stopReason } : {}),
+        }
+      }
+      if (entry.observation?.state === 'failed') {
+        return {
+          runId: entry.start.runId,
+          childSessionId: entry.start.childSessionId,
+          description: entry.description,
+          state: 'failed' as const,
+        }
+      }
+      return {
+        runId: entry.start.runId,
+        childSessionId: entry.start.childSessionId,
+        description: entry.description,
+        state: 'running' as const,
+      }
+    })
   }
 
   /** Completion events are hints; every returned snapshot still verifies its live owner. */
@@ -261,7 +301,22 @@ export class SubagentRunner {
       || [...runIds].some(runId => typeof runId !== 'string' || !runId.trim()) || new Set(runIds).size !== runIds.length) {
       throw new RangeError('Invalid subagent wait runIds: expected 1-8 unique non-empty IDs')
     }
-    const ids = [...runIds], timeout = options.timeoutMs ?? 60_000
+    return this.waitOwnedSet(parent, [...runIds], { ...options, timeoutMs: options.timeoutMs ?? 60_000 })
+  }
+
+  /** Wait for all owned executors started by this canonical root attempt under one shared deadline. */
+  async waitAllOwned(parent: AgentContext, options: SubagentWaitOptions = {}): Promise<SubagentWaitMany> {
+    const timeout = options.timeoutMs ?? 60_000
+    if (!Number.isSafeInteger(timeout) || timeout < 0 || timeout > 60_000) throw new RangeError('Invalid subagent wait timeout')
+    parent.signal?.throwIfAborted(); options.signal?.throwIfAborted()
+    const observed = await this.observeOwned(parent)
+    const ids = observed.runs.map(run => run.runId)
+    if (!ids.length) return { state: 'completed', runs: [] }
+    return this.waitOwnedSet(parent, ids, { ...options, timeoutMs: timeout })
+  }
+
+  private async waitOwnedSet(parent: AgentContext, ids: readonly string[], options: SubagentWaitOptions = {}): Promise<SubagentWaitMany> {
+    const timeout = options.timeoutMs ?? 60_000
     if (!Number.isSafeInteger(timeout) || timeout < 0 || timeout > 60_000) throw new RangeError('Invalid subagent wait timeout')
     const signals = [...new Set([parent.signal, options.signal].filter((signal): signal is AbortSignal => !!signal))]
     for (const signal of signals) signal.throwIfAborted()
@@ -321,6 +376,40 @@ export class SubagentRunner {
     serviceForOwner(parent.executionOwner!).producerForExecution(parent.executionOwner!)
     await owned.runner.cancel(parent.tenantId, runId, options.reason ?? 'model_cancelled')
     return this.waitOwned(parent, runId, options)
+  }
+
+  /** Validate all owned targets before cancelling any, then await cleanup under one deadline. */
+  async cancelManyOwned(parent: AgentContext, runIds: readonly string[], options: SubagentWaitOptions & { reason?: string } = {}): Promise<SubagentWaitMany> {
+    if (!Array.isArray(runIds) || runIds.length < 1 || runIds.length > 8
+      || [...runIds].some(runId => typeof runId !== 'string' || !runId.trim()) || new Set(runIds).size !== runIds.length) {
+      throw new RangeError('Invalid subagent cancel runIds: expected 1-8 unique non-empty IDs')
+    }
+    const timeout = options.timeoutMs ?? 30_000
+    if (!Number.isSafeInteger(timeout) || timeout < 0 || timeout > 60_000) throw new RangeError('Invalid subagent wait timeout')
+    parent.signal?.throwIfAborted(); options.signal?.throwIfAborted()
+    const ids = [...runIds]
+    const owned = await Promise.all(ids.map(runId => this.ownedCompletion(parent, runId)))
+    parent.signal?.throwIfAborted(); options.signal?.throwIfAborted()
+    serviceForOwner(parent.executionOwner!).producerForExecution(parent.executionOwner!)
+    const reason = options.reason ?? 'model_cancelled'
+    await Promise.all(owned.map(entry => entry.runner.cancel(parent.tenantId, entry.start.runId, reason)))
+    return this.waitOwnedSet(parent, ids, { ...options, timeoutMs: timeout })
+  }
+
+  /** Cancel all currently active owned runs of this canonical root attempt only. */
+  async cancelAllOwned(parent: AgentContext, options: SubagentWaitOptions & { reason?: string } = {}): Promise<SubagentWaitMany> {
+    const timeout = options.timeoutMs ?? 30_000
+    if (!Number.isSafeInteger(timeout) || timeout < 0 || timeout > 60_000) throw new RangeError('Invalid subagent wait timeout')
+    parent.signal?.throwIfAborted(); options.signal?.throwIfAborted()
+    const observed = await this.observeOwned(parent)
+    const activeIds = observed.runs.filter(run => run.state === 'running').map(run => run.runId)
+    if (!activeIds.length) return { state: 'completed', runs: [] }
+    const owned = await Promise.all(activeIds.map(runId => this.ownedCompletion(parent, runId)))
+    parent.signal?.throwIfAborted(); options.signal?.throwIfAborted()
+    serviceForOwner(parent.executionOwner!).producerForExecution(parent.executionOwner!)
+    const reason = options.reason ?? 'model_cancelled'
+    await Promise.all(owned.map(entry => entry.runner.cancel(parent.tenantId, entry.start.runId, reason)))
+    return this.waitOwnedSet(parent, activeIds, { ...options, timeoutMs: timeout })
   }
 
   private async execute(initial: SubagentRunHeader, created: SubagentMutation, parent: AgentContext, execute: (execution: SubagentExecution) => Promise<void>, options: { deadlineMs?: number }, executionOwner?: ExecutionOwner): Promise<SubagentRunView> {

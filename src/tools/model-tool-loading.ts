@@ -8,9 +8,10 @@ export const CORE_MODEL_TOOLS: ReadonlySet<string> = new Set([
   'execute_cmd', 'command_output', 'wait_command', 'wait_commands', 'cancel_command', 'plan_update',
   'list_skills', 'get_skill', 'ask_user', 'load_tools',
   // Keep one creation affordance visible to the parent from its first request.
-  // Scope filters still remove it from children and restricted agents; followup
-  // and wait are exposed after directory discovery or a successful start.
-  'subagent_directory', 'subagent_start',
+  // Scope filters still remove it from children and restricted agents; lifecycle
+  // controls unlock automatically after a successful start/followup, while
+  // subagent_directory remains on-demand via load_tools.
+  'subagent_start',
 ])
 
 const groups: ReadonlyArray<readonly [string, readonly string[]]> = [
@@ -59,10 +60,12 @@ function restoreSelection(history: readonly Message[], available: ReadonlySet<st
     // Legacy rows without a successful execution receipt can use load_tools.
     if (!call || message.metadata?.success === false || message.metadata?.success !== true && message.metadata?.status !== 'succeeded') continue
     if (available.has(call.name)) loaded.add(call.name)
-    // A real directory observation is already the delegation decision. Offer
-    // the authorized controls next, avoiding a separate load-only model turn.
+    // A real delegation or directory observation unlocks the authorized
+    // lifecycle controls next, avoiding a separate load-only model turn.
     if (['subagent', 'subagent_directory', 'subagent_start', 'subagent_followup'].includes(call.name)) {
-      for (const name of ['subagent_start', 'subagent_followup', 'subagent_wait', 'subagent_read_result']) if (available.has(name)) loaded.add(name)
+      for (const name of ['subagent_start', 'subagent_followup', 'subagent_wait', 'subagent_cancel', 'subagent_send', 'subagent_read_result']) {
+        if (available.has(name)) loaded.add(name)
+      }
     }
     if (call?.name !== 'load_tools') continue
     if (typeof message.content !== 'string') continue

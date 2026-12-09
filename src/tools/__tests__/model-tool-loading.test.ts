@@ -23,17 +23,28 @@ const receiptHistory = (selected: string[]): Message[] => [
 ]
 
 describe('scoped on-demand builtin definitions', () => {
-  it('offers authorized creation initially and opens lifecycle controls after successful directory discovery', async () => {
+  it('offers authorized creation initially without subagent_directory and opens lifecycle controls after start or directory discovery', async () => {
     const { registry } = await createToolRegistry(options)
-    expect(names(registry)).toContain('subagent_directory')
+    expect(names(registry)).not.toContain('subagent_directory')
     expect(names(registry)).toContain('subagent_start')
     expect(names(registry)).not.toContain('subagent_followup')
     expect(names(registry)).not.toContain('subagent_wait')
+    expect(names(registry)).not.toContain('subagent_cancel')
+    expect(names(registry)).not.toContain('subagent_send')
+    const startHistory: Message[] = [
+      { role: 'assistant', content: '', toolCall: { id: 'start-one', name: 'subagent_start', args: { task: 'Inspect' } } },
+      { role: 'tool', toolCallId: 'start-one', toolName: 'subagent_start', content: '{"runId":"r1","childSessionId":"c1"}', metadata: { status: 'succeeded', success: true } },
+    ]
+    expect(registry.listForRequest(startHistory).map(tool => tool.name)).toEqual(
+      expect.arrayContaining(['subagent_start', 'subagent_followup', 'subagent_wait', 'subagent_cancel', 'subagent_send', 'subagent_read_result']))
+    expect(registry.listForRequest(startHistory).map(tool => tool.name)).not.toContain('subagent_directory')
+    const directoryRegistry = (await createToolRegistry(options)).registry
     const history: Message[] = [
       { role: 'assistant', content: '', toolCall: { id: 'directory', name: 'subagent_directory', args: {} } },
       { role: 'tool', toolCallId: 'directory', toolName: 'subagent_directory', content: '{}', metadata: { status: 'succeeded', success: true } },
     ]
-    expect(registry.listForRequest(history).map(tool => tool.name)).toEqual(expect.arrayContaining(['subagent_start', 'subagent_followup', 'subagent_wait', 'subagent_read_result']))
+    expect(directoryRegistry.listForRequest(history).map(tool => tool.name)).toEqual(
+      expect.arrayContaining(['subagent_directory', 'subagent_start', 'subagent_followup', 'subagent_wait', 'subagent_cancel', 'subagent_send', 'subagent_read_result']))
     const restricted = createSubagentToolRegistry(registry, true)
     const selected = restricted.listForRequest!(history).map(tool => tool.name)
     expect(selected).not.toContain('subagent_start')
@@ -44,6 +55,7 @@ describe('scoped on-demand builtin definitions', () => {
     history[1].metadata = { status: 'failed', success: false }
     expect(failed.listForRequest(history).map(tool => tool.name)).not.toContain('subagent_followup')
     expect(failed.listForRequest(history).map(tool => tool.name)).not.toContain('subagent_wait')
+    expect(failed.listForRequest(history).map(tool => tool.name)).not.toContain('subagent_cancel')
   })
 
   it('offers the authorized result reader directly after a durable child notification, including restored history without its start call', async () => {

@@ -7,10 +7,17 @@ import { ModelsStore } from '../../../../storage/sqlite/models.js'
 import { up as modelSchema } from '../../../../storage/sqlite/migrations/007_add_models_management.js'
 import { up as capabilitySchema } from '../../../../storage/sqlite/migrations/014_add_model_capabilities.js'
 import { up as apiFormatSchema } from '../../../../storage/sqlite/migrations/032_add_model_api_format.js'
+import { up as modelGatewaysSchema } from '../../../../storage/sqlite/migrations/039_model_gateways.js'
 import { modelsRoutes } from '../models.js'
 
 vi.hoisted(() => { process.env.ENCRYPTION_KEY = 'a1'.repeat(32) })
 vi.mock('../../../../core/llm-adapter/factory.js', () => ({ createLLMAdapter: vi.fn() }))
+vi.mock('../../../../storage/models/model-gateways.js', () => ({
+  ModelGatewayStore: class {
+    async getModels() { return [] }
+    async getModelById() { return null }
+  },
+}))
 let db: Client
 let app: FastifyInstance
 let store: ModelsStore
@@ -23,6 +30,15 @@ beforeEach(async () => {
   await modelSchema(db)
   await capabilitySchema(db)
   await apiFormatSchema(db)
+  await modelGatewaysSchema(db)
+  await db.batch([
+    'ALTER TABLE models ADD COLUMN model_kind TEXT',
+    'ALTER TABLE models ADD COLUMN image_host_model TEXT',
+    'ALTER TABLE models ADD COLUMN image_headers TEXT',
+    'ALTER TABLE models ADD COLUMN media_config TEXT',
+    'ALTER TABLE model_gateway_models ADD COLUMN model_kind TEXT',
+    'ALTER TABLE model_gateway_models ADD COLUMN image_host_model TEXT',
+  ], 'write')
   store = new ModelsStore()
   const model = await store.createModel({ tenantId: 'default', provider: 'openai', modelId: 'gpt-4o',
     apiKey: 'synthetic-key-only-1234', baseUrl: 'https://example.com/v1', displayName: 'Before',
@@ -116,6 +132,49 @@ describe('D1 model capability updates', () => {
     expect(response.json().data.capabilityOverrides).toEqual({ thinking: false })
     expect(response.json().data.resolvedCapabilities.vision).toBe(true)
     expect(response.json().data.apiKey).toBe('...5678')
+  })
+
+  it('persists, replaces, and validates maxOutputTokens, defaultTemperature, defaultReasoningEffort, and extraParams', async () => {
+    const saved = await patch({
+      capabilityOverrides: {
+        maxOutputTokens: 32_768,
+        defaultTemperature: 0.4,
+        defaultReasoningEffort: 'low',
+        extraParams: { top_p: 0.9, seed: 7 },
+      },
+    })
+    expect(saved.statusCode, saved.body).toBe(200)
+    expect(saved.json().data.capabilityOverrides).toMatchObject({
+      maxOutputTokens: 32_768,
+      defaultTemperature: 0.4,
+      defaultReasoningEffort: 'low',
+      extraParams: { top_p: 0.9, seed: 7 },
+    })
+
+    // Replacing extraParams must drop old keys rather than recursively merging them.
+    const replaced = await patch({ capabilityOverrides: { extraParams: { top_k: 20 } } })
+    expect(replaced.statusCode, replaced.body).toBe(200)
+    expect(replaced.json().data.capabilityOverrides.extraParams).toEqual({ top_k: 20 })
+
+    // Empty object normalizes to clearing extraParams.
+    const cleared = await patch({ capabilityOverrides: { extraParams: {}, maxOutputTokens: null } })
+    expect(cleared.statusCode, cleared.body).toBe(200)
+    expect(cleared.json().data.capabilityOverrides.extraParams).toBeUndefined()
+    expect(cleared.json().data.capabilityOverrides.maxOutputTokens).toBeUndefined()
+
+    // Reject reserved/invalid values before modifying stored model.
+    for (const bad of [
+      { maxOutputTokens: 0 },
+      { defaultTemperature: -0.1 },
+      { defaultTemperature: 2.5 },
+      { defaultReasoningEffort: 'extreme' },
+      { extraParams: { api_key: 'leak' } },
+      { extraParams: { model: 'other' } },
+      { extraParams: { messages: [] } },
+      { extraParams: ['not-an-object'] },
+    ]) {
+      expect((await patch({ capabilityOverrides: bad })).statusCode).toBe(400)
+    }
   })
 
   it('cannot overwrite another tenant or a deleted model', async () => {

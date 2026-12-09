@@ -26,14 +26,16 @@ describe('early delegation guidance respects the executable scope', () => {
     expect(prompt).toContain('Respect no-delegation/solo requests')
     expect(prompt).toContain('single-chain dependencies and one-batch work directly')
     expect(prompt).toContain('包括已完成实例')
-    expect(prompt).toContain('空目录可新建内置角色')
+    expect(prompt).toContain('无相关旧实例可直接新建内置角色')
+    expect(prompt).toContain('按需用 subagent_directory')
+    expect(prompt).toContain('禁止用它轮询本轮子代理状态')
     expect(prompt).toContain('不重做已验证工作')
   })
 
   it('does not tell a child with directory and messaging access to create or revive children', () => {
     const prompt = buildExecutionProtocol(registry('read_file', 'load_tools', 'subagent_directory', 'subagent_send', 'subagent_request_input'))
     expect(prompt).not.toContain('Delegate useful')
-    expect(prompt).not.toContain('委派先查subagent_directory')
+    expect(prompt).not.toContain('按需用 subagent_directory')
     expect(prompt).not.toContain('新建内置角色')
     expect(prompt).not.toContain('subagent_start')
     expect(prompt).not.toContain('subagent_followup')
@@ -44,7 +46,7 @@ describe('early delegation guidance respects the executable scope', () => {
     const prompt = buildExecutionProtocol(registry('subagent_directory', 'subagent_followup'))
     expect(prompt).not.toContain('Delegate useful')
     expect(prompt).not.toContain('新建内置角色')
-    expect(prompt).toContain('运行中补充及完成后继续用subagent_followup')
+    expect(prompt).toContain('运行中补充及完成后继续按childSessionId或runId用subagent_followup')
   })
 
   it('supports synchronous delegation without advertising an unavailable directory', () => {

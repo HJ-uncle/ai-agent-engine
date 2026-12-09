@@ -41,6 +41,14 @@ export class ChildResultReview {
   pending = false
   get usesDependencyHooks(): boolean { return this.hooks?.hasHooks === true }
 
+  /** Hide subagent_wait only when dependency hooks cover all currently active owned runs. */
+  managesAllOwnedRuns(activeOwnedRunIds: readonly string[]): boolean {
+    if (this.hooks?.hasHooks !== true) return false
+    if (!activeOwnedRunIds.length) return true
+    const managed = new Set(this.hooks.managedRunIds)
+    return activeOwnedRunIds.every(runId => managed.has(runId))
+  }
+
   get hasPendingDependencies(): boolean {
     return this.hooks?.hooks.some(hook => hook.state === 'armed') === true
   }

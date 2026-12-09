@@ -1,4 +1,4 @@
-import type { AgentContext, Pending } from '../core/agent-context/types.js'
+import type { AgentContext, DeferredToolCall, Pending } from '../core/agent-context/types.js'
 import { getExecutionOwners, type ExecutionOwner } from '../core/collaboration/execution-owner.js'
 import { installProductionCollaborationBoundary } from '../core/collaboration/production-boundary.js'
 import { admissionProjectingHistory, readAdmissionSeed } from '../storage/root-admission/projection.js'
@@ -15,6 +15,7 @@ import { bindPluginWorkbench } from './workbench-binding.js'
 import { PluginError } from './types.js'
 import { browserBridge } from '../tools/browser/browser-bridge.js'
 import type { BrowserHostAuthority } from '../core/browser-authority.js'
+import { normalizeToolName } from '../tools/tool-profile.js'
 
 const parkedBrowsers = new Map<string, { authority: BrowserHostAuthority; sessionId: string; rootRunId: string }>()
 const browserKey = (tenantId: string, rootRunId: string) => JSON.stringify([tenantId, rootRunId])
@@ -85,11 +86,14 @@ export async function executePluginAgentRoot(input: {
       : input.resumedPending
         ? [input.resumedPending]
         : []
+    const resumedIds = new Set<string>()
     if (resumedList.length) {
       ctx.resumeToolCalls = resumedList.map(pending => {
+        if (resumedIds.has(pending.toolCallId)) throw new Error('PENDING_RESUME_DUPLICATE_TOOL_CALL')
+        resumedIds.add(pending.toolCallId)
         const sourceChoice = pending.pendingAction?.type === 'source_change' && resolveSourceChangeChoice(pending.pendingAction, pending.output) !== undefined
         return {
-          toolCall: { id: pending.toolCallId, name: pending.toolName, args: pending.args },
+          toolCall: { id: pending.toolCallId, name: normalizeToolName(pending.toolName), args: pending.args },
           messageId: pending.messageId ?? '',
           decision: pending.kind === 'permission' ? pending.output === 'approved' || sourceChoice ? 'approved' : 'rejected' : 'answered',
           output: pending.output,
@@ -98,20 +102,50 @@ export async function executePluginAgentRoot(input: {
       })
       ctx.resumeToolCall = ctx.resumeToolCalls[0]
     }
-    let candidates: Pending[] = []
-    ctx.onPending = pending => { candidates = [structuredClone(pending)] }
-    ctx.onPendingBatch = pendingList => { candidates = pendingList.map(item => structuredClone(item)) }
-    const commitPendingList = async (pendingList: Pending[]) => {
+    // The durable invocation, rather than a display pending, owns deferred args
+    // and message identity. Old attempts are harmless leftovers, never resume input.
+    ctx.resumeDeferredToolCalls = []
+    const storedDeferred = stored.deferredToolCalls ?? []
+    if (input.resumedPending !== undefined && storedDeferred.length) {
+      const batch = resumedList.length ? resumedList : stored.pending.filter(pending => pending.status === 'answered')
+      const anchors = new Set(batch.map(pending => pending.parkedAttemptId))
+      if (anchors.size !== 1 || !batch[0]?.parkedAttemptId)
+        throw new Error('DEFERRED_TOOL_BATCH_AMBIGUOUS')
+      const parkedAttemptId = [...anchors][0], ids = new Set(resumedIds)
+      ctx.resumeDeferredToolCalls = storedDeferred.filter(item => item.parkedAttemptId === parkedAttemptId).map(item => {
+        if (ids.has(item.toolCall.id)) throw new Error('DEFERRED_TOOL_CALL_DUPLICATE')
+        ids.add(item.toolCall.id)
+        const name = normalizeToolName(item.toolCall.name)
+        if (!ctx.tools.has(name)) throw new Error('DEFERRED_TOOL_UNAVAILABLE')
+        return { ...item, toolCall: { ...item.toolCall, name } }
+      })
+    }
+    let candidates: Pending[] = [], deferredCandidates: DeferredToolCall[] = []
+    ctx.onPending = pending => { candidates = [structuredClone(pending)]; deferredCandidates = [] }
+    ctx.onPendingBatch = (pendingList, deferredToolCalls = []) => {
+      candidates = pendingList.map(item => structuredClone(item))
+      deferredCandidates = structuredClone(deferredToolCalls)
+    }
+    const commitPendingList = async (pendingList: Pending[], deferredToolCalls: DeferredToolCall[] = []) => {
       if (candidates.length !== pendingList.length || pendingList.some((item, index) => candidates[index]?.requestId !== item.requestId)) {
         throw new Error('PENDING_CANDIDATE_MISMATCH')
       }
-      const value = await rootRunStore.finishOwned(owner!, { status: 'waiting' }, candidates)
+      if (deferredCandidates.length !== deferredToolCalls.length
+        || deferredToolCalls.some((item, index) => deferredCandidates[index]?.toolCall.id !== item.toolCall.id))
+        throw new Error('DEFERRED_TOOL_CANDIDATE_MISMATCH')
+      const ids = new Set(pendingList.map(item => item.toolCallId))
+      for (const item of deferredToolCalls) {
+        if (ids.has(item.toolCall.id)) throw new Error('DEFERRED_TOOL_CALL_DUPLICATE')
+        ids.add(item.toolCall.id)
+        if (!ctx.tools.has(normalizeToolName(item.toolCall.name))) throw new Error('DEFERRED_TOOL_UNAVAILABLE')
+      }
+      const value = await rootRunStore.finishOwned(owner!, { status: 'waiting' }, candidates, deferredToolCalls)
       parked = value.status === 'waiting'; settled = true
       if (!parked) throw new Error('PENDING_EXECUTION_CANCELLED')
       for (const candidate of candidates) await input.onPending(publicPending(candidate))
     }
     ctx.commitPending = pending => commitPendingList([pending])
-    ctx.commitPendingBatch = pendingList => commitPendingList(pendingList)
+    ctx.commitPendingBatch = (pendingList, deferredToolCalls = []) => commitPendingList(pendingList, deferredToolCalls)
     const observer = ctx.runObserver
     ctx.runObserver = { ...observer, onOutcome: async outcome => {
       if (!settled) {

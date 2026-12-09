@@ -1,12 +1,14 @@
 import { applyThinkingPreference } from './thinking.js'
 import { requestContextMessages } from './request-context.js'
 import { observeRequest, observeStreamRequest, prepareRequestContext } from './request-attempt.js'
+import { mergeRawUsageObservation, rawOllamaUsage } from './cache-diagnostics.js'
 import type { RequestAttemptUsage } from './types.js'
 import type { LLMAdapter, LLMResponse, LLMAdapterOptions, LLMStreamChunk } from './types.js'
 import type { Message } from '../agent-context/index.js'
 import { estimateTokens } from '../utils/tokens.js'
 import { modelMessageContent } from '../utils/model-context.js'
 import { imageDimensionsDescription, imageToolPayload, imageVersionDescription } from '../utils/multimodal-context.js'
+import { applyChatExtraParams } from '../model-capabilities/overrides.js'
 
 interface OllamaMessage {
   role: string
@@ -66,6 +68,7 @@ export class OllamaAdapter implements LLMAdapter {
     if (options?.thinkingConfig) {
       Object.assign(requestBody, options.thinkingConfig)
     }
+    applyChatExtraParams(requestBody, options?.extraParams)
     const requestContext = prepareRequestContext(options, requestBody, requestBody.options.num_predict)
     if (options?.contextWindow && Number.isFinite(options.contextWindow)) requestBody.options.num_predict = requestContext.maxTokens
 
@@ -77,7 +80,17 @@ export class OllamaAdapter implements LLMAdapter {
       if (!response.ok) throw Object.assign(new Error(`Ollama API error: ${response.status} ${response.statusText}`), { status: response.status })
       return await response.json() as { model: string; message: { content: string }; prompt_eval_count?: number; eval_count?: number; done_reason?: string }
     }, requestContext, this.provider, requestBody.model,
-      data => data.prompt_eval_count === undefined && data.eval_count === undefined ? undefined : { promptTokens: data.prompt_eval_count ?? 0, completionTokens: data.eval_count ?? 0 })
+      data => data.prompt_eval_count === undefined && data.eval_count === undefined ? undefined : { promptTokens: data.prompt_eval_count ?? 0, completionTokens: data.eval_count ?? 0 }, {
+        wire: {
+          protocol: 'ollama',
+          provider: this.provider,
+          model: requestBody.model,
+          baseUrl: this.baseUrl,
+          stream: false,
+          wireParams: requestBody,
+        },
+        getRawUsage: data => rawOllamaUsage(data, { responseModel: data.model }),
+      })
 
     return {
       content: data.message.content,
@@ -105,6 +118,7 @@ export class OllamaAdapter implements LLMAdapter {
     if (options?.thinkingConfig) {
       Object.assign(requestBody, options.thinkingConfig)
     }
+    applyChatExtraParams(requestBody, options?.extraParams)
     const requestContext = prepareRequestContext(options, requestBody, requestBody.options.num_predict)
     if (options?.contextWindow && Number.isFinite(options.contextWindow)) requestBody.options.num_predict = requestContext.maxTokens
 
@@ -133,13 +147,24 @@ export class OllamaAdapter implements LLMAdapter {
       })()
     }, requestContext, this.provider, requestBody.model,
       (data): RequestAttemptUsage | undefined => data.prompt_eval_count === undefined && data.eval_count === undefined ? undefined : { promptTokens: data.prompt_eval_count ?? 0, completionTokens: data.eval_count ?? 0 },
-      data => data.done === true)
+      data => data.done === true, {
+        wire: {
+          protocol: 'ollama',
+          provider: this.provider,
+          model: requestBody.model,
+          baseUrl: this.baseUrl,
+          stream: true,
+          wireParams: requestBody,
+        },
+        getRawUsage: (data, previous) => mergeRawUsageObservation(previous, rawOllamaUsage(data, { responseModel: data.model })),
+      })
     let terminal: Frame | undefined
     for await (const data of observed) {
       if (data.message?.content) yield { content: data.message.content, done: false }
       if (data.done) terminal = data
     }
-    if (terminal) yield { done: true, finishReason: terminal.done_reason === 'length' ? 'length' : 'stop', promptTokens: terminal.prompt_eval_count ?? 0, completionTokens: terminal.eval_count ?? 0, model: terminal.model }
+    if (!terminal) throw Object.assign(new Error('Ollama stream ended without a terminal response.'), { code: 'INCOMPLETE_STREAM' })
+    yield { done: true, finishReason: terminal.done_reason === 'length' ? 'length' : 'stop', promptTokens: terminal.prompt_eval_count ?? 0, completionTokens: terminal.eval_count ?? 0, model: terminal.model }
   }
 
   countTokens(content: string | any[]): number {

@@ -1,9 +1,19 @@
 import { inspectionFailure } from './data-inspection.js'
 import { randomUUID } from 'node:crypto'
+import {
+  beginCacheDiagnosticAttempt,
+  finishCacheDiagnosticAttempt,
+  type CacheDiagnosticsWireInput,
+} from './cache-diagnostics.js'
 import { requestDispatchDiagnostic } from './dispatch-diagnostics.js'
-import type { LLMAdapterOptions, RequestAttemptUsage } from './types.js'
+import type { LLMAdapterOptions, RawUsageObservation, RequestAttemptUsage } from './types.js'
 import { isAbortError, throwIfAborted } from '../utils/abort.js'
 import { estimateProviderRequestInput } from '../utils/multimodal-context.js'
+
+export interface ObserveCacheDiagnostics<T> {
+  wire: CacheDiagnosticsWireInput
+  getRawUsage?: (value: T, previous?: RawUsageObservation) => RawUsageObservation | undefined
+}
 
 function responsesInputToObservationMessages(input: unknown): Array<Record<string, unknown>> {
   if (!Array.isArray(input)) {
@@ -47,13 +57,20 @@ export function prepareRequestContext(options: LLMAdapterOptions | undefined,
 }
 
 type Outcome = 'succeeded' | 'failed' | 'cancelled'
-async function begin(options: LLMAdapterOptions | undefined, provider: string, model: string) {
+async function begin(
+  options: LLMAdapterOptions | undefined,
+  provider: string,
+  model: string,
+  wire?: CacheDiagnosticsWireInput,
+) {
   throwIfAborted(options?.signal)
   const identity = { requestAttemptId: randomUUID(), provider, model }
+  const cacheDiagnostic = beginCacheDiagnosticAttempt(identity.requestAttemptId, options, wire)
   await options?.onRequestAttempt?.({ type: 'start', ...identity,
     ...(options?.requestDispatchDiagnostic ? { dispatchDiagnostic: options.requestDispatchDiagnostic } : {}),
     estimatedInputTokens: options?.requestInputTokenEstimate, maxOutputTokens: options?.maxTokens })
-  return async (outcome: Outcome, usage?: RequestAttemptUsage) => {
+  return async (outcome: Outcome, usage?: RequestAttemptUsage, rawUsage?: RawUsageObservation) => {
+    finishCacheDiagnosticAttempt(cacheDiagnostic, outcome, usage, rawUsage)
     await options?.onRequestAttempt?.({ type: 'finish', ...identity, outcome, ...(usage ? { usage } : {}) })
   }
 }
@@ -61,39 +78,45 @@ async function begin(options: LLMAdapterOptions | undefined, provider: string, m
 export async function observeRequest<T>(
   request: () => Promise<T>, options: LLMAdapterOptions | undefined, provider: string, model: string,
   getUsage: (value: T) => RequestAttemptUsage | undefined,
+  cacheDiagnostics?: ObserveCacheDiagnostics<T>,
 ): Promise<T> {
-  const finish = await begin(options, provider, model)
+  const finish = await begin(options, provider, model, cacheDiagnostics?.wire)
   let outcome: Outcome = 'failed'
   let usage: RequestAttemptUsage | undefined
+  let rawUsage: RawUsageObservation | undefined
   try {
     throwIfAborted(options?.signal)
     const result = await request()
     usage = getUsage(result)
+    if (cacheDiagnostics?.getRawUsage) rawUsage = cacheDiagnostics.getRawUsage(result, rawUsage)
     throwIfAborted(options?.signal)
     outcome = 'succeeded'
     return result
   } catch (error) {
     if (isAbortError(error, options?.signal)) outcome = 'cancelled'
     throw inspectionFailure(error) ?? error
-  } finally { await finish(outcome, usage) }
+  } finally { await finish(outcome, usage, rawUsage) }
 }
 
 export async function observeStreamRequest<T>(
   request: () => Promise<AsyncIterable<T>>, options: LLMAdapterOptions | undefined, provider: string, model: string,
   getUsage: (value: T, previous?: RequestAttemptUsage) => RequestAttemptUsage | undefined,
   isTerminal?: (value: T) => boolean,
+  cacheDiagnostics?: ObserveCacheDiagnostics<T>,
 ): Promise<AsyncIterable<T>> {
-  const finish = await begin(options, provider, model)
+  const finish = await begin(options, provider, model, cacheDiagnostics?.wire)
   let stream: AsyncIterable<T>
   try { throwIfAborted(options?.signal); stream = await request() }
   catch (error) { await finish(isAbortError(error, options?.signal) ? 'cancelled' : 'failed'); throw inspectionFailure(error) ?? error }
   return (async function* () {
     let outcome: Outcome = 'cancelled'
     let usage: RequestAttemptUsage | undefined
+    let rawUsage: RawUsageObservation | undefined
     let completed = !isTerminal
     try {
       for await (const value of stream) {
         usage = getUsage(value, usage) ?? usage
+        if (cacheDiagnostics?.getRawUsage) rawUsage = cacheDiagnostics.getRawUsage(value, rawUsage) ?? rawUsage
         completed ||= isTerminal?.(value) === true
         throwIfAborted(options?.signal)
         yield value
@@ -104,7 +127,7 @@ export async function observeStreamRequest<T>(
       })
       outcome = 'succeeded'
     } catch (error) { outcome = isAbortError(error, options?.signal) ? 'cancelled' : 'failed'; throw inspectionFailure(error) ?? error }
-    finally { await finish(outcome, usage) }
+    finally { await finish(outcome, usage, rawUsage) }
   })()
 }
 
@@ -147,6 +170,73 @@ export function openAIUsageFromSnapshot(snapshot: OpenAIUsageSnapshot | undefine
 /** Parse a single non-streaming provider usage object. */
 export function openAIUsage(value: unknown): RequestAttemptUsage | undefined {
   return openAIUsageFromSnapshot(openAIUsageSnapshot(value))
+}
+
+function collectErrorText(error: unknown): { status?: number; text: string } {
+  if (typeof error === 'string') return { text: error }
+  if (!error || typeof error !== 'object') return { text: '' }
+  const record = error as {
+    status?: unknown
+    statusCode?: unknown
+    message?: unknown
+    error?: { message?: unknown }
+    response?: { status?: unknown; data?: { error?: { message?: unknown } } }
+  }
+  const rawStatus = record.status ?? record.statusCode ?? record.response?.status
+  const status = typeof rawStatus === 'number' && Number.isInteger(rawStatus) ? rawStatus : undefined
+  const parts = [record.error?.message, record.response?.data?.error?.message, record.message]
+    .filter((value): value is string => typeof value === 'string' && value.trim().length > 0)
+  return { status, text: parts.join('\n') }
+}
+
+/**
+ * Extract an upstream-advertised output-token ceiling when a gateway rejects
+ * max_tokens / max_output_tokens as exceeding the model's maximum output limit.
+ * Never matches combined input+output context-window errors.
+ */
+export function parseOutputTokenLimitError(error: unknown, sentLimit?: number): number | undefined {
+  const { status, text } = collectErrorText(error)
+  if (status !== undefined && status !== 400 && status !== 422) return undefined
+  if (!text) return undefined
+
+  const accept = (value: number, reportedSent?: number): number | undefined => {
+    if (!Number.isSafeInteger(value) || value < 1) return undefined
+    if (sentLimit !== undefined && Number.isFinite(sentLimit)) {
+      if (value >= Math.floor(sentLimit)) return undefined
+    } else if (reportedSent !== undefined && value >= reportedSent) {
+      return undefined
+    }
+    return value
+  }
+
+  // Direct comparison form, e.g. "max_tokens: 248907 > 128000, which is the maximum allowed number of output tokens"
+  const directMatch = /\bmax_(?:output_|completion_)?tokens\b[\s:'"`=]*(\d+)\s*>\s*(\d+)/i.exec(text)
+  if (directMatch) {
+    return accept(Number(directMatch[2]), Number(directMatch[1]))
+  }
+
+  // Exclude combined prompt + completion context-length errors so we never misclassify them as output caps.
+  if (/\b(?:context\s+(?:length|window|limit)|input\s+length\s+and\s+max_tokens|tokens?\s*\(\d+\s*in\s+the\s+messages)\b/i.test(text)) {
+    return undefined
+  }
+
+  if (!/\b(?:max_(?:output_|completion_)?tokens|output\s+tokens)\b/i.test(text)) {
+    return undefined
+  }
+
+  const ceilingPatterns = [
+    /(?:<=|≤|at\s+most|less\s+than\s+or\s+equal\s+to|cannot\s+(?:exceed|be\s+greater\s+than)|must\s+not\s+exceed|supports?\s+at\s+most)\s*(\d+)/i,
+    /max(?:imum)?\s+(?:allowed\s+)?(?:number\s+of\s+)?(?:output\s+tokens|value|limit)\s*(?:is|of|:|=)?\s*(\d+)/i,
+    /range\s*[\[(]\s*\d+\s*,\s*(\d+)\s*[\])]/i,
+  ]
+  for (const pattern of ceilingPatterns) {
+    const match = pattern.exec(text)
+    if (match) {
+      const candidate = accept(Number(match[1]))
+      if (candidate !== undefined) return candidate
+    }
+  }
+  return undefined
 }
 
 export function anthropicUsage(value: unknown, previous?: RequestAttemptUsage): RequestAttemptUsage | undefined {

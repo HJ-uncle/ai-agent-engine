@@ -101,6 +101,13 @@ function createBaseAdapter(provider: string, model: string, options?: CreateAdap
   }
 }
 
+/** Connection checks must exercise the selected record, never its fallback or retries. */
+export function createConnectionTestAdapter(overrides?: CreateAdapterOptions): LLMAdapter {
+  const provider = (overrides?.provider ?? process.env.LLM_PROVIDER ?? 'openai').toLowerCase()
+  const model = overrides?.model ?? process.env.LLM_PRIMARY_MODEL ?? process.env.LLM_MODEL ?? 'gpt-4o-mini'
+  return createBaseAdapter(provider, model, overrides)
+}
+
 export function createLLMAdapter(overrides?: CreateAdapterOptions): LLMAdapter {
   const provider = (overrides?.provider ?? process.env.LLM_PROVIDER ?? 'openai').toLowerCase()
   const primaryModel = overrides?.model ?? process.env.LLM_PRIMARY_MODEL ?? process.env.LLM_MODEL ?? 'gpt-4o-mini'

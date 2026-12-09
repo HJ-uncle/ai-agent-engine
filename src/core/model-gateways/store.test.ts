@@ -72,6 +72,42 @@ describe.each(['file', 'sqlite'] as const)('%s model gateway persistence', backe
     expect(imported.gateways[0].created).toHaveLength(1)
   })
 
+  it('updates only supplied context windows, preserves other overrides, and reads updates after reopening', async () => {
+    const gateway = { ...entry.gateway, models: [
+      { modelId: 'model-one', modelKind: 'chat' as const, contextWindow: 128_000 },
+      { modelId: 'model-two', modelKind: 'chat' as const, contextWindow: 64_000 },
+    ] }
+    await store().importGateways('default', [{ ...entry, gateway, modelIds: ['model-one'] }])
+    const empty = await store().importGateways('default', [{ gateway, modelIds: [] }])
+    expect(empty.models).toHaveLength(1)
+    expect(empty.models[0].capabilities).toEqual({ contextWindow: 128_000 })
+    expect(empty.gateways[0].created).toEqual([])
+    expect(empty.gateways[0].existing).toEqual([])
+    const first = await store().importGateways('default', [{ gateway, modelIds: ['model-one'] }])
+    expect(first.models).toHaveLength(1)
+    expect(first.models[0].capabilities).toEqual({ contextWindow: 128_000 })
+    await store().updateCapabilities(first.models[0].id, 'default', { thinking: false })
+    const omitted = await store().importGateways('default', [{ gateway: { ...gateway, models: [{ modelId: 'model-one', modelKind: 'chat' }] } }])
+    expect(omitted.models[0].capabilities).toEqual({ thinking: false, contextWindow: 128_000 })
+    await store().importGateways('default', [{ gateway, modelIds: ['model-two'] }])
+    expect(await store().getModels('default')).toHaveLength(2)
+    expect((await store().getModels('default')).find(model => model.modelId === 'model-one')?.capabilities).toEqual({ thinking: false, contextWindow: 128_000 })
+    const changed = await store().updateCapabilities(first.models[0].id, 'default', { contextWindow: 256_000 })
+    expect(changed?.capabilities).toEqual({ thinking: false, contextWindow: 256_000 })
+    expect((await store().getModelById(first.models[0].id, 'default'))?.capabilities).toEqual({ thinking: false, contextWindow: 256_000 })
+    const cleared = await store().updateCapabilities(first.models[0].id, 'default', { contextWindow: null })
+    expect(cleared?.capabilities).toEqual({ thinking: false })
+    expect((await new ModelGatewayStore({ backend, fileRoot: fixture }).getModelById(first.models[0].id, 'default'))?.capabilities).toEqual({ thinking: false })
+  })
+
+  it('rejects context window updates for non-chat models without changing persisted overrides', async () => {
+    const gateway = { ...entry.gateway, models: [{ modelId: 'gpt-image-1', modelKind: 'image' as const }] }
+    await store().importGateways('default', [{ ...entry, gateway }])
+    const model = (await store().getModels('default'))[0]
+    await expect(store().updateCapabilities(model.id, 'default', { contextWindow: 128_000 })).rejects.toMatchObject({ code: 'MODEL_GATEWAY_UNSUPPORTED' })
+    expect((await store().getModelById(model.id, 'default'))?.capabilities).toBeNull()
+  })
+
   it('rejects a conflicting key without redirecting the saved connection', async () => {
     await store().importGateways('default', [entry])
     const conflict = { ...entry, gateway: { ...entry.gateway, baseUrl: 'https://other.invalid/v1' }, secrets: { apiKey: 'different-secret' } }

@@ -21,6 +21,7 @@ import { attachmentDescription, attachmentHistoryMetadata, type ChatAttachmentIn
 // For non-streaming complete() calls, a cache layer could be added here keyed on
 // (message, sessionId, systemPrompt) to avoid redundant LLM roundtrips.
 import type { FastifyInstance, FastifyRequest } from 'fastify'
+import type { DeferredToolCall, Pending } from '../../../core/agent-context/types.js'
 import type { AuthContext } from '../../../auth/types.js'
 import { browserPrincipalFromAuth } from '../../../core/browser-execution.js'
 import { browserAuthorityFromRequest, controllerSubjectFromRequest } from '../middleware.js'
@@ -34,6 +35,7 @@ import { createAgentContext, Message } from '../../../core/agent-context/index.j
 import { SQLiteConversationHistory } from '../../../storage/conversation/index.js'
 import { createConversationHistory } from '../../../storage/conversation/factory.js'
 import { createLLMAdapterWithDbConfig } from '../../../core/llm-adapter/index.js'
+import { OutputMetricsError, parseRootRunOutputMetricsInput } from '../../../core/turn-output.js'
 import { resolveModelConfig, createAdapterFromResolved } from '../../../core/llm-adapter/resolve-model.js'
 import { ModelCredentialError } from '../../../utils/encryption.js'
 import type { ApiFormat } from '../../../core/llm-adapter/protocol.js'
@@ -80,6 +82,7 @@ import { publishRootAgentEvent } from '../root-agent-events.js'
 import { resolveSourceChangeChoice, type SourceChangePendingAction } from '../../../runtime/source-change-protocol.js'
 import { scheduleSourceChangeContinuation, cancelSourceChangeContinuations } from '../source-change-continuation.js'
 import { getSourceChangeWaitStatus } from '../../../runtime/source-change-wait.js'
+import { registerWorkspaceRebindChatState, withWorkspaceRebindGate } from './workspace-rebind-coordinator.js'
 
 import { buildChatSystemPrompts } from '../../../core/chat-system-prompt.js'
 import { buildKnowledgeReadContext, knowledgeSearchQuery } from '../../../core/knowledge-context.js'
@@ -330,6 +333,7 @@ const pendingAdmissions = new Map<string, Set<Promise<void>>>()
 const ownedRootPreparations = new Map<string, { sessionId: string; controller: AbortController; done: Promise<void>; attemptId: string }>()
 const requestPreparationRoots = new WeakMap<Promise<void>, Map<string, string>>()
 const preparationRootKey = (tenantId: string, runId: string) => JSON.stringify([tenantId, runId])
+registerWorkspaceRebindChatState(pendingAdmissions, preparingChatAborters)
 
 /**
  * Wait until a previous tool batch has durably settled before accepting a
@@ -745,7 +749,16 @@ export async function chatRoutes(fastify: FastifyInstance, options: ChatRouteOpt
     }
     const earlyPreparers = preparingChatAborters.get(admissionKey) ?? new Set<AbortController>()
     earlyPreparers.add(abortController); preparingChatAborters.set(admissionKey, earlyPreparers)
+    // Serialize from the first preparation await through durable admission; execution never holds this gate.
+    let releaseWorkspaceRebind = () => {}
+    let markWorkspaceRebindEntered!: () => void
+    const workspaceRebindEntered = new Promise<void>(resolve => { markWorkspaceRebindEntered = resolve })
+    void withWorkspaceRebindGate(getTenantId(request), admissionSessionId, async () => {
+      markWorkspaceRebindEntered()
+      await new Promise<void>(resolve => { releaseWorkspaceRebind = resolve })
+    })
     try {
+    await workspaceRebindEntered
     // Matching receipts replay before collaborator, memory or model resolution.
     if (continuation) {
       const previous = await rootRunStore.findContinuation(getTenantId(request), continuation.sessionId, continuation, continuationSubject)
@@ -1567,12 +1580,17 @@ export async function chatRoutes(fastify: FastifyInstance, options: ChatRouteOpt
       thinkingMode === true ||
       effortTier !== undefined ||
       (thinkingMode !== false && modelCaps.thinking === true)
-    // 请求级 effort 优先；未指定时强制开启走 high、能力驱动走 env 配置（缺省 medium）
+    // 请求级 effort 优先；未指定时强制开启走 high，否则优先模型默认推理强度、env 配置，缺省 medium
     const effectiveReasoningEffort: 'low' | 'medium' | 'high' | undefined =
-      thinkingEnabled === false ? undefined : effortTier ??
-      (thinkingMode === true
-        ? 'high'
-        : (process.env.REASONING_EFFORT as 'low' | 'medium' | 'high' | undefined) ?? 'medium')
+      thinkingEnabled === false || !modelCaps.thinking
+        ? undefined
+        : effortTier ?? (
+          thinkingMode === true
+            ? 'high'
+            : modelCaps.defaultReasoningEffort
+              ?? (process.env.REASONING_EFFORT as 'low' | 'medium' | 'high' | undefined)
+              ?? 'medium'
+        )
     if (wantThinking && modelCaps.thinking) {
       if (isQwenModel) {
         finalThinkingConfig = { enable_thinking: true }
@@ -1679,9 +1697,10 @@ export async function chatRoutes(fastify: FastifyInstance, options: ChatRouteOpt
     let executionOwner: ExecutionOwner | undefined
     let admittedInputContent: import('../../../core/agent-context/types.js').Message['content'] | undefined
     let pendingCandidates: Array<Omit<RootPending, 'status'>> = []
-    const finishRoot = (change: Partial<Pick<RootRun, 'status' | 'error' | 'stopReason'>>, pending?: Omit<RootPending, 'status'> | Array<Omit<RootPending, 'status'>>): Promise<RootRun> => {
+    let deferredCandidates: DeferredToolCall[] = []
+    const finishRoot = (change: Partial<Pick<RootRun, 'status' | 'error' | 'stopReason'>>, pending?: Omit<RootPending, 'status'> | Array<Omit<RootPending, 'status'>>, deferredToolCalls?: DeferredToolCall[]): Promise<RootRun> => {
       if (!executionOwner) throw new Error('ROOT_EXECUTION_OWNER_MISSING')
-      return rootRunStore.finishOwned(executionOwner, change, pending)
+      return rootRunStore.finishOwned(executionOwner, change, pending, deferredToolCalls)
     }
     let conversationId = ''
     let precedingTurnUsage: Record<string, number> = {}
@@ -1703,6 +1722,7 @@ export async function chatRoutes(fastify: FastifyInstance, options: ChatRouteOpt
       admission = await (async () => {
       try {
         preparingWorkspace.assertCurrent()
+        // The gate remains held through durable root admission and execution ownership.
         // A future resume must use this turn's server-resolved kind, not a flag from the client or a changed catalog.
         const admittedRequest = { ...request.body, metadata: requestedMetadata, modelKind: imageModel ? 'image' : undefined, workspacePaths: admittedWorkspacePaths, toolProfile, toolkits: selectedToolkits, ...(imageEditBase ? { imageEditBase } : {}) }
         if (continuation) {
@@ -1766,7 +1786,10 @@ export async function chatRoutes(fastify: FastifyInstance, options: ChatRouteOpt
         if (resumedPendingBatch.length) {
           // Validate the original pending identity above; only execution maps old
           // names to canonical tools. Stored receipts keep their original identity.
+          const resumedIds = new Set<string>()
           ctx.resumeToolCalls = resumedPendingBatch.map(resumedPending => {
+            if (resumedIds.has(resumedPending.toolCallId)) throw new Error('PENDING_RESUME_DUPLICATE_TOOL_CALL')
+            resumedIds.add(resumedPending.toolCallId)
             const sourceChoice = resumedPending.pendingAction?.type === 'source_change'
               ? resolveSourceChangeChoice(resumedPending.pendingAction, resumedPending.output) !== undefined : false
             return {
@@ -1779,13 +1802,43 @@ export async function chatRoutes(fastify: FastifyInstance, options: ChatRouteOpt
           })
           ctx.resumeToolCall = ctx.resumeToolCalls[0]
         }
-        ctx.onPending = pending => { pendingCandidates = [structuredClone(pending)] }
-        ctx.onPendingBatch = pendingList => { pendingCandidates = pendingList.map(item => structuredClone(item)) }
-        const commitPendingList = async (pendingList: Array<import('../../../core/agent-context/types.js').Pending>) => {
+        // Pending answers are only execution receipts. Unstarted siblings retain
+        // their durable invocation, including args, identity and batch position.
+        ctx.resumeDeferredToolCalls = []
+        const storedDeferred: DeferredToolCall[] = resumeRecord?.deferredToolCalls ?? []
+        if (resumedPendingBatch.length && storedDeferred.length) {
+          const anchors = new Set(resumedPendingBatch.map(pending => pending.parkedAttemptId))
+          if (anchors.size !== 1 || !resumedPendingBatch[0]?.parkedAttemptId)
+            throw new Error('DEFERRED_TOOL_BATCH_AMBIGUOUS')
+          const parkedAttemptId = resumedPendingBatch[0].parkedAttemptId
+          const ids = new Set(resumedPendingBatch.map(pending => pending.toolCallId))
+          ctx.resumeDeferredToolCalls = storedDeferred.filter(item => item.parkedAttemptId === parkedAttemptId).map(item => {
+            if (ids.has(item.toolCall.id)) throw new Error('DEFERRED_TOOL_CALL_DUPLICATE')
+            ids.add(item.toolCall.id)
+            const name = normalizeToolName(item.toolCall.name)
+            if (!ctx.tools.has(name)) throw new Error('DEFERRED_TOOL_UNAVAILABLE')
+            return { toolCall: { ...item.toolCall, name }, messageId: item.messageId, batchIndex: item.batchIndex, parkedAttemptId: item.parkedAttemptId }
+          })
+        }
+        ctx.onPending = pending => { pendingCandidates = [structuredClone(pending)]; deferredCandidates = [] }
+        ctx.onPendingBatch = (pendingList, deferredToolCalls = []) => {
+          pendingCandidates = pendingList.map(item => structuredClone(item))
+          deferredCandidates = structuredClone(deferredToolCalls)
+        }
+        const commitPendingList = async (pendingList: Pending[], deferredToolCalls: DeferredToolCall[] = []) => {
           if (pendingCandidates.length !== pendingList.length || pendingList.some((item, index) => pendingCandidates[index]?.requestId !== item.requestId)) {
             throw new Error('PENDING_CANDIDATE_MISMATCH')
           }
-          const parked = await finishRoot({ status: 'waiting' }, pendingCandidates)
+          if (deferredCandidates.length !== deferredToolCalls.length
+            || deferredToolCalls.some((item, index) => deferredCandidates[index]?.toolCall.id !== item.toolCall.id))
+            throw new Error('DEFERRED_TOOL_CANDIDATE_MISMATCH')
+          const ids = new Set(pendingList.map(item => item.toolCallId))
+          for (const item of deferredToolCalls) {
+            if (ids.has(item.toolCall.id)) throw new Error('DEFERRED_TOOL_CALL_DUPLICATE')
+            ids.add(item.toolCall.id)
+            if (!ctx.tools.has(normalizeToolName(item.toolCall.name))) throw new Error('DEFERRED_TOOL_UNAVAILABLE')
+          }
+          const parked = await finishRoot({ status: 'waiting' }, pendingCandidates, deferredToolCalls)
           await publishRun(parked)
           if (parked.status !== 'waiting') throw new Error('PENDING_EXECUTION_CANCELLED')
           for (const pending of pendingList) {
@@ -1796,7 +1849,7 @@ export async function chatRoutes(fastify: FastifyInstance, options: ChatRouteOpt
           }
         }
         ctx.commitPending = pending => commitPendingList([pending])
-        ctx.commitPendingBatch = pendingList => commitPendingList(pendingList)
+        ctx.commitPendingBatch = (pendingList, deferredToolCalls = []) => commitPendingList(pendingList, deferredToolCalls)
         ctx.runObserver = {
           onCompaction: async compaction => {
             const key = makeAbortKey(tenantId, sessionId)
@@ -1833,7 +1886,7 @@ export async function chatRoutes(fastify: FastifyInstance, options: ChatRouteOpt
               // this turn has never published or admitted a child.
               const priorChildren = await snapshotSubagents.listRunViewsForParent(tenantId, sessionId)
               if (priorChildren.some(child => child.parentConversationId === rootRun.turnId)) requireChildRecovery('bootstrap_unavailable')
-              streamBus.seedProjection(persistedTurnProjection(await ctx.history.getFullHistory(ctx), rootRun))
+              streamBus.seedProjection(persistedTurnProjection(await ctx.history.getFullHistory(ctx), resumeRecord ?? rootRun))
             } else {
               if (!predecessorBootstrap || !publicationAuthority) requireChildRecovery('bootstrap_unavailable')
               const authority=publicationAuthority,predecessor=predecessorBootstrap
@@ -1846,7 +1899,7 @@ export async function chatRoutes(fastify: FastifyInstance, options: ChatRouteOpt
           if (priorRun?.runId === rootRun.runId) streamBus.seedProjection(priorSnapshot!.projection, priorSnapshot!.subagentWatermarks, priorSnapshot!.projectionTruncated)
           else {
             const precedingChildren = await snapshotSubagents.listRunViewsForParent(tenantId, sessionId)
-            streamBus.seedProjection(persistedTurnProjection(await ctx.history.getFullHistory(ctx), rootRun),
+            streamBus.seedProjection(persistedTurnProjection(await ctx.history.getFullHistory(ctx), resumeRecord ?? rootRun),
               precedingChildren.filter(child => child.parentConversationId === rootRun.turnId)
                 .map(child => ({ runId: child.runId, seq: child.lastSeq })))
           }
@@ -1939,6 +1992,8 @@ export async function chatRoutes(fastify: FastifyInstance, options: ChatRouteOpt
       // Return only this durable receipt, never a previous bus or its answer.
       admission = 'receipt'
     }
+    preparingWorkspace.assertCurrent()
+    releaseWorkspaceRebind()
     if (admission === 'receipt') {
       async function* receipt() { yield '\x00__run__' + JSON.stringify(rootRun) }
       try { await sseStream(receipt(), reply) } finally { cleanupRequestListeners() }
@@ -2021,14 +2076,17 @@ export async function chatRoutes(fastify: FastifyInstance, options: ChatRouteOpt
           hasPendingDelegations: collaboration.hasPendingDelegations,
           systemPrompt: strategySystemPrompt || undefined,
           requestContext: [memoryRequestContext, knowledgeReadBlock].filter(Boolean).join('\n\n') || undefined,
-          temperature: effectiveTemperature,
+          temperature: effectiveTemperature ?? ctx.resolvedModel.capabilities.defaultTemperature,
+          modelMaxOutputTokens: ctx.resolvedModel.capabilities.maxOutputTokens,
+          includeStreamUsage: ctx.resolvedModel.capabilities.streamUsage,
+          extraParams: ctx.resolvedModel.capabilities.extraParams,
           unboundedCode: toolProfile === 'code',
           conversationId,
           promptBreakdown: { systemPromptTokens, systemToolsTokens: systemToolsTokens + collaboratorToolTokens, skillTokens, ragTokens, builtinToolsTokens: builtinToolsTokens + collaboratorToolTokens, mcpToolsTokens },
           thinkingEnabled,
           thinkingConfig: finalThinkingConfig,
           responseThinkingField: finalResponseThinkingField,
-          reasoningEffort: effectiveReasoningEffort,
+          reasoningEffort: ctx.resolvedModel.reasoningEffort,
           displayContent: admittedInputContent ?? (keyedAdmission ? keyedAdmission.userContent : message || null),
           metadata: { ...requestedMetadata,
             attachments: attachments?.map(attachmentHistoryMetadata),
@@ -2282,6 +2340,7 @@ export async function chatRoutes(fastify: FastifyInstance, options: ChatRouteOpt
       cleanupRequestListeners({ clearDisconnectTimeout: !aborted })
     }
     } finally {
+      releaseWorkspaceRebind()
       earlyPreparers.delete(abortController)
       if (!earlyPreparers.size && preparingChatAborters.get(admissionKey) === earlyPreparers) preparingChatAborters.delete(admissionKey)
       finishPreparation()
@@ -2489,6 +2548,43 @@ export async function chatRoutes(fastify: FastifyInstance, options: ChatRouteOpt
   fastify.get<{ Querystring: { sessionId: string } }>('/chat/runs', async (request, reply) => {
     if (!request.query.sessionId) return reply.code(400).send(fail(40001, 'sessionId is required'))
     return reply.send(success({ runs: await rootRunStore.list(getTenantId(request), request.query.sessionId) }))
+  })
+
+  fastify.put<{
+    Params: { runId: string }
+    Querystring: { sessionId: string }
+    Body: { metrics: unknown }
+  }>('/chat/runs/:runId/output-metrics', {
+    schema: {
+      params: {
+        type: 'object', required: ['runId'], additionalProperties: false,
+        properties: { runId: { type: 'string', minLength: 1, maxLength: 200 } },
+      },
+      querystring: {
+        type: 'object', required: ['sessionId'], additionalProperties: false,
+        properties: { sessionId: { type: 'string', minLength: 1, maxLength: 200 } },
+      },
+      body: {
+        type: 'object', required: ['metrics'], additionalProperties: false,
+        // The core parser owns metric validation so rejected measurements have a stable domain error code.
+        properties: { metrics: {} },
+      },
+    },
+  }, async (request, reply) => {
+    const tenantId = getTenantId(request)
+    try {
+      const metrics = parseRootRunOutputMetricsInput(request.body.metrics)
+      const run = await rootRunStore.recordOutputMetrics(tenantId, request.query.sessionId, request.params.runId, metrics)
+      if (!run) return reply.code(404).send(fail(40400, 'Run not found for this session'))
+      // HTTP and subsequent snapshots are authoritative; the original SSE is normally already closed.
+      return reply.send(success({ run }))
+    } catch (error) {
+      if (error instanceof OutputMetricsError) {
+        const conflict = error.code === 'OUTPUT_METRICS_CONFLICT'
+        return reply.code(conflict ? 409 : 400).send(fail(conflict ? 40900 : 40001, error.message, { code: error.code }))
+      }
+      throw error
+    }
   })
 
   // ── 查询会话流状态（刷新/切会话后探测是否有进行中的流）────────────────────

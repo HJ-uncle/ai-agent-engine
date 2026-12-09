@@ -1,14 +1,16 @@
 import { applyThinkingPreference, isThinkingDisabled, isProtectedThinkingParameter } from './thinking.js'
 import { requestContextMessages } from './request-context.js'
 import { ThinkingTagNormalizer, splitThinkingTagPrefix } from './thinking-tags.js'
-import { observeRequest, observeStreamRequest, openAIUsage, openAIUsageSnapshot, openAIUsageFromSnapshot, prepareRequestContext,
+import { observeRequest, observeStreamRequest, openAIUsage, openAIUsageSnapshot, openAIUsageFromSnapshot, parseOutputTokenLimitError, prepareRequestContext,
   type OpenAIUsageSnapshot } from './request-attempt.js'
+import { mergeRawUsageObservation, rawOpenAIChatUsage } from './cache-diagnostics.js'
 import { throwIfAborted } from '../utils/abort.js'
 import OpenAI from 'openai'
 import type { Headers as SdkHeaders } from 'openai/core'
 import { inspectionBody, inspectionPayload } from './data-inspection.js'
 import { preserveProviderStreamErrors } from './anthropic-stream-error.js'
 import { mergeThoughtSignature, readThoughtSignature, SKIP_THOUGHT_SIGNATURE, thoughtSignatureRoute, toolThoughtSignature } from './thought-signature.js'
+import { applyChatExtraParams } from '../model-capabilities/overrides.js'
 
 // OpenAI SDK 4 discards a top-level JSON error code unless it is nested under `error`.
 class GatewayOpenAI extends OpenAI {
@@ -236,6 +238,68 @@ function detectUnsupportedParam(message: string, params: Record<string, unknown>
  * @param params 请求参数（会按需克隆删字段）
  * @param requestOptions create 的第二参（signal 等）
  */
+function clampOpenAIOutputTokenParams(
+  current: Record<string, unknown>,
+  error: unknown,
+): { next: Record<string, unknown>; limit: number } | undefined {
+  const sent = typeof current.max_completion_tokens === 'number'
+    ? current.max_completion_tokens
+    : typeof current.max_tokens === 'number'
+      ? current.max_tokens
+      : undefined
+  const limit = parseOutputTokenLimitError(error, sent)
+  if (limit === undefined) return undefined
+  const next = { ...current }
+  if ('max_completion_tokens' in next) next.max_completion_tokens = limit
+  if ('max_tokens' in next) next.max_tokens = limit
+  if (!('max_completion_tokens' in next) && !('max_tokens' in next)) {
+    const field = modelUsesMaxCompletionTokens(String(next.model ?? '')) ? 'max_completion_tokens' : 'max_tokens'
+    next[field] = limit
+  }
+  return { next, limit }
+}
+
+function openAIChatCompleteDiagnostics<T>(client: OpenAI, current: Record<string, unknown>, provider: string) {
+  return {
+    wire: {
+      protocol: 'openai-chat' as const,
+      provider,
+      model: String(current.model),
+      baseUrl: (client as { baseURL?: string }).baseURL,
+      stream: false,
+      wireParams: current,
+    },
+    getRawUsage: (value: T) => {
+      const response = value as { usage?: Record<string, unknown> | null; model?: string; id?: string }
+      return rawOpenAIChatUsage(response?.usage, {
+        responseModel: response?.model,
+        providerRequestId: response?.id,
+      })
+    },
+  }
+}
+
+function openAIChatStreamDiagnostics(client: OpenAI, current: Record<string, unknown>, provider: string) {
+  return {
+    wire: {
+      protocol: 'openai-chat' as const,
+      provider,
+      model: String(current.model),
+      baseUrl: (client as { baseURL?: string }).baseURL,
+      stream: true,
+      wireParams: current,
+    },
+    getRawUsage: (chunk: OpenAI.Chat.ChatCompletionChunk, previous: ReturnType<typeof rawOpenAIChatUsage> | undefined) =>
+      mergeRawUsageObservation(
+        previous,
+        rawOpenAIChatUsage(chunk.usage as Record<string, unknown> | null | undefined, {
+          responseModel: chunk.model,
+          providerRequestId: chunk.id,
+        }),
+      ),
+  }
+}
+
 async function createWithParamFallback<T>(
   client: OpenAI,
   params: Record<string, unknown>,
@@ -244,14 +308,32 @@ async function createWithParamFallback<T>(
   provider = 'openai',
 ): Promise<T> {
   let current = { ...params }
+  let currentOptions = options
   const dropped = new Set<string>()
+  let clampedOutputTokens = false
   // 最多重试参数个数次，防御性上限避免死循环
   for (let attempt = 0; attempt < 8; attempt++) {
     throwIfAborted(requestOptions.signal)
     try {
-      return await observeRequest(() => client.chat.completions.create(current as any, requestOptions) as unknown as Promise<T>, options, provider, String(current.model), value => openAIUsage((value as {usage?: unknown}).usage))
+      return await observeRequest(
+        () => client.chat.completions.create(current as any, requestOptions) as unknown as Promise<T>,
+        currentOptions,
+        provider,
+        String(current.model),
+        value => openAIUsage((value as { usage?: unknown }).usage),
+        openAIChatCompleteDiagnostics<T>(client, current, provider),
+      )
     } catch (error: any) {
       throwIfAborted(requestOptions.signal)
+      if (!clampedOutputTokens) {
+        const clamped = clampOpenAIOutputTokenParams(current, error)
+        if (clamped) {
+          clampedOutputTokens = true
+          current = clamped.next
+          currentOptions = currentOptions ? { ...currentOptions, maxTokens: clamped.limit } : currentOptions
+          continue
+        }
+      }
       const status = error?.status ?? error?.response?.status
       if (status !== 400) throw error
       const msg: string =
@@ -265,7 +347,14 @@ async function createWithParamFallback<T>(
     }
   }
   // 兜底：再尝试一次（理论不可达）
-  return await observeRequest(() => client.chat.completions.create(current as any, requestOptions) as unknown as Promise<T>, options, provider, String(current.model), value => openAIUsage((value as {usage?: unknown}).usage))
+  return await observeRequest(
+    () => client.chat.completions.create(current as any, requestOptions) as unknown as Promise<T>,
+    currentOptions,
+    provider,
+    String(current.model),
+    value => openAIUsage((value as { usage?: unknown }).usage),
+    openAIChatCompleteDiagnostics<T>(client, current, provider),
+  )
 }
 
 function streamUsageObserver(): (chunk: OpenAI.Chat.ChatCompletionChunk) => RequestAttemptUsage | undefined {
@@ -287,15 +376,33 @@ async function streamWithParamFallback(
   provider = 'openai',
 ): Promise<AsyncIterable<OpenAI.Chat.ChatCompletionChunk>> {
   let current = { ...params }
+  let currentOptions = options
   const dropped = new Set<string>()
+  let clampedOutputTokens = false
   for (let attempt = 0; attempt < 8; attempt++) {
     try {
-      return await observeStreamRequest(() => client.chat.completions.create(
-        current as unknown as OpenAI.Chat.ChatCompletionCreateParamsStreaming, requestOptions,
-      ), options, provider, String(current.model), streamUsageObserver(),
-      chunk => chunk.choices?.some(choice => Boolean(choice.finish_reason)) ?? false)
+      return await observeStreamRequest(
+        () => client.chat.completions.create(
+          current as unknown as OpenAI.Chat.ChatCompletionCreateParamsStreaming, requestOptions,
+        ),
+        currentOptions,
+        provider,
+        String(current.model),
+        streamUsageObserver(),
+        chunk => chunk.choices?.some(choice => Boolean(choice.finish_reason)) ?? false,
+        openAIChatStreamDiagnostics(client, current, provider),
+      )
     } catch (error: any) {
       throwIfAborted(requestOptions.signal)
+      if (!clampedOutputTokens) {
+        const clamped = clampOpenAIOutputTokenParams(current, error)
+        if (clamped) {
+          clampedOutputTokens = true
+          current = clamped.next
+          currentOptions = currentOptions ? { ...currentOptions, maxTokens: clamped.limit } : currentOptions
+          continue
+        }
+      }
       const status = error?.status ?? error?.response?.status
       if (status !== 400) throw error
       const msg: string =
@@ -308,10 +415,17 @@ async function streamWithParamFallback(
       current = next
     }
   }
-  return await observeStreamRequest(() => client.chat.completions.create(
-    current as unknown as OpenAI.Chat.ChatCompletionCreateParamsStreaming, requestOptions,
-  ), options, provider, String(current.model), streamUsageObserver(),
-  chunk => chunk.choices?.some(choice => Boolean(choice.finish_reason)) ?? false)
+  return await observeStreamRequest(
+    () => client.chat.completions.create(
+      current as unknown as OpenAI.Chat.ChatCompletionCreateParamsStreaming, requestOptions,
+    ),
+    currentOptions,
+    provider,
+    String(current.model),
+    streamUsageObserver(),
+    chunk => chunk.choices?.some(choice => Boolean(choice.finish_reason)) ?? false,
+    openAIChatStreamDiagnostics(client, current, provider),
+  )
 }
 
 function messagesToOpenAI(
@@ -797,6 +911,7 @@ export class OpenAIAdapter implements LLMAdapter {
       params.tools = options.tools.map(toolToOpenAI)
       params.tool_choice = 'auto'
     }
+    applyChatExtraParams(params, options?.extraParams)
     const requestContext = prepareRequestContext(options, params, params.max_completion_tokens ?? params.max_tokens)
     if (options?.contextWindow && Number.isFinite(options.contextWindow)) {
       const field = 'max_completion_tokens' in params || modelUsesMaxCompletionTokens(String(params.model))
@@ -914,6 +1029,7 @@ export class OpenAIAdapter implements LLMAdapter {
       params.tools = options.tools.map(toolToOpenAI)
       params.tool_choice = 'auto'
     }
+    applyChatExtraParams(params, options?.extraParams)
     const requestContext = prepareRequestContext(options, params, params.max_completion_tokens ?? params.max_tokens)
     if (options?.contextWindow && Number.isFinite(options.contextWindow)) {
       const field = 'max_completion_tokens' in params || modelUsesMaxCompletionTokens(String(params.model))

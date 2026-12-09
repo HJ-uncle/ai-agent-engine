@@ -9,15 +9,26 @@ import { up as capabilitySchema } from '../../../../storage/sqlite/migrations/01
 import { up as apiFormatSchema } from '../../../../storage/sqlite/migrations/032_add_model_api_format.js'
 import { encrypt } from '../../../../utils/encryption.js'
 import { modelsRoutes } from '../models.js'
+import type { LLMStreamChunk } from '../../../../core/llm-adapter/types.js'
 
 const mocks = vi.hoisted(() => {
   process.env.ENCRYPTION_KEY = 'a1'.repeat(32)
   const complete = vi.fn(async () => ({
     content: 'hello', promptTokens: 1, completionTokens: 1, finishReason: 'stop' as const,
   }))
-  return { complete, createAdapter: vi.fn(() => ({ complete })) }
+  const stream = vi.fn(async function* (_messages?: unknown, _options?: Record<string, unknown>): AsyncGenerator<LLMStreamChunk> {
+    yield { content: 'hello', done: false }
+    yield { done: true, finishReason: 'stop' }
+  })
+  return { complete, stream, createAdapter: vi.fn(() => ({ complete, stream })) }
 })
-vi.mock('../../../../core/llm-adapter/factory.js', () => ({ createLLMAdapter: mocks.createAdapter }))
+vi.mock('../../../../core/llm-adapter/factory.js', () => ({ createConnectionTestAdapter: mocks.createAdapter }))
+vi.mock('../../../../storage/models/model-gateways.js', () => ({
+  ModelGatewayStore: class {
+    async getModels() { return [] }
+    async getModelById() { return null }
+  },
+}))
 
 let db: Client
 let app: FastifyInstance
@@ -32,6 +43,7 @@ const connection = {
 beforeEach(async () => {
   mocks.createAdapter.mockClear()
   mocks.complete.mockClear()
+  mocks.stream.mockClear()
   db = createClient({ url: 'file::memory:' })
   vi.spyOn(database, 'getDb').mockReturnValue(db)
   await modelSchema(db)
@@ -42,6 +54,12 @@ beforeEach(async () => {
     args: ['legacy-format-model', 'default', 'custom', 'legacy-model', encrypt(savedKey), connection.baseUrl],
   })
   await apiFormatSchema(db)
+  await db.batch([
+    'ALTER TABLE models ADD COLUMN model_kind TEXT',
+    'ALTER TABLE models ADD COLUMN image_host_model TEXT',
+    'ALTER TABLE models ADD COLUMN image_headers TEXT',
+    'ALTER TABLE models ADD COLUMN media_config TEXT',
+  ], 'write')
   store = new ModelsStore()
   const model = await store.createModel({
     ...connection, tenantId: 'default', isEnabled: true, apiFormat: 'anthropic',
@@ -144,11 +162,50 @@ describe('model API format', () => {
     expect(response.statusCode).toBe(200)
     expect(response.json().data.success).toBe(true)
     expect(mocks.createAdapter).toHaveBeenCalledOnce()
+    expect(mocks.stream).toHaveBeenCalledOnce()
     expect(mocks.createAdapter).toHaveBeenLastCalledWith(expect.objectContaining({
       provider: temporary.provider, model: temporary.modelId, baseUrl: temporary.baseUrl,
       apiKey: savedKey, apiFormat: 'anthropic',
     }))
     expect(await store.getModels('default')).toHaveLength(2)
+    expect(mocks.stream).toHaveBeenCalledWith([{ role: 'user', content: 'Say "hello" and nothing else.' }], expect.objectContaining({ model: temporary.modelId, thinkingEnabled: false }))
+    expect(mocks.stream.mock.calls[0]?.[1]).not.toHaveProperty('maxTokens')
+    expect(mocks.complete).not.toHaveBeenCalled()
+  })
+
+  it.each([
+    ['blank text', [{ content: '   ', done: false }, { done: true, finishReason: 'stop' }]],
+    ['tool calls without text', [{ toolCalls: [{ name: 'read_file', args: '{"path":"fixture"}' }], done: false }, { done: true, finishReason: 'tool_calls' }]],
+    ['missing terminal', [{ content: 'hello', done: false }]],
+    ['truncation', [{ content: 'hello', done: false }, { done: true, finishReason: 'length' }]],
+    ['error after terminal', [{ content: 'hello', done: false }, { done: true, finishReason: 'stop' }, { done: true, finishReason: 'error' }]],
+  ] as const)('does not pass a chat stream with %s', async (_case, chunks) => {
+    const streamChunks = chunks.map((chunk): LLMStreamChunk => ({
+      ...chunk, toolCalls: 'toolCalls' in chunk ? chunk.toolCalls.map(call => ({ ...call })) : undefined,
+    }))
+    mocks.stream.mockImplementationOnce(async function* () { for (const chunk of streamChunks) yield chunk })
+    const response = await app.inject({ method: 'POST', url: `/api/v1/models/${id}/test` })
+    expect(response.statusCode).toBe(200)
+    expect(response.json().data.success).toBe(false)
+    expect(response.json().data.error).toBeTruthy()
+    expect(await listed(id)).toMatchObject({ verificationLevel: 'inferred' })
+  })
+
+  it('fails when the transport breaks after delivering text', async () => {
+    mocks.stream.mockImplementationOnce(async function* () {
+      yield { content: 'partial', done: false }
+      throw new Error('synthetic stream interrupted')
+    })
+    const response = await app.inject({ method: 'POST', url: `/api/v1/models/${id}/test` })
+    expect(response.json().data).toMatchObject({ success: false, error: 'synthetic stream interrupted' })
+    expect(await listed(id)).toMatchObject({ verificationLevel: 'inferred' })
+  })
+
+  it('accepts only non-empty text and a normal terminal event', async () => {
+    const response = await app.inject({ method: 'POST', url: `/api/v1/models/${id}/test` })
+    expect(response.json().data).toMatchObject({ success: true, thinkingSupported: false })
+    expect(mocks.stream).toHaveBeenCalledOnce()
+    expect(await listed(id)).toMatchObject({ verificationLevel: 'live_tested', verificationMethod: 'chat-stream' })
   })
 
   it('tests a saved model with its stored format and decrypted key', async () => {
@@ -161,18 +218,28 @@ describe('model API format', () => {
     }))
   })
 
-  it('tests current unsaved connection choices while reusing the saved key', async () => {
+  it('tests unsaved model and format choices with the saved key only at the same endpoint', async () => {
     const response = await app.inject({
       method: 'POST', url: `/api/v1/models/${id}/test`,
-      payload: { provider: 'anthropic', modelId: 'different-model', baseUrl: 'https://example.com/anthropic', apiFormat: 'openai' },
+      payload: { provider: 'anthropic', modelId: 'different-model', baseUrl: connection.baseUrl, apiFormat: 'openai' },
     })
     expect(response.statusCode).toBe(200)
     expect(response.json().data.success).toBe(true)
     expect(mocks.createAdapter).toHaveBeenLastCalledWith(expect.objectContaining({
-      provider: 'anthropic', model: 'different-model', baseUrl: 'https://example.com/anthropic',
+      provider: 'anthropic', model: 'different-model', baseUrl: connection.baseUrl,
       apiKey: savedKey, apiFormat: 'openai',
     }))
     expect(await store.getModelById(id, 'default')).toMatchObject({ ...connection, apiFormat: 'anthropic' })
+  })
+
+  it('does not forward a saved key when testing a different endpoint', async () => {
+    const response = await app.inject({
+      method: 'POST', url: `/api/v1/models/${id}/test`,
+      payload: { baseUrl: 'https://example.com/different-endpoint' },
+    })
+    expect(response.statusCode).toBe(400)
+    expect(mocks.createAdapter).not.toHaveBeenCalled()
+    expect(mocks.stream).not.toHaveBeenCalled()
   })
 
   it.each([null, ''])('resets a temporary test format with %j without changing the stored format', async apiFormat => {
@@ -195,6 +262,7 @@ describe('model API format', () => {
     for (const response of [created, updated, tested, temporary, detected]) expect(response.statusCode).toBe(400)
     expect(mocks.createAdapter).not.toHaveBeenCalled()
     expect(mocks.complete).not.toHaveBeenCalled()
+    expect(mocks.stream).not.toHaveBeenCalled()
     expect(await store.getModels('default')).toHaveLength(2)
     expect(await store.getModelById(id, 'default')).toMatchObject({ apiFormat: 'anthropic', displayName: 'Saved format' })
   })

@@ -1,10 +1,12 @@
 import { applyThinkingPreference, isThinkingDisabled } from './thinking.js'
 import { requestContextMessages } from './request-context.js'
-import { observeRequest, observeStreamRequest, anthropicUsage, anthropicUsageSnapshot, anthropicUsageFromSnapshot, prepareRequestContext,
+import { observeRequest, observeStreamRequest, anthropicUsage, anthropicUsageSnapshot, anthropicUsageFromSnapshot, parseOutputTokenLimitError, prepareRequestContext,
   type AnthropicUsageSnapshot } from './request-attempt.js'
+import { mergeRawUsageObservation, rawAnthropicUsage } from './cache-diagnostics.js'
 import Anthropic from '@anthropic-ai/sdk'
 import type { Fetch } from '@anthropic-ai/sdk/core'
 import { preserveAnthropicStreamErrors } from './anthropic-stream-error.js'
+import { isAbortError } from '../utils/abort.js'
 import type { LLMAdapter, LLMResponse, LLMAdapterOptions, LLMStreamChunk, LLMStreamDiagnostics } from './types.js'
 import type { Message, Tool } from '../agent-context/index.js'
 import { estimateTokens } from '../utils/tokens.js'
@@ -12,6 +14,7 @@ import { modelMessageContent } from '../utils/model-context.js'
 import { imageDimensionsDescription, imageToolPayload, imageVersionDescription } from '../utils/multimodal-context.js'
 import { browserSnapshotImageText } from '../utils/browser-output.js'
 import { isFailedBrowserMessage } from '../utils/browser-failure.js'
+import { applyChatExtraParams } from '../model-capabilities/overrides.js'
 
 // SDK 0.20 retains anonymous abort listeners after successful requests. A removable
 // relay prevents a long-lived agent signal from retaining every SDK stream/history.
@@ -391,7 +394,8 @@ export class AnthropicAdapter implements LLMAdapter {
         ? MAX_ANTHROPIC_OUTPUT_TOKENS
         : 4096)
     const model = options?.model ?? this.model
-    const maxTokens = normalizeOutputTokenLimit(requestedMaxTokens, MAX_ANTHROPIC_OUTPUT_TOKENS, model)
+    const explicitBounded = options?.unboundedOutput === false && options?.maxTokens !== undefined
+    const maxTokens = normalizeOutputTokenLimit(requestedMaxTokens, MAX_ANTHROPIC_OUTPUT_TOKENS, explicitBounded ? undefined : model)
     const params: Record<string, unknown> = {
       model,
       max_tokens: maxTokens,
@@ -412,6 +416,7 @@ export class AnthropicAdapter implements LLMAdapter {
     if (options?.tools && options.tools.length > 0) {
       params['tools'] = options.tools.map(toolToAnthropic)
     }
+    applyChatExtraParams(params, options?.extraParams)
 
     type CreateFn = (p: Record<string, unknown>, requestOptions: { signal?: AbortSignal }) => Promise<{
       content: Array<{
@@ -433,12 +438,44 @@ export class AnthropicAdapter implements LLMAdapter {
       }
       stop_reason: string | null
     }>
-    const requestContext = prepareRequestContext(options, params, Number(params.max_tokens))
-    if (options?.contextWindow && Number.isFinite(options.contextWindow)) params.max_tokens = requestContext.maxTokens
+    const baseRequestContext = prepareRequestContext(options, params, Number(params.max_tokens))
+    if (options?.contextWindow && Number.isFinite(options.contextWindow)) params.max_tokens = baseRequestContext.maxTokens
     const requestSignal = createRequestSignal(options?.signal)
     let response: Awaited<ReturnType<CreateFn>>
     try {
-      response = await observeRequest(() => (this.client.messages.create as unknown as CreateFn)(params, { signal: requestSignal.signal }), requestContext, this.provider, String(params.model), value => anthropicUsage(value.usage))
+      let currentParams = { ...params }
+      for (let attempt = 0; ; attempt++) {
+        const requestContext = attempt === 0 ? baseRequestContext : { ...baseRequestContext, maxTokens: Number(currentParams.max_tokens) }
+        try {
+          response = await observeRequest(
+            () => (this.client.messages.create as unknown as CreateFn)(currentParams, { signal: requestSignal.signal }),
+            requestContext,
+            this.provider,
+            String(currentParams.model),
+            value => anthropicUsage(value.usage),
+            {
+              wire: {
+                protocol: 'anthropic',
+                provider: this.provider,
+                model: String(currentParams.model),
+                baseUrl: (this.client as { baseURL?: string }).baseURL,
+                stream: false,
+                wireParams: currentParams,
+              },
+              getRawUsage: value => {
+                const v = value as { id?: string; model?: string; usage?: Parameters<typeof rawAnthropicUsage>[0] }
+                return rawAnthropicUsage(v.usage, { responseModel: v.model, providerRequestId: v.id })
+              },
+            },
+          )
+          break
+        } catch (error) {
+          if (options?.signal?.aborted || isAbortError(error, options?.signal)) throw error
+          const limit = attempt === 0 ? parseOutputTokenLimitError(error, Number(currentParams.max_tokens)) : undefined
+          if (limit === undefined) throw error
+          currentParams = { ...currentParams, max_tokens: limit }
+        }
+      }
     } finally { requestSignal.dispose() }
 
     let content = ''
@@ -518,7 +555,8 @@ export class AnthropicAdapter implements LLMAdapter {
         ? MAX_ANTHROPIC_OUTPUT_TOKENS
         : 4096)
     const model = options?.model ?? this.model
-    const streamMaxTokens = normalizeOutputTokenLimit(requestedStreamMaxTokens, MAX_ANTHROPIC_OUTPUT_TOKENS, model)
+    const explicitBounded = options?.unboundedOutput === false && options?.maxTokens !== undefined
+    const streamMaxTokens = normalizeOutputTokenLimit(requestedStreamMaxTokens, MAX_ANTHROPIC_OUTPUT_TOKENS, explicitBounded ? undefined : model)
     const streamParams: Record<string, unknown> = {
       model,
       max_tokens: streamMaxTokens,
@@ -537,6 +575,7 @@ export class AnthropicAdapter implements LLMAdapter {
     if (options?.tools && options.tools.length > 0) {
       streamParams['tools'] = options.tools.map(toolToAnthropic)
     }
+    applyChatExtraParams(streamParams, options?.extraParams)
 
     type ContentBlock = {
       type: string; text?: string; thinking?: string; reasoning?: string; reasoning_content?: string
@@ -631,118 +670,176 @@ export class AnthropicAdapter implements LLMAdapter {
         args: tool.args || JSON.stringify(tool.input ?? {}), index }] }
     }
 
-    let stream: Stream | undefined
-    let streamFailure: unknown
-    const captureFailure = (error: unknown) => { streamFailure = error }
-    let usageSnapshot: AnthropicUsageSnapshot | undefined
-    const requestContext = prepareRequestContext(options, streamParams, Number(streamParams.max_tokens))
-    if (options?.contextWindow && Number.isFinite(options.contextWindow)) streamParams.max_tokens = requestContext.maxTokens
+    const baseRequestContext = prepareRequestContext(options, streamParams, Number(streamParams.max_tokens))
+    if (options?.contextWindow && Number.isFinite(options.contextWindow)) streamParams.max_tokens = baseRequestContext.maxTokens
     const requestSignal = createRequestSignal(options?.signal)
+    let currentParams = { ...streamParams }
     try {
-      const observed = await observeStreamRequest(async () => {
-        stream = (this.client.messages as unknown as {
-          stream(params: Record<string, unknown>, requestOptions: { signal?: AbortSignal }): Stream
-        }).stream(streamParams, { signal: requestSignal.signal })
-        stream.on?.('streamEvent', snapshotStart)
-        stream.on?.('error', captureFailure)
-        const sdkStream = stream
-        // SDK 0.20 can finish its iterator after queued events while discarding
-        // an already emitted error. Drain delivered usage/content, then retain
-        // the terminal cause rather than replacing it with INCOMPLETE_STREAM.
-        return (async function* () {
-          for await (const event of sdkStream) yield event
-          if (streamFailure !== undefined) throw streamFailure
-        })()
-      }, requestContext, this.provider, String(streamParams.model),
-      originalEvent => {
-        // SDK 0.20 only updates output_tokens in finalMessage().usage. Read the
-        // actual events, including gateway input/cache corrections, and preserve
-        // absent fields independently instead of reusing its stale final snapshot.
-        const event = startSnapshots.get(originalEvent) ?? originalEvent
-        usageSnapshot = anthropicUsageSnapshot(event.type === 'message_start' ? event.message?.usage : event.usage, usageSnapshot)
-        return anthropicUsageFromSnapshot(usageSnapshot)
-      },
-      event => event.type === 'message_stop')
-      for await (const originalEvent of observed) {
-        const event = startSnapshots.get(originalEvent) ?? originalEvent
-        countType(streamDiagnostics.eventTypes, event.type, eventTypes)
-        if (event.type === 'message_start') {
-          for (const block of event.message?.content ?? []) countBlock(streamDiagnostics.blockTypes, block.type)
-        } else if (event.type === 'content_block_start' && event.content_block) {
-          countBlock(streamDiagnostics.blockTypes, event.content_block.type)
-        } else if (event.type === 'content_block_delta' && event.delta) {
-          const type = event.delta.type
-          countType(streamDiagnostics.deltaTypes,
-            type.replace(/_delta$/, '') === customThinkingKind ? 'custom_reasoning_delta' : type, deltaTypes)
-        }
-        const rawUsage = event.type === 'message_start' ? event.message?.usage : event.usage
-        if (rawUsage && usageSnapshot) {
-          const usage = anthropicUsageFromSnapshot(usageSnapshot)!
-          // Only reported fields reach ReAct. In particular, an absent input
-          // must not replace its estimate with a fabricated zero on interruption.
-          yield { done: false,
-            ...(usageSnapshot.input_tokens !== undefined ? { promptTokens: usage.promptTokens } : {}),
-            ...(usageSnapshot.output_tokens !== undefined ? { completionTokens: usage.completionTokens } : {}),
-            ...(usage.cacheHitTokens !== undefined ? { cacheHitTokens: usage.cacheHitTokens } : {}),
-            ...(usage.cacheMissTokens !== undefined ? { cacheMissTokens: usage.cacheMissTokens } : {}),
+      for (let attempt = 0; attempt < 2; attempt++) {
+        blocks.clear()
+        streamDiagnostics.rawStopReason = null
+        streamDiagnostics.eventTypes = {}
+        streamDiagnostics.blockTypes = {}
+        streamDiagnostics.deltaTypes = {}
+        streamDiagnostics.finalBlockTypes = {}
+        let stream: Stream | undefined
+        let streamFailure: unknown
+        const captureFailure = (error: unknown) => { streamFailure = error }
+        let usageSnapshot: AnthropicUsageSnapshot | undefined
+        let emitted = false
+        const requestContext = attempt === 0 ? baseRequestContext : { ...baseRequestContext, maxTokens: Number(currentParams.max_tokens) }
+        try {
+          const observed = await observeStreamRequest(async () => {
+            stream = (this.client.messages as unknown as {
+              stream(params: Record<string, unknown>, requestOptions: { signal?: AbortSignal }): Stream
+            }).stream(currentParams, { signal: requestSignal.signal })
+            stream.on?.('streamEvent', snapshotStart)
+            stream.on?.('error', captureFailure)
+            const sdkStream = stream
+            // SDK 0.20 can finish its iterator after queued events while discarding
+            // an already emitted error. Drain delivered usage/content, then retain
+            // the terminal cause rather than replacing it with INCOMPLETE_STREAM.
+            return (async function* () {
+              for await (const event of sdkStream) yield event
+              if (streamFailure !== undefined) throw streamFailure
+            })()
+          }, requestContext, this.provider, String(currentParams.model),
+          originalEvent => {
+            // SDK 0.20 only updates output_tokens in finalMessage().usage. Read the
+            // actual events, including gateway input/cache corrections, and preserve
+            // absent fields independently instead of reusing its stale final snapshot.
+            const event = startSnapshots.get(originalEvent) ?? originalEvent
+            usageSnapshot = anthropicUsageSnapshot(event.type === 'message_start' ? event.message?.usage : event.usage, usageSnapshot)
+            return anthropicUsageFromSnapshot(usageSnapshot)
+          },
+          event => event.type === 'message_stop', {
+            wire: {
+              protocol: 'anthropic',
+              provider: this.provider,
+              model: String(currentParams.model),
+              baseUrl: (this.client as { baseURL?: string }).baseURL,
+              stream: true,
+              wireParams: currentParams,
+            },
+            getRawUsage: (originalEvent, previous) => {
+              const event = startSnapshots.get(originalEvent) ?? originalEvent
+              if (event.type === 'message_start') {
+                const msg = event.message as {
+                  id?: string
+                  model?: string
+                  usage?: Parameters<typeof rawAnthropicUsage>[0]
+                } | undefined
+                return mergeRawUsageObservation(
+                  previous,
+                  rawAnthropicUsage(msg?.usage, {
+                    responseModel: msg?.model,
+                    providerRequestId: msg?.id,
+                  }),
+                )
+              }
+              if (event.usage) {
+                return mergeRawUsageObservation(previous, rawAnthropicUsage(event.usage))
+              }
+              return previous
+            },
+          })
+          for await (const originalEvent of observed) {
+            const event = startSnapshots.get(originalEvent) ?? originalEvent
+            countType(streamDiagnostics.eventTypes, event.type, eventTypes)
+            if (event.type === 'message_start') {
+              for (const block of event.message?.content ?? []) countBlock(streamDiagnostics.blockTypes, block.type)
+            } else if (event.type === 'content_block_start' && event.content_block) {
+              countBlock(streamDiagnostics.blockTypes, event.content_block.type)
+            } else if (event.type === 'content_block_delta' && event.delta) {
+              const type = event.delta.type
+              countType(streamDiagnostics.deltaTypes,
+                type.replace(/_delta$/, '') === customThinkingKind ? 'custom_reasoning_delta' : type, deltaTypes)
+            }
+            const rawUsage = event.type === 'message_start' ? event.message?.usage : event.usage
+            if (rawUsage && usageSnapshot) {
+              const usage = anthropicUsageFromSnapshot(usageSnapshot)!
+              // Only reported fields reach ReAct. In particular, an absent input
+              // must not replace its estimate with a fabricated zero on interruption.
+              emitted = true
+              yield { done: false,
+                ...(usageSnapshot.input_tokens !== undefined ? { promptTokens: usage.promptTokens } : {}),
+                ...(usageSnapshot.output_tokens !== undefined ? { completionTokens: usage.completionTokens } : {}),
+                ...(usage.cacheHitTokens !== undefined ? { cacheHitTokens: usage.cacheHitTokens } : {}),
+                ...(usage.cacheMissTokens !== undefined ? { cacheMissTokens: usage.cacheMissTokens } : {}),
+              }
+            }
+            if (event.type === 'message_start') {
+              for (const [index, block] of (event.message?.content ?? []).entries()) {
+                for (const chunk of acceptBlock(index, block)) { emitted = true; yield chunk }
+              }
+            } else if (event.type === 'content_block_start' && event.content_block) {
+              for (const chunk of acceptBlock(event.index ?? 0, event.content_block)) { emitted = true; yield chunk }
+            } else if (event.type === 'content_block_delta' && event.delta) {
+              const index = event.index ?? 0
+              const delta = event.delta
+              const state = blocks.get(index)
+              if (!state) throw Object.assign(new Error('Anthropic content delta arrived before its block'), { code: 'INVALID_STREAM', retryable: false })
+              if (delta.type === 'text_delta' && delta.text) {
+                state.content += delta.text
+                emitted = true
+                yield { content: delta.text, done: false }
+              } else if (delta.type === 'input_json_delta') {
+                if (state.tool && delta.partial_json) state.tool.args += delta.partial_json
+              } else {
+                const reasoning = hiddenText(delta)
+                if (reasoning) { state.reasoning += reasoning; emitted = true; yield { reasoningContent: reasoning, done: false } }
+              }
+            } else if (event.type === 'content_block_stop') {
+              for (const chunk of finishTool(event.index ?? 0)) { emitted = true; yield chunk }
+            }
           }
-        }
-        if (event.type === 'message_start') {
-          for (const [index, block] of (event.message?.content ?? []).entries()) yield* acceptBlock(index, block)
-        } else if (event.type === 'content_block_start' && event.content_block) {
-          yield* acceptBlock(event.index ?? 0, event.content_block)
-        } else if (event.type === 'content_block_delta' && event.delta) {
-          const index = event.index ?? 0
-          const delta = event.delta
-          const state = blocks.get(index)
-          if (!state) throw Object.assign(new Error('Anthropic content delta arrived before its block'), { code: 'INVALID_STREAM', retryable: false })
-          if (delta.type === 'text_delta' && delta.text) {
-            state.content += delta.text
-            yield { content: delta.text, done: false }
-          } else if (delta.type === 'input_json_delta') {
-            if (state.tool && delta.partial_json) state.tool.args += delta.partial_json
-          } else {
-            const reasoning = hiddenText(delta)
-            if (reasoning) { state.reasoning += reasoning; yield { reasoningContent: reasoning, done: false } }
-          }
-        } else if (event.type === 'content_block_stop') {
-          yield* finishTool(event.index ?? 0)
-        }
-      }
 
-      const finalMessage = await stream!.finalMessage()
-      const reason = finalMessage.stop_reason
-      streamDiagnostics.rawStopReason = reason === null ? null
-        : ['end_turn', 'stop_sequence', 'tool_use', 'max_tokens', 'refusal'].includes(reason)
-          ? reason as Exclude<LLMStreamDiagnostics['rawStopReason'], 'other' | null> : 'other'
-      for (const block of finalMessage.content ?? []) countBlock(streamDiagnostics.finalBlockTypes, block.type)
-      // A missing/unknown terminal reason must not turn a truncated stream into success.
-      if (!reason || !['end_turn', 'stop_sequence', 'tool_use', 'max_tokens', 'refusal'].includes(reason)) {
-        throw Object.assign(new Error(`Anthropic response has no supported completion reason (${reason ?? 'missing'})`), {
-          code: reason ? 'UNSUPPORTED_STOP_REASON' : 'INCOMPLETE_STREAM', retryable: !reason,
-        })
-      }
-      for (const [index, block] of (finalMessage.content ?? []).entries()) yield* acceptBlock(index, block)
-      for (const index of blocks.keys()) yield* finishTool(index)
-      const usage = anthropicUsageFromSnapshot(usageSnapshot)
-      // A consumer may stop reading as soon as it sees done, without closing the generator.
-      requestSignal.dispose()
-      yield {
-        done: true,
-        streamDiagnostics,
-        finishReason: reason === 'max_tokens' ? 'length' : reason === 'tool_use' ? 'tool_calls' : 'stop',
-        ...(usageSnapshot?.input_tokens !== undefined ? { promptTokens: usage!.promptTokens } : {}),
-        ...(usageSnapshot?.output_tokens !== undefined ? { completionTokens: usage!.completionTokens } : {}),
-        model: finalMessage.model,
-        ...(usage?.cacheHitTokens !== undefined ? { cacheHitTokens: usage.cacheHitTokens } : {}),
-        ...(usage?.cacheMissTokens !== undefined ? { cacheMissTokens: usage.cacheMissTokens } : {}),
+          const finalMessage = await stream!.finalMessage()
+          const reason = finalMessage.stop_reason
+          streamDiagnostics.rawStopReason = reason === null ? null
+            : ['end_turn', 'stop_sequence', 'tool_use', 'max_tokens', 'refusal'].includes(reason)
+              ? reason as Exclude<LLMStreamDiagnostics['rawStopReason'], 'other' | null> : 'other'
+          for (const block of finalMessage.content ?? []) countBlock(streamDiagnostics.finalBlockTypes, block.type)
+          // A missing/unknown terminal reason must not turn a truncated stream into success.
+          if (!reason || !['end_turn', 'stop_sequence', 'tool_use', 'max_tokens', 'refusal'].includes(reason)) {
+            throw Object.assign(new Error(`Anthropic response has no supported completion reason (${reason ?? 'missing'})`), {
+              code: reason ? 'UNSUPPORTED_STOP_REASON' : 'INCOMPLETE_STREAM', retryable: !reason,
+            })
+          }
+          for (const [index, block] of (finalMessage.content ?? []).entries()) {
+            for (const chunk of acceptBlock(index, block)) { emitted = true; yield chunk }
+          }
+          for (const index of blocks.keys()) {
+            for (const chunk of finishTool(index)) { emitted = true; yield chunk }
+          }
+          const usage = anthropicUsageFromSnapshot(usageSnapshot)
+          // A consumer may stop reading as soon as it sees done, without closing the generator.
+          requestSignal.dispose()
+          yield {
+            done: true,
+            streamDiagnostics,
+            finishReason: reason === 'max_tokens' ? 'length' : reason === 'tool_use' ? 'tool_calls' : 'stop',
+            ...(usageSnapshot?.input_tokens !== undefined ? { promptTokens: usage!.promptTokens } : {}),
+            ...(usageSnapshot?.output_tokens !== undefined ? { completionTokens: usage!.completionTokens } : {}),
+            model: finalMessage.model,
+            ...(usage?.cacheHitTokens !== undefined ? { cacheHitTokens: usage.cacheHitTokens } : {}),
+            ...(usage?.cacheMissTokens !== undefined ? { cacheMissTokens: usage.cacheMissTokens } : {}),
+          }
+          return
+        } catch (error) {
+          if (options?.signal?.aborted || isAbortError(error, options?.signal)) throw error
+          const limit = attempt === 0 && !emitted ? parseOutputTokenLimitError(error, Number(currentParams.max_tokens)) : undefined
+          if (limit === undefined) throw error
+          currentParams = { ...currentParams, max_tokens: limit }
+        } finally {
+          try {
+            stream?.off?.('streamEvent', snapshotStart)
+            stream?.off?.('error', captureFailure)
+          } finally { stream?.abort() }
+        }
       }
     } finally {
       requestSignal.dispose()
-      try {
-        stream?.off?.('streamEvent', snapshotStart)
-        stream?.off?.('error', captureFailure)
-      } finally { stream?.abort() }
     }
   }
 

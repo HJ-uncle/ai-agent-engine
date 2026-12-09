@@ -1,22 +1,27 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import type { AgentContext } from '../../../core/agent-context/types.js'
 import { boundedToolContext } from '../../../core/agent-loop/tool-output-limit.js'
-import { subagentWaitTool, subagentCancelTool } from '../async-tools.js'
+import { subagentWaitTool, subagentCancelTool, subagentSendTool } from '../async-tools.js'
 
 const fixture = vi.hoisted(() => ({
-  wait: vi.fn(), waitMany: vi.fn(), cancel: vi.fn(), projection: vi.fn(), assertProducer: vi.fn(),
+  wait: vi.fn(), waitMany: vi.fn(), waitAll: vi.fn(),
+  cancel: vi.fn(), cancelMany: vi.fn(), cancelAll: vi.fn(),
+  projection: vi.fn(), assertProducer: vi.fn(),
+  executionInvocations: vi.fn(), getRunHeader: vi.fn(), send: vi.fn(), receipt: vi.fn(),
 }))
 vi.mock('../../../core/subagent/runner.js', () => ({ getSubagentRunner: () => ({
-  waitOwned: fixture.wait, waitManyOwned: fixture.waitMany, cancelOwned: fixture.cancel,
-  store: { ownedParentProjection: fixture.projection },
+  waitOwned: fixture.wait, waitManyOwned: fixture.waitMany, waitAllOwned: fixture.waitAll,
+  cancelOwned: fixture.cancel, cancelManyOwned: fixture.cancelMany, cancelAllOwned: fixture.cancelAll,
+  store: { ownedParentProjection: fixture.projection, getRunHeader: fixture.getRunHeader },
 }) }))
 vi.mock('../../../core/collaboration/execution-owner.js', () => ({ serviceForOwner: () => ({
   db: {}, producerForExecution: () => ({}), collaboration: {
     executionBinding: () => ({ tenantId: 'tenant', sessionId: 'parent', rootSessionId: 'parent', rootRunId: 'root', turnId: 'turn', kind: 'root' }),
-    store: { assertProducer: fixture.assertProducer },
+    store: { assertProducer: fixture.assertProducer, executionInvocations: fixture.executionInvocations },
+    send: fixture.send, receipt: fixture.receipt,
   },
 }) }))
-const ctx = { tenantId: 'tenant', sessionId: 'parent', rootRunId: 'root', turnId: 'turn', executionOwner: {} } as AgentContext
+const ctx = { tenantId: 'tenant', sessionId: 'parent', rootRunId: 'root', turnId: 'turn', currentToolCallId: 'tool-call-1', executionOwner: {} } as AgentContext
 const completed = (runId: string, status = 'succeeded') => ({ state: 'completed', run: {
   runId, childSessionId: `child-${runId}`, lastSeq: 7, status,
   resultSummary: 'UNIQUE_BODY_MUST_NOT_BE_REPEATED'.repeat(1000),
@@ -28,18 +33,20 @@ beforeEach(() => {
   vi.stubEnv('OSM_MODE', 'balanced'); vi.stubEnv('TOOL_OUTPUT_MAX_CHARS', '4000')
   fixture.projection.mockResolvedValue({ acknowledged: true, disposition: 'appended' })
   fixture.assertProducer.mockResolvedValue(undefined)
+  fixture.executionInvocations.mockResolvedValue([])
 })
 afterEach(() => vi.unstubAllEnvs())
 
-describe('subagent wait tool contracts', () => {
+describe('subagent wait, cancel and send tool contracts', () => {
   it.each([
-    {}, { runId: 'one', runIds: ['two'] }, { runIds: [] }, { runIds: [''] }, { runIds: ['  '] },
+    {}, { runId: 'one', runIds: ['two'] }, { runId: 'one', all: true }, { runIds: ['one'], all: true },
+    { all: false }, { all: 'true' }, { runIds: [] }, { runIds: [''] }, { runIds: ['  '] },
     { runIds: ['one', 'one'] }, { runIds: Array.from({ length: 9 }, (_, i) => String(i)) },
     { runIds: ['one', 2] }, { runIds: 'one' }, { runIds: ['one'], tenantId: 'other' },
     { runIds: ['one'], timeoutMs: -1 }, { runIds: ['one'], timeoutMs: 60001 }, { runIds: ['one'], timeoutMs: 0.5 },
-  ])('rejects invalid or authority-bearing arguments before starting an observation: %j', async args => {
+  ])('rejects invalid or authority-bearing wait arguments before starting an observation: %j', async args => {
     expect((await subagentWaitTool.execute(args, ctx)).success).toBe(false)
-    expect(fixture.wait).not.toHaveBeenCalled(); expect(fixture.waitMany).not.toHaveBeenCalled()
+    expect(fixture.wait).not.toHaveBeenCalled(); expect(fixture.waitMany).not.toHaveBeenCalled(); expect(fixture.waitAll).not.toHaveBeenCalled()
   })
   it('collects eight terminal states in one valid bounded JSON without repeating their bodies', async () => {
     const ids = Array.from({ length: 8 }, (_, i) => `00000000-0000-4000-8000-${String(i).padStart(12, '0')}`)
@@ -52,6 +59,17 @@ describe('subagent wait tool contracts', () => {
     expect(result.output).not.toContain('BODY')
     expect(JSON.parse(result.output).runs.map((run: any) => run.runId)).toEqual(ids)
     expect(JSON.parse(result.output).runs[0]).toMatchObject({ state: 'completed', status: 'failed', resultMessageId: 'subagent-result:' + ids[0] })
+  })
+  it('waits for all owned runs via all:true and handles empty sets cleanly', async () => {
+    fixture.waitAll.mockResolvedValueOnce({ state: 'completed', runs: [completed('one'), completed('two')] })
+      .mockResolvedValueOnce({ state: 'completed', runs: [] })
+    const result = await subagentWaitTool.execute({ all: true, timeoutMs: 60000 }, ctx)
+    expect(fixture.waitAll).toHaveBeenCalledWith(ctx, { timeoutMs: 60000 })
+    expect(result.success).toBe(true)
+    expect(JSON.parse(result.output).runs.map((run: any) => run.runId)).toEqual(['one', 'two'])
+    const empty = await subagentWaitTool.execute({ all: true }, ctx)
+    expect(empty.success).toBe(true)
+    expect(JSON.parse(empty.output)).toMatchObject({ state: 'completed', runs: [] })
   })
   it('retains partial completion and message interruption in a single response', async () => {
     fixture.waitMany.mockResolvedValue({ state: 'pending', reason: 'message', runs: [completed('one'), { state: 'pending', runId: 'two' }] })
@@ -82,9 +100,52 @@ describe('subagent wait tool contracts', () => {
     expect(result.success).toBe(false); expect(result.output).toContain('allowance')
     expect(result.output.startsWith('{')).toBe(false)
   })
-  it('leaves cancellation single-target and never interprets batch waits as cancellation', async () => {
-    expect((await subagentCancelTool.execute({ runIds: ['one', 'two'] }, ctx)).success).toBe(false)
-    expect(fixture.cancel).not.toHaveBeenCalled()
-    expect(subagentCancelTool.parameters.required).toEqual(['runId'])
+  it.each([
+    {}, { runId: 'one', runIds: ['two'] }, { runId: 'one', all: true }, { runIds: ['one'], all: true },
+    { all: false }, { runIds: [] }, { runIds: ['one', 'one'] },
+    { runIds: Array.from({ length: 9 }, (_, i) => String(i)) },
+  ])('rejects invalid cancel arguments before cancelling: %j', async args => {
+    expect((await subagentCancelTool.execute(args, ctx)).success).toBe(false)
+    expect(fixture.cancel).not.toHaveBeenCalled(); expect(fixture.cancelMany).not.toHaveBeenCalled(); expect(fixture.cancelAll).not.toHaveBeenCalled()
+  })
+  it('supports single, batch and all:true cancellation with lightweight receipts', async () => {
+    fixture.cancel.mockResolvedValueOnce({ state: 'pending', runId: 'one' }).mockResolvedValueOnce(completed('one', 'cancelled'))
+    const pending = await subagentCancelTool.execute({ runId: 'one', timeoutMs: 0 }, ctx)
+    expect(JSON.parse(pending.output)).toEqual({ state: 'pending', runId: 'one' })
+    const single = await subagentCancelTool.execute({ runId: 'one', timeoutMs: 5000 }, ctx)
+    expect(single.success).toBe(true)
+    expect(single.output).not.toContain('BODY')
+    expect(JSON.parse(single.output)).toMatchObject({ state: 'completed', runId: 'one', status: 'cancelled', resultMessageId: 'subagent-result:one' })
+    expect(single.metadata?.subagentObservation).toMatchObject({ state: 'completed', run: { runId: 'one', status: 'cancelled' } })
+
+    fixture.cancelMany.mockResolvedValueOnce({ state: 'completed', runs: [completed('one', 'cancelled'), completed('two', 'cancelled')] })
+    const batch = await subagentCancelTool.execute({ runIds: ['one', 'two'], timeoutMs: 10000 }, ctx)
+    expect(fixture.cancelMany).toHaveBeenCalledWith(ctx, ['one', 'two'], { timeoutMs: 10000 })
+    expect(batch.success).toBe(true)
+    expect(batch.output).not.toContain('BODY')
+    expect(JSON.parse(batch.output).runs.map((run: any) => run.runId)).toEqual(['one', 'two'])
+
+    fixture.cancelAll.mockResolvedValueOnce({ state: 'completed', runs: [completed('three', 'cancelled')] })
+    const all = await subagentCancelTool.execute({ all: true }, ctx)
+    expect(fixture.cancelAll).toHaveBeenCalledWith(ctx, { timeoutMs: undefined })
+    expect(all.success).toBe(true)
+    expect(JSON.parse(all.output).runs[0]).toMatchObject({ runId: 'three', status: 'cancelled' })
+  })
+  it('routes subagent_send by runId within the active root and rejects mutually exclusive or terminal targets', async () => {
+    expect((await subagentSendTool.execute({ message: 'hi' }, ctx)).success).toBe(false)
+    expect((await subagentSendTool.execute({ recipientParticipantId: 'child:c1', runId: 'r1', message: 'hi' }, ctx)).success).toBe(false)
+
+    fixture.executionInvocations.mockResolvedValueOnce([{ runId: 'r-done', seq: 2, terminal: true }])
+    const terminal = await subagentSendTool.execute({ runId: 'r-done', message: 'update' }, ctx)
+    expect(terminal.success).toBe(false)
+    expect(terminal.output).toContain('subagent_followup')
+    expect(fixture.send).not.toHaveBeenCalled()
+
+    fixture.executionInvocations.mockResolvedValueOnce([{ runId: 'r-live', seq: 1, terminal: false }])
+    fixture.getRunHeader.mockResolvedValueOnce({ runId: 'r-live', childSessionId: 'child-live', rootSessionId: 'parent', status: 'running' })
+    fixture.send.mockResolvedValueOnce({ messageId: 'm1', recipientParticipantId: 'child:child-live', state: 'queued' })
+    const sent = await subagentSendTool.execute({ runId: 'r-live', message: 'focus on API' }, ctx)
+    expect(sent.success).toBe(true)
+    expect(fixture.send).toHaveBeenCalledWith({}, { recipientParticipantId: 'child:child-live', message: 'focus on API', requestKey: 'tool-call-1' })
   })
 })

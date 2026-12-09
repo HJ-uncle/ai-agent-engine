@@ -50,9 +50,20 @@ export interface ModelCapabilities {
   prefix?: boolean
   /**
    * 上下文窗口上限（token 数）。前端用量环以此为分母；未声明时前端回落到估算值。
-   * 注意与 maxTokens（输出上限）区分——这里是「模型一次能吃进去多少」。
+   * 注意与 maxOutputTokens（输出上限）区分——这里是「模型一次能吃进去多少」。
    */
   contextWindow?: number
+  /**
+   * 单次回复输出上限（token 数）。未声明时对话循环沿用剩余上下文/协议上限；
+   * 声明后作为单次请求的显式输出上限透传给各协议适配器，不影响上下文压缩阈值。
+   */
+  maxOutputTokens?: number
+  /** 模型默认采样温度（0–2）；未声明时沿用上游默认，显式 Agent 温度优先。 */
+  defaultTemperature?: number
+  /** 模型默认推理强度（low | medium | high）；显式请求档位优先，关闭 thinking 时忽略。 */
+  defaultReasoningEffort?: 'low' | 'medium' | 'high'
+  /** 透传给对话协议请求体的额外自定义 JSON 参数（受保留字段和体积白名单校验）。 */
+  extraParams?: Record<string, unknown>
 }
 
 /** 单条规则匹配条件，任意一组命中即视为匹配（OR 关系） */

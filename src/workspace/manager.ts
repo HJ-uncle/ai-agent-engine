@@ -425,6 +425,14 @@ export class WorkspaceManager {
     return bound ? this.validateBoundDirectory(ctx, bound, bindings) : null
   }
 
+  /** Raw previous selection for explicit rebind cleanup; unlike read guards this tolerates a missing old root. */
+  getStoredBindingSnapshot(ctx: Pick<CtxLike, 'tenantId' | 'sessionId'>): Readonly<WorkspaceBindingSnapshot> {
+    this.assertContext(ctx)
+    const bindings = this.readBindings()
+    const bound = bindings.get(this.bindingKey(ctx))
+    return bound ? Object.freeze({ root: bound, epoch: bindings.epochs.get(this.bindingKey(ctx))! }) : this.getBindingSnapshot(ctx)
+  }
+
   /** Read persisted selections without exposing the private scratch layout as the selected root. */
   listBoundDirectories(tenantId: string): Array<{ sessionId: string; workspaceRoot: string; bindingEpoch: string }> {
     this.validateId(tenantId, 'tenantId')

@@ -190,7 +190,7 @@ describe('explicit custom Agent collaboration through real chat', () => {
     expect(childCalls[0].options?.tools?.map(tool => tool.name)).not.toContain('subagent_followup')
     expect(childCalls[0].options?.tools?.map(tool => tool.name)).not.toContain('ask_user')
     const parentCall = modelCalls.find(call => call.model === 'main-fixture')!
-    expect(parentCall.options?.tools?.map(tool => tool.name).sort()).toEqual(['load_tools', 'plan_update', 'subagent_directory', 'subagent_followup', 'subagent_wait'].sort())
+    expect(parentCall.options?.tools?.map(tool => tool.name).sort()).toEqual(['load_tools', 'plan_update', 'subagent_cancel', 'subagent_followup', 'subagent_read_result', 'subagent_send', 'subagent_wait'].sort())
     const loadedParent = modelCalls.find(call => call.model === 'main-fixture' && call.options?.tools?.some(tool => tool.name === 'subagent_participants'))!
     expect(loadedParent.messages.find(message => message.role === 'tool' && message.toolCallId === 'load-parent-participants')?.metadata?.success).toBe(true)
     expect(modelCalls.some(call => call.model === 'main-fixture' && call.messages.some(message =>

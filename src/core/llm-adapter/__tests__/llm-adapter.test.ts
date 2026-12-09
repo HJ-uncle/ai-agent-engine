@@ -3,7 +3,7 @@ import { OllamaAdapter } from '../ollama.js'
 import { OpenAIAdapter } from '../openai.js'
 import { DeepSeekAdapter } from '../deepseek.js'
 import { withRetry, FallbackAdapter } from '../retry.js'
-import type { LLMAdapter, LLMResponse, LLMAdapterOptions } from '../types.js'
+import type { LLMAdapter, LLMResponse, LLMAdapterOptions, LLMStreamChunk } from '../types.js'
 import type { Message } from '../../agent-context/index.js'
 
 // ─── Helpers ──────────────────────────────────────────────────────────────────
@@ -85,10 +85,15 @@ describe('OllamaAdapter', () => {
 
     vi.unstubAllGlobals()
   })
+  it('stream() — rejects EOF before a terminal response', async () => {
+    vi.stubGlobal('fetch', vi.fn().mockResolvedValue(new Response(JSON.stringify({ model: 'llama3.2', message: { content: 'partial' }, done: false }) + '\n')))
+    const chunks: LLMStreamChunk[] = []
+    await expect(async () => {
+      for await (const chunk of adapter.stream(makeMessages())) chunks.push(chunk)
+    }).rejects.toMatchObject({ code: 'INCOMPLETE_STREAM' })
+    expect(chunks).toEqual([{ content: 'partial', done: false }])
+  })
 })
-
-// ─── withRetry ────────────────────────────────────────────────────────────────
-
 describe('withRetry', () => {
   it('succeeds on second attempt after first failure', async () => {
     let calls = 0

@@ -69,7 +69,7 @@ describe('user steering at tool batch boundaries', () => {
     const batch = await execution
     expect(started).toEqual(['active-one', 'active-two'])
     expect(completed).toEqual(['active-one', 'active-two'])
-    expect(batch.results).toMatchObject([{ status: 'succeeded' }, { status: 'succeeded' }, { status: 'interrupted', error: 'USER_INPUT_PENDING' }])
+    expect(batch.results).toMatchObject([{ status: 'succeeded' }, { status: 'succeeded' }, { status: 'cancelled', error: 'USER_INPUT_PENDING', metadata: { notExecuted: true, notExecutedReason: 'user_input_pending' } }])
     expect(batch.yieldedForUserInput).toBe(true)
     expect(batch.pending).toBeUndefined()
     expect(controller.signal.aborted).toBe(false)
@@ -86,7 +86,7 @@ describe('user steering at tool batch boundaries', () => {
     const batch = await executeToolBatch(calls.map(call => ({ call, messageId: call.id })), f.ctx, undefined, async () => pendingInput)
     expect(f.ctx.tools.execute).toHaveBeenCalledTimes(1)
     expect(batch.pending).toMatchObject({ toolCallId: 'started', status: 'pending' })
-    expect(batch.results).toMatchObject([{ status: 'waiting' }, { status: 'interrupted' }])
+    expect(batch.results).toMatchObject([{ status: 'waiting' }, { status: 'waiting', metadata: { deferred: true, waitingReason: 'batch_waiting' } }])
     expect(batch.results[1].error).not.toBe('USER_INPUT_PENDING')
     expect(batch.yieldedForUserInput).toBeUndefined()
   })
@@ -104,7 +104,7 @@ describe('user steering at tool batch boundaries', () => {
     expect(f.ctx.tools.execute).toHaveBeenCalledTimes(1)
     expect(batch.inputCheckError).toBe(failure)
     expect(batch.results).toMatchObject([{ status: 'succeeded' },
-      { status: 'interrupted', error: 'USER_INPUT_CHECK_FAILED' }, { status: 'interrupted', error: 'USER_INPUT_CHECK_FAILED' }])
+      { status: 'cancelled', error: 'USER_INPUT_CHECK_FAILED', metadata: { notExecuted: true } }, { status: 'cancelled', error: 'USER_INPUT_CHECK_FAILED', metadata: { notExecuted: true } }])
     expect(batch.yieldedForUserInput).toBeUndefined()
   })
 })
@@ -187,7 +187,11 @@ describe('D3 batch side effects and terminal evidence', () => {
   })
 
   it('commits answerable pending only after every held sibling receipt is durable', async () => {
-    const f = fixture([call('before'), { id: 'ask', name: 'ask_user', args: { question: 'Synthetic choice', options: ['A', 'B'] } }, call('after')])
+    const f = fixture([call('waiting', 'read_file'), call('after', 'read_file')])
+    f.ctx.tools.executionMode = () => 'readonly'
+    f.ctx.tools.execute = vi.fn(async (_name, _args, invocation) => invocation.currentToolCallId === 'waiting'
+      ? { success: false, output: 'confirm', needsConfirmation: true }
+      : { success: true, output: 'done' })
     let release!: () => void, entered!: () => void
     const hold = new Promise<void>(yes => { release = yes }), started = new Promise<void>(yes => { entered = yes })
     const append = f.ctx.history.append.bind(f.ctx.history)
@@ -197,8 +201,8 @@ describe('D3 batch side effects and terminal evidence', () => {
     }
     let committed = false
     f.ctx.commitPending = async pending => {
-      expect(pending.requestId).toBe('ask')
-      expect(f.history.filter(message => message.role === 'tool').map(message => message.toolCallId)).toEqual(['before', 'after'])
+      expect(pending.requestId).toBe('waiting')
+      expect(f.history.filter(message => message.role === 'tool').map(message => message.toolCallId)).toEqual(['after'])
       committed = true
     }
     const running = f.run(); await started
@@ -325,18 +329,24 @@ describe('D3 batch side effects and terminal evidence', () => {
     expect(persisted).toBe(true)
     expect(f.ctx.tools.preflight).toHaveBeenCalledTimes(3)
     expect(f.ctx.tools.execute).not.toHaveBeenCalled()
-    expect(toolResults(frames).map(frame => frame.status)).toEqual(['interrupted', 'waiting', 'interrupted'])
-    expect(f.history.filter(message => message.role === 'tool').map(message => message.toolCallId)).toEqual(['write-first', 'read-last'])
+    expect(toolResults(frames).map(frame => frame.status)).toEqual(['waiting', 'waiting', 'waiting'])
+    expect(f.history.filter(message => message.role === 'tool')).toHaveLength(0)
     expect(f.outcomes.at(-1)).toMatchObject({ status: 'blocked', stopReason: 'permission' })
   })
 
   it('an ask between siblings leaves no preceding orphan and performs no side effects', async () => {
     const f = fixture([call('before'), { id: 'ask', name: 'ask_user', args: { question: 'Choose a path' } }, call('after')])
+    let deferred: unknown
+    f.ctx.commitPendingBatch = vi.fn(async (_pending, calls) => { deferred = calls })
     const frames = await f.run()
     expect(f.ctx.tools.execute).not.toHaveBeenCalled()
     expect(f.ctx.onPending).toHaveBeenCalledWith(expect.objectContaining({ kind: 'ask', requestId: 'ask', question: 'Choose a path' }))
     expect(toolResults(frames)).toHaveLength(3)
-    expect(f.history.filter(message => message.role === 'tool').map(message => message.toolCallId)).toEqual(['before', 'after'])
+    expect(f.history.filter(message => message.role === 'tool')).toHaveLength(0)
+    expect(deferred).toMatchObject([
+      { toolCall: { id: 'before' }, batchIndex: 0 },
+      { toolCall: { id: 'after' }, batchIndex: 2 },
+    ])
   })
 
   it('derives a non-empty summary question and preserves questions[] for multi-question ask_user calls', async () => {
@@ -393,8 +403,8 @@ describe('D3 batch side effects and terminal evidence', () => {
     ])
     expect(committedBatches).toHaveLength(1)
     expect(committedBatches[0].map(item => item.requestId)).toEqual(['approve-cmd', 'ask-single', 'ask-multi'])
-    expect(toolResults(frames).map(frame => frame.status)).toEqual(['waiting', 'waiting', 'waiting', 'interrupted'])
-    expect(f.history.filter(message => message.role === 'tool').map(message => message.toolCallId)).toEqual(['unstarted-read'])
+    expect(toolResults(frames).map(frame => frame.status)).toEqual(['waiting', 'waiting', 'waiting', 'waiting'])
+    expect(f.history.filter(message => message.role === 'tool')).toHaveLength(0)
     const permissionFrames = frames
       .filter(frame => frame.startsWith('\x00__permission_request__'))
       .map(frame => JSON.parse(frame.slice('\x00__permission_request__'.length)))
@@ -436,6 +446,88 @@ describe('D3 batch side effects and terminal evidence', () => {
       'cmd-1', 'ask-1', 'cmd-2', 'cmd-3',
     ])
     expect(f.outcomes.at(-1)).toMatchObject({ status: 'succeeded' })
+  })
+
+  it('resumes deferred calls by original id after an answer and reruns live preflight without inherited approval', async () => {
+    const calls = [call('cmd-before', 'execute_cmd'), { id: 'ask', name: 'ask_user', args: { question: 'Continue?' } }, call('cmd-after', 'execute_cmd')]
+    const f = fixture(calls)
+    const parked = f.ctx.history.append.bind(f.ctx.history)
+    f.ctx.history.append = async (message, scope) => {
+      if (message.role === 'tool') return message.id ?? 'parked'
+      return parked(message, scope)
+    }
+    f.ctx.onPendingBatch = vi.fn(async (_pending, deferred) => {
+      f.ctx.resumeDeferredToolCalls = deferred
+    })
+    f.ctx.commitPendingBatch = vi.fn(async () => {})
+    await f.run()
+    expect(f.ctx.resumeDeferredToolCalls).toHaveLength(2)
+    expect(f.ctx.tools.preflight).toHaveBeenCalledTimes(3)
+    expect(f.ctx.tools.execute).not.toHaveBeenCalled()
+    f.ctx.history.append = async (message, scope) => {
+      if (message.role === 'assistant' && message.toolCall && ['cmd-before', 'cmd-after'].includes(message.toolCall.id)) {
+        throw new Error('Deferred resume must not register the original assistant call again')
+      }
+      return parked(message, scope)
+    }
+    f.ctx.resumeToolCalls = [{ toolCall: calls[1], messageId: 'ask-message', decision: 'answered', output: 'Continue' }]
+    f.ctx.approvedToolCallId = 'approved-command'
+    f.ctx.resumeToolCall = { toolCall: call('approved-command', 'execute_cmd'), decision: 'approved' }
+    const invocations: Array<{ id?: string; approved?: string; resume?: string }> = []
+    f.ctx.tools.execute = vi.fn(async (_name, _args, invocation) => {
+      invocations.push({ id: invocation.currentToolCallId, approved: invocation.approvedToolCallId, resume: invocation.resumeToolCall?.toolCall.id })
+      return { success: true, output: `ran:${invocation.currentToolCallId}` }
+    })
+    const frames = await f.run(null)
+    expect(invocations).toEqual([
+      { id: 'cmd-before', approved: undefined, resume: undefined },
+      { id: 'cmd-after', approved: undefined, resume: undefined },
+    ])
+    expect(f.ctx.tools.preflight).toHaveBeenCalledTimes(5)
+    expect(toolResults(frames).map(frame => [frame.toolCallId, frame.status])).toEqual([
+      ['ask', 'succeeded'], ['cmd-before', 'succeeded'], ['cmd-after', 'succeeded'],
+    ])
+    expect(f.history.filter(message => message.role === 'tool').map(message => message.toolCallId)).toEqual(['ask', 'cmd-before', 'cmd-after'])
+    expect(frames.filter(frame => frame.startsWith('\x00__tool_start__')).map(frame => JSON.parse(frame.slice('\x00__tool_start__'.length)).toolCallId)).toEqual(['cmd-before', 'cmd-after'])
+    expect(f.outcomes.at(-1)).toMatchObject({ status: 'succeeded' })
+  })
+
+  it('parks again when a deferred call still needs permission after resume', async () => {
+    const f = fixture([])
+    f.ctx.resumeToolCalls = [{ toolCall: { id: 'ask', name: 'ask_user', args: { question: 'Continue?' } }, messageId: 'ask-message', decision: 'answered', output: 'yes' }]
+    f.ctx.resumeDeferredToolCalls = [
+      { toolCall: call('confirm', 'execute_cmd'), messageId: 'confirm-message', batchIndex: 1 },
+      { toolCall: call('queued', 'execute_cmd'), messageId: 'queued-message', batchIndex: 2 },
+    ]
+    f.ctx.tools.preflight = vi.fn(async (_name, _args, invocation) => invocation.currentToolCallId === 'confirm'
+      ? { success: false, output: 'Approval still required', needsConfirmation: true, pendingAction: { type: 'exec_policy' } } : undefined)
+    let committed: unknown
+    f.ctx.onPendingBatch = vi.fn(async () => {})
+    f.ctx.commitPendingBatch = vi.fn(async (_pending, deferred) => { committed = deferred })
+    const frames = await f.run(null)
+    expect(f.ctx.tools.execute).not.toHaveBeenCalled()
+    expect(committed).toMatchObject([{ toolCall: { id: 'queued' }, batchIndex: 1 }])
+    expect(toolResults(frames).map(frame => [frame.toolCallId, frame.status])).toEqual([
+      ['ask', 'succeeded'], ['confirm', 'waiting'], ['queued', 'waiting'],
+    ])
+    expect(f.history.filter(message => message.role === 'tool').map(message => message.toolCallId)).toEqual(['ask'])
+    expect(f.llm.stream).not.toHaveBeenCalled()
+    expect(f.outcomes.at(-1)).toMatchObject({ status: 'blocked', stopReason: 'permission' })
+  })
+
+  it.each([{ source: false }, { source: true }])('does not resume deferred side effects after a rejected or paused sibling (%s)', async ({ source }) => {
+    const f = fixture([])
+    f.ctx.resumeToolCalls = [{ toolCall: call('rejected', 'execute_cmd'), messageId: 'rejected-message', decision: 'rejected',
+      ...(source ? { pendingAction: { type: 'source_change', phase: 'build', choices: ['pause', 'recheck', 'rebuild', 'skip'] }, output: 'pause' } : {}) }]
+    f.ctx.resumeDeferredToolCalls = [{ toolCall: call('not-run', 'execute_cmd'), messageId: 'not-run-message', batchIndex: 1 }]
+    const frames = await f.run(null)
+    expect(f.ctx.tools.execute).not.toHaveBeenCalled()
+    expect(toolResults(frames).map(frame => [frame.toolCallId, frame.status])).toEqual([
+      ['rejected', 'interrupted'], ['not-run', 'cancelled'],
+    ])
+    expect(toolResults(frames)[1].metadata).toMatchObject({ notExecuted: true, notExecutedReason: 'sibling_rejected' })
+    expect(f.history.filter(message => message.role === 'tool')).toHaveLength(2)
+    expect(f.ctx.commitPendingBatch).toBeUndefined()
   })
 
   it('only proven read-only calls overlap and unknown tools execute one by one', async () => {
@@ -602,7 +694,7 @@ describe('D3 batch side effects and terminal evidence', () => {
     expect(f.ctx.tools.execute).not.toHaveBeenCalled()
     expect(f.llm.stream).toHaveBeenCalledTimes(1)
     expect(frames.some(frame => frame.startsWith('\x00__permission_request__'))).toBe(false)
-    expect(toolResults(frames).map(frame => frame.status)).toEqual(['failed', 'interrupted'])
+    expect(toolResults(frames).map(frame => frame.status)).toEqual(['failed', 'cancelled'])
     expect(f.history.filter(message => message.role === 'tool')).toHaveLength(2)
     expect(f.outcomes.at(-1)).toMatchObject({ status: 'failed' })
   })

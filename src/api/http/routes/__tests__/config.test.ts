@@ -25,7 +25,11 @@ beforeEach(async () => {
   vi.stubEnv('AETHER_PROJECT_CONFIG_MODE', 'trusted')
   app = Fastify()
   app.decorateRequest('authContext', null)
-  app.addHook('onRequest', async request => { Object.assign(request, { authContext: { tenantId: 'default' } }) })
+  app.addHook('onRequest', async request => {
+    const roleHeader = request.headers['x-test-role']
+    const roles = roleHeader === 'user' ? ['user'] : ['admin']
+    Object.assign(request, { authContext: { tenantId: 'default', method: 'jwt', roles } })
+  })
   await app.register(configRoutes, { prefix: '/api/v1' })
 })
 
@@ -170,5 +174,157 @@ describe('GET /config', () => {
     expect(second.resources.skills.items).not.toEqual(expect.arrayContaining([expect.objectContaining({ name: 'skill-a' })]))
     expect(second.agents.items).toEqual([expect.objectContaining({ id: 'project:reviewer-b', readOnly: true })])
     expect(bindingReadGuard).toHaveBeenCalledTimes(2)
+  })
+})
+
+describe('GET/PUT /config/file', () => {
+  it('reads, validates, and atomically writes user and project aether.json files', async () => {
+    const initialUser = await app.inject({ method: 'GET', url: '/api/v1/config/file?scope=user' })
+    expect(initialUser.statusCode).toBe(200)
+    expect(initialUser.json().data).toMatchObject({
+      scope: 'user',
+      file: path.join(root, 'global', 'aether.json'),
+      exists: false,
+      canEdit: true,
+      effective: true,
+      config: {},
+      parseError: null,
+    })
+
+    const savedUser = await app.inject({
+      method: 'PUT',
+      url: '/api/v1/config/file',
+      payload: {
+        scope: 'user',
+        config: {
+          defaultSecurityMode: 'standard',
+          osmMode: 'methodology',
+          projectDocMaxBytes: 65536,
+          agent: { contextWindowBudget: 256000, toolOutputMaxChars: 8000 },
+          agents: { enabled: true, defaultReasoningEffort: 'high' },
+          env: { REASONING_EFFORT: 'high', AETHER_CRON_ENABLED: 'false' },
+        },
+      },
+    })
+    expect(savedUser.statusCode, savedUser.body).toBe(200)
+    expect(savedUser.json().data).toMatchObject({
+      scope: 'user',
+      exists: true,
+      changed: true,
+      requiresRestart: true,
+      restartKeys: ['env.AETHER_CRON_ENABLED', 'projectDocMaxBytes'],
+    })
+
+    const persistedUser = JSON.parse(fs.readFileSync(path.join(root, 'global', 'aether.json'), 'utf8'))
+    expect(persistedUser).toEqual({
+      defaultSecurityMode: 'standard',
+      osmMode: 'methodology',
+      projectDocMaxBytes: 65536,
+      agent: { contextWindowBudget: 256000, toolOutputMaxChars: 8000 },
+      agents: { enabled: true, defaultReasoningEffort: 'high' },
+      env: { REASONING_EFFORT: 'high', AETHER_CRON_ENABLED: 'false' },
+    })
+
+    const savedProject = await app.inject({
+      method: 'PUT',
+      url: '/api/v1/config/file',
+      payload: {
+        scope: 'project',
+        rawText: JSON.stringify({
+          osmMode: 'balanced',
+          projectDocFallbackFilenames: ['AGENTS.md', 'CLAUDE.md'],
+          agent: { contextWindowBudget: 192000 },
+        }, null, 2),
+      },
+    })
+    expect(savedProject.statusCode, savedProject.body).toBe(200)
+    expect(savedProject.json().data).toMatchObject({
+      scope: 'project',
+      file: path.join(root, '.ae', 'aether.json'),
+      exists: true,
+      effective: true,
+      restartKeys: ['projectDocFallbackFilenames'],
+    })
+
+    const readBack = await app.inject({ method: 'GET', url: '/api/v1/config/file?scope=project' })
+    expect(readBack.statusCode).toBe(200)
+    expect(readBack.json().data.config).toEqual({
+      osmMode: 'balanced',
+      projectDocFallbackFilenames: ['AGENTS.md', 'CLAUDE.md'],
+      agent: { contextWindowBudget: 192000 },
+    })
+  })
+
+  it('enforces scope allowlists, env denylist, JSON syntax, and never exposes managed scope', async () => {
+    expect((await app.inject({ method: 'GET', url: '/api/v1/config/file?scope=managed' })).statusCode).toBe(400)
+    expect((await app.inject({ method: 'PUT', url: '/api/v1/config/file', payload: { scope: 'managed', config: {} } })).statusCode).toBe(400)
+
+    const badJson = await app.inject({ method: 'PUT', url: '/api/v1/config/file', payload: { scope: 'user', rawText: '{ broken' } })
+    expect(badJson.statusCode).toBe(400)
+
+    const forbiddenEnv = await app.inject({
+      method: 'PUT',
+      url: '/api/v1/config/file',
+      payload: { scope: 'user', config: { env: { OPENAI_API_KEY: 'sk-never', NODE_OPTIONS: '--require=evil' } } },
+    })
+    expect(forbiddenEnv.statusCode).toBe(400)
+    expect(forbiddenEnv.json().data.issues).toEqual(expect.arrayContaining([
+      expect.objectContaining({ path: 'env.OPENAI_API_KEY', code: 'forbidden-env-key' }),
+      expect.objectContaining({ path: 'env.NODE_OPTIONS', code: 'forbidden-env-key' }),
+    ]))
+
+    const disallowedProject = await app.inject({
+      method: 'PUT',
+      url: '/api/v1/config/file',
+      payload: { scope: 'project', config: { defaultSecurityMode: 'full-access', agents: { enabled: false }, env: { MAX_ITERATIONS: '10' } } },
+    })
+    expect(disallowedProject.statusCode).toBe(400)
+    expect(disallowedProject.json().data.issues).toEqual(expect.arrayContaining([
+      expect.objectContaining({ path: 'defaultSecurityMode', code: 'disallowed-key' }),
+      expect.objectContaining({ path: 'agents', code: 'disallowed-key' }),
+      expect.objectContaining({ path: 'env', code: 'disallowed-key' }),
+    ]))
+
+    const badValues = await app.inject({
+      method: 'PUT',
+      url: '/api/v1/config/file',
+      payload: { scope: 'user', config: { osmMode: 'turbo', agent: { contextWindowBudget: 100 } } },
+    })
+    expect(badValues.statusCode).toBe(400)
+  })
+
+  it('redacts disallowed env entries on read and respects session workspace binding and admin RBAC', async () => {
+    fs.mkdirSync(path.join(root, 'global'), { recursive: true })
+    fs.writeFileSync(path.join(root, 'global', 'aether.json'), JSON.stringify({
+      osmMode: 'max',
+      env: { REASONING_EFFORT: 'medium', OPENAI_API_KEY: 'secret-must-not-return' },
+    }), 'utf8')
+
+    const readUser = await app.inject({ method: 'GET', url: '/api/v1/config/file?scope=user' })
+    expect(readUser.statusCode).toBe(200)
+    expect(readUser.json().data.config).toEqual({ osmMode: 'max', env: { REASONING_EFFORT: 'medium' } })
+    expect(readUser.json().data.redactedEnvKeys).toEqual(['OPENAI_API_KEY'])
+    expect(readUser.body).not.toContain('secret-must-not-return')
+
+    const selected = path.join(root, 'workspace-b')
+    vi.spyOn(workspaceManager, 'bindingReadGuard').mockReturnValue({
+      snapshot: { root: selected, epoch: '33333333-3333-4333-8333-333333333333' },
+      assertCurrent: () => undefined,
+    })
+    const writeSessionProject = await app.inject({
+      method: 'PUT',
+      url: '/api/v1/config/file',
+      payload: { scope: 'project', sessionId: 'session-b', config: { osmMode: 'off' } },
+    })
+    expect(writeSessionProject.statusCode).toBe(200)
+    expect(JSON.parse(fs.readFileSync(path.join(selected, '.ae', 'aether.json'), 'utf8'))).toEqual({ osmMode: 'off' })
+
+    const denied = await app.inject({
+      method: 'PUT',
+      url: '/api/v1/config/file',
+      headers: { 'x-test-role': 'user' },
+      payload: { scope: 'user', config: { osmMode: 'off' } },
+    })
+    expect(denied.json().code).toBe(41015)
   })
 })

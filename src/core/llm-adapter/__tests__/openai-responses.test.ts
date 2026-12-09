@@ -3,9 +3,15 @@ import { OpenAIResponsesAdapter, messagesToResponses, responseToLLM } from '../o
 import type { Response } from 'openai/resources/responses/responses'
 import type { LLMAdapterOptions, LLMStreamChunk } from '../types.js'
 
-vi.mock('../../../security/guarded-http.js', () => ({ guardedHttp: (url: string, _ctx: unknown, _source: string, options: { method?: string; headers?: Record<string, string>; body?: string; signal?: AbortSignal }) => globalThis.fetch(url, { method: options.method, headers: options.headers, body: options.body, signal: options.signal, redirect: 'error' }) }))
+const guardedOptions: Array<Record<string, unknown>> = []
+vi.mock('../../../security/guarded-http.js', () => ({
+  guardedHttp: (url: string, _ctx: unknown, _source: string, options: { method?: string; headers?: Record<string, string>; body?: string; signal?: AbortSignal; timeoutMs?: number; overridePolicyTimeout?: boolean; followRedirects?: boolean; stream?: boolean }) => {
+    guardedOptions.push(options)
+    return globalThis.fetch(url, { method: options.method, headers: options.headers, body: options.body, signal: options.signal, redirect: 'error' })
+  }
+}))
 
-afterEach(() => vi.unstubAllGlobals())
+afterEach(() => { guardedOptions.length = 0; vi.unstubAllGlobals() })
 type Frame = { type: string; [key: string]: unknown }
 const usage = { input_tokens: 21, output_tokens: 7, input_tokens_details: { cached_tokens: 5 }, output_tokens_details: { reasoning_tokens: 3 } }
 const completed = (output: unknown[] = []): Frame => ({ type: 'response.completed', response: { model: 'fixture-model', status: 'completed', output, output_text: '完成', usage } })
@@ -31,6 +37,40 @@ describe('OpenAI Responses wire fidelity', () => {
     const chunks = await consume([{ type: 'response.output_text.delta', delta: '第一段' }, { type: 'response.output_text.delta', delta: '第二段' }, completed()])
     expect(chunks.map(chunk => chunk.content ?? '').join('')).toBe('第一段第二段')
     expect(chunks.at(-1)).toMatchObject({ done: true, finishReason: 'stop', model: 'fixture-model', promptTokens: 21, completionTokens: 7, cacheHitTokens: 5, cacheMissTokens: 16, reasoningTokens: 3 })
+    expect(guardedOptions[0]).toMatchObject({ timeoutMs: 0, overridePolicyTimeout: true, followRedirects: false, stream: true })
+  })
+
+  it.each([
+    ['output_text.done', [{ type: 'response.output_text.done', text: 'hello from text.done' }, { type: 'response.completed', response: { model: 'fixture-model', status: 'completed', output: [], output_text: '', usage } }], 'hello from text.done'],
+    ['content_part.done', [{ type: 'response.content_part.done', part: { type: 'output_text', text: 'hello from part.done' } }, { type: 'response.completed', response: { model: 'fixture-model', status: 'completed', output: [], output_text: '', usage } }], 'hello from part.done'],
+    ['output_item.done', [{ type: 'response.output_item.done', item: { type: 'message', role: 'assistant', content: [{ type: 'output_text', text: 'hello from item.done' }] } }, { type: 'response.completed', response: { model: 'fixture-model', status: 'completed', output: [], output_text: '', usage } }], 'hello from item.done'],
+    ['completed output_text', [{ type: 'response.completed', response: { model: 'fixture-model', status: 'completed', output: [], output_text: 'hello from completed', usage } }], 'hello from completed'],
+    ['completed output message', [{ type: 'response.completed', response: { model: 'fixture-model', status: 'completed', output: [{ type: 'message', role: 'assistant', content: [{ type: 'output_text', text: 'hello from output message' }] }], usage } }], 'hello from output message'],
+  ] as const)('recovers visible text from %s when a proxy omits text deltas', async (_label, frames, expectedText) => {
+    const chunks = await consume([...frames])
+    expect(chunks.map(chunk => chunk.content ?? '').join('')).toBe(expectedText)
+    expect(chunks.at(-1)).toMatchObject({ done: true, finishReason: 'stop' })
+  })
+
+  it('does not duplicate text when deltas and terminal frames both carry content', async () => {
+    const chunks = await consume([
+      { type: 'response.output_text.delta', delta: 'hel' },
+      { type: 'response.output_text.delta', delta: 'lo' },
+      { type: 'response.output_text.done', text: 'hello' },
+      { type: 'response.output_item.done', item: { type: 'message', role: 'assistant', content: [{ type: 'output_text', text: 'hello' }] } },
+      { type: 'response.completed', response: { model: 'fixture-model', status: 'completed', output: [{ type: 'message', role: 'assistant', content: [{ type: 'output_text', text: 'hello' }] }], output_text: 'hello', usage } },
+    ])
+    expect(chunks.map(chunk => chunk.content ?? '').join('')).toBe('hello')
+  })
+
+  it('extracts message text when non-streaming response omits top-level output_text', () => {
+    const result = responseToLLM({
+      status: 'completed',
+      model: 'fixture-model',
+      output: [{ type: 'message', role: 'assistant', content: [{ type: 'output_text', text: 'hello fallback', annotations: [] }] }],
+      output_text: '',
+    } as unknown as Response)
+    expect(result.content).toBe('hello fallback')
   })
 
   it('uses call_id, output_index and function_call_output for a tool round trip', async () => {
@@ -82,5 +122,196 @@ describe('OpenAI Responses wire fidelity', () => {
 
   it('rejects malformed complete tool arguments', () => {
     expect(() => responseToLLM({ status: 'completed', model: 'fixture-model', output: [{ type: 'function_call', call_id: 'bad', name: 'write_file', arguments: '[]' }], output_text: '' } as Response)).toThrow('JSON object')
+  })
+
+  it('omits max_output_tokens for unbounded turns while retaining context-window admission', async () => {
+    const sentBodies: Record<string, unknown>[] = []
+    vi.stubGlobal('fetch', vi.fn(async (_url: string, init?: RequestInit) => {
+      sentBodies.push(JSON.parse(String(init?.body)) as Record<string, unknown>)
+      return wire([{ type: 'response.output_text.delta', delta: 'ok' }, completed()])
+    }))
+    const adapter = new OpenAIResponsesAdapter('claude-fable-5-2-hc-yd', 'fixture-key', 'https://fixture.invalid/v1')
+    const chunks: LLMStreamChunk[] = []
+    for await (const chunk of adapter.stream([{ role: 'user', content: 'hi' }], {
+      model: 'claude-fable-5-2-hc-yd',
+      unboundedOutput: true,
+      contextWindow: 268_000,
+      maxTokens: 248_907,
+    })) chunks.push(chunk)
+    expect(chunks.map(c => c.content ?? '').join('')).toBe('ok')
+    expect(sentBodies[0]).not.toHaveProperty('max_output_tokens')
+
+    // Bounded calls keep max_output_tokens capped by remaining contextWindow.
+    for await (const _chunk of adapter.stream([{ role: 'user', content: 'hi' }], {
+      model: 'claude-fable-5-2-hc-yd',
+      unboundedOutput: false,
+      contextWindow: 1000,
+      requestInputTokenEstimate: 900,
+      maxTokens: 500,
+    })) { /* drain */ }
+    expect(sentBodies[1]).toMatchObject({ max_output_tokens: 100 })
+
+    // Context-window admission still rejects overflowing input even when unbounded.
+    await expect(async () => {
+      for await (const _chunk of adapter.stream([{ role: 'user', content: 'hi' }], {
+        model: 'claude-fable-5-2-hc-yd',
+        unboundedOutput: true,
+        contextWindow: 100,
+        requestInputTokenEstimate: 100,
+      })) { /* unreachable */ }
+    }).rejects.toMatchObject({ code: 'CONTEXT_WINDOW_EXCEEDED' })
+  })
+
+  it('surfaces sanitized response.failed error details instead of a generic message', async () => {
+    const chunks = consume([{
+      type: 'response.failed',
+      response: {
+        status: 'failed',
+        error: {
+          code: 'invalid_request_error',
+          message: 'Upstream rejected Bearer secret-token-1234567890 for model claude-fable-5-2',
+        },
+      },
+    }])
+    await expect(chunks).rejects.toThrow(/Responses gateway failed \(invalid_request_error\): Upstream rejected Bearer \[redacted\] for model claude-fable-5-2/)
+  })
+
+  it('retries once with clamped max_output_tokens when response.failed reports an upstream output ceiling', async () => {
+    const sentBodies: Record<string, unknown>[] = []
+    let call = 0
+    vi.stubGlobal('fetch', vi.fn(async (_url: string, init?: RequestInit) => {
+      sentBodies.push(JSON.parse(String(init?.body)) as Record<string, unknown>)
+      call++
+      if (call === 1) {
+        return wire([{
+          type: 'response.failed',
+          response: {
+            status: 'failed',
+            error: {
+              code: 'invalid_request_error',
+              message: JSON.stringify({
+                type: 'error',
+                error: {
+                  type: 'invalid_request_error',
+                  message: 'max_tokens: 248907 > 128000, which is the maximum allowed number of output tokens for claude-fable-5-2',
+                },
+              }),
+            },
+          },
+        }])
+      }
+      return wire([{ type: 'response.output_text.delta', delta: 'recovered' }, completed()])
+    }))
+    const adapter = new OpenAIResponsesAdapter('claude-fable-5-2-hc-yd', 'fixture-key', 'https://fixture.invalid/v1')
+    const chunks: LLMStreamChunk[] = []
+    for await (const chunk of adapter.stream([{ role: 'user', content: 'hello' }], {
+      model: 'claude-fable-5-2-hc-yd',
+      maxTokens: 248_907,
+      contextWindow: 268_000,
+    })) chunks.push(chunk)
+    expect(call).toBe(2)
+    expect(sentBodies[0].max_output_tokens).toBe(248_907)
+    expect(sentBodies[1].max_output_tokens).toBe(128_000)
+    expect(chunks.map(c => c.content ?? '').join('')).toBe('recovered')
+  })
+
+  it('does not retry response.failed after a stream chunk has already been emitted', async () => {
+    let call = 0
+    vi.stubGlobal('fetch', vi.fn(async () => {
+      call++
+      return wire([
+        { type: 'response.output_text.delta', delta: 'partial' },
+        {
+          type: 'response.failed',
+          response: {
+            status: 'failed',
+            error: {
+              code: 'invalid_request_error',
+              message: 'max_tokens: 248907 > 128000, which is the maximum allowed number of output tokens',
+            },
+          },
+        },
+      ])
+    }))
+    const adapter = new OpenAIResponsesAdapter('claude-fable-5-2-hc-yd', 'fixture-key', 'https://fixture.invalid/v1')
+    const seen: string[] = []
+    await expect(async () => {
+      for await (const chunk of adapter.stream([{ role: 'user', content: 'hello' }], {
+        model: 'claude-fable-5-2-hc-yd',
+        maxTokens: 248_907,
+      })) {
+        if (chunk.content) seen.push(chunk.content)
+      }
+    }).rejects.toThrow(/128000/)
+    expect(call).toBe(1)
+    expect(seen).toEqual(['partial'])
+  })
+
+  it('retries complete() once with clamped max_output_tokens on HTTP 400 ceiling rejection', async () => {
+    const sentBodies: Record<string, unknown>[] = []
+    let call = 0
+    vi.stubGlobal('fetch', vi.fn(async (_url: string, init?: RequestInit) => {
+      sentBodies.push(JSON.parse(String(init?.body)) as Record<string, unknown>)
+      call++
+      if (call === 1) {
+        return new globalThis.Response(JSON.stringify({
+          error: {
+            type: 'invalid_request_error',
+            message: 'max_output_tokens: 200000 > 64000, which is the maximum allowed number of output tokens',
+          },
+        }), { status: 400, headers: { 'content-type': 'application/json' } })
+      }
+      return new globalThis.Response(JSON.stringify({
+        id: 'resp_1',
+        model: 'claude-fable-5-2-hc-yd',
+        status: 'completed',
+        output: [{ type: 'message', role: 'assistant', content: [{ type: 'output_text', text: 'complete ok', annotations: [] }] }],
+        output_text: 'complete ok',
+        usage,
+      }), { status: 200, headers: { 'content-type': 'application/json' } })
+    }))
+    const adapter = new OpenAIResponsesAdapter('claude-fable-5-2-hc-yd', 'fixture-key', 'https://fixture.invalid/v1')
+    const result = await adapter.complete([{ role: 'user', content: 'hello' }], {
+      model: 'claude-fable-5-2-hc-yd',
+      maxTokens: 200_000,
+    })
+    expect(call).toBe(2)
+    expect(sentBodies[0].max_output_tokens).toBe(200_000)
+    expect(sentBodies[1].max_output_tokens).toBe(64_000)
+    expect(result.content).toBe('complete ok')
+  })
+
+  it('forwards temperature for non-reasoning models, omits it for gpt-5, and merges safe extraParams only', async () => {
+    const sentBodies: Record<string, unknown>[] = []
+    vi.stubGlobal('fetch', vi.fn(async (_url: string, init?: RequestInit) => {
+      const parsed = JSON.parse(String(init?.body)) as Record<string, unknown>
+      sentBodies.push(parsed)
+      return new globalThis.Response(JSON.stringify({
+        id: 'resp_2',
+        model: parsed.model,
+        status: 'completed',
+        output: [{ type: 'message', role: 'assistant', content: [{ type: 'output_text', text: 'ok', annotations: [] }] }],
+        output_text: 'ok',
+        usage,
+      }), { status: 200, headers: { 'content-type': 'application/json' } })
+    }))
+
+    const nonReasoning = new OpenAIResponsesAdapter('claude-fable-5-2', 'fixture-key', 'https://fixture.invalid/v1')
+    await nonReasoning.complete([{ role: 'user', content: 'hi' }], {
+      model: 'claude-fable-5-2',
+      temperature: 0.4,
+      extraParams: { top_p: 0.92, model: 'must-not-override', api_key: 'must-not-leak' },
+    })
+    expect(sentBodies[0]).toMatchObject({ model: 'claude-fable-5-2', temperature: 0.4, top_p: 0.92 })
+    expect(sentBodies[0]).not.toHaveProperty('api_key')
+
+    const gpt5 = new OpenAIResponsesAdapter('gpt-5.4', 'fixture-key', 'https://fixture.invalid/v1')
+    await gpt5.complete([{ role: 'user', content: 'hi' }], {
+      model: 'gpt-5.4',
+      temperature: 0.4,
+      extraParams: { service_tier: 'flex' },
+    })
+    expect(sentBodies[1]).toMatchObject({ model: 'gpt-5.4', service_tier: 'flex' })
+    expect(sentBodies[1]).not.toHaveProperty('temperature')
   })
 })

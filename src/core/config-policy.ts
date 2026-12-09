@@ -27,6 +27,74 @@ const PROJECT_AGENT_FIELDS = new Set([
   'toolOutputMaxChars',
 ])
 
+export const AETHER_CONFIG_ALLOWED_KEYS = [
+  'runtimeProfile',
+  'configProfile',
+  'modelStore',
+  'configStore',
+  'historyBackend',
+  'sqliteMode',
+  'sqliteSchema',
+  'projectConfigMode',
+  'projectDocMaxBytes',
+  'projectDocFallbackFilenames',
+  'defaultSecurityMode',
+  'osmMode',
+  'skillsPath',
+  'agent',
+  'agents',
+  'env',
+] as const
+
+export const AETHER_AGENT_ALLOWED_KEYS = [
+  'maxIterations',
+  'tokenBudget',
+  'contextWindowBudget',
+  'historyMaxTokens',
+  'toolOutputMaxChars',
+] as const
+
+export const AETHER_AGENTS_ALLOWED_KEYS = [
+  'enabled',
+  'defaultModel',
+  'defaultReasoningEffort',
+  'interruptionMessage',
+] as const
+
+export const AETHER_PROJECT_ALLOWED_KEYS = [
+  'runtimeProfile',
+  'modelStore',
+  'configStore',
+  'historyBackend',
+  'sqliteMode',
+  'projectDocMaxBytes',
+  'projectDocFallbackFilenames',
+  'osmMode',
+  'agent',
+] as const
+
+const AETHER_CONFIG_KEY_SET = new Set<string>(AETHER_CONFIG_ALLOWED_KEYS)
+const AETHER_AGENT_KEY_SET = new Set<string>(AETHER_AGENT_ALLOWED_KEYS)
+const AETHER_AGENTS_KEY_SET = new Set<string>(AETHER_AGENTS_ALLOWED_KEYS)
+
+const STARTUP_TOP_LEVEL_KEYS = new Set<string>([
+  'runtimeProfile',
+  'configProfile',
+  'modelStore',
+  'configStore',
+  'historyBackend',
+  'sqliteMode',
+  'sqliteSchema',
+  'projectConfigMode',
+  'projectDocMaxBytes',
+  'projectDocFallbackFilenames',
+  'skillsPath',
+])
+
+export const AETHER_CONFIG_FILE_MAX_BYTES = 64 * 1024
+
+export type EditableAetherConfigScope = 'user' | 'project'
+
 /**
  * Keep the file contract inspectable without exporting the mutable Sets. The
  * launch resolver uses the same predicates when it reports configuration
@@ -216,4 +284,362 @@ export function isFileConfigEnvKeyAllowed(key: string): boolean {
 /** Managed settings may inject declared operator variables, but not redirect roots or preload code. */
 export function isManagedConfigEnvKeyAllowed(key: string): boolean {
   return !MANAGED_ENV_FORBIDDEN_KEYS.has(key) && MANAGED_ENV_ALLOWED_KEYS.has(key)
+}
+
+export function listAllowedFileConfigEnvKeys(scope: EditableAetherConfigScope): string[] {
+  if (scope === 'project') return []
+  return FILE_ENV_POLICIES
+    .filter(policy => isFileConfigEnvKeyAllowed(policy.key))
+    .map(policy => policy.key)
+    .sort()
+}
+
+export interface AetherConfigValidationIssue {
+  path: string
+  code:
+    | 'invalid-root'
+    | 'payload-too-large'
+    | 'unknown-key'
+    | 'disallowed-key'
+    | 'invalid-type'
+    | 'invalid-value'
+    | 'forbidden-env-key'
+    | 'unknown-env-key'
+  message: string
+}
+
+export type AetherConfigValidationResult =
+  | { ok: true; value: Record<string, unknown>; requiresRestart: boolean; restartKeys: string[] }
+  | { ok: false; issues: AetherConfigValidationIssue[] }
+
+const ENUM_VALUES: Record<string, readonly string[]> = {
+  runtimeProfile: ['full', 'cli-lite'],
+  modelStore: ['sqlite', 'file', 'file-fallback'],
+  configStore: ['sqlite', 'file'],
+  historyBackend: ['sqlite', 'jsonl'],
+  sqliteMode: ['persistent', 'memory'],
+  sqliteSchema: ['full', 'coordination-only'],
+  projectConfigMode: ['trusted', 'instructions-only', 'disabled'],
+  defaultSecurityMode: ['safe', 'standard', 'full-access'],
+  osmMode: ['off', 'balanced', 'methodology', 'max'],
+}
+
+const AGENT_INTEGER_BOUNDS: Record<string, readonly [number, number]> = {
+  maxIterations: [1, 10_000],
+  tokenBudget: [1_000, 100_000_000],
+  contextWindowBudget: [4_096, 10_000_000],
+  historyMaxTokens: [512, 10_000_000],
+  toolOutputMaxChars: [256, 1_000_000],
+}
+
+const REASONING_EFFORT_VALUES = new Set(['low', 'medium', 'high'])
+const CONTROL_CHAR_RE = /[\u0000-\u001f\u007f]/
+
+function validateIntegerInRange(
+  value: unknown,
+  min: number,
+  max: number,
+  fieldPath: string,
+  issues: AetherConfigValidationIssue[],
+): number | undefined {
+  if (typeof value !== 'number' || !Number.isSafeInteger(value)) {
+    issues.push({ path: fieldPath, code: 'invalid-type', message: `${fieldPath} must be an integer` })
+    return undefined
+  }
+  if (value < min || value > max) {
+    issues.push({ path: fieldPath, code: 'invalid-value', message: `${fieldPath} must be between ${min} and ${max}` })
+    return undefined
+  }
+  return value
+}
+
+/**
+ * Strictly validate an editable user or project `aether.json` document before
+ * writing it to disk. Keeps the same key/env trust boundaries as runtime launch.
+ */
+export function validateAetherConfigDocument(
+  scope: EditableAetherConfigScope,
+  value: unknown,
+): AetherConfigValidationResult {
+  const issues: AetherConfigValidationIssue[] = []
+  if (!isRecord(value)) {
+    return {
+      ok: false,
+      issues: [{ path: '$', code: 'invalid-root', message: 'aether.json root must be a JSON object' }],
+    }
+  }
+
+  let serializedBytes = 0
+  try {
+    serializedBytes = Buffer.byteLength(JSON.stringify(value), 'utf8')
+  } catch {
+    return {
+      ok: false,
+      issues: [{ path: '$', code: 'invalid-root', message: 'aether.json must be JSON-serializable' }],
+    }
+  }
+  if (serializedBytes > AETHER_CONFIG_FILE_MAX_BYTES) {
+    return {
+      ok: false,
+      issues: [{ path: '$', code: 'payload-too-large', message: `aether.json exceeds ${AETHER_CONFIG_FILE_MAX_BYTES} bytes` }],
+    }
+  }
+
+  const normalized: Record<string, unknown> = {}
+  const restartKeys: string[] = []
+
+  for (const [key, raw] of Object.entries(value)) {
+    if (key === '__proto__' || key === 'constructor' || key === 'prototype') {
+      issues.push({ path: key, code: 'disallowed-key', message: `Key ${key} is not allowed` })
+      continue
+    }
+    if (!AETHER_CONFIG_KEY_SET.has(key)) {
+      issues.push({ path: key, code: 'unknown-key', message: `Unknown config key: ${key}` })
+      continue
+    }
+    if (scope === 'project' && !isProjectConfigKeyAllowed(key)) {
+      issues.push({ path: key, code: 'disallowed-key', message: `Project aether.json does not allow key: ${key}` })
+      continue
+    }
+    if (raw === undefined) continue
+
+    if (STARTUP_TOP_LEVEL_KEYS.has(key)) restartKeys.push(key)
+
+    if (key in ENUM_VALUES) {
+      if (typeof raw !== 'string') {
+        issues.push({ path: key, code: 'invalid-type', message: `${key} must be a string` })
+        continue
+      }
+      const trimmed = raw.trim()
+      const allowed = ENUM_VALUES[key]
+      if (!allowed.includes(trimmed)) {
+        issues.push({ path: key, code: 'invalid-value', message: `${key} must be one of: ${allowed.join(', ')}` })
+        continue
+      }
+      normalized[key] = trimmed
+      continue
+    }
+
+    if (key === 'configProfile') {
+      if (typeof raw !== 'string') {
+        issues.push({ path: key, code: 'invalid-type', message: 'configProfile must be a string' })
+        continue
+      }
+      const trimmed = raw.trim()
+      if (!/^[A-Za-z0-9_-]{1,64}$/.test(trimmed)) {
+        issues.push({ path: key, code: 'invalid-value', message: 'configProfile must match /^[A-Za-z0-9_-]{1,64}$/' })
+        continue
+      }
+      normalized[key] = trimmed
+      continue
+    }
+
+    if (key === 'projectDocMaxBytes') {
+      const parsed = validateIntegerInRange(raw, 1024, 1024 * 1024, key, issues)
+      if (parsed !== undefined) normalized[key] = parsed
+      continue
+    }
+
+    if (key === 'projectDocFallbackFilenames') {
+      if (!Array.isArray(raw)) {
+        issues.push({ path: key, code: 'invalid-type', message: 'projectDocFallbackFilenames must be an array of .md filenames' })
+        continue
+      }
+      if (raw.length === 0 || raw.length > 16) {
+        issues.push({ path: key, code: 'invalid-value', message: 'projectDocFallbackFilenames must contain 1 to 16 filenames' })
+        continue
+      }
+      const cleaned: string[] = []
+      for (let i = 0; i < raw.length; i++) {
+        const entry = raw[i]
+        if (typeof entry !== 'string') {
+          issues.push({ path: `${key}[${i}]`, code: 'invalid-type', message: `${key}[${i}] must be a string` })
+          continue
+        }
+        const trimmed = entry.trim()
+        if (!/^[A-Za-z0-9_.-]{1,128}\.md$/i.test(trimmed)) {
+          issues.push({ path: `${key}[${i}]`, code: 'invalid-value', message: `${key}[${i}] must be a valid .md filename` })
+          continue
+        }
+        if (!cleaned.includes(trimmed)) cleaned.push(trimmed)
+      }
+      if (cleaned.length > 0) normalized[key] = cleaned
+      continue
+    }
+
+    if (key === 'skillsPath') {
+      if (typeof raw !== 'string') {
+        issues.push({ path: key, code: 'invalid-type', message: 'skillsPath must be a string' })
+        continue
+      }
+      const trimmed = raw.trim()
+      if (!trimmed || trimmed.length > 512 || CONTROL_CHAR_RE.test(trimmed)) {
+        issues.push({ path: key, code: 'invalid-value', message: 'skillsPath must be a non-empty path string (<= 512 chars)' })
+        continue
+      }
+      normalized[key] = trimmed
+      continue
+    }
+
+    if (key === 'agent') {
+      if (!isRecord(raw)) {
+        issues.push({ path: 'agent', code: 'invalid-type', message: 'agent must be a JSON object' })
+        continue
+      }
+      const agentOut: Record<string, number> = {}
+      for (const [agentKey, agentVal] of Object.entries(raw)) {
+        const fieldPath = `agent.${agentKey}`
+        if (!AETHER_AGENT_KEY_SET.has(agentKey)) {
+          issues.push({ path: fieldPath, code: 'unknown-key', message: `Unknown agent config key: ${fieldPath}` })
+          continue
+        }
+        if (scope === 'project' && !isProjectAgentConfigKeyAllowed(agentKey)) {
+          issues.push({ path: fieldPath, code: 'disallowed-key', message: `Project aether.json does not allow key: ${fieldPath}` })
+          continue
+        }
+        if (agentVal === undefined) continue
+        const [min, max] = AGENT_INTEGER_BOUNDS[agentKey]
+        const parsed = validateIntegerInRange(agentVal, min, max, fieldPath, issues)
+        if (parsed !== undefined) agentOut[agentKey] = parsed
+      }
+      if (Object.keys(agentOut).length > 0) normalized.agent = agentOut
+      continue
+    }
+
+    if (key === 'agents') {
+      if (!isRecord(raw)) {
+        issues.push({ path: 'agents', code: 'invalid-type', message: 'agents must be a JSON object' })
+        continue
+      }
+      const agentsOut: Record<string, unknown> = {}
+      for (const [agentsKey, agentsVal] of Object.entries(raw)) {
+        const fieldPath = `agents.${agentsKey}`
+        if (!AETHER_AGENTS_KEY_SET.has(agentsKey)) {
+          issues.push({ path: fieldPath, code: 'unknown-key', message: `Unknown agents config key: ${fieldPath}` })
+          continue
+        }
+        if (agentsVal === undefined) continue
+        if (agentsKey === 'enabled') {
+          if (typeof agentsVal !== 'boolean') {
+            issues.push({ path: fieldPath, code: 'invalid-type', message: `${fieldPath} must be a boolean` })
+          } else {
+            agentsOut.enabled = agentsVal
+          }
+        } else if (agentsKey === 'defaultModel') {
+          if (typeof agentsVal !== 'string' || !agentsVal.trim() || agentsVal.trim().length > 256 || CONTROL_CHAR_RE.test(agentsVal)) {
+            issues.push({ path: fieldPath, code: 'invalid-value', message: `${fieldPath} must be a non-empty model string` })
+          } else {
+            agentsOut.defaultModel = agentsVal.trim()
+          }
+        } else if (agentsKey === 'defaultReasoningEffort') {
+          if (typeof agentsVal !== 'string' || !REASONING_EFFORT_VALUES.has(agentsVal.trim())) {
+            issues.push({ path: fieldPath, code: 'invalid-value', message: `${fieldPath} must be one of: low, medium, high` })
+          } else {
+            agentsOut.defaultReasoningEffort = agentsVal.trim()
+          }
+        } else if (agentsKey === 'interruptionMessage') {
+          if (typeof agentsVal !== 'string' || agentsVal.length > 2000) {
+            issues.push({ path: fieldPath, code: 'invalid-value', message: `${fieldPath} must be a string (<= 2000 chars)` })
+          } else {
+            agentsOut.interruptionMessage = agentsVal
+          }
+        }
+      }
+      if (Object.keys(agentsOut).length > 0) normalized.agents = agentsOut
+      continue
+    }
+
+    if (key === 'env') {
+      if (!isRecord(raw)) {
+        issues.push({ path: 'env', code: 'invalid-type', message: 'env must be a JSON object of string key/value pairs' })
+        continue
+      }
+      const envOut: Record<string, string> = {}
+      for (const [envKey, envVal] of Object.entries(raw)) {
+        const fieldPath = `env.${envKey}`
+        if (FILE_ENV_FORBIDDEN_KEYS.has(envKey)) {
+          issues.push({ path: fieldPath, code: 'forbidden-env-key', message: `${fieldPath} is forbidden in aether.json (credentials, roots, or runtime hooks cannot be configured here)` })
+          continue
+        }
+        if (!isFileConfigEnvKeyAllowed(envKey)) {
+          issues.push({ path: fieldPath, code: 'unknown-env-key', message: `${fieldPath} is not in the aether.json env allowlist` })
+          continue
+        }
+        if (typeof envVal !== 'string') {
+          issues.push({ path: fieldPath, code: 'invalid-type', message: `${fieldPath} must be a string` })
+          continue
+        }
+        if (envVal.length > 4096 || envVal.includes('\0')) {
+          issues.push({ path: fieldPath, code: 'invalid-value', message: `${fieldPath} must be a valid string (<= 4096 chars, no NUL bytes)` })
+          continue
+        }
+        envOut[envKey] = envVal
+        if (fileConfigEnvPolicy(envKey)?.phase === 'startup') {
+          restartKeys.push(fieldPath)
+        }
+      }
+      if (Object.keys(envOut).length > 0) normalized.env = envOut
+    }
+  }
+
+  if (issues.length > 0) {
+    return { ok: false, issues }
+  }
+
+  const dedupedRestartKeys = [...new Set(restartKeys)].sort()
+  return {
+    ok: true,
+    value: normalized,
+    requiresRestart: dedupedRestartKeys.length > 0,
+    restartKeys: dedupedRestartKeys,
+  }
+}
+
+/** Return startup-phase keys that differ between previous and next aether.json documents. */
+export function collectChangedStartupKeys(
+  previous: Record<string, unknown> | null,
+  next: Record<string, unknown>,
+): string[] {
+  const prev = previous ?? {}
+  const changed = new Set<string>()
+  for (const key of STARTUP_TOP_LEVEL_KEYS) {
+    if (JSON.stringify(prev[key]) !== JSON.stringify(next[key])) {
+      changed.add(key)
+    }
+  }
+  const prevEnv = isRecord(prev.env) ? prev.env : {}
+  const nextEnv = isRecord(next.env) ? next.env : {}
+  const envKeys = new Set([...Object.keys(prevEnv), ...Object.keys(nextEnv)])
+  for (const envKey of envKeys) {
+    if (fileConfigEnvPolicy(envKey)?.phase !== 'startup') continue
+    if (prevEnv[envKey] !== nextEnv[envKey]) {
+      changed.add(`env.${envKey}`)
+    }
+  }
+  return [...changed].sort()
+}
+
+/** Strip forbidden/secret env entries before returning a hand-edited file to the UI. */
+export function sanitizeAetherConfigForRead(raw: Record<string, unknown>): {
+  config: Record<string, unknown>
+  redactedEnvKeys: string[]
+} {
+  const redactedEnvKeys: string[] = []
+  const out: Record<string, unknown> = { ...raw }
+  if (isRecord(raw.env)) {
+    const safeEnv: Record<string, unknown> = {}
+    for (const [envKey, envVal] of Object.entries(raw.env)) {
+      if (!isFileConfigEnvKeyAllowed(envKey)) {
+        redactedEnvKeys.push(envKey)
+      } else {
+        safeEnv[envKey] = envVal
+      }
+    }
+    if (Object.keys(safeEnv).length > 0) {
+      out.env = safeEnv
+    } else {
+      delete out.env
+    }
+  }
+  return { config: out, redactedEnvKeys: redactedEnvKeys.sort() }
 }

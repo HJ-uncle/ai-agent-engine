@@ -7,7 +7,7 @@ import { encryptImageHeaders, keyForModelUse, modelCatalogEntry, storedImageHead
 import type { ImageHeaderPatch } from '../../core/image-generation/request-headers.js'
 import type { Client, InValue, Row } from '@libsql/client'
 import type { ModelCapabilities } from '../../core/model-capabilities/index.js'
-import { capabilityPatchFromInput, type CapabilityOverridePatch } from '../../core/model-capabilities/overrides.js'
+import { capabilityPatchFromInput, sqliteCapabilityPatchExpression, type CapabilityOverridePatch } from '../../core/model-capabilities/overrides.js'
 import { normalizeApiFormat, type ApiFormat } from '../../core/llm-adapter/protocol.js'
 
 export type ModelForUse = ModelConfig & { extraHeaders?: Record<string, string> }
@@ -267,8 +267,9 @@ export class SqliteModelsStore {
       } else {
         // SQLite merge-patch changes only supplied keys atomically, preserving concurrent edits.
         // JSON null removes one override; JSON false remains an explicit disabled capability.
-        updates.push("capabilities = json_patch(COALESCE(capabilities, '{}'), ?)")
-        args.push(JSON.stringify(capabilityPatch))
+        const expr = sqliteCapabilityPatchExpression(capabilityPatch)
+        updates.push(`capabilities = ${expr.sql}`)
+        args.push(...expr.args)
       }
     }
 

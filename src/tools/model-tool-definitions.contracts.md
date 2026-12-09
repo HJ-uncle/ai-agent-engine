@@ -57,16 +57,16 @@ MCP、用户工具、同名扩展、输出 schema、执行函数、preflight、�
 | cron_create | 间隔/带时区日历/旧式计划；IANA 时区与 HH:mm；复用保持 Agent；新目标安全默认；项目须明确选定；跳过重叠/错过；消息、通知、profile、旧字段、null 清除与截止语义不变。 |
 | cron_update | 精确 ID；expectedRevision 乐观并发控制；更新/暂停；全部可选配置仍在。 |
 | cron_delete | 精确 ID；保留历史；不取消已运行任务。 |
-| subagent | 同模板多实例；优先目录复用；task 自包含项目/目标/文件分工/验收；research/executor/general；agentId 真实发现或用户选择，继承模型/系统/资源；角色选择互斥；父权限边界；无直接用户提问/审批/递归。 |
-| subagent_start | 与 subagent 参数相同；异步接纳不等于完成；返回真实 runId/childSessionId；父任务结束前等真实执行、结果持久化；wait/cancel；禁止子代理递归。 |
+| subagent | 同模板多实例；复用上下文快照中的相关实例（缺跨轮 ID 才按需查目录）；task 自包含项目/目标/文件分工/验收；research/executor/general；agentId 真实发现或用户选择，继承模型/系统/资源；角色选择互斥；父权限边界；无直接用户提问/审批/递归。 |
+| subagent_start | 与 subagent 参数相同；异步接纳不等于完成；返回真实 runId/childSessionId 并直接复用；父任务结束前等真实执行、结果持久化；wakeWhen/wait/cancel/followup；禁止子代理递归。 |
 | subagent 的 resume/access 参数 | 已完成/失败/中断 runId 复用同 childSession 开新轮；不可并发续跑或变更角色/权限，先核实中断最后动作；调研/审查强制只读，执行/通用/自定义/implementer 默认继承，其余只读；可收窄、不能扩大。 |
-| subagent_send | 当前 root 的 participantId；发送者来自执行身份；queued 仅接纳；相同 requestKey 必须同收件人/正文。 |
-| subagent_wait | 本次父任务真实启动的精确 runId；completed 要执行/结果/票据均完成；观察超时或 pending 不取消。 |
-| subagent_cancel | 精确本父任务 runId；等清理和落盘；pending 只是申请，不宣称终止。 |
+| subagent_send | 当前 root 的运行中目标，支持 recipientParticipantId 或 runId（二选一）；发送者来自执行身份；queued 仅接纳；已终态改用 subagent_followup；相同 requestKey 必须同收件人/正文。 |
+| subagent_wait | 本次父任务真实启动的 runId、runIds（1–8）或 all:true（三者互斥）；completed 要执行/结果/票据均完成；观察超时或 pending 不取消；回执引用结果通知不重复正文。 |
+| subagent_cancel | 本次父任务真实启动的 runId、runIds（1–8）或 all:true（仅当前运行中子代理，三者互斥）；等清理和落盘；pending 只是申请，不宣称终止；回执引用结果通知不重复正文。 |
 | subagent_participants | 当前 root 分页；cursor 绑定 root 及接纳前缀，不跨 root。 |
 | subagent_inbox | 自己的回执而非正文；执行边界注入正文，queued 不证明处理；不查别人收件箱。 |
-| subagent_directory | 父会话跨轮/重启目录、canResume；已完成不销毁、优先相关上下文；目录身份不授旧权限，通信需当前 root 成员。 |
-| subagent_followup | 精确 childSessionId；运行中投递、终态复用；started/queued 不是完成；requestKey 幂等正文不变；中断核实未知外部效果；明确取消要新需求。 |
+| subagent_directory | 按需查找父会话跨轮/重启目录、canResume；不用于本轮状态轮询；已完成不销毁、优先相关上下文；目录身份不授旧权限，通信需当前 root 成员。 |
+| subagent_followup | 精确 childSessionId 或 runId（二选一）；运行中投递、终态复用；started/queued 不是完成；requestKey 幂等正文不变；中断核实未知外部效果；明确取消要新需求。 |
 | subagent_request_input | 子代理交主代理并暂停；主代理转问、获答续同 child；不是权限/范围授权；能独立做则不打断。 |
 | web_fetch | 网页获取、默认 Markdown，原网络策略不变。 |
 | http_request | 原五种 HTTP 方法；headers/body/followRedirects/responseType；basic/bearer/apikey 的开放 auth 对象结构仍有示例；0/省略无截止；网络/认证策略原样。 |

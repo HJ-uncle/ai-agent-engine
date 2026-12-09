@@ -5,12 +5,15 @@ import type { Response as ResponsesResponse, ResponseCreateParamsNonStreaming, R
 import type { Fetch } from 'openai/core'
 import { getDefaultSecurityMode, setSecurityMode } from '../../security/policy-engine.js'
 import { requestContextMessages } from './request-context.js'
-import { observeRequest, observeStreamRequest, openAIUsage, openAIUsageSnapshot, openAIUsageFromSnapshot, prepareRequestContext, type OpenAIUsageSnapshot } from './request-attempt.js'
+import { observeRequest, observeStreamRequest, openAIUsage, openAIUsageSnapshot, openAIUsageFromSnapshot, parseOutputTokenLimitError, prepareRequestContext, type OpenAIUsageSnapshot } from './request-attempt.js'
+import { mergeRawUsageObservation, rawOpenAIResponsesUsage } from './cache-diagnostics.js'
 import { preserveProviderStreamErrors } from './anthropic-stream-error.js'
+import { isAbortError } from '../utils/abort.js'
 import { estimateTokens } from '../utils/tokens.js'
 import { modelMessageContent } from '../utils/model-context.js'
 import { imageDimensionsDescription, imageToolPayload, imageVersionDescription } from '../utils/multimodal-context.js'
 import { browserSnapshotImageText } from '../utils/browser-output.js'
+import { applyChatExtraParams } from '../model-capabilities/overrides.js'
 import type { Message } from '../agent-context/index.js'
 import type { LLMAdapter, LLMAdapterOptions, LLMResponse, LLMStreamChunk } from './types.js'
 
@@ -83,13 +86,28 @@ function toolOutput(content: Message['content'], supportsVision: boolean): strin
 
 export function messagesToResponses(messages: Message[], supportsVision = true, requestContext?: string): ResponseInputItem[] {
   const result: ResponseInputItem[] = []
+  const input = requestContextMessages(messages, requestContext)
+  // A deferred or cancelled invocation may have no durable tool result. Responses
+  // rejects both that dangling call and an output whose call was never replayed.
+  const calls = new Map<string, Array<{ call: number; output?: number }>>()
+  for (const [index, message] of input.entries()) {
+    if (message.role === 'assistant' && message.toolCall) {
+      const entries = calls.get(message.toolCall.id) ?? []
+      entries.push({ call: index })
+      calls.set(message.toolCall.id, entries)
+    } else if (message.role === 'tool' && message.toolCallId) {
+      const call = calls.get(message.toolCallId)?.find(item => item.output === undefined)
+      if (call) call.output = index
+    }
+  }
   // Runtime context is an appended user-role message, but never the user's current turn.
   const currentUser = supportsVision ? -1 : messages.reduce((last, message, i) => message.role === 'user' ? i : last, -1)
-  for (const [index, message] of requestContextMessages(messages, requestContext).entries()) {
+  for (const [index, message] of input.entries()) {
     if (message.role === 'tool') {
       if (!message.toolCallId) continue
+      const call = calls.get(message.toolCallId)?.find(item => item.output === index)
+      if (!call) continue
       const output = toolOutput(modelMessageContent(message), supportsVision)
-      // Preserve call_id and replay order even when the result's pixels are withheld.
       result.push({ type: 'function_call_output', call_id: message.toolCallId, output } as ResponseInputItem)
       continue
     }
@@ -101,8 +119,11 @@ export function messagesToResponses(messages: Message[], supportsVision = true, 
     if (message.role === 'assistant') {
       if (message.toolCall) {
         const call = message.toolCall
-        const item = { type: 'function_call', call_id: call.id, name: call.name, arguments: JSON.stringify(call.args) }
-        result.push(item as ResponseInputItem)
+        const pair = calls.get(call.id)?.find(item => item.call === index)
+        if (pair?.output !== undefined) {
+          const item = { type: 'function_call', call_id: call.id, name: call.name, arguments: JSON.stringify(call.args) }
+          result.push(item as ResponseInputItem)
+        }
       }
       const content = modelMessageContent(message)
       if (typeof content === 'string' && content.trim()) result.push({ role: 'assistant', content: [{ type: 'output_text', text: content }] } as ResponseInputItem)
@@ -125,6 +146,47 @@ export function responsesUsage(value: unknown, previous?: OpenAIUsageSnapshot): 
     ...(reasoning !== undefined ? { reasoningTokens: reasoning } : {}) }
 }
 
+function extractMessageText(item: unknown): string {
+  if (!item || typeof item !== 'object') return ''
+  const record = item as { type?: unknown; content?: unknown }
+  if (record.type !== 'message' || !Array.isArray(record.content)) return ''
+  let text = ''
+  for (const part of record.content) {
+    if (!part || typeof part !== 'object') continue
+    const entry = part as { type?: unknown; text?: unknown }
+    if ((entry.type === 'output_text' || entry.type === 'text') && typeof entry.text === 'string') {
+      text += entry.text
+    }
+  }
+  return text
+}
+
+function extractResponseOutputText(response: unknown): string {
+  if (!response || typeof response !== 'object') return ''
+  const record = response as { output_text?: unknown; output?: unknown }
+  if (typeof record.output_text === 'string' && record.output_text.length > 0) return record.output_text
+  if (!Array.isArray(record.output)) return ''
+  return record.output.map(extractMessageText).join('')
+}
+
+function extractResponseReasoningText(response: unknown): string {
+  if (!response || typeof response !== 'object') return ''
+  const output = (response as { output?: unknown }).output
+  if (!Array.isArray(output)) return ''
+  let text = ''
+  for (const item of output) {
+    if (!item || typeof item !== 'object') continue
+    const record = item as { type?: unknown; summary?: unknown }
+    if (record.type !== 'reasoning' || !Array.isArray(record.summary)) continue
+    for (const part of record.summary) {
+      if (part && typeof part === 'object' && (part as { type?: unknown }).type === 'summary_text' && typeof (part as { text?: unknown }).text === 'string') {
+        text += (part as { text: string }).text
+      }
+    }
+  }
+  return text
+}
+
 export function responseToLLM(response: ResponsesResponse): LLMResponse {
   const finishReason = response.status === 'incomplete' || response.incomplete_details?.reason === 'max_output_tokens' ? 'length' : response.status === 'completed' ? 'stop' : 'error'
   const toolCalls: NonNullable<LLMResponse['toolCalls']> = []
@@ -136,8 +198,8 @@ export function responseToLLM(response: ResponsesResponse): LLMResponse {
     toolCalls.push({ id: item.call_id, name: item.name, args: args as Record<string, unknown> })
   }
   const usage = openAIUsageFromSnapshot(responsesUsage(response.usage))
-  const reasoning = response.output?.flatMap(item => item.type === 'reasoning' ? (item.summary ?? []).filter(part => part.type === 'summary_text').map(part => part.text) : []).join('') || undefined
-  return { content: response.output_text, reasoningContent: reasoning, ...(toolCalls.length ? { toolCalls, finishReason: 'tool_calls' } : { finishReason }),
+  const reasoning = extractResponseReasoningText(response) || undefined
+  return { content: extractResponseOutputText(response), reasoningContent: reasoning, ...(toolCalls.length ? { toolCalls, finishReason: 'tool_calls' } : { finishReason }),
     ...(usage ?? { promptTokens: 0, completionTokens: 0 }), model: response.model,
     // Only shared usage observation reads this; the wire response never reaches
     // history, logs or the renderer.
@@ -157,6 +219,33 @@ async function assertPrivatePlaintext(url: URL): Promise<void> {
   if (url.protocol !== 'http:') return
   const addresses = isIP(url.hostname) ? [{ address: url.hostname }] : await lookup(url.hostname, { all: true, verbatim: true })
   if (!addresses.length || addresses.some(item => !privateAddress(item.address))) throw new Error('Responses 明文网关只允许回环或私有网络地址，请改用 HTTPS。')
+}
+
+function sanitizeGatewayErrorDetail(value: unknown, maxLength = 500): string | undefined {
+  if (typeof value !== 'string') return undefined
+  const collapsed = value
+    .replace(/[\r\n\t]+/g, ' ')
+    .replace(/\bBearer\s+[A-Za-z0-9._~+/=-]{8,}/gi, 'Bearer [redacted]')
+    .replace(/\b(?:sk|rk|pk|ak)-[A-Za-z0-9_-]{12,}\b/g, '[redacted]')
+    .replace(/\b(?:api[_-]?key|access[_-]?token|authorization)\s*[:=]\s*['"]?[^\s'",;}{]+/gi, '[redacted]')
+    .replace(/\s{2,}/g, ' ')
+    .trim()
+  if (!collapsed) return undefined
+  return collapsed.length > maxLength ? `${collapsed.slice(0, maxLength - 3)}...` : collapsed
+}
+
+function buildResponsesGatewayError(errorLike: unknown, fallback: string): Error {
+  const record = errorLike && typeof errorLike === 'object' ? errorLike as { code?: unknown; message?: unknown; type?: unknown } : undefined
+  const code = sanitizeGatewayErrorDetail(record?.code ?? record?.type, 80)
+  const message = sanitizeGatewayErrorDetail(record?.message, 500)
+  const text = code && message
+    ? `Responses gateway failed (${code}): ${message}`
+    : message
+      ? `Responses gateway failed: ${message}`
+      : code
+        ? `Responses gateway failed (${code}).`
+        : fallback
+  return Object.assign(new Error(text), code ? { providerErrorCode: code } : {})
 }
 
 export class OpenAIResponsesAdapter implements LLMAdapter {
@@ -179,66 +268,229 @@ export class OpenAIResponsesAdapter implements LLMAdapter {
   }
 
   private transport(url: URL, init: RequestInit, stream: boolean): Promise<Response> {
+    // Reasoning models on Responses gateways routinely exceed the generic 30s HTTP
+    // tool cap; keep all network/SSRF/byte policies while deferring deadlines to
+    // the caller's signal and SDK timeout.
     return assertPrivatePlaintext(url).then(() => guardedHttp(url.href, { tenantId: 'default', sessionId: 'model-gateway' }, 'model-gateway', {
       method: init.method, headers: Object.fromEntries(new Headers(init.headers)), body: typeof init.body === 'string' ? init.body : undefined,
-      signal: init.signal ?? undefined, followRedirects: false, stream,
+      signal: init.signal ?? undefined, timeoutMs: 0, overridePolicyTimeout: true, followRedirects: false, stream,
     })).then(response => preserveProviderStreamErrors(response, 'openai', init.signal))
   }
 
-  private request(messages: Message[], options: LLMAdapterOptions | undefined, stream: boolean) {
-    const params = { model: options?.model ?? this.model, input: messagesToResponses(messages, this.supportsVision, options?.requestContext),
-      ...(options?.systemPrompt ? { instructions: options.systemPrompt } : {}), stream,
-      ...(options?.maxTokens !== undefined ? { max_output_tokens: Math.max(1, Math.floor(options.maxTokens)) } : {}),
+  private request(messages: Message[], options: LLMAdapterOptions | undefined, stream: boolean, outputTokenLimitOverride?: number) {
+    // Omit max_output_tokens for unbounded turns so third-party Responses proxies
+    // forwarding to lower-cap upstream models (e.g. Anthropic 128K output ceilings)
+    // do not reject the request before generation starts. Explicit bounds and
+    // upstream-reported retry ceilings remain enforced.
+    const explicitMaxOutputTokens = outputTokenLimitOverride !== undefined
+      ? Math.max(1, Math.floor(outputTokenLimitOverride))
+      : !options?.unboundedOutput && options?.maxTokens !== undefined
+        ? Math.max(1, Math.floor(options.maxTokens))
+        : undefined
+    const targetModel = options?.model ?? this.model
+    const rejectsTemperature = /^(o1|o3|o4|gpt-5)([.\-]|$)/i.test(targetModel)
+      || /(^|[\/-])(o1|o3|o4|gpt-5)([.\-]|$)/i.test(targetModel)
+    const params: Record<string, unknown> & {
+      model: string
+      input: ResponseInputItem[]
+      stream: boolean
+      max_output_tokens?: number
+    } = {
+      model: targetModel,
+      input: messagesToResponses(messages, this.supportsVision, options?.requestContext),
+      ...(options?.systemPrompt ? { instructions: options.systemPrompt } : {}),
+      stream,
+      ...(explicitMaxOutputTokens !== undefined ? { max_output_tokens: explicitMaxOutputTokens } : {}),
+      ...(options?.temperature !== undefined && !rejectsTemperature ? { temperature: options.temperature } : {}),
       ...(options?.reasoningEffort ? { reasoning: { effort: options.reasoningEffort } } : {}),
-      ...(options?.tools?.length ? { tools: options.tools.map(tool => ({ type: 'function' as const, name: tool.name, description: tool.description, parameters: tool.parameters, strict: false })), tool_choice: 'auto' as const } : {}) }
+      ...(options?.tools?.length ? { tools: options.tools.map(tool => ({ type: 'function' as const, name: tool.name, description: tool.description, parameters: tool.parameters, strict: false })), tool_choice: 'auto' as const } : {}),
+    }
+    applyChatExtraParams(params, options?.extraParams)
     // No previous_response_id: the complete local history is authoritative, so
     // a restarted engine does not depend on a remote response store.
     const requestContext = prepareRequestContext(options, params, params.max_output_tokens)
-    if (options?.contextWindow && requestContext.maxTokens !== undefined) params.max_output_tokens = requestContext.maxTokens
+    if (params.max_output_tokens !== undefined && options?.contextWindow && requestContext.maxTokens !== undefined) {
+      params.max_output_tokens = requestContext.maxTokens
+    }
     return { params, requestContext }
   }
 
   async complete(messages: Message[], options?: LLMAdapterOptions): Promise<LLMResponse> {
-    const { params, requestContext } = this.request(messages, options, false)
-    return observeRequest(async () => {
-      const response = await this.client.responses.create(params as ResponseCreateParamsNonStreaming, { signal: options?.signal })
-      const result = responseToLLM(response)
-      if (result.finishReason === 'error') throw new Error('Responses gateway returned an unsuccessful terminal status.')
-      return result
-    }, requestContext, this.provider, params.model, result => openAIUsageFromSnapshot(responsesUsage((result as unknown as { usage?: unknown }).usage)))
+    let outputTokenLimitOverride: number | undefined
+    for (let attempt = 0; attempt < 2; attempt++) {
+      const { params, requestContext } = this.request(messages, options, false, outputTokenLimitOverride)
+      let rawResponse: ResponsesResponse | undefined
+      try {
+        return await observeRequest(async () => {
+          const response = await this.client.responses.create(params as ResponseCreateParamsNonStreaming, { signal: options?.signal })
+          rawResponse = response
+          const result = responseToLLM(response)
+          if (result.finishReason === 'error') {
+            throw buildResponsesGatewayError(response.error, 'Responses gateway returned an unsuccessful terminal status.')
+          }
+          return result
+        }, requestContext, this.provider, params.model, result => openAIUsageFromSnapshot(responsesUsage(rawResponse?.usage ?? (result as unknown as { usage?: unknown }).usage)), {
+          wire: {
+            protocol: 'openai-responses',
+            provider: this.provider,
+            model: params.model,
+            baseUrl: this.baseUrl,
+            stream: false,
+            wireParams: params,
+          },
+          getRawUsage: () => rawOpenAIResponsesUsage(rawResponse?.usage as Record<string, unknown> | null | undefined, {
+            responseModel: rawResponse?.model,
+            providerRequestId: rawResponse?.id,
+          }),
+        })
+      } catch (error) {
+        if (options?.signal?.aborted || isAbortError(error, options?.signal)) throw error
+        const limit = attempt === 0 ? parseOutputTokenLimitError(error, params.max_output_tokens) : undefined
+        if (limit === undefined) throw error
+        outputTokenLimitOverride = limit
+      }
+    }
+    throw new Error('Responses gateway returned an unsuccessful terminal status.')
   }
 
   async *stream(messages: Message[], options?: LLMAdapterOptions): AsyncIterable<LLMStreamChunk> {
-    const { params, requestContext } = this.request(messages, options, true)
-    const observed = await observeStreamRequest(async () => this.client.responses.create(params as ResponseCreateParamsStreaming, { signal: options?.signal }),
-      requestContext, this.provider, params.model, event => 'response' in event && event.response ? openAIUsageFromSnapshot(responsesUsage(event.response.usage)) : undefined,
-      event => ['response.completed', 'response.incomplete', 'response.failed', 'error'].includes(event.type))
-    let terminal: 'stop' | 'tool_calls' | 'length' | undefined
-    let usage: OpenAIUsageSnapshot | undefined
-    let model = params.model
-    for await (const event of observed) {
-      if (event.type === 'response.output_text.delta') { if (event.delta) yield { content: event.delta, done: false }; continue }
-      if (event.type === 'response.reasoning_summary_text.delta') { if (event.delta) yield { reasoningContent: event.delta, done: false }; continue }
-      if (event.type === 'response.output_item.added' && event.item.type === 'function_call') {
-        // call_id, not item_id, links the subsequent function_call_output.
-        yield { toolCalls: [{ id: event.item.call_id, name: event.item.name, args: '', index: event.output_index }], done: false }
-        continue
+    let outputTokenLimitOverride: number | undefined
+    for (let attempt = 0; attempt < 2; attempt++) {
+      const { params, requestContext } = this.request(messages, options, true, outputTokenLimitOverride)
+      let emitted = false
+      try {
+        const observed = await observeStreamRequest(async () => {
+          const sdkStream = await this.client.responses.create(params as ResponseCreateParamsStreaming, { signal: options?.signal })
+          return (async function* () {
+            for await (const event of sdkStream) {
+              if (event.type === 'response.failed') {
+                throw buildResponsesGatewayError(event.response?.error, 'Responses gateway reported a failed response.')
+              }
+              if (event.type === 'error') {
+                throw buildResponsesGatewayError({ code: event.code, message: event.message }, 'Responses gateway reported an error event.')
+              }
+              yield event
+            }
+          })()
+        },
+          requestContext, this.provider, params.model, event => 'response' in event && event.response ? openAIUsageFromSnapshot(responsesUsage(event.response.usage)) : undefined,
+          event => ['response.completed', 'response.incomplete'].includes(event.type), {
+            wire: {
+              protocol: 'openai-responses',
+              provider: this.provider,
+              model: params.model,
+              baseUrl: this.baseUrl,
+              stream: true,
+              wireParams: params,
+            },
+            getRawUsage: (event, previous) => {
+              if (!('response' in event) || !event.response) return previous
+              return mergeRawUsageObservation(
+                previous,
+                rawOpenAIResponsesUsage(event.response.usage as Record<string, unknown> | null | undefined, {
+                  responseModel: event.response.model,
+                  providerRequestId: event.response.id,
+                }),
+              )
+            },
+          })
+        let terminal: 'stop' | 'tool_calls' | 'length' | undefined
+        let usage: OpenAIUsageSnapshot | undefined
+        let model = params.model
+        let streamedText = false
+        let streamedReasoning = false
+        let doneEventText = ''
+        let partDoneText = ''
+        let itemDoneText = ''
+        let completedText = ''
+        let reasoningDoneText = ''
+        let completedReasoning = ''
+        for await (const event of observed) {
+          if (event.type === 'response.output_text.delta') {
+            if (event.delta) {
+              streamedText = true
+              emitted = true
+              yield { content: event.delta, done: false }
+            }
+            continue
+          }
+          if (event.type === 'response.output_text.done') {
+            if (typeof event.text === 'string' && event.text) doneEventText += event.text
+            continue
+          }
+          if (event.type === 'response.content_part.done') {
+            const part = event.part as { type?: unknown; text?: unknown } | undefined
+            if (part && (part.type === 'output_text' || part.type === 'text') && typeof part.text === 'string' && part.text) {
+              partDoneText += part.text
+            }
+            continue
+          }
+          if (event.type === 'response.output_item.done') {
+            const text = extractMessageText(event.item)
+            if (text) itemDoneText += text
+            continue
+          }
+          if (event.type === 'response.reasoning_summary_text.delta') {
+            if (event.delta) {
+              streamedReasoning = true
+              emitted = true
+              yield { reasoningContent: event.delta, done: false }
+            }
+            continue
+          }
+          if (event.type === 'response.reasoning_summary_text.done') {
+            if (typeof event.text === 'string' && event.text) reasoningDoneText += event.text
+            continue
+          }
+          if (event.type === 'response.output_item.added' && event.item.type === 'function_call') {
+            // call_id, not item_id, links the subsequent function_call_output.
+            emitted = true
+            yield { toolCalls: [{ id: event.item.call_id, name: event.item.name, args: '', index: event.output_index }], done: false }
+            continue
+          }
+          if (event.type === 'response.function_call_arguments.delta') {
+            emitted = true
+            yield { toolCalls: [{ args: event.delta, index: event.output_index }], done: false }
+            continue
+          }
+          if (event.type === 'response.completed' || event.type === 'response.incomplete') {
+            terminal = event.type === 'response.incomplete' ? 'length' : 'stop'
+            usage = responsesUsage(event.response.usage, usage)
+            model = event.response.model ?? model
+            if (event.type === 'response.completed') {
+              completedText = extractResponseOutputText(event.response)
+              completedReasoning = extractResponseReasoningText(event.response)
+            }
+            continue
+          }
+        }
+        if (!terminal) throw new Error('Responses stream ended without a terminal response.')
+        if (terminal === 'length') throw Object.assign(new Error('Responses output was truncated; no further tool execution is allowed.'), { code: 'INCOMPLETE_STREAM', retryable: true })
+        // Some third-party Responses proxies omit text deltas and deliver the final
+        // text only in done/completed frames; emit it once without duplicating deltas.
+        if (!streamedReasoning) {
+          const fallbackReasoning = completedReasoning || reasoningDoneText
+          if (fallbackReasoning) {
+            emitted = true
+            yield { reasoningContent: fallbackReasoning, done: false }
+          }
+        }
+        if (!streamedText) {
+          const fallbackText = completedText || itemDoneText || partDoneText || doneEventText
+          if (fallbackText) {
+            emitted = true
+            yield { content: fallbackText, done: false }
+          }
+        }
+        yield { done: true, finishReason: terminal, ...usage, model }
+        return
+      } catch (error) {
+        if (options?.signal?.aborted || isAbortError(error, options?.signal)) throw error
+        const limit = attempt === 0 && !emitted ? parseOutputTokenLimitError(error, params.max_output_tokens) : undefined
+        if (limit === undefined) throw error
+        outputTokenLimitOverride = limit
       }
-      if (event.type === 'response.function_call_arguments.delta') {
-        yield { toolCalls: [{ args: event.delta, index: event.output_index }], done: false }
-        continue
-      }
-      if (event.type === 'response.completed' || event.type === 'response.incomplete') {
-        terminal = event.type === 'response.incomplete' ? 'length' : 'stop'
-        usage = responsesUsage(event.response.usage, usage)
-        model = event.response.model ?? model
-        continue
-      }
-      if (event.type === 'response.failed' || event.type === 'error') throw new Error(event.type === 'error' ? event.message : 'Responses gateway reported a failed response.')
     }
-    if (!terminal) throw new Error('Responses stream ended without a terminal response.')
-    if (terminal === 'length') throw Object.assign(new Error('Responses output was truncated; no further tool execution is allowed.'), { code: 'INCOMPLETE_STREAM', retryable: true })
-    yield { done: true, finishReason: terminal, ...usage, model }
   }
 
   countTokens(text: string): number { return estimateTokens(text) }

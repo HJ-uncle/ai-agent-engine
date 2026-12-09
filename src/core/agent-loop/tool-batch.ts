@@ -1,4 +1,4 @@
-import type { AgentContext, Pending, ToolCall, ToolOutcomeStatus, ToolResult } from '../agent-context/index.js'
+import type { AgentContext, Pending, ToolCall, ToolNotExecutedReason, ToolOutcomeStatus, ToolResult } from '../agent-context/index.js'
 import { isAbortError } from '../utils/abort.js'
 
 export interface ParsedToolCall extends ToolCall {
@@ -12,10 +12,13 @@ export interface RegisteredToolCall {
   messageId: string
 }
 
+export type DeferredRegisteredToolCall = RegisteredToolCall & { batchIndex: number }
+
 export interface BatchExecution {
   results: ToolResult[]
   pending?: Pending
   pendingList?: Pending[]
+  deferredToolCalls?: DeferredRegisteredToolCall[]
   yieldedForUserInput?: boolean
   /** Propagate after all announced calls have durable terminal receipts. */
   inputCheckError?: unknown
@@ -23,6 +26,11 @@ export interface BatchExecution {
 
 function statusResult(status: ToolOutcomeStatus, output: string, error?: string): ToolResult {
   return { success: status === 'succeeded', status, output, error, durationMs: 0 }
+}
+
+/** These calls never started; preserve a terminal receipt without claiming an in-flight interruption. */
+export function notExecutedResult(output: string, reason: ToolNotExecutedReason, error?: string): ToolResult {
+  return { ...statusResult('cancelled', output, error), metadata: { notExecuted: true, notExecutedReason: reason } }
 }
 
 export function normalizeToolResult(result: ToolResult, durationMs = result.durationMs ?? 0): ToolResult {
@@ -97,13 +105,13 @@ export async function executeToolBatch(items: RegisteredToolCall[], ctx: AgentCo
     try { pending = await hasPendingUserInput() }
     catch (error) {
       for (let index = 0; index < items.length; index++) if (!started.has(index)) {
-        results[index] = statusResult('interrupted', '用户补充检查失败，此工具未执行。', 'USER_INPUT_CHECK_FAILED')
+        results[index] = notExecutedResult('用户补充检查失败，此工具未执行。', 'run_ended', 'USER_INPUT_CHECK_FAILED')
       }
       return { results: results as ToolResult[], inputCheckError: error }
     }
     if (!pending) return undefined
     for (let index = 0; index < items.length; index++) if (!started.has(index)) {
-      results[index] = statusResult('interrupted', '收到用户补充，此工具尚未执行；先处理最新要求，再重新规划。', 'USER_INPUT_PENDING')
+      results[index] = notExecutedResult('收到用户补充，此工具尚未执行；先处理最新要求，再重新规划。', 'user_input_pending', 'USER_INPUT_PENDING')
     }
     return { results: results as ToolResult[], yieldedForUserInput: true }
   }
@@ -197,12 +205,17 @@ export async function executeToolBatch(items: RegisteredToolCall[], ctx: AgentCo
   if (waitingIndexes.length > 0 && !ctx.signal?.aborted) {
     const waitingSet = new Set(waitingIndexes)
     const pendingList = waitingIndexes.map(index => pendingFor(items[index], results[index]!))
+    const deferredToolCalls: DeferredRegisteredToolCall[] = []
     for (let index = 0; index < items.length; index++) {
       if (!waitingSet.has(index) && !results[index]) {
-        results[index] = statusResult('interrupted', '本轮等待用户应答，此工具未执行；继续后可重新规划')
+        results[index] = {
+          ...statusResult('waiting', '等待同批提问或确认完成后继续执行'),
+          metadata: { deferred: true, waitingReason: 'batch_waiting' },
+        }
+        deferredToolCalls.push({ ...items[index], batchIndex: index })
       }
     }
-    return { results: results as ToolResult[], pending: pendingList[0], pendingList }
+    return { results: results as ToolResult[], pending: pendingList[0], pendingList, deferredToolCalls }
   }
   return {
     results: items.map((_item, index) => results[index]?.status === 'waiting'

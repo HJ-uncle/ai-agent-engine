@@ -137,7 +137,8 @@ describe('D0 owned instance handshake and route gate', () => {
     expect(modelRequests).toHaveLength(1)
     // The discovery endpoint includes legacy implementations; the first model call exposes the modern core subset.
     const names = modelRequests[0].tools?.map(tool => tool.name)
-    expect(names).toEqual(expect.arrayContaining(['read_file', 'execute_cmd', 'subagent_start', 'subagent_directory']))
+    expect(names).toEqual(expect.arrayContaining(['read_file', 'execute_cmd', 'subagent_start']))
+    expect(names).not.toContain('subagent_directory')
     expect(names).not.toContain('subagent')
     expect(names).not.toContain('remember')
     expect(names).not.toContain('agent_list')

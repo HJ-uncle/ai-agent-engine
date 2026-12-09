@@ -5,7 +5,8 @@ import type { Client } from '@libsql/client'
 import { getDb, getDbEpoch } from '../sqlite/db.js'
 import { withHistoryLock, isSessionHistoryMutating, isSessionHistoryCompressing, waitForSessionHistoryCompression } from '../conversation/serialization.js'
 import type { CompactionState } from '../../core/subagent/types.js'
-import type { PendingAction } from '../../core/agent-context/types.js'
+import type { PendingAction, DeferredToolCall, Message } from '../../core/agent-context/types.js'
+import { createConversationHistory } from '../conversation/factory.js'
 import { ensureCronRunSchema, withCronWrite, validateAutomationAdmission, bindAutomationRoot, projectAutomationRoot, type AutomationAdmission } from '../cron/runs.js'
 import { getExecutionOwners, serviceForOwner, type DrainEvidence, type ExecutionOwner } from '../../core/collaboration/execution-owner.js'
 import type { CollaborationBinding } from '../../core/collaboration/types.js'
@@ -21,6 +22,7 @@ import { ensureRootContinuationSchema, bindRootAdmissionSubject, assertRootConti
 import { attachmentHistoryMetadata, type ChatAttachmentInput } from '../../core/attachment-input.js'
 import { storedImageEditBase } from '../../core/model-kind.js'
 import type { ControllerSubject } from '../../core/collaboration/controller-origin.js'
+import { mergeRootRunOutputMetrics, parseRootRunOutputMetricsInput, type RootRunOutputMetrics, type RootRunOutputMetricsInput } from '../../core/turn-output.js'
 
 export type { CompactionState } from '../../core/subagent/types.js'
 
@@ -97,7 +99,10 @@ export interface RootRun {
   /** Physical execution identity; logical run/turn identities survive explicit continuation. */
   attemptId?: string
   status: RootRunStatus
+  /** Only invocation identities are public; parked arguments and attempt tags stay private. */
+  deferredToolCallIds?: string[]
   imageBatch?: ImageBatchProgress
+  outputMetrics?: RootRunOutputMetrics
   activity?: RootRunActivity
   modelId: string
   /** Last model that actually delivered output; modelId remains the requested resume configuration. */
@@ -118,7 +123,14 @@ export interface RootRun {
   serverAdmissionReceipt?: ServerAdmissionReceipt
   continuationReceipt?: RootContinuationReceipt
 }
-export interface StoredRun extends RootRun { request: Record<string, unknown>; attemptId: string; delegatedImageClaimed?: boolean; imageClaims?: Array<{ call: string; plan: string; attempt: string }> }
+export interface StoredRun extends RootRun {
+  request: Record<string, unknown>
+  attemptId: string
+  /** Private original invocations used to resume after the matching pending batch. */
+  deferredToolCalls?: DeferredToolCall[]
+  delegatedImageClaimed?: boolean
+  imageClaims?: Array<{ call: string; plan: string; attempt: string }>
+}
 const schemas = new WeakMap<Client, Promise<void>>()
 const recovered = new WeakMap<Client, Promise<void>>()
 
@@ -197,6 +209,8 @@ export class RootRunStore {
         run.status = 'interrupted'; run.stopReason = 'Engine restarted; execution was not resumed'
         run.error = { code: 'ENGINE_RESTARTED', message: run.stopReason, retryable: false }; run.finishedAt = now
       }
+      if (run.status === 'waiting') deferredSettlement(run)
+      else await persistDeferredReceipts(String(row.tenant_id), run)
       delete run.activity
       run.updatedAt = now; run.version++
       await withCronWrite(db, async tx => {
@@ -227,11 +241,14 @@ export class RootRunStore {
   }
 
   public(run: StoredRun): RootRun {
-    const { request, requestConfig: _storedConfig, delegatedImageClaimed: _privateCostGuard, imageClaims: _imageClaims, ...result } = run
+    const { request, requestConfig: _storedConfig, deferredToolCalls: _deferredToolCalls, delegatedImageClaimed: _privateCostGuard, imageClaims: _imageClaims, ...result } = run
     if (result.status !== 'running') delete result.activity
     if (result.imageBatch && !['running','waiting'].includes(result.status)) result.imageBatch = {frames: result.imageBatch.frames.map(f => f.state==='queued' || f.state==='running' ? {...f,state:f.state==='queued'?'skipped':result.status==='cancelled'?'cancelled':'failed',error: '本次出图已结束，未重新提交。'} : f)}
     // Reproject the private request on every read, including old database rows.
     return { ...result, pending: result.pending.map(publicPending),
+      ...(result.status === 'waiting' && _deferredToolCalls?.length
+        ? { deferredToolCallIds: [...new Set(_deferredToolCalls.map(item => item.toolCall.id))] }
+        : { deferredToolCallIds: undefined }),
       ...(result.error?.code === 'PERMISSION_REQUIRED' ? { error: { ...result.error, message: publicPermissionText(result.error.message) } } : {}),
       requestConfig: publicRequestConfig(request) }
   }
@@ -480,7 +497,29 @@ export class RootRunStore {
     }
   }
 
-  async update(tenantId: string, runId: string, change: Partial<Omit<RootRun, 'runId' | 'sessionId' | 'turnId' | 'seq' | 'version' | 'activity'>>, expectedAttemptId?: string): Promise<RootRun | null> {
+  /** Client observations may arrive after terminal settlement; they never reopen execution. */
+  async recordOutputMetrics(tenantId: string, sessionId: string, runId: string, input: RootRunOutputMetricsInput): Promise<RootRun | null> {
+    const measurement = parseRootRunOutputMetricsInput(input)
+    return withHistoryLock(tenantId, async () => {
+      const db = await this.ready()
+      return withCronWrite(db, async tx => {
+        const result = await tx.execute({ sql: 'SELECT seq,state FROM root_runs WHERE tenant_id=? AND run_id=?', args: [tenantId, runId] })
+        const row = result.rows[0]
+        if (!row) return null
+        const run: StoredRun = { ...JSON.parse(String(row.state)), seq: Number(row.seq) }
+        if (run.sessionId !== sessionId) return null
+        const outputMetrics = mergeRootRunOutputMetrics(run.outputMetrics, measurement)
+        if (JSON.stringify(outputMetrics) !== JSON.stringify(run.outputMetrics)) {
+          Object.assign(run, { outputMetrics, version: run.version + 1, updatedAt: Date.now() })
+          await tx.execute({ sql: 'UPDATE root_runs SET state=? WHERE tenant_id=? AND run_id=?', args: [JSON.stringify(run), tenantId, runId] })
+          await projectAutomationRoot(tx, tenantId, run)
+        }
+        return this.public(run)
+      })
+    })
+  }
+
+  async update(tenantId: string, runId: string, change: Partial<RootRunMutation>, expectedAttemptId?: string): Promise<RootRun | null> {
     if ('activity' in change) throw new Error('ROOT_ACTIVITY_REQUIRES_OWNER')
     return withHistoryLock(tenantId, async () => {
       const run = await this.get(tenantId, runId)
@@ -493,6 +532,8 @@ export class RootRunStore {
       const previousFinishedAt = run.finishedAt
       const now = Date.now()
       Object.assign(run, change, { updatedAt: now, version: run.version + 1 })
+      if (run.status === 'waiting') deferredSettlement(run)
+      else await persistDeferredReceipts(tenantId, run)
       if (run.status !== 'running') delete run.activity
       // Post-turn maintenance has its own completion time. Keep the execution
       // outcome's timestamp stable across later compaction/result updates.
@@ -627,13 +668,29 @@ export class RootRunStore {
 
   /** Drain proof and the exact private attempt are rechecked inside one physical write transaction. */
   async settleOwned(tenantId: string, runId: string, owner: ExecutionOwner, proof: DrainEvidence,
-    change: Partial<Pick<RootRun, 'status' | 'error' | 'stopReason'>>, pending?: Omit<RootPending, 'status'> | Array<Omit<RootPending, 'status'>>): Promise<RootRun> {
+    change: Partial<Pick<RootRun, 'status' | 'error' | 'stopReason'>>, pending?: Omit<RootPending, 'status'> | Array<Omit<RootPending, 'status'>>,
+    deferredToolCalls: DeferredToolCall[] = []): Promise<RootRun> {
     const pendingItems = Array.isArray(pending) ? pending : pending ? [pending] : []
     const service = serviceForOwner(owner)
     const db = await this.ready()
     const scope = service.assertSettlement(owner, proof, db)
     if (scope.binding.tenantId !== tenantId || scope.binding.rootRunId !== runId) throw new Error('ROOT_SETTLEMENT_IDENTITY_MISMATCH')
-    return withHistoryLock(tenantId, () => withCronWrite(db, async tx => {
+    return withHistoryLock(tenantId, async () => {
+      // History recovery may open its own SQL transaction. Write the stable,
+      // idempotent tool receipts before the root write transaction instead of
+      // making the two storage layers wait on each other.
+      const previous = await this.get(tenantId, runId)
+      if (!previous) throw new Error('ROOT_SETTLEMENT_MISSING')
+      if (previous.attemptId !== scope.binding.rootAttemptId || previous.sessionId !== scope.binding.rootSessionId || previous.turnId !== scope.binding.turnId)
+        throw new Error('ROOT_SETTLEMENT_STALE_ATTEMPT')
+      const previousClosure = await db.execute({ sql: 'SELECT generation,phase FROM collaboration_roots WHERE tenant_id=? AND root_run_id=? AND root_attempt_id=?', args: [tenantId, runId, previous.attemptId] })
+      if (previousClosure.rows[0]?.generation !== scope.binding.generation) throw new Error('ROOT_SETTLEMENT_STALE_GENERATION')
+      if (previous.status !== 'running') {
+        if (previousClosure.rows[0].phase === 'closed') return this.public(previous)
+        throw new Error('ROOT_SETTLEMENT_NOT_RUNNING')
+      }
+      await persistDeferredReceipts(tenantId, previous)
+      return withCronWrite(db, async tx => {
       // A previous commit can be known even when its transport ACK was lost.
       const result = await tx.execute({ sql: 'SELECT seq,state FROM root_runs WHERE tenant_id=? AND run_id=?', args: [tenantId, runId] })
       if (!result.rows[0]) throw new Error('ROOT_SETTLEMENT_MISSING')
@@ -656,25 +713,30 @@ export class RootRunStore {
           ...run.pending.filter(item => !incomingIds.has(item.requestId)),
           ...pendingItems.map(item => ({ ...item, status: 'pending' as const, parkedAttemptId: run.attemptId })),
         ]
+        run.deferredToolCalls = deferredToolCalls.map(item => ({ ...structuredClone(item), parkedAttemptId: run.attemptId }))
       }
-      else run.finishedAt = run.updatedAt
+      else {
+        run.finishedAt = run.updatedAt
+      }
       await tx.execute({ sql: 'UPDATE root_runs SET state=? WHERE tenant_id=? AND run_id=?', args: [JSON.stringify(run), tenantId, runId] })
       await projectAutomationRoot(tx, tenantId, run)
       return this.public(run)
-    }))
+    })
+    })
   }
 
-  finishOwned(owner: ExecutionOwner, change: Partial<Pick<RootRun, 'status' | 'error' | 'stopReason'>>, pending?: Omit<RootPending, 'status'> | Array<Omit<RootPending, 'status'>>): Promise<RootRun> {
+  finishOwned(owner: ExecutionOwner, change: Partial<Pick<RootRun, 'status' | 'error' | 'stopReason'>>, pending?: Omit<RootPending, 'status'> | Array<Omit<RootPending, 'status'>>,
+    deferredToolCalls: DeferredToolCall[] = []): Promise<RootRun> {
     const service = serviceForOwner(owner)
     const binding = service.record(owner).binding
     const hasPending = Array.isArray(pending) ? pending.length > 0 : Boolean(pending)
     const intent = hasPending ? 'park' : change.status === 'succeeded' ? 'finish' : 'cancel'
     return service.settle(owner, intent, async proof => {
-      try { return await this.settleOwned(binding.tenantId, binding.rootRunId, owner, proof, change, pending) }
+      try { return await this.settleOwned(binding.tenantId, binding.rootRunId, owner, proof, change, pending, deferredToolCalls) }
       catch (error) {
         // The second exact query/transaction only reconciles the committed
         // attempt; it never recreates execution or emits another side effect.
-        try { return await this.settleOwned(binding.tenantId, binding.rootRunId, owner, proof, change, pending) }
+        try { return await this.settleOwned(binding.tenantId, binding.rootRunId, owner, proof, change, pending, deferredToolCalls) }
         catch (reconcileError) { throw new AggregateError([error, reconcileError], 'ROOT_SETTLEMENT_ACK_UNKNOWN') }
       }
     }).then(async run => run.status === 'waiting' && service.record(owner).cancellationRequested
@@ -704,7 +766,17 @@ export class RootRunStore {
     service.fence(owner, 'cancel', reason)
     const db = await this.ready()
     if (service.db !== db) throw new Error('ROOT_CANCEL_DATASOURCE_MISMATCH')
-    const cancelled = await withHistoryLock(record.binding.tenantId, () => withCronWrite(db, async tx => {
+    const cancelled = await withHistoryLock(record.binding.tenantId, async () => {
+      const previous = await this.get(record.binding.tenantId, record.binding.rootRunId)
+      if (!previous) throw new Error('ROOT_CANCEL_MISSING')
+      if (previous.attemptId !== record.binding.rootAttemptId || !['waiting','cancelled'].includes(previous.status)) throw new Error('ROOT_CANCEL_STALE_PARK')
+      const previousClosure = await db.execute({ sql: 'SELECT phase,generation FROM collaboration_roots WHERE tenant_id=? AND root_run_id=? AND root_attempt_id=?', args: [record.binding.tenantId, previous.runId, previous.attemptId] })
+      if (previousClosure.rows[0]?.phase !== 'closed' || previousClosure.rows[0].generation !== record.binding.generation) throw new Error('ROOT_CANCEL_PARK_RECEIPT_UNKNOWN')
+      if (previous.status === 'cancelled') return this.public(previous)
+      const receipts = structuredClone(previous)
+      Object.assign(receipts, { status: 'cancelled' as const, stopReason: reason })
+      await persistDeferredReceipts(record.binding.tenantId, receipts)
+      return withCronWrite(db, async tx => {
       const result = await tx.execute({ sql: 'SELECT seq,state FROM root_runs WHERE tenant_id=? AND run_id=?', args: [record.binding.tenantId, record.binding.rootRunId] })
       if (!result.rows[0]) throw new Error('ROOT_CANCEL_MISSING')
       const run: StoredRun = { ...JSON.parse(String(result.rows[0].state)), seq: Number(result.rows[0].seq) }
@@ -713,16 +785,18 @@ export class RootRunStore {
       if (closure.rows[0]?.phase !== 'closed' || closure.rows[0].generation !== record.binding.generation) throw new Error('ROOT_CANCEL_PARK_RECEIPT_UNKNOWN')
       if (run.status === 'cancelled') return this.public(run)
       Object.assign(run, { status: 'cancelled', stopReason: reason, version: run.version + 1, updatedAt: Date.now(), finishedAt: Date.now() })
+      delete run.deferredToolCalls
       delete run.activity
       await tx.execute({ sql: 'UPDATE root_runs SET state=? WHERE tenant_id=? AND run_id=?', args: [JSON.stringify(run), record.binding.tenantId, run.runId] })
       await projectAutomationRoot(tx, record.binding.tenantId, run)
       return this.public(run)
-    }))
+    })
+    })
     service.completeParkCancellation(owner)
     return cancelled
   }
 
-  async pending(tenantId: string, runId: string, pending: Omit<RootPending, 'status'> | Array<Omit<RootPending, 'status'>>, expectedAttemptId?: string): Promise<RootRun | null> {
+  async pending(tenantId: string, runId: string, pending: Omit<RootPending, 'status'> | Array<Omit<RootPending, 'status'>>, expectedAttemptId?: string, deferredToolCalls: DeferredToolCall[] = []): Promise<RootRun | null> {
     const pendingItems = Array.isArray(pending) ? pending : [pending]
     return withHistoryLock(tenantId, async () => {
       const run = await this.get(tenantId, runId)
@@ -734,6 +808,7 @@ export class RootRunStore {
           ...run.pending.filter(p => !incomingIds.has(p.requestId)),
           ...pendingItems.map(item => ({ ...item, status: 'pending' as const, parkedAttemptId: run.attemptId })),
         ],
+        deferredToolCalls: deferredToolCalls.map(item => ({ ...structuredClone(item), parkedAttemptId: item.parkedAttemptId ?? run.attemptId })),
       }, expectedAttemptId)
     })
   }
@@ -798,6 +873,7 @@ export class RootRunStore {
       const batchAnswers = matchedBatch.length ? matchedBatch : [pending]
       Object.assign(stored, { status: 'running', attemptId: randomUUID(), error: undefined, stopReason: undefined,
         updatedAt: Date.now(), version: stored.version + 1 })
+      resumedDeferredBatch(stored, pending.parkedAttemptId ?? '')
       delete stored.activity
       if (cancelledPending) { delete stored.finishedAt; delete stored.startedAt; stored.assistantMessageId = randomUUID() }
       onPrepared?.(stored.runId, stored.attemptId)
@@ -816,7 +892,7 @@ export class RootRunStore {
         await tx.execute({ sql: 'UPDATE root_runs SET state=? WHERE tenant_id=? AND run_id=?', args: [JSON.stringify(stored), tenantId, runId] })
         await projectAutomationRoot(tx, tenantId, stored)
       })
-      return { run: this.public(stored), pending, duplicate: false, readyToResume: true, batchAnswers }
+      return { run: this.public(stored), pending, duplicate: false, readyToResume: true, batchAnswers: structuredClone(batchAnswers) }
     })
   }
 
@@ -827,4 +903,39 @@ export class RootRunStore {
       args: [tenantId, sessionId, ...(turnIds ?? [])] })
   }
 }
+/** Store private resumable invocations separately from the public run projection. */
+type RootRunMutation = Omit<RootRun, 'runId' | 'sessionId' | 'turnId' | 'seq' | 'version' | 'activity'> & { deferredToolCalls?: DeferredToolCall[] }
+
+function resumedDeferredBatch(run: StoredRun, parkedAttemptId: string): void {
+  run.deferredToolCalls = (run.deferredToolCalls ?? []).filter(item => item.parkedAttemptId === parkedAttemptId)
+  if (!run.deferredToolCalls.length) delete run.deferredToolCalls
+}
+
+function deferredSettlement(run: StoredRun): void {
+  // Keep only the batch whose question/permission is currently displayed. Once
+  // that batch resumes, older siblings have either executed or been settled.
+  const active = run.status === 'waiting'
+    ? new Set(run.pending.filter(item => item.status === 'pending' && item.parkedAttemptId).map(item => item.parkedAttemptId))
+    : new Set<string>()
+  run.deferredToolCalls = (run.deferredToolCalls ?? []).filter(item => item.parkedAttemptId && active.has(item.parkedAttemptId))
+  if (!run.deferredToolCalls.length) delete run.deferredToolCalls
+}
+
+async function persistDeferredReceipts(tenantId: string, run: StoredRun): Promise<void> {
+  if (!run.deferredToolCalls?.length) return
+  const history = createConversationHistory()
+  for (const item of run.deferredToolCalls) {
+    await history.append({
+      id: `tool-result:${run.runId}:${item.toolCall.id}`,
+      role: 'tool', toolCallId: item.toolCall.id, toolName: item.toolCall.name,
+      content: '本次执行已结束，此工具未执行。', createdAt: Date.now(), tokens: 0,
+      metadata: { status: 'cancelled', success: false, notExecuted: true,
+        notExecutedReason: run.status === 'cancelled' ? 'run_cancelled' : 'run_ended',
+        rootRunId: run.runId, turnId: run.turnId },
+      conversationId: run.turnId,
+    } as Message & { conversationId: string }, { tenantId, sessionId: run.sessionId })
+  }
+  delete run.deferredToolCalls
+}
+
 export const rootRunStore = new RootRunStore()

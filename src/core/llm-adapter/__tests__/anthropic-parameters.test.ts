@@ -150,4 +150,66 @@ describe.each([false, true])('Anthropic wire parameters (stream=%s)', stream => 
   it('keeps the shared gateway cap for other Kimi variants', async () => {
     expect(await capture(stream, { model: 'kimi-k2.5', unboundedOutput: true })).toMatchObject({ max_tokens: 393216 })
   })
+  it('retries once with clamped max_tokens when upstream rejects output limit', async () => {
+    const sentBodies: Record<string, unknown>[] = []
+    let calls = 0
+    vi.stubGlobal('fetch', vi.fn(async (_url, init: RequestInit) => {
+      sentBodies.push(JSON.parse(String(init.body)) as Record<string, unknown>)
+      calls++
+      if (calls === 1) {
+        return new Response(JSON.stringify({
+          type: 'error',
+          error: {
+            type: 'invalid_request_error',
+            message: 'max_tokens: 248907 > 128000, which is the maximum allowed number of output tokens for claude-fable-5-2',
+          },
+        }), { status: 400, headers: { 'content-type': 'application/json' } })
+      }
+      const message = { id: 'fixture', type: 'message', role: 'assistant', model: 'claude-fable-5-2', content: [{ type: 'text', text: 'clamped ok' }], stop_reason: 'end_turn', stop_sequence: null, usage: { input_tokens: 10, output_tokens: 2 } }
+      if (!stream) return new Response(JSON.stringify(message), { headers: { 'content-type': 'application/json' } })
+      const frames = [
+        { type: 'message_start', message: { ...message, content: [], stop_reason: null } },
+        { type: 'content_block_start', index: 0, content_block: { type: 'text', text: 'clamped ok' } },
+        { type: 'content_block_stop', index: 0 },
+        { type: 'message_delta', delta: { stop_reason: 'end_turn', stop_sequence: null }, usage: { output_tokens: 2 } },
+        { type: 'message_stop' },
+      ]
+      return new Response(frames.map(frame => `event: ${frame.type}\ndata: ${JSON.stringify(frame)}\n\n`).join(''), { headers: { 'content-type': 'text/event-stream' } })
+    }))
+    const adapter = new AnthropicAdapter('claude-fable-5-2', 'fixture-key', 'http://fixture.invalid/anthropic')
+    const options: LLMAdapterOptions = { model: 'claude-fable-5-2', maxTokens: 248_907, unboundedOutput: true }
+    let text = ''
+    if (stream) {
+      for await (const chunk of adapter.stream([{ role: 'user', content: 'hi' }], options)) text += chunk.content ?? ''
+    } else {
+      text = (await adapter.complete([{ role: 'user', content: 'hi' }], options)).content
+    }
+    expect(calls).toBe(2)
+    expect(sentBodies[0].max_tokens).toBe(248_907)
+    expect(sentBodies[1].max_tokens).toBe(128_000)
+    expect(text).toBe('clamped ok')
+  })
+  it('does not misclassify a combined context-window error as an output-token cap', async () => {
+    let calls = 0
+    vi.stubGlobal('fetch', vi.fn(async () => {
+      calls++
+      return new Response(JSON.stringify({
+        type: 'error',
+        error: {
+          type: 'invalid_request_error',
+          message: 'input length and max_tokens exceed context limit: 150000 + 64000 > 200000',
+        },
+      }), { status: 400, headers: { 'content-type': 'application/json' } })
+    }))
+    const adapter = new AnthropicAdapter('claude-fable-5-2', 'fixture-key', 'http://fixture.invalid/anthropic')
+    const options: LLMAdapterOptions = { model: 'claude-fable-5-2', maxTokens: 64_000 }
+    if (stream) {
+      await expect(async () => {
+        for await (const _chunk of adapter.stream([{ role: 'user', content: 'hi' }], options)) { /* drain */ }
+      }).rejects.toThrow(/exceed context limit/)
+    } else {
+      await expect(adapter.complete([{ role: 'user', content: 'hi' }], options)).rejects.toThrow(/exceed context limit/)
+    }
+    expect(calls).toBe(1)
+  })
 })

@@ -1,10 +1,12 @@
 /** Desktop HTTP gateways: actionable network validation and idempotent imports after reopening. */
 import fs from 'node:fs'
 import path from 'node:path'
-import Fastify from 'fastify'
+import Fastify, { type FastifyInstance } from 'fastify'
 import { afterAll, afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
-import { closeDb, getDb } from '../../../../storage/sqlite/db.js'
+import { closeDb, getDb, initDb } from '../../../../storage/sqlite/db.js'
 import { modelGatewayRoutes } from '../model-gateways.js'
+import { modelsRoutes } from '../models.js'
+import { parseModelGatewayDocument, ModelGatewayError } from '../../../../core/model-gateways/contract.js'
 
 vi.hoisted(() => { process.env.ENCRYPTION_KEY = '2b'.repeat(32) })
 const gatewayLookup = vi.hoisted(() => vi.fn<(host: string, options: { all: true; verbatim: true }) => Promise<Array<{ address: string; family: number }>>>())
@@ -18,9 +20,18 @@ const gateway = { key: 'work', name: 'Work', apiFormat: 'openai-responses', base
 const url = '/api/v1/model-gateways/import'
 const body = (input = gateway) => ({ document: { kind: 'aether-model-gateways', schemaVersion: 1, gateways: [input] },
   credentials: { work: { apiKey: 'synthetic-http-gateway' } }, models: { work: ['preview'] } })
-const openApp = () => Fastify({ logger: false }).register(modelGatewayRoutes)
+const openApp = async (initialize = true) => {
+  if (initialize && process.env.AETHER_MODEL_STORE === 'sqlite') {
+    vi.stubEnv('AETHER_SQLITE_SCHEMA', 'full')
+    await initDb()
+  }
+  const server = Fastify({ logger: false })
+  await server.register(modelGatewayRoutes)
+  await server.register(modelsRoutes)
+  return server
+}
 let fixture: string
-let app: ReturnType<typeof openApp>
+let app: FastifyInstance
 
 beforeEach(() => {
   fs.mkdirSync(root, { recursive: true })
@@ -55,7 +66,7 @@ describe('HTTP gateway address validation', () => {
     vi.stubEnv('AETHER_MODEL_STORE', 'file')
     if (failure === 'not found') gatewayLookup.mockRejectedValueOnce(new Error('ENOTFOUND synthetic-resolver-detail ' + hostname))
     else gatewayLookup.mockResolvedValueOnce([])
-    app = openApp()
+    app = await openApp()
     const result = await app.inject({ method: 'POST', url, payload: body(candidate) })
     expect(result.statusCode, result.json().message).toBe(400)
     expect(result.json()).toMatchObject({ code: 40001, data: { reason: 'INVALID_GATEWAY_CONFIG' } })
@@ -71,7 +82,7 @@ describe('HTTP gateway address validation', () => {
   it('still rejects HTTP when the hostname resolves to both private and public addresses', async () => {
     vi.stubEnv('AETHER_MODEL_STORE', 'file')
     gatewayLookup.mockResolvedValueOnce([{ address: '10.0.0.1', family: 4 }, { address: '192.0.2.1', family: 4 }])
-    app = openApp()
+    app = await openApp()
     const result = await app.inject({ method: 'POST', url, payload: body(candidate) })
     expect(result.statusCode).toBe(400)
     expect(result.json().message).toContain('不能使用公网 HTTP')
@@ -81,14 +92,14 @@ describe('HTTP gateway address validation', () => {
 describe.each(['file', 'sqlite'])('HTTP gateway import (%s)', backend => {
   it('lists the saved model and reimports the same config with the same identity after reopening', async () => {
     vi.stubEnv('AETHER_MODEL_STORE', backend)
-    app = openApp()
+    app = await openApp()
     const first = await app.inject({ method: 'POST', url, payload: body() })
     expect(first.statusCode, first.json().message).toBe(200)
     const created = first.json().data.gateways[0]
     expect(created.created).toEqual([{ id: expect.any(String), modelId: 'preview' }])
     await app.close()
     await closeDb()
-    app = openApp()
+    app = await openApp()
     const lookup = await app.inject({ method: 'GET', url: '/api/v1/model-gateways/models' })
     expect(lookup.statusCode).toBe(200)
     expect(lookup.json().data).toEqual([expect.objectContaining({ id: created.created[0].id, baseUrl: gateway.baseUrl })])
@@ -109,6 +120,149 @@ describe.each(['file', 'sqlite'])('HTTP gateway import (%s)', backend => {
   })
 })
 
+describe.each(['file', 'sqlite'])('gateway context window HTTP (%s)', backend => {
+  beforeEach(async () => { vi.stubEnv('AETHER_MODEL_STORE', backend); app = await openApp() })
+
+  it('imports token-safe numbers and updates or clears only contextWindow after reopening', async () => {
+    const configured = { ...gateway, models: [{ modelId: 'preview', modelKind: 'chat', contextWindow: 128_000 }, { modelId: 'other', modelKind: 'chat', contextWindow: 64_000 }] }
+    const imported = await app.inject({ method: 'POST', url, payload: body(configured) })
+    expect(imported.statusCode, imported.body).toBe(200)
+    const id = imported.json().data.gateways[0].created[0].id
+    const list = async () => (await app.inject('/api/v1/models')).json().data
+    expect((await list()).find((model: { id: string }) => model.id === id)).toMatchObject({ capabilityOverrides: { contextWindow: 128_000 }, resolvedCapabilities: { contextWindow: 128_000 } })
+    const edited = await app.inject({ method: 'PUT', url: `/api/v1/models/${id}`, payload: { capabilityOverrides: { contextWindow: 256_000 } } })
+    expect(edited.statusCode, edited.body).toBe(200)
+    expect(edited.json().data.capabilityOverrides).toEqual({ contextWindow: 256_000 })
+    const legacy = await app.inject({ method: 'PUT', url: `/api/v1/models/${id}`, payload: { capabilities: { contextWindow: 200_000 } } })
+    expect(legacy.statusCode, legacy.body).toBe(200)
+    expect(legacy.json().data.capabilityOverrides).toEqual({ contextWindow: 200_000 })
+    await app.close(); await closeDb(); app = await openApp()
+    const cleared = await app.inject({ method: 'PUT', url: `/api/v1/models/${id}`, payload: { capabilityOverrides: { contextWindow: null } } })
+    expect(cleared.statusCode, cleared.body).toBe(200)
+    expect(cleared.json().data.capabilityOverrides).toEqual({})
+    expect(cleared.json().data.resolvedCapabilities.contextWindow).not.toBe(200_000)
+    expect((await list()).find((model: { id: string }) => model.id === id).capabilityOverrides).toEqual({})
+  })
+
+  it.each([0, -1, 1.5, Number.MAX_SAFE_INTEGER + 1, '128000', null, true])('rejects invalid imported contextWindow %j', async contextWindow => {
+    const configured = { ...gateway, models: [{ modelId: 'preview', modelKind: 'chat', contextWindow }] }
+    expect(() => parseModelGatewayDocument(body(configured).document)).toThrow(ModelGatewayError)
+    const response = await app.inject({ method: 'POST', url, payload: body(configured) })
+    expect(response.statusCode).toBe(400)
+    expect(response.json()).toMatchObject({ code: 40001, data: { reason: 'INVALID_GATEWAY_CONFIG' } })
+    expect(response.json().message).toContain('contextWindow')
+  })
+
+  it('rejects non-chat models and non-whitelisted gateway updates without changing the model', async () => {
+    const configured = { ...gateway, models: [{ modelId: 'preview', modelKind: 'chat', contextWindow: 128_000 }, { modelId: 'gpt-image-1', modelKind: 'image' }] }
+    const imported = await app.inject({ method: 'POST', url, payload: { ...body(configured), models: { work: ['preview', 'gpt-image-1'] } } })
+    expect(imported.statusCode, imported.body).toBe(200)
+    const created = imported.json().data.gateways[0].created
+    const chatId = created.find((model: { modelId: string }) => model.modelId === 'preview').id
+    const imageId = created.find((model: { modelId: string }) => model.modelId === 'gpt-image-1').id
+    const invalid = await app.inject({ method: 'PUT', url: `/api/v1/models/${chatId}`, payload: { capabilityOverrides: { contextWindow: '128000' } } })
+    expect(invalid.statusCode).toBe(400)
+    expect(invalid.json().data.reason).toBe('INVALID_CAPABILITY_OVERRIDES')
+    const nonChat = await app.inject({ method: 'PUT', url: `/api/v1/models/${imageId}`, payload: { capabilityOverrides: { contextWindow: 128_000 } } })
+    expect(nonChat.statusCode).toBe(400)
+    expect(nonChat.json().data.reason).toBe('MODEL_GATEWAY_UNSUPPORTED')
+    for (const payload of [
+      { baseUrl: 'https://other.invalid/v1' },
+      { apiKey: 'synthetic-new-key-1234' },
+      { modelKind: 'chat' },
+      { capabilityOverrides: { parallelTools: true } },
+      { capabilityOverrides: { contextWindow: 64_000 }, baseUrl: gateway.baseUrl },
+      {},
+    ]) {
+      const rejected = await app.inject({ method: 'PUT', url: `/api/v1/models/${chatId}`, payload })
+      expect(rejected.statusCode, rejected.body).toBe(400)
+      expect(rejected.json().data.reason).toBe('MODEL_GATEWAY_UNSUPPORTED')
+    }
+    const models = (await app.inject('/api/v1/models')).json().data
+    expect(models.find((model: { id: string }) => model.id === chatId).capabilityOverrides).toEqual({ contextWindow: 128_000 })
+    expect(models.find((model: { id: string }) => model.id === imageId).capabilityOverrides).toBeNull()
+  })
+
+  it('imports and updates chat gateway maxOutputTokens, core toggles, defaults and extraParams cleanly', async () => {
+    const configured = {
+      ...gateway,
+      models: [{
+        modelId: 'preview',
+        modelKind: 'chat',
+        contextWindow: 200_000,
+        maxOutputTokens: 64_000,
+        capabilities: { vision: true, thinking: true, toolCalling: true, streamUsage: false },
+        defaultTemperature: 0.3,
+        defaultReasoningEffort: 'low',
+        extraParams: { top_p: 0.9, seed: 42 },
+      }],
+    }
+    const imported = await app.inject({ method: 'POST', url, payload: body(configured) })
+    expect(imported.statusCode, imported.body).toBe(200)
+    const id = imported.json().data.gateways[0].created[0].id
+    const list = async () => (await app.inject('/api/v1/models')).json().data
+    expect((await list()).find((model: { id: string }) => model.id === id).capabilityOverrides).toEqual({
+      contextWindow: 200_000,
+      maxOutputTokens: 64_000,
+      vision: true,
+      thinking: true,
+      toolCalling: true,
+      streamUsage: false,
+      defaultTemperature: 0.3,
+      defaultReasoningEffort: 'low',
+      extraParams: { top_p: 0.9, seed: 42 },
+    })
+
+    // Replacing extraParams must drop removed keys (no stale RFC 7396 recursive merge residue).
+    const updated = await app.inject({
+      method: 'PUT',
+      url: `/api/v1/models/${id}`,
+      payload: {
+        capabilityOverrides: {
+          maxOutputTokens: 32_000,
+          thinking: false,
+          defaultTemperature: 0.7,
+          defaultReasoningEffort: 'high',
+          extraParams: { presence_penalty: 0.2 },
+        },
+      },
+    })
+    expect(updated.statusCode, updated.body).toBe(200)
+    expect(updated.json().data.capabilityOverrides).toEqual({
+      contextWindow: 200_000,
+      maxOutputTokens: 32_000,
+      vision: true,
+      thinking: false,
+      toolCalling: true,
+      streamUsage: false,
+      defaultTemperature: 0.7,
+      defaultReasoningEffort: 'high',
+      extraParams: { presence_penalty: 0.2 },
+    })
+
+    const cleared = await app.inject({
+      method: 'PUT',
+      url: `/api/v1/models/${id}`,
+      payload: {
+        capabilityOverrides: {
+          maxOutputTokens: null,
+          defaultTemperature: null,
+          defaultReasoningEffort: null,
+          extraParams: null,
+        },
+      },
+    })
+    expect(cleared.statusCode, cleared.body).toBe(200)
+    expect(cleared.json().data.capabilityOverrides).toEqual({
+      contextWindow: 200_000,
+      vision: true,
+      thinking: false,
+      toolCalling: true,
+      streamUsage: false,
+    })
+  })
+})
+
 // The previous schema had no HTTP policy column. Reuse its identity only when a fresh import matches.
 it('upgrades an existing SQLite gateway without granting consent or changing its identity on read', async () => {
   vi.stubEnv('AETHER_MODEL_STORE', 'sqlite')
@@ -118,7 +272,7 @@ it('upgrades an existing SQLite gateway without granting consent or changing its
     credentials TEXT, updated_at INTEGER, UNIQUE(tenant_id, gateway_key))`)
   await db.execute({ sql: 'INSERT INTO model_gateways VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, 0)',
     args: ['saved-gateway', 'default', gateway.key, gateway.name, gateway.apiFormat, gateway.baseUrl, 'bearer', '[]', 3] })
-  app = openApp()
+  app = await openApp(false)
   const list = await app.inject({ method: 'GET', url: '/api/v1/model-gateways/models' })
   expect(list.statusCode).toBe(200)
   const storedPolicy = async () => (await db.execute("SELECT allow_insecure_http FROM model_gateways WHERE id = 'saved-gateway'")).rows[0].allow_insecure_http

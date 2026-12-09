@@ -7,6 +7,7 @@
  * - 输出包在 <summary>...</summary> 里，解析时按标签提取
  * - temperature 0.3：摘要是事实性任务，不需要发散
  */
+import { randomUUID } from 'node:crypto'
 import type { CompactionArchiveEvidence, Message } from '../agent-context/types.js'
 import type { LLMAdapterOptions } from '../llm-adapter/types.js'
 import { estimateRequestInput } from './finalization.js'
@@ -100,7 +101,7 @@ export function extractSummary(output: string): string {
  * 构造压缩用的 summarizeFn：序列化消息 → 填 6 段模板 → 调 LLM → 提取 <summary>。
  * 供循环内自动压缩与回合结束后的自动维护共用，保持摘要质量一致。
  */
-export function buildCompactSummarizeFn(llm: CompactLLM, options: Pick<LLMAdapterOptions, 'signal' | 'onRequestAttempt'> & {
+export function buildCompactSummarizeFn(llm: CompactLLM, options: Pick<LLMAdapterOptions, 'signal' | 'onRequestAttempt' | 'telemetryContext'> & {
   contextWindow?: number; maxOutputTokens?: number; archiveAvailable?: boolean
 } = {}): (messages: Message[], evidence?: CompactionArchiveEvidence) => Promise<string> {
   return async (messages: Message[], evidence?: CompactionArchiveEvidence): Promise<string> => {
@@ -122,7 +123,8 @@ export function buildCompactSummarizeFn(llm: CompactLLM, options: Pick<LLMAdapte
     const invoke = llm.complete ?? llm.chat
     if (!invoke) throw new Error('LLM adapter has no complete/chat method')
     const raw = await invoke.call(llm, [prompt], { temperature: 0.3, maxTokens, thinkingEnabled: false, contextWindow: options.contextWindow, requestInputTokenEstimate,
-      ...(llm.model ? { model: llm.model } : {}), signal: options.signal, onRequestAttempt: options.onRequestAttempt })
+      ...(llm.model ? { model: llm.model } : {}), signal: options.signal, onRequestAttempt: options.onRequestAttempt,
+      telemetryContext: { ...options.telemetryContext, actor: 'compaction', requestKind: 'compaction', logicalRequestId: randomUUID() } })
     const text =
       typeof raw === 'string'
         ? raw
@@ -134,7 +136,7 @@ export function buildCompactSummarizeFn(llm: CompactLLM, options: Pick<LLMAdapte
 }
 
 /** Hierarchical reduction visits every character; prior digests are reduced rather than nested verbatim. */
-async function summarizeArchived(llm: CompactLLM, messages: Message[], options: Pick<LLMAdapterOptions, 'signal' | 'onRequestAttempt'> & {
+async function summarizeArchived(llm: CompactLLM, messages: Message[], options: Pick<LLMAdapterOptions, 'signal' | 'onRequestAttempt' | 'telemetryContext'> & {
   contextWindow?: number; maxOutputTokens?: number
 }, evidence?: CompactionArchiveEvidence): Promise<string> {
   const window = options.contextWindow ?? 100_000
@@ -162,6 +164,7 @@ async function summarizeArchived(llm: CompactLLM, messages: Message[], options: 
     // on hidden thinking. Compaction is factual reduction, so disable optional
     // thinking. Fixed-thinking gateways can still return length with no content;
     // one retry gives their reasoning more space without enlarging the digest.
+    const pageLogicalRequestId = randomUUID()
     for (let attempt = 0; attempt < 2; attempt++) {
       options.signal?.throwIfAborted()
       const wireMaxTokens = attempt === 0 ? maxTokens
@@ -169,7 +172,8 @@ async function summarizeArchived(llm: CompactLLM, messages: Message[], options: 
       if (wireMaxTokens <= 0) break
       const raw = await invoke.call(llm, [prompt], { temperature: 0.3, maxTokens: wireMaxTokens, thinkingEnabled: false,
         contextWindow: window, requestInputTokenEstimate,
-        ...(llm.model ? { model: llm.model } : {}), signal: options.signal, onRequestAttempt: options.onRequestAttempt })
+        ...(llm.model ? { model: llm.model } : {}), signal: options.signal, onRequestAttempt: options.onRequestAttempt,
+        telemetryContext: { ...options.telemetryContext, actor: 'compaction', requestKind: 'compaction', logicalRequestId: pageLogicalRequestId } })
       const text = typeof raw === 'string' ? raw : typeof (raw as { content?: unknown })?.content === 'string' ? (raw as { content: string }).content : JSON.stringify(raw)
       const digest = extractSummary(text)
       if (digest) return digest

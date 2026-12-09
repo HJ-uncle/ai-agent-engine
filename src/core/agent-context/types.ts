@@ -49,6 +49,13 @@ export interface Message {
 
 // ─── Tool Types ────────────────────────────────────────────────────────────────
 
+export interface ToolOutcomeMetadata extends Record<string, unknown> {
+  deferred?: boolean
+  waitingReason?: 'batch_waiting'
+  notExecuted?: boolean
+  notExecutedReason?: ToolNotExecutedReason
+}
+
 export interface ToolResult {
   success: boolean
   output: string
@@ -62,7 +69,7 @@ export interface ToolResult {
    * ReAct loop 会据此向客户端发 __file_change__ 帧，驱动 diff 视图与改动确认面板。
    * 结构见 storage/changes（FileChange），此处用 Record 避免核心类型反向依赖存储层。
    */
-  metadata?: Record<string, unknown>
+  metadata?: ToolOutcomeMetadata
   change?: Record<string, unknown>
   /** Commands can produce several independently reviewable file receipts. */
   changes?: Record<string, unknown>[]
@@ -75,6 +82,17 @@ export interface PendingAction {
 
 export type ToolOutcomeStatus = 'succeeded' | 'failed' | 'cancelled' | 'interrupted' | 'waiting'
 export type ToolExecutionMode = 'readonly' | 'subagent' | 'serial'
+export type ToolNotExecutedReason = 'sibling_rejected' | 'user_input_pending' | 'run_cancelled' | 'run_ended'
+
+/** Unstarted siblings retain their original invocation across a parked attempt. */
+export interface DeferredToolCall {
+  toolCall: ToolCall
+  messageId: string
+  batchIndex: number
+  parkedAttemptId?: string
+}
+
+export type PendingBatchCommit = (pending: Pending[], deferredToolCalls?: DeferredToolCall[]) => void | Promise<void>
 
 /** Durable user interaction. requestId is the original toolCallId. */
 export interface Pending {
@@ -366,7 +384,7 @@ export interface AgentContext {
   /** Candidate notification is separate from the answerable durable commit. */
   commitPending?: (pending: Pending) => void | Promise<void>
   /** Atomic batch commit when multiple calls in one batch wait for user input. */
-  commitPendingBatch?: (pending: Pending[]) => void | Promise<void>
+  commitPendingBatch?: PendingBatchCommit
   /** A current trusted HTTP authority snapshot; not persisted in continuation profiles. */
   browserAuthority?: import('../browser-authority.js').BrowserHostAuthority
   /** Native host routing uses server authentication; never accept this from model/user args. */
@@ -382,9 +400,10 @@ export interface AgentContext {
   userMessageId?: string
   assistantMessageId?: string
   onPending?: (pending: Pending) => void | Promise<void>
-  onPendingBatch?: (pending: Pending[]) => void | Promise<void>
+  onPendingBatch?: PendingBatchCommit
   resumeToolCall?: ResumeToolCall
   resumeToolCalls?: ResumeToolCall[]
+  resumeDeferredToolCalls?: DeferredToolCall[]
   approvedToolCallId?: string
   cwd?: string
   projectRoot?: string
@@ -443,7 +462,7 @@ export interface CreateAgentContextOptions {
   executionAttemptId?: string
   executionContinuation?: Readonly<ExecutionContinuation>
   commitPending?: (pending: Pending) => void | Promise<void>
-  commitPendingBatch?: (pending: Pending[]) => void | Promise<void>
+  commitPendingBatch?: PendingBatchCommit
   browserAuthority?: import('../browser-authority.js').BrowserHostAuthority
   browserPrincipal?: Readonly<BrowserPrincipal>
   managementPrincipal?: Readonly<AuthContext>
@@ -454,9 +473,10 @@ export interface CreateAgentContextOptions {
   userMessageId?: string
   assistantMessageId?: string
   onPending?: (pending: Pending) => void | Promise<void>
-  onPendingBatch?: (pending: Pending[]) => void | Promise<void>
+  onPendingBatch?: PendingBatchCommit
   resumeToolCall?: ResumeToolCall
   resumeToolCalls?: ResumeToolCall[]
+  resumeDeferredToolCalls?: DeferredToolCall[]
   approvedToolCallId?: string
   cwd?: string
   projectRoot?: string

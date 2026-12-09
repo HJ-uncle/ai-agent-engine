@@ -1,3 +1,4 @@
+import { randomUUID } from 'node:crypto'
 import { deduplicateMemories, memoryContexts, memoryWriteScope } from './policy.js'
 import { SQLiteMemoryManager } from '../../storage/memory/memory-manager.js'
 import { createLLMAdapterWithDbConfig, type LLMAdapter, type LLMAdapterOptions } from '../../core/llm-adapter/index.js'
@@ -11,8 +12,22 @@ import { trackMemoryExtraction, type MemoryExtractionTracker } from '../../stora
 import { throwIfAborted } from '../../core/utils/abort.js'
 import { memoryRequestTokenBudget } from '../../core/memory-request-context.js'
 
-function utilityRequestOptions(llm: LLMCredentials, stage: MemoryRequestStage): Pick<LLMAdapterOptions, 'signal' | 'onRequestAttempt'> {
-  return { signal: llm.signal, ...(llm.onRequestAttempt ? { onRequestAttempt: event => llm.onRequestAttempt!({ ...event, stage }) } : {}) }
+function utilityRequestOptions(
+  llm: LLMCredentials,
+  stage: MemoryRequestStage,
+  sessionId?: string,
+): Pick<LLMAdapterOptions, 'signal' | 'onRequestAttempt' | 'telemetryContext'> {
+  return {
+    signal: llm.signal,
+    ...(llm.onRequestAttempt ? { onRequestAttempt: event => llm.onRequestAttempt!({ ...event, stage }) } : {}),
+    telemetryContext: {
+      ...llm.telemetryContext,
+      ...(sessionId && !llm.telemetryContext?.sessionId ? { sessionId } : {}),
+      actor: stage,
+      requestKind: stage,
+      logicalRequestId: randomUUID(),
+    },
+  }
 }
 
 type RecallContext = { sessionId?: string; scope?: MemoryScope; scopes?: readonly MemoryScope[] }
@@ -255,7 +270,7 @@ export async function extractAndStoreMemories(opts: {
     for (let index = 0; index < chunks.prompts.length; index++) try {
       const messages: Message[] = [{ role: 'user', content: chunks.prompts[index], createdAt: Date.now() }]
       const completeOpts: LLMAdapterOptions = {
-        ...utilityRequestOptions(opts.llm, 'memory_extraction'),
+        ...utilityRequestOptions(opts.llm, 'memory_extraction', opts.sessionId),
         model: opts.llm.model || adapter.model,
         temperature: 0.1,
         thinkingEnabled: false,
@@ -423,12 +438,12 @@ export async function extractAndStoreMemories(opts: {
 /**
  * 核心检索路由：通过大模型分析用户输入，并构建三脑架构所需的查询上下文
  */
-async function analyzeQueryIntent(query: string, adapter: LLMAdapter, llm: LLMCredentials): Promise<string> {
+async function analyzeQueryIntent(query: string, adapter: LLMAdapter, llm: LLMCredentials, sessionId?: string): Promise<string> {
   const prompt = ROUTER_SYSTEM_PROMPT.replace('{query}', query)
   try {
     const res = await adapter.complete(
-      [{ role: 'user', content: prompt, createdAt: Date.now() }], 
-      { ...utilityRequestOptions(llm, 'memory_recall'), model: adapter.model, temperature: 0.1, maxTokens: 100, thinkingEnabled: false }
+      [{ role: 'user', content: prompt, createdAt: Date.now() }],
+      { ...utilityRequestOptions(llm, 'memory_recall', sessionId), model: adapter.model, temperature: 0.1, maxTokens: 100, thinkingEnabled: false }
     )
     return res.content.trim()
   } catch (err) {
@@ -512,7 +527,7 @@ export async function buildMemoryRecallBlock(
         provider: llm.provider,
         apiFormat: llm.apiFormat,
       })
-      aiQuery = await analyzeQueryIntent(query, adapter, llm)
+      aiQuery = await analyzeQueryIntent(query, adapter, llm, memoryContext?.sessionId)
     } catch (err) {
       throwIfAborted(llm.signal)
       aiQuery = query

@@ -71,6 +71,43 @@ export interface RequestAttemptUsage {
 
 /** Local final-wire observation, not provider receipt or permission state. */
 export type RequestDispatchStage = 'normal' | 'finalization' | 'unknown'
+export type RequestTelemetryActor = 'main' | 'subagent' | 'compaction' | 'memory_recall' | 'memory_extraction' | 'unknown'
+export type RequestTelemetryKind = 'normal' | 'finalization' | 'compaction' | 'memory_recall' | 'memory_extraction' | 'unknown'
+
+/** Non-wire attribution metadata for opt-in cache diagnostics; never sent to providers. */
+export interface RequestTelemetryContext {
+  rootRunId?: string
+  turnId?: string
+  sessionId?: string
+  actor?: RequestTelemetryActor
+  subagentRunId?: string
+  logicalRequestId?: string
+  logicalStep?: number
+  requestKind?: RequestTelemetryKind
+}
+
+export type RawCounterState = 'reported_nonzero' | 'reported_zero' | 'absent'
+
+export interface RawCounterObservation {
+  state: RawCounterState
+  value: number | null
+  field: string | null
+}
+
+/** Provider usage captured before missing counters are defaulted to zero. */
+export interface RawUsageObservation {
+  protocol: 'openai-chat' | 'openai-responses' | 'anthropic' | 'ollama'
+  source: 'provider_reported' | 'missing'
+  responseModel?: string
+  providerRequestId?: string
+  input: RawCounterObservation
+  output: RawCounterObservation
+  cacheRead: RawCounterObservation
+  cacheWrite: RawCounterObservation
+  providerCacheMiss: RawCounterObservation
+  reasoning: RawCounterObservation
+}
+
 interface RequestDispatchDiagnosticFields {
   availability: 'captured' | 'unavailable'
   requestStage: RequestDispatchStage
@@ -132,6 +169,8 @@ export interface LLMAdapterOptions {
   onRequestAttempt?: (event: LLMRequestAttemptEvent) => void | Promise<void>
   /** Set by the request loop; utility requests remain unknown. Not a wire parameter. */
   requestStage?: RequestDispatchStage
+  /** Non-wire attribution for opt-in cache diagnostics; never serialized to provider requests. */
+  telemetryContext?: RequestTelemetryContext
   /** Rebuilt by prepareRequestContext from final wire parameters before each attempt. */
   requestDispatchDiagnostic?: RequestDispatchDiagnostic
   /** Internal estimate computed from the provider request, for shared budget reservations. */
@@ -143,6 +182,8 @@ export interface LLMAdapterOptions {
   prefix?: string
   /** stream 时是否要求服务端在最后 chunk 中带 usage（默认 true） */
   includeStreamUsage?: boolean
+  /** 经过白名单校验的额外自定义对话请求参数，仅透传非结构/非凭据字段 */
+  extraParams?: Record<string, unknown>
 }
 
 export interface EmbedOptions {

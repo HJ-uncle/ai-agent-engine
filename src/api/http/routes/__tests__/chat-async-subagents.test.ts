@@ -511,4 +511,59 @@ describe.each(['jsonl', 'sqlite'])('%s actual async model tools', backend => {
       expect(new Set(resultIds).size).toBe(resultIds.length)
     }
   })
+  it('orchestrates parallel research, records child IDs in requestContext, collects via all:true without calling subagent_directory', async () => {
+    vi.stubEnv('HISTORY_BACKEND', backend)
+    preloadOrchestration = false
+    let parentCalls = 0
+    const childRunIds: string[] = []
+    vi.spyOn(modelResolver, 'createAdapterFromResolved').mockImplementation(config => ({ provider: 'fixture', model: config.model,
+      countTokens: text => Math.ceil(text.length / 4), complete: async () => { throw new Error('UNEXPECTED_COMPLETION') },
+      async *stream(messages, options) {
+        if (config.model === 'child-orch') {
+          yield { done: true, finishReason: 'stop', content: 'Orchestrated child finding' }
+          return
+        }
+        parentCalls++
+        if (parentCalls === 1) {
+          const toolNames = options?.tools?.map(t => t.name) ?? []
+          expect(toolNames).toContain('subagent_start')
+          expect(toolNames).not.toContain('subagent_directory')
+          yield { done: true, finishReason: 'tool_calls', toolCalls: [
+            { id: 'orch-start-1', index: 0, name: 'subagent_start', args: JSON.stringify({ task: 'Audit module A', description: 'Module A', model: 'child-orch' }) },
+            { id: 'orch-start-2', index: 1, name: 'subagent_start', args: JSON.stringify({ task: 'Audit module B', description: 'Module B', model: 'child-orch' }) },
+          ] }
+        } else if (parentCalls === 2) {
+          const toolNames = options?.tools?.map(t => t.name) ?? []
+          expect(toolNames).toEqual(expect.arrayContaining(['subagent_wait', 'subagent_cancel', 'subagent_send', 'subagent_followup']))
+          expect(toolNames).not.toContain('subagent_directory')
+          for (const id of ['orch-start-1', 'orch-start-2']) {
+            const admitted = JSON.parse(String(messages.find(m => m.role === 'tool' && m.toolCallId === id)!.content))
+            childRunIds.push(admitted.runId)
+            expect(options?.requestContext).toContain(admitted.runId)
+            expect(options?.requestContext).toContain(admitted.childSessionId)
+          }
+          yield { done: true, finishReason: 'tool_calls', toolCalls: [
+            { id: 'orch-wait-all', index: 0, name: 'subagent_wait', args: JSON.stringify({ all: true, timeoutMs: 30000 }) },
+          ] }
+        } else {
+          expect(parentCalls).toBe(3)
+          const waitReceipt = JSON.parse(String(messages.find(m => m.role === 'tool' && m.toolCallId === 'orch-wait-all')!.content))
+          expect(waitReceipt.state).toBe('completed')
+          expect(waitReceipt.runs.map((r: any) => r.runId).sort()).toEqual([...childRunIds].sort())
+          yield { done: true, finishReason: 'stop', content: 'All orchestrated child findings merged.' }
+        }
+      },
+    }))
+    await app.register(chatRoutes)
+    const response = await app.inject({
+      method: 'POST', url: '/chat', headers,
+      payload: {
+        sessionId: 'orch-no-directory', message: 'Run two parallel audits', model: 'root-orch',
+        workspacePaths: [directory], memoryScope: 'off', thinkingMode: false, skills: [], mcpServers: [], knowledgeBases: [],
+      },
+    })
+    expect(response.statusCode, response.body).toBe(200)
+    expect(response.body).toContain('All orchestrated child findings merged.')
+    expect(parentCalls).toBe(3)
+  })
 })

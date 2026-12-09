@@ -9,12 +9,13 @@ import { ModelIdentityConflictError, ModelsStore, type ModelConfig, type ModelFo
 import { ModelCredentialError, ModelCredentialMissingError } from '../../../utils/encryption.js'
 import type { ModelCatalogEntry } from '../../../storage/models/credential-view.js'
 import { success, fail } from '../response.js'
-import { createLLMAdapter } from '../../../core/llm-adapter/factory.js'
+import { createConnectionTestAdapter } from '../../../core/llm-adapter/factory.js'
 import { resolveCapabilities, type ModelCapabilities } from '../../../core/model-capabilities/index.js'
-import { capabilityPatchFromInput, mergeCapabilityOverrides, type CapabilityOverridePatch } from '../../../core/model-capabilities/overrides.js'
+import { capabilityPatchFromInput, GATEWAY_CHAT_CAPABILITY_OVERRIDE_KEYS, mergeCapabilityOverrides, type CapabilityOverridePatch } from '../../../core/model-capabilities/overrides.js'
 import { effectiveContextWindow } from '../../../core/context-budget.js'
 import { normalizeApiFormat, usesNativeOllama, type ApiFormat } from '../../../core/llm-adapter/protocol.js'
 import { ModelGatewayStore, resolveModelGatewayCredential } from '../../../storage/models/model-gateways.js'
+import { ModelGatewayError } from '../../../core/model-gateways/contract.js'
 
 type ApiFormatInput = ApiFormat | null | ''
 
@@ -61,6 +62,7 @@ function modelReadFailure(error: unknown, request: FastifyRequest, reply: Fastif
 }
 
 function modelWriteFailure(error: unknown, request: FastifyRequest, reply: FastifyReply) {
+  if (error instanceof ModelGatewayError && error.code === 'MODEL_GATEWAY_UNSUPPORTED') return reply.code(400).send(fail(40001, error.message, { reason: error.code }))
   if (error instanceof ImageHostModelError || error instanceof ImageRequestHeaderError || error instanceof MediaModelConfigError) return reply.code(400).send(fail(40001, error.message))
   if (error instanceof ModelCredentialError) return modelReadFailure(error, request, reply)
   if (error instanceof ModelIdentityConflictError) {
@@ -231,6 +233,25 @@ export async function modelsRoutes(fastify: FastifyInstance) {
       const tenantId = getTenantId(request)
       const { id } = request.params
       const data = request.body
+      const gatewayStore = new ModelGatewayStore()
+      let gatewayModel: ModelConfig | null = null
+      try { gatewayModel = await gatewayStore.getModelById(id, tenantId) }
+      catch (error) { return modelReadFailure(error, request, reply) }
+      if (gatewayModel) {
+        if (modelKindOf(gatewayModel) !== 'chat') return reply.code(400).send(fail(40001, '只有 chat 模型可以设置能力与参数配置。', { reason: 'MODEL_GATEWAY_UNSUPPORTED' }))
+        let patch: CapabilityOverridePatch | null | undefined
+        try { patch = capabilityPatchFromInput(data) }
+        catch (error) { return reply.code(400).send(fail(40001, error instanceof Error ? error.message : 'Invalid capability overrides', { reason: 'INVALID_CAPABILITY_OVERRIDES' })) }
+        const patchKeys = patch ? Object.keys(patch) : []
+        if (!patch || !patchKeys.length || Object.keys(data).some(key => key !== 'capabilities' && key !== 'capabilityOverrides')
+          || patchKeys.some(key => !GATEWAY_CHAT_CAPABILITY_OVERRIDE_KEYS.has(key as keyof ModelCapabilities))) {
+          return reply.code(400).send(fail(40001, '网关模型仅支持更新对话能力与推理参数（上下文窗口、最大输出、能力开关、默认温度、默认推理强度与额外参数）；地址和凭据由所属网关管理。', { reason: 'MODEL_GATEWAY_UNSUPPORTED' }))
+        }
+        try {
+          const updated = await gatewayStore.updateCapabilities(id, tenantId, patch)
+          return reply.code(200).send(success(presentModel(updated!)))
+        } catch (error) { return modelWriteFailure(error, request, reply) }
+      }
       let modelKind: ModelKind | undefined
       try {
         modelKind = checkedModelKind(data.modelKind)
@@ -380,26 +401,68 @@ export async function modelsRoutes(fastify: FastifyInstance) {
         }
         return reply.code(200).send(success(probe))
       }
-      const response = await createLLMAdapter({
+      const adapter = createConnectionTestAdapter({
         provider,
         model: modelId,
         apiKey,
         baseUrl,
         apiFormat,
         extraHeaders: gatewayCredential?.extraHeaders,
-      }).complete([{ role: 'user', content: 'Say "hello" and nothing else.' }])
-      if (!response.content?.trim() && !response.toolCalls?.length) throw new Error('模型返回了空响应，无法确认连接可用。')
+      })
+      const CONNECTION_TEST_TIMEOUT_MS = 90_000
+      const abort = new AbortController()
+      let timedOut = false
+      const timeout = setTimeout(() => {
+        timedOut = true
+        abort.abort(new Error(`模型连接测试超时（${CONNECTION_TEST_TIMEOUT_MS / 1000}s），请检查上游响应速度或稍后重试。`))
+      }, CONNECTION_TEST_TIMEOUT_MS)
+      const onAbort = () => abort.abort()
+      const onClose = () => { if (!reply.raw.writableEnded) abort.abort() }
+      request.raw.once('aborted', onAbort)
+      reply.raw.once('close', onClose)
+      try {
+        let content = ''
+        let thinkingSupported = false
+        let completed = false
+        const savedCaps = gatewayModel?.capabilities ?? model?.capabilities
+        // Do not clamp maxTokens to a tiny budget: reasoning models bill thinking
+        // tokens against max_output_tokens and otherwise truncate before visible text.
+        for await (const chunk of adapter.stream([{ role: 'user', content: 'Say "hello" and nothing else.' }], {
+          model: modelId,
+          thinkingEnabled: false,
+          signal: abort.signal,
+          ...(savedCaps?.maxOutputTokens !== undefined ? { maxTokens: savedCaps.maxOutputTokens, unboundedOutput: false } : {}),
+          ...(savedCaps?.defaultTemperature !== undefined ? { temperature: savedCaps.defaultTemperature } : {}),
+          ...(savedCaps?.streamUsage === false ? { includeStreamUsage: false } : {}),
+          ...(savedCaps?.extraParams ? { extraParams: savedCaps.extraParams } : {}),
+        })) {
+          content += chunk.content ?? ''
+          thinkingSupported ||= Boolean(chunk.reasoningContent?.trim())
+          if (chunk.done && chunk.finishReason !== 'stop') {
+            throw new Error(chunk.finishReason === 'length' ? '模型流式回复被截断，无法确认连接可用。' : '模型流式回复未正常结束。')
+          }
+          // A terminal event is not an early-exit signal: later transport errors
+          // must still make the connection check fail after text has arrived.
+          if (chunk.done) completed = true
+        }
+        if (!completed) throw new Error('模型流式响应未收到正常结束事件。')
+        if (!content.trim()) throw new Error('模型流式响应没有有效文本，无法确认连接可用。')
 
-      const latency = Date.now() - start
-      if (isTestingSavedRecordUnchanged) {
-        await recordModelVerification(tenantId, id, 'live_tested', 'chat-completion')
+        const latency = Date.now() - start
+        if (isTestingSavedRecordUnchanged) {
+          await recordModelVerification(tenantId, id, 'live_tested', 'chat-stream')
+        }
+        return reply.code(200).send(success({ latency, thinkingSupported, success: true }))
+      } catch (streamErr) {
+        if (timedOut) {
+          throw new Error(`模型连接测试超时（${CONNECTION_TEST_TIMEOUT_MS / 1000}s），请检查上游响应速度或稍后重试。`)
+        }
+        throw streamErr
+      } finally {
+        clearTimeout(timeout)
+        request.raw.off('aborted', onAbort)
+        reply.raw.off('close', onClose)
       }
-
-      return reply.code(200).send(success({
-        latency,
-        thinkingSupported: !!response.reasoningContent,
-        success: true
-      }))
     } catch (err: any) {
       if (err instanceof ImageMetadataUnavailableError) return reply.code(200).send(success({ success: false, verification: 'unverified', error: err.message }))
       if (modelKind === 'image') {

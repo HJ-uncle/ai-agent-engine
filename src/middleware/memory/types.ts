@@ -1,6 +1,6 @@
 import type { MemoryNodeType, MemoryScope } from '../../storage/memory/types.js'
 import type { ApiFormat } from '../../core/llm-adapter/protocol.js'
-import type { LLMRequestAttemptEvent } from '../../core/llm-adapter/types.js'
+import type { LLMRequestAttemptEvent, RequestTelemetryContext } from '../../core/llm-adapter/types.js'
 
 export type MemoryRequestStage = 'memory_recall' | 'memory_extraction'
 export type MemoryRequestAttemptEvent = LLMRequestAttemptEvent & { stage: MemoryRequestStage }
@@ -38,4 +38,6 @@ export interface LLMCredentials {
   signal?: AbortSignal
   /** Includes utility usage without changing the provider's original counters. */
   onRequestAttempt?: (event: MemoryRequestAttemptEvent) => void | Promise<void>
+  /** Non-wire attribution metadata for opt-in cache diagnostics. */
+  telemetryContext?: RequestTelemetryContext
 }

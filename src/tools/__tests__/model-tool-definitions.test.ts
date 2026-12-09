@@ -341,6 +341,7 @@ describe('compact builtin model definitions', () => {
     "owned tasks",
     "runId",
     "runIds",
+    "all:true",
     "one shared deadline",
     "result projection and ticket joined",
     "not success",
@@ -349,6 +350,8 @@ describe('compact builtin model definitions', () => {
   ],
   "subagent_cancel": [
     "exact runId",
+    "runIds",
+    "all:true",
     "cleanup and durable result",
     "not termination"
   ],

@@ -1,5 +1,6 @@
 import { checkedImageHostModel, modelKindOf, type ModelKind } from '../model-kind.js'
 import { imageHeaderLimit, requestHeaderName, requestHeaderValue } from '../image-generation/request-headers.js'
+import { parseCapabilityOverridePatch } from '../model-capabilities/overrides.js'
 
 export const MODEL_GATEWAY_FILE_LIMIT_BYTES = 512 * 1024
 export const MODEL_GATEWAY_LIMIT = 32
@@ -32,6 +33,18 @@ export interface ModelGatewayInput {
     modelKind?: ModelKind
     imageHostModel?: string | null
     displayName?: string
+    /** Explicit token capacity; omission preserves an existing model's overrides. */
+    contextWindow?: number
+    maxOutputTokens?: number
+    capabilities?: {
+      vision?: boolean
+      thinking?: boolean
+      toolCalling?: boolean
+      streamUsage?: boolean
+    }
+    defaultTemperature?: number
+    defaultReasoningEffort?: 'low' | 'medium' | 'high'
+    extraParams?: Record<string, unknown>
   }>
 }
 
@@ -70,7 +83,8 @@ const objectKeys = {
   root: ['kind', 'schemaVersion', 'gateways'],
   gateway: ['key', 'name', 'apiFormat', 'baseUrl', 'allowInsecureHttp', 'auth', 'models'],
   auth: ['type', 'requiredHeaders'],
-  model: ['modelId', 'displayName', 'modelKind', 'imageHostModel'],
+  model: ['modelId', 'displayName', 'modelKind', 'imageHostModel', 'contextWindow', 'maxOutputTokens', 'capabilities', 'defaultTemperature', 'defaultReasoningEffort', 'extraParams'],
+  modelCapabilities: ['vision', 'thinking', 'toolCalling', 'streamUsage'],
 }
 
 function object(value: unknown, allowed: string[], path: string): Record<string, unknown> {
@@ -150,10 +164,77 @@ export function normalizeGateway(value: unknown, index = 0): ModelGatewayInput {
       throw new ModelGatewayError('INVALID_GATEWAY_CONFIG', '填写时须为 1–128 个字符，不能包含控制字符。', `${path}.models[${modelIndex}].displayName`)
     }
     if (model.modelKind !== undefined && model.modelKind !== 'image' && model.modelKind !== 'chat' && model.modelKind !== 'video' && model.modelKind !== 'audio') throw new ModelGatewayError('INVALID_GATEWAY_CONFIG', '模型用途必须是 chat、image、video 或 audio。', `${path}.models[${modelIndex}].modelKind`)
+    if (Object.hasOwn(model, 'contextWindow')) {
+      try {
+        if (model.contextWindow === null) throw new Error('Import requires a numeric token capacity')
+        parseCapabilityOverridePatch({ contextWindow: model.contextWindow })
+      }
+      catch { throw new ModelGatewayError('INVALID_GATEWAY_CONFIG', '上下文窗口必须是 token 安全整数且大于 0。', `${path}.models[${modelIndex}].contextWindow`) }
+      if (modelKindOf({ modelId, modelKind: model.modelKind }) !== 'chat') throw new ModelGatewayError('INVALID_GATEWAY_CONFIG', '只有 chat 模型可以设置上下文窗口。', `${path}.models[${modelIndex}].contextWindow`)
+    }
+    if (Object.hasOwn(model, 'maxOutputTokens')) {
+      try {
+        if (model.maxOutputTokens === null) throw new Error('Import requires a numeric output token limit')
+        parseCapabilityOverridePatch({ maxOutputTokens: model.maxOutputTokens })
+      }
+      catch { throw new ModelGatewayError('INVALID_GATEWAY_CONFIG', '单次最大输出必须是 token 安全整数且大于 0。', `${path}.models[${modelIndex}].maxOutputTokens`) }
+      if (modelKindOf({ modelId, modelKind: model.modelKind }) !== 'chat') throw new ModelGatewayError('INVALID_GATEWAY_CONFIG', '只有 chat 模型可以设置单次最大输出。', `${path}.models[${modelIndex}].maxOutputTokens`)
+    }
+    let modelCapabilities: { vision?: boolean; thinking?: boolean; toolCalling?: boolean; streamUsage?: boolean } | undefined
+    if (Object.hasOwn(model, 'capabilities')) {
+      if (modelKindOf({ modelId, modelKind: model.modelKind }) !== 'chat') throw new ModelGatewayError('INVALID_GATEWAY_CONFIG', '只有 chat 模型可以设置能力开关。', `${path}.models[${modelIndex}].capabilities`)
+      const rawCaps = object(model.capabilities, objectKeys.modelCapabilities, `${path}.models[${modelIndex}].capabilities`)
+      const parsedCaps: { vision?: boolean; thinking?: boolean; toolCalling?: boolean; streamUsage?: boolean } = {}
+      for (const capKey of objectKeys.modelCapabilities as Array<'vision' | 'thinking' | 'toolCalling' | 'streamUsage'>) {
+        if (!Object.hasOwn(rawCaps, capKey)) continue
+        if (typeof rawCaps[capKey] !== 'boolean') {
+          throw new ModelGatewayError('INVALID_GATEWAY_CONFIG', `${capKey} 必须是布尔值。`, `${path}.models[${modelIndex}].capabilities.${capKey}`)
+        }
+        parsedCaps[capKey] = rawCaps[capKey] as boolean
+      }
+      if (Object.keys(parsedCaps).length) modelCapabilities = parsedCaps
+    }
+    if (Object.hasOwn(model, 'defaultTemperature')) {
+      try {
+        if (model.defaultTemperature === null) throw new Error('Import requires a numeric temperature')
+        parseCapabilityOverridePatch({ defaultTemperature: model.defaultTemperature })
+      }
+      catch { throw new ModelGatewayError('INVALID_GATEWAY_CONFIG', '默认温度必须是 0 到 2 之间的数字。', `${path}.models[${modelIndex}].defaultTemperature`) }
+      if (modelKindOf({ modelId, modelKind: model.modelKind }) !== 'chat') throw new ModelGatewayError('INVALID_GATEWAY_CONFIG', '只有 chat 模型可以设置默认温度。', `${path}.models[${modelIndex}].defaultTemperature`)
+    }
+    if (Object.hasOwn(model, 'defaultReasoningEffort')) {
+      try {
+        if (model.defaultReasoningEffort === null) throw new Error('Import requires a reasoning effort value')
+        parseCapabilityOverridePatch({ defaultReasoningEffort: model.defaultReasoningEffort })
+      }
+      catch { throw new ModelGatewayError('INVALID_GATEWAY_CONFIG', '默认推理强度必须是 low、medium 或 high。', `${path}.models[${modelIndex}].defaultReasoningEffort`) }
+      if (modelKindOf({ modelId, modelKind: model.modelKind }) !== 'chat') throw new ModelGatewayError('INVALID_GATEWAY_CONFIG', '只有 chat 模型可以设置默认推理强度。', `${path}.models[${modelIndex}].defaultReasoningEffort`)
+    }
+    let extraParams: Record<string, unknown> | undefined
+    if (Object.hasOwn(model, 'extraParams')) {
+      if (modelKindOf({ modelId, modelKind: model.modelKind }) !== 'chat') throw new ModelGatewayError('INVALID_GATEWAY_CONFIG', '只有 chat 模型可以设置额外请求参数。', `${path}.models[${modelIndex}].extraParams`)
+      try {
+        if (model.extraParams === null) throw new Error('Import requires an extraParams object')
+        const parsed = parseCapabilityOverridePatch({ extraParams: model.extraParams })
+        if (parsed?.extraParams) extraParams = parsed.extraParams
+      }
+      catch (error) { throw new ModelGatewayError('INVALID_GATEWAY_CONFIG', error instanceof Error ? error.message : '额外请求参数无效。', `${path}.models[${modelIndex}].extraParams`) }
+    }
     let imageHostModel: string | null | undefined
     try { imageHostModel = checkedImageHostModel({ modelId, modelKind: model.modelKind }, model.imageHostModel) }
     catch (error) { throw new ModelGatewayError('INVALID_GATEWAY_CONFIG', error instanceof Error ? error.message : '调用模型无效。', `${path}.models[${modelIndex}].imageHostModel`) }
-    return { modelId, ...(imageHostModel !== undefined ? { imageHostModel } : {}), ...(model.modelKind ? { modelKind: model.modelKind } : {}), ...(model.displayName !== undefined ? { displayName: model.displayName.trim() } : {}) }
+    return {
+      modelId,
+      ...(imageHostModel !== undefined ? { imageHostModel } : {}),
+      ...(model.modelKind ? { modelKind: model.modelKind } : {}),
+      ...(model.displayName !== undefined ? { displayName: model.displayName.trim() } : {}),
+      ...(model.contextWindow !== undefined ? { contextWindow: model.contextWindow as number } : {}),
+      ...(model.maxOutputTokens !== undefined ? { maxOutputTokens: model.maxOutputTokens as number } : {}),
+      ...(modelCapabilities ? { capabilities: modelCapabilities } : {}),
+      ...(model.defaultTemperature !== undefined ? { defaultTemperature: model.defaultTemperature as number } : {}),
+      ...(model.defaultReasoningEffort !== undefined ? { defaultReasoningEffort: model.defaultReasoningEffort as 'low' | 'medium' | 'high' } : {}),
+      ...(extraParams ? { extraParams } : {}),
+    }
   })
   return { key: source.key, name, apiFormat: source.apiFormat as ModelGatewayApiFormat, baseUrl: normalizeGatewayBaseUrl(source.baseUrl, `${path}.baseUrl`, source.allowInsecureHttp === true),
     ...(source.allowInsecureHttp ? { allowInsecureHttp: true } : {}),

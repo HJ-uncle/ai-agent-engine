@@ -1,12 +1,17 @@
-import type { Message } from '../../core/agent-context/types.js'
+import type { DeferredToolCall, Message } from '../../core/agent-context/types.js'
 import { isPayloadTooLargeImageMarker } from '../../core/agent-loop/image-history.js'
 import type { RootRun } from '../../storage/root-runs/index.js'
 import { publicHistoryMessage } from './history-projection.js'
+import { publicPending } from '../../core/stream-pipeline/public-pending.js'
 
 type HistoryMessage = Message & { conversationId?: string }
+type RecoverableRun = Omit<RootRun, 'pending' | 'deferredToolCallIds'> & {
+  pending: Array<RootRun['pending'][number] & { parkedAttemptId?: string }>
+  deferredToolCalls?: DeferredToolCall[]
+}
 
 /** Rehydrate the preceding attempts of a retained turn, without replaying execution. */
-export function persistedTurnProjection(history: HistoryMessage[], run: RootRun): Record<string, unknown>[] {
+export function persistedTurnProjection(history: HistoryMessage[], run: RecoverableRun): Record<string, unknown>[] {
   const frames: Record<string, unknown>[] = []
   const usage: Record<string, number> = {}
   let modelId = run.actualModelId
@@ -70,12 +75,27 @@ export function persistedTurnProjection(history: HistoryMessage[], run: RootRun)
       if (message.metadata?.change) frames.push({ fileChange: { ...message.metadata.change, toolCallId: message.toolCallId } })
     }
   }
+  const waitingAttempts = run.status === 'waiting'
+    ? new Set(run.pending.filter(item => item.status === 'pending' && item.parkedAttemptId).map(item => item.parkedAttemptId))
+    : new Set<string>()
+  const deferred = (run.deferredToolCalls ?? []).filter(item => item.parkedAttemptId && waitingAttempts.has(item.parkedAttemptId))
+    .sort((left, right) => left.batchIndex - right.batchIndex)
+  for (const item of deferred) frames.push({
+    toolStart: { name: item.toolCall.name, toolName: item.toolCall.name, toolCallId: item.toolCall.id,
+      args: item.toolCall.args, messageId: item.messageId, rootRunId: run.runId, turnId: run.turnId },
+  }, { toolResult: { toolCallId: item.toolCall.id, name: item.toolCall.name, toolName: item.toolCall.name,
+    output: '', status: 'waiting', metadata: { status: 'waiting', deferred: true, waitingReason: 'batch_waiting' },
+    rootRunId: run.runId, turnId: run.turnId } })
   if (Object.keys(usage).length || modelId) frames.push({ usage: { ...usage,
     ...(contextUsageEstimated === undefined ? {} : { contextUsageEstimated }),
     ...(contextUsageProvisional === undefined ? {} : { contextUsageProvisional }),
     ...(requestInputTokenEstimate === undefined ? {} : { requestInputTokenEstimate }),
     ...(confirmedContext ? { confirmedContext } : {}),
     ...(modelId ? { modelId } : {}), ...(contextModelId ? { contextModelId } : {}) } })
-  frames.push({ run })
+  const { deferredToolCalls: _privateDeferred, ...publicRun } = run
+  frames.push({ run: { ...publicRun, pending: run.pending.map(publicPending),
+    ...(run.status === 'waiting' && deferred.length
+      ? { deferredToolCallIds: deferred.map(item => item.toolCall.id) }
+      : {}) } })
   return frames
 }

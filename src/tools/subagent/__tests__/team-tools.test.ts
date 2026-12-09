@@ -272,6 +272,7 @@ describe('persistent child directory and follow-up', () => {
     await expect(store.listChildSessionsPage('other', 'parent', { cursor: one.nextCursor })).rejects.toThrow('scope mismatch')
     expect((await store.listChildSessionsPage('other', 'parent')).items).toHaveLength(0)
     expect(await buildSubagentTeamContext(parent)).toContain(first.childSessionId)
+    expect(await buildSubagentTeamContext(parent)).toContain('无需再调用subagent_directory')
     await anchor()
     const narrower = path.join(directory, 'narrower'); fs.mkdirSync(narrower)
     manager.bind(parent, narrower)
@@ -420,6 +421,31 @@ describe('persistent child directory and follow-up', () => {
     const outcome = await runner.waitOwned(parent, resumed.runId, { timeoutMs: 3000 })
     expect(outcome, JSON.stringify(outcome)).toMatchObject({ state: 'completed', run: { status: 'succeeded' } })
     expect(resumed.childSessionId).toBe(original.childSessionId); expect(model.histories[0]).toContain('existing canvas API')
+  })
+
+  it('supports subagent_followup by runId for completed and active children with action:started/queued and rejects ambiguous targets', async () => {
+    const original = await seed()
+    await anchor()
+    expect((await subagentFollowupTool.execute({ message: 'missing target' }, parent)).success).toBe(false)
+    expect((await subagentFollowupTool.execute({ childSessionId: original.childSessionId, runId: original.runId, message: 'both' }, parent)).success).toBe(false)
+    expect((await subagentFollowupTool.execute({ runId: 'unknown-run', message: 'missing' }, parent)).success).toBe(false)
+
+    const resumed = await subagentFollowupTool.execute({ runId: original.runId, message: 'Extend chart legend', requestKey: 'by-run-completed' }, parent)
+    expect(resumed.success, resumed.output).toBe(true)
+    const started = JSON.parse(resumed.output)
+    expect(started).toMatchObject({ action: 'started', state: 'admitted', childSessionId: original.childSessionId })
+    expect(started.runId).not.toBe(original.runId)
+    expect(await runner.waitOwned(parent, started.runId, { timeoutMs: 3000 })).toMatchObject({ state: 'completed', run: { status: 'succeeded' } })
+
+    const active = await runtime.admitChild(owners.producerForExecution(parent.executionOwner!), {
+      tenantId: 'team', parentSessionId: 'parent', rootSessionId: 'parent', parentConversationId: parent.turnId!,
+      parentMessageId: 'active-by-run', parentToolCallId: 'active-by-run', task: 'Active run', description: 'Active run',
+      modelId: 'scripted', resumeFromRunId: started.runId,
+    })
+    await anchor()
+    const queued = await subagentFollowupTool.execute({ runId: active.mutation.header.runId, message: 'Add tooltip', requestKey: 'by-run-active' }, parent)
+    expect(queued.success, queued.output).toBe(true)
+    expect(JSON.parse(queued.output)).toMatchObject({ action: 'queued', childSessionId: original.childSessionId })
   })
 })
 

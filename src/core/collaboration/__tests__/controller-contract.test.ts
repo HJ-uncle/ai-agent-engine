@@ -407,7 +407,7 @@ describe.each(['sqlite','jsonl'] as const)('%s authenticated controller consumer
       expect(results).toHaveLength(2)
       for (const result of results) expect(result).toMatchObject(executed.includes(result.toolCallId)
         ? { status: 'succeeded' }
-        : { status: 'interrupted', error: arrival === 'probe-failure' ? 'USER_INPUT_CHECK_FAILED' : 'USER_INPUT_PENDING' })
+        : { status: 'cancelled', error: arrival === 'probe-failure' ? 'USER_INPUT_CHECK_FAILED' : 'USER_INPUT_PENDING' })
       const publicText = frames.filter(frame => !frame.startsWith('\x00')).join('')
       expect(publicText).toContain('Original output prefix. Original output suffix.')
       const stored = await raw.getFullHistory(scope)
@@ -467,7 +467,7 @@ describe.each(['sqlite','jsonl'] as const)('%s authenticated controller consumer
     const results = frames.filter(frame => frame.startsWith('\x00__tool_result__')).map(frame => JSON.parse(frame.slice('\x00__tool_result__'.length)))
     expect(results).toMatchObject([
       { toolCallId: 'control-started', status: kind === 'question' ? 'succeeded' : 'failed' },
-      { toolCallId: 'old-unstarted', status: 'interrupted', error: 'USER_INPUT_PENDING' },
+      { toolCallId: 'old-unstarted', status: 'cancelled', error: 'USER_INPUT_PENDING' },
     ])
     const stored = await raw.getFullHistory(childScope)
     expect(stored.filter(row => row.toolCall).map(row => row.toolCallId)).toEqual(['control-started', 'old-unstarted'])

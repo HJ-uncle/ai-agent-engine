@@ -200,6 +200,11 @@ describe.each(['jsonl', 'sqlite'] as const)('POST /conversation/fork (%s backend
     const t1 = await seedCompletedTurn({ userText: 'turn 1 question', assistantText: 'turn 1 answer', withTool: true, createdAt: 1_700_000_000_000 })
     const t2 = await seedCompletedTurn({ userText: 'turn 2 question', assistantText: 'turn 2 answer', createdAt: 1_700_000_001_000 })
     const t3 = await seedCompletedTurn({ userText: 'turn 3 question', assistantText: 'turn 3 answer', createdAt: 1_700_000_002_000 })
+    const metrics = { schemaVersion: 1 as const, reporter: 'aether-renderer' as const, firstOutputMs: 120, sampleTokens: 36, sampleDurationMs: 900, measuredAt: 1_700_000_001_100 }
+    await rootRunStore.recordOutputMetrics(tenantId, sourceSessionId, t2.run.runId, {
+      firstOutputMs: metrics.firstOutputMs, sampleTokens: metrics.sampleTokens,
+      sampleDurationMs: metrics.sampleDurationMs, measuredAt: metrics.measuredAt,
+    })
 
     // Bind source metadata: agent binding, toolkits, security mode, workspace
     const sessionStore = new SessionStore()
@@ -269,6 +274,7 @@ describe.each(['jsonl', 'sqlite'] as const)('POST /conversation/fork (%s backend
     expect(forkedRuns[1].runId).toBe(body.data.anchor.mappedRunId)
     expect(forkedRuns[1].assistantMessageId).toBe(body.data.anchor.mappedAssistantMessageId)
     expect(forkedRuns[1].turnId).toBe(body.data.anchor.mappedTurnId)
+    expect(forkedRuns[1].outputMetrics).toEqual(metrics)
 
     // Verify copied metadata
     const targetBinding = await sessionStore.getBinding(targetSessionId, tenantId)

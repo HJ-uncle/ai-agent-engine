@@ -144,12 +144,12 @@ describe('one-source system prompt assembly', () => {
     for (const identity of ['childSessionId', 'runId', 'artifactId', 'toolCallId', 'imageIndex']) expect(delivery).toContain(identity)
     const common = buildExecutionProtocol({ list: () => definitions }, 'general')
     const collaborationContracts = {
-      reuse: ['委派先查subagent_directory', '可恢复的旧实例，包括已完成实例', '无关长历史不强行复用'],
+      reuse: ['按需用 subagent_directory', '可恢复的旧实例，包括已完成实例', '无关长历史不强行复用', '禁止用它轮询本轮子代理状态'],
       assignment: ['实际工作区', '独占文件/接口', '已有事实/来源', '必要约束', '验收与短回报要求', '不广播整套需求'],
-      followup: ['运行中补充及完成后继续用subagent_followup', '以新runId的真实结果验收', '旧结果不能代替',
+      followup: ['运行中补充及完成后继续按childSessionId或runId用subagent_followup', '以新runId的真实结果验收', '旧结果不能代替',
         '暂停/取消后的旧消息不构成重新执行授权'],
       wait: ['plan_update.wakeWhen.allSucceeded', 'subagent_start.taskKey', 'A:[1], B:[2,3]', 'their own group is ready',
-        'failures wake for repair', 'awaitDependencies:true', 'without model polling', 'Reuse supplied results', 'verify all delegated results before final'],
+        'failures wake for repair', 'awaitDependencies:true', 'without model polling', 'subagent_wait(runIds/all:true)', 'subagent_cancel(runId/runIds/all:true)', 'Reuse supplied results', 'verify all delegated results before final'],
       result: ['子回报仅给结论', '产物路径/版本', '必要证据', '已验/未验与阻碍', '通常一屏内',
         '不贴源码全文', '主Agent抽查关键约束并集成', '不重做已验证工作'],
     }

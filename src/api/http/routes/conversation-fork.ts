@@ -741,6 +741,7 @@ export async function registerConversationForkRoute(
               ...(run.stopReason !== undefined ? { stopReason: run.stopReason } : {}),
               ...(run.error ? { error: structuredClone(run.error) } : {}),
               ...(run.imageBatch ? { imageBatch: structuredClone(run.imageBatch) } : {}),
+              ...(run.outputMetrics ? { outputMetrics: { ...run.outputMetrics } } : {}),
               pending: [],
               request: structuredClone(run.request ?? {}),
             }

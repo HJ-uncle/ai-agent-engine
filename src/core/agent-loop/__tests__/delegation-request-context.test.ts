@@ -51,13 +51,20 @@ function fixture(offeredNames: string[], catalogueNames = offeredNames) {
 }
 
 describe('delegation decisions at the shared ReAct request boundary', () => {
-  it.each(['subagent_start', 'subagent'])('guides a root with callable %s and reuse discovery', async start => {
-    const f = fixture([start, 'subagent_directory'])
+  it.each(['subagent_start', 'subagent'])('guides a root with callable %s without forcing directory lookups and renders tracked owned runs', async start => {
+    const f = fixture([start])
     const context = buildDelegationRequestContext({ list: f.tools.listForRequest })
     expect(context).toContain(header)
-    expect(context).toContain('subagent_directory')
     expect(context).toContain(start)
     expect(context).toContain('builtinRole=research')
+    expect(context).toContain('无需常规查询 subagent_directory')
+    expect(context).not.toContain('先用 subagent_directory 查可复用实例')
+    const trackedContext = buildDelegationRequestContext({ list: f.tools.listForRequest }, [
+      { runId: 'run-alpha', childSessionId: 'child-alpha', description: 'API audit', state: 'running' },
+    ])
+    expect(trackedContext).toContain('run-alpha')
+    expect(trackedContext).toContain('child-alpha')
+    expect(trackedContext).toContain('勿查 subagent_directory 轮询状态')
     await f.run()
     expect(f.requests).toHaveLength(2)
     for (const request of f.requests) {

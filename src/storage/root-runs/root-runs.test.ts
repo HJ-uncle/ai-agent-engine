@@ -7,6 +7,7 @@ import * as database from '../sqlite/db.js'
 import { RootRunStore } from './index.js'
 import { createConversationHistory } from '../conversation/factory.js'
 import { withHistoryLock, bindHistoryGeneration, invalidateSessionHistory } from '../conversation/serialization.js'
+import type { DeferredToolCall } from '../../core/agent-context/types.js'
 
 let fixture: string
 let db: Client
@@ -29,6 +30,44 @@ const pending = { requestId: 'approve-1', toolCallId: 'approve-1', kind: 'permis
   toolName: 'execute_cmd', args: { command: 'node', args: ['--version'] }, question: 'Run command?' }
 
 describe('durable root run identity and pending claims', () => {
+  it('merges first output with a terminal estimated-token sample and accepts only exact retries', async () => {
+    const run = await store.create('tenant', 'output-metrics', 'model-A', [], {})
+    const first = (await store.recordOutputMetrics('tenant', 'output-metrics', run.runId, { firstOutputMs: 125.5, measuredAt: 1000 }))!
+    expect(first.outputMetrics).toEqual({ schemaVersion: 1, reporter: 'aether-renderer', firstOutputMs: 125.5, measuredAt: 1000 })
+    const retry = (await store.recordOutputMetrics('tenant', 'output-metrics', run.runId, { firstOutputMs: 125.5, measuredAt: 1100 }))!
+    expect(retry).toEqual(first)
+    await store.update('tenant', run.runId, { status: 'succeeded' })
+    const settledVersion = (await store.get('tenant', run.runId))!.version
+    const complete = (await store.recordOutputMetrics('tenant', 'output-metrics', run.runId, {
+      firstOutputMs: 125.5, sampleTokens: 48, sampleDurationMs: 1250, measuredAt: 2000,
+    }))!
+    expect(complete).toMatchObject({ status: 'succeeded', version: settledVersion + 1, outputMetrics: {
+      schemaVersion: 1, reporter: 'aether-renderer', firstOutputMs: 125.5, sampleTokens: 48, sampleDurationMs: 1250, measuredAt: 2000,
+    } })
+    expect((await store.list('tenant', 'output-metrics'))[0].outputMetrics).toEqual(complete.outputMetrics)
+    expect(await store.recordOutputMetrics('tenant', 'output-metrics', run.runId, {
+      firstOutputMs: 125.5, sampleTokens: 48, sampleDurationMs: 1250, measuredAt: 2000,
+    })).toEqual(complete)
+    // A delayed first-output write cannot erase the terminal sample or change measuredAt/version.
+    expect(await store.recordOutputMetrics('tenant', 'output-metrics', run.runId, { firstOutputMs: 125.5, measuredAt: 9999 })).toEqual(complete)
+    await expect(store.recordOutputMetrics('tenant', 'output-metrics', run.runId, { firstOutputMs: 999, measuredAt: 10_000 }))
+      .rejects.toMatchObject({ code: 'OUTPUT_METRICS_CONFLICT' })
+    expect((await store.get('tenant', run.runId))!.outputMetrics).toEqual(complete.outputMetrics)
+  })
+
+  it('isolates output observations by session and run and forgets deleted runs', async () => {
+    const first = await store.create('tenant', 'output-isolation', 'model-A', [], {})
+    const other = await store.create('tenant', 'output-other', 'model-A', [], {})
+    await expect(store.recordOutputMetrics('tenant', 'output-other', first.runId, { firstOutputMs: 1, measuredAt: 2 })).resolves.toBeNull()
+    await expect(store.recordOutputMetrics('other', 'output-isolation', first.runId, { firstOutputMs: 1, measuredAt: 2 })).resolves.toBeNull()
+    await store.recordOutputMetrics('tenant', 'output-isolation', first.runId, { firstOutputMs: 20, measuredAt: 100 })
+    expect((await store.get('tenant', other.runId))!.outputMetrics).toBeUndefined()
+    await expect(store.recordOutputMetrics('tenant', 'output-isolation', first.runId, { sampleTokens: 4, measuredAt: 100 }))
+      .rejects.toMatchObject({ code: 'OUTPUT_METRICS_INVALID' })
+    await store.deleteTurns('tenant', 'output-isolation', [first.turnId])
+    expect(await store.recordOutputMetrics('tenant', 'output-isolation', first.runId, { firstOutputMs: 20, measuredAt: 100 })).toBeNull()
+  })
+
   it('rejects competing turns and assigns distinct stable IDs to repeated user text', async () => {
     const first = await store.create('tenant', 'session', 'model-A', ['workspace-A'], { message: '继续', model: 'model-A' })
     await expect(store.create('tenant', 'session', 'model-B', [], { message: '继续' })).rejects.toThrow('already has')
@@ -239,6 +278,38 @@ describe('durable root run identity and pending claims', () => {
     const secondBatchFinal = await store.answer('tenant', 'multi-pending-session', run.runId, 'ask-3', 'ask-3', 'ask_user', 'X')
     expect(secondBatchFinal.readyToResume).toBe(true)
     expect(secondBatchFinal.batchAnswers.map(item => [item.requestId, item.output])).toEqual([['ask-3', 'X']])
+  })
+  it('keeps original deferred invocations private, resumes the answered batch and survives reopening', async () => {
+    const run = await store.create('tenant', 'deferred-session', 'model-A', [], {})
+    const attempt = (await store.get('tenant', run.runId))!.attemptId
+    const original: DeferredToolCall = { toolCall: { id: 'next', name: 'run_command', args: { original: 'preserved' } }, messageId: 'next-message', batchIndex: 4 }
+    await store.pending('tenant', run.runId, pending, undefined, [original])
+    expect(await store.get('tenant', run.runId)).toMatchObject({ deferredToolCalls: [{ ...original, parkedAttemptId: attempt }] })
+    expect(await store.latest('tenant', 'deferred-session')).toMatchObject({ deferredToolCallIds: ['next'] })
+    expect((await store.latest('tenant', 'deferred-session'))).not.toHaveProperty('deferredToolCalls')
+    expect(await createConversationHistory().getFullHistory({ tenantId: 'tenant', sessionId: 'deferred-session' })).toEqual([])
+
+    db.close()
+    db = createClient({ url: `file:${path.join(fixture, 'agent.db')}` })
+    store = new RootRunStore()
+    await store.initialize()
+    const accepted = await store.answer('tenant', 'deferred-session', run.runId, pending.requestId, pending.toolCallId, pending.toolName, 'approved')
+    expect(accepted.readyToResume).toBe(true)
+    expect(accepted.batchAnswers).toMatchObject([{ toolCallId: pending.toolCallId, parkedAttemptId: attempt }])
+    expect(await store.get('tenant', run.runId)).toMatchObject({ status: 'running', deferredToolCalls: [{ ...original, parkedAttemptId: attempt }] })
+  })
+
+  it('settles deferred tools as not executed on inactive cancellation without duplicating history', async () => {
+    const run = await store.create('tenant', 'deferred-cancel', 'model-A', [], {})
+    await store.pending('tenant', run.runId, pending, undefined, [{ toolCall: { id: 'next', name: 'execute_cmd', args: { original: true } }, messageId: 'next-message', batchIndex: 2 }])
+    await store.update('tenant', run.runId, { status: 'cancelled', stopReason: 'User stopped' })
+    const history = createConversationHistory()
+    const messages = await history.getFullHistory({ tenantId: 'tenant', sessionId: 'deferred-cancel' })
+    expect(messages).toMatchObject([{ id: `tool-result:${run.runId}:next`, role: 'tool', toolCallId: 'next', toolName: 'execute_cmd',
+      metadata: { status: 'cancelled', notExecuted: true, notExecutedReason: 'run_cancelled' } }])
+    expect((await store.get('tenant', run.runId))?.deferredToolCalls).toBeUndefined()
+    await store.update('tenant', run.runId, { status: 'cancelled', stopReason: 'User stopped' })
+    expect((await history.getFullHistory({ tenantId: 'tenant', sessionId: 'deferred-cancel' })).filter(message => message.toolCallId === 'next')).toHaveLength(1)
   })
 })
 

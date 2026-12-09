@@ -46,8 +46,10 @@ beforeEach(async () => {
         'event: response.completed\ndata: ' + JSON.stringify({ type: 'response.completed', response: output }) + '\n\n')
       return void res.writeHead(200, { 'content-type': 'application/json' }).end(JSON.stringify(output))
     }
-    if (req.url === '/legacy/chat/completions' && account === 'recovery' && model === modelName) {
-      return void res.writeHead(200, { 'content-type': 'application/json' }).end(JSON.stringify({ id: 'legacy-receipt', model, choices: [{ message: { role: 'assistant', content: 'recovered' }, finish_reason: 'stop' }] }))
+    if (req.url === '/legacy/chat/completions' && account === 'recovery' && model === modelName && stream) {
+      return void res.writeHead(200, { 'content-type': 'text/event-stream' }).end(
+        'data: ' + JSON.stringify({ choices: [{ delta: { content: 'recovered' } }] }) + '\n\n' +
+        'data: ' + JSON.stringify({ choices: [{ delta: {}, finish_reason: 'stop' }] }) + '\n\ndata: [DONE]\n\n')
     }
     res.writeHead(400, { 'content-type': 'application/json' }).end(JSON.stringify({ error: { message: 'unexpected fixture route' } }))
   })
@@ -126,7 +128,10 @@ describe.each(['file', 'sqlite'])('mixed model catalog (%s)', backend => {
     expect(calls).toEqual([{ path: '/gateway/responses', model: modelName, account: 'gateway', stream: true }])
     const probe = await app.inject({ method: 'POST', url: '/api/v1/models/' + bad.id + '/test', payload: { apiKey: keys.recovery } })
     expect(probe.json().data).toMatchObject({ success: true })
-    expect(calls.at(-1)).toEqual({ path: '/legacy/chat/completions', model: modelName, account: 'recovery', stream: false })
+    expect(calls.at(-1)).toEqual({ path: '/legacy/chat/completions', model: modelName, account: 'recovery', stream: true })
+    const gatewayProbe = await app.inject({ method: 'POST', url: '/api/v1/models/' + identity.id + '/test', payload: {} })
+    expect(gatewayProbe.json().data).toMatchObject({ success: true })
+    expect(calls.at(-1)).toEqual({ path: '/gateway/responses', model: modelName, account: 'gateway', stream: true })
     expect((await listed()).find(row => row.id === bad.id)?.credentialStatus).toBe('unavailable')
     const repaired = await app.inject({ method: 'PUT', url: '/api/v1/models/' + bad.id, payload: { apiKey: keys.recovery } })
     expect(repaired.statusCode, repaired.body).toBe(200); expect(repaired.json().data).toMatchObject({ id: bad.id, apiKey: '...8392' })

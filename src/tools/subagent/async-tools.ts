@@ -1,8 +1,8 @@
 import { createHash } from 'node:crypto'
 import type { AgentContext, Tool, ToolResult } from '../../core/agent-context/types.js'
 import { serviceForOwner } from '../../core/collaboration/execution-owner.js'
-import { getSubagentRunner, type SubagentWait } from '../../core/subagent/runner.js'
-import { outcomeText } from '../../core/subagent/types.js'
+import { getSubagentRunner, type SubagentRunner, type SubagentWait, type SubagentWaitMany } from '../../core/subagent/runner.js'
+import { isTerminalRun } from '../../core/subagent/types.js'
 import { getToolOutputLimit } from '../../core/agent-loop/tool-output-limit.js'
 import { fitResultPage, SUBAGENT_RESULT_PAGE_BYTES } from '../../core/subagent/result.js'
 
@@ -44,26 +44,103 @@ function guarded(execute: (args: unknown, ctx: AgentContext) => Promise<ToolResu
   }
 }
 const pageParameters = { type: 'object', properties: { cursor: { type: 'string' }, limit: { type: 'integer', minimum: 1, maximum: 64 } }, additionalProperties: false }
-const waitParameters = { type: 'object', properties: { runId: { type: 'string' }, timeoutMs: { type: 'integer', minimum: 0, maximum: 60000 } }, required: ['runId'], additionalProperties: false }
 const batchWaitParameters = { type: 'object', properties: {
-  runId: { type: 'string', description: 'Single target; mutually exclusive with runIds.' },
+  runId: { type: 'string', description: 'Single target; mutually exclusive with runIds and all.' },
   runIds: { type: 'array', items: { type: 'string' }, minItems: 1, maxItems: 8, uniqueItems: true, description: 'Wait for all targets together; prefer this for multiple tasks.' },
+  all: { type: 'boolean', description: 'Set true to wait for all owned runs of the current parent task; mutually exclusive with runId and runIds.' },
   timeoutMs: { type: 'integer', minimum: 0, maximum: 60000, description: 'One shared deadline; batch default 60000.' },
 }, additionalProperties: false }
-function waited(result: SubagentWait): ToolResult {
-  return { success: true, output: result.state === 'pending' ? JSON.stringify(result) : outcomeText(result.run),
-    metadata: { subagentObservation: result } }
+const batchCancelParameters = { type: 'object', properties: {
+  runId: { type: 'string', description: 'Single target runId; mutually exclusive with runIds and all.' },
+  runIds: { type: 'array', items: { type: 'string' }, minItems: 1, maxItems: 8, uniqueItems: true, description: 'Cancel 1-8 unique owned runIds together; mutually exclusive with runId and all.' },
+  all: { type: 'boolean', description: 'Set true to cancel all active owned runs of the current parent task; mutually exclusive with runId and runIds.' },
+  timeoutMs: { type: 'integer', minimum: 0, maximum: 60000, description: 'One shared cleanup deadline; default 30000.' },
+}, additionalProperties: false }
+
+function parseTargetSelector(args: Record<string, unknown>, label: string): { mode: 'single'; runId: string } | { mode: 'many'; runIds: string[] } | { mode: 'all' } {
+  const hasRunId = args.runId !== undefined
+  const hasRunIds = args.runIds !== undefined
+  const hasAll = args.all !== undefined
+  const count = Number(hasRunId) + Number(hasRunIds) + Number(hasAll)
+  if (count !== 1) throw new Error(`Provide exactly one of runId, runIds, or all:true for ${label}`)
+  if (hasAll) {
+    if (args.all !== true) throw new Error('all must be true when provided')
+    return { mode: 'all' }
+  }
+  if (hasRunId) return { mode: 'single', runId: text(args.runId, 'runId') }
+  if (!Array.isArray(args.runIds) || args.runIds.length < 1 || args.runIds.length > 8) throw new Error('runIds must contain 1..8 unique nonempty IDs')
+  const runIds = (args.runIds as unknown[]).map(value => text(value, 'runIds item'))
+  if (new Set(runIds).size !== runIds.length) throw new Error('runIds must contain unique IDs')
+  return { mode: 'many', runIds }
+}
+
+async function formatObservationReceipt(
+  ctx: AgentContext,
+  runner: Pick<SubagentRunner, 'store'>,
+  single: boolean,
+  result: SubagentWaitMany,
+  note: string,
+  emptyNote?: string,
+): Promise<ToolResult> {
+  if (single && result.runs[0]?.state === 'pending') {
+    return { success: true, output: JSON.stringify(result.runs[0]), metadata: { subagentObservation: result.runs[0] } }
+  }
+  const runs = await Promise.all(result.runs.map(async item => {
+    if (item.state === 'pending') return item
+    const run = item.run
+    const projection = await runner.store.ownedParentProjection(ctx.tenantId, run.runId, run.lastSeq)
+    if (!projection.acknowledged || !projection.disposition) throw new Error('SUBAGENT_RESULT_PROJECTION_UNKNOWN')
+    return { state: item.state, runId: run.runId, childSessionId: run.childSessionId, status: run.status,
+      stopReason: run.stopReason, errorCode: run.error?.code, projection: projection.disposition,
+      ...(projection.disposition === 'suppressed' ? {} : { resultMessageId: 'subagent-result:' + run.runId }) }
+  }))
+  // Completed bodies already have canonical parent-history notifications. Repeating
+  // them here multiplies context and can cut a multi-result JSON receipt in half.
+  await canonical(ctx)
+  const effectiveNote = runs.length === 0 && emptyNote ? emptyNote : note
+  const receipt = (items: Array<Record<string, unknown>>) => single ? { ...items[0], note: effectiveNote }
+    : { state: result.state, ...(result.reason ? { reason: result.reason } : {}), runs: items, note: effectiveNote }
+  const limit = getToolOutputLimit(ctx.toolProfile, ctx)
+  let output = JSON.stringify(receipt(runs))
+  if (output.length > limit) output = JSON.stringify(receipt(runs.map(item => item.state === 'pending' ? item
+    : { ...item, childSessionId: undefined, stopReason: undefined, errorCode: undefined })))
+  if (output.length > limit) throw new Error('Tool output allowance is too small for the batch wait receipt; wait for fewer targets together')
+  return { success: true, output, metadata: { subagentObservation: single
+    ? { state: result.state, run: runs[0] }
+    : { state: result.state, reason: result.reason, runs } } }
 }
 
 export const subagentSendTool: Tool = {
   name: 'subagent_send', displayName: '发送子代理消息',
-  description: '向当前根任务中的 participantId 发送消息。发送者由当前执行身份确定，不能指定 sender。返回 queued 仅代表持久接纳，不代表对方已读取或处理。相同 requestKey 只能重试完全相同的接收者与正文。',
-  parameters: { type: 'object', properties: { recipientParticipantId: { type: 'string' }, message: { type: 'string' }, requestKey: { type: 'string' } }, required: ['recipientParticipantId', 'message'], additionalProperties: false },
+  description: '向当前根任务中运行中的参与者发送消息，支持 recipientParticipantId 或 runId（二选一）。发送者由当前执行身份确定，不能指定 sender。返回 queued 仅代表持久接纳，不代表对方已读取或处理；若目标 runId 已终态请改用 subagent_followup。相同 requestKey 只能重试完全相同的接收者与正文。',
+  parameters: { type: 'object', properties: {
+    recipientParticipantId: { type: 'string', description: '当前根任务参与者 ID（如 child:<childSessionId>）；与 runId 互斥。' },
+    runId: { type: 'string', description: '当前根任务中运行中子代理的精确 runId；与 recipientParticipantId 互斥。' },
+    message: { type: 'string' },
+    requestKey: { type: 'string' },
+  }, required: ['message'], additionalProperties: false },
   execute: guarded(async (raw, ctx) => {
-    const args = argsOnly(raw, ['recipientParticipantId', 'message', 'requestKey'])
-    const recipientParticipantId = text(args.recipientParticipantId, 'recipientParticipantId'), message = text(args.message, 'message')
+    const args = argsOnly(raw, ['recipientParticipantId', 'runId', 'message', 'requestKey'])
+    const hasParticipant = args.recipientParticipantId !== undefined
+    const hasRunId = args.runId !== undefined
+    if (hasParticipant === hasRunId) throw new Error('Provide exactly one of recipientParticipantId or runId')
+    const message = text(args.message, 'message')
     const requestKey = text(args.requestKey ?? ctx.currentToolCallId, 'requestKey')
     const { service, runtime, producer, binding } = await canonical(ctx)
+    let recipientParticipantId: string
+    if (hasParticipant) {
+      recipientParticipantId = text(args.recipientParticipantId, 'recipientParticipantId')
+    } else {
+      const targetRunId = text(args.runId, 'runId')
+      const invocations = await runtime.store.executionInvocations(binding)
+      const matched = invocations.find(item => item.runId === targetRunId)
+      if (!matched) throw new Error('Target runId does not belong to the current active root collaboration')
+      if (matched.terminal) throw new Error('Target runId has already terminated; use subagent_followup to continue or supplement it')
+      const header = await getSubagentRunner().store.getRunHeader(binding.tenantId, targetRunId)
+      if (!header || header.rootSessionId !== binding.rootSessionId) throw new Error('Target runId does not belong to the current active root collaboration')
+      if (isTerminalRun(header.status)) throw new Error('Target runId has already terminated; use subagent_followup to continue or supplement it')
+      recipientParticipantId = `child:${header.childSessionId}`
+    }
     let receipt
     try { receipt = await runtime.send(producer, { recipientParticipantId, message, requestKey }) }
     catch (error) {
@@ -79,48 +156,53 @@ export const subagentSendTool: Tool = {
 }
 export const subagentWaitTool: Tool = {
   name: 'subagent_wait', displayName: '等待子代理',
-  description: '有界等待本次父任务实际启动的任务。多个目标用runIds（1–8个，不与runId同传），共用截止时间，收齐后一次回传；超时或新消息提前返回已完成和待完成项。completed需真实执行、结果持久投影和任务票据均完成，不等于任务成功；pending不取消任务。批量回执引用父会话结果通知，不重复正文。', parameters: batchWaitParameters,
+  description: '有界等待本次父任务实际启动的任务，无需先查目录。支持 runId、runIds（1–8个）或 all:true（等待当前父任务全部子代理），三者互斥，共用截止时间一次收齐；超时或新消息提前返回已完成和待完成项。completed需真实执行、结果持久投影和任务票据均完成，不等于任务成功；pending不取消任务。回执引用父会话结果通知，不重复正文。', parameters: batchWaitParameters,
   execute: guarded(async (raw, ctx) => {
-    const args = argsOnly(raw, ['runId', 'runIds', 'timeoutMs']), runner = getSubagentRunner()
+    const args = argsOnly(raw, ['runId', 'runIds', 'all', 'timeoutMs']), runner = getSubagentRunner()
     const timeoutMs = timeout(args.timeoutMs)
-    if ((args.runId !== undefined) === (args.runIds !== undefined)) throw new Error('Provide exactly one of runId or runIds')
-    const single = args.runId !== undefined
-    if (!single && (!Array.isArray(args.runIds) || args.runIds.length < 1 || args.runIds.length > 8)) throw new Error('runIds must contain 1..8 unique nonempty IDs')
-    const runIds = single ? [text(args.runId, 'runId')] : (args.runIds as unknown[]).map(value => text(value, 'runIds item'))
-    if (new Set(runIds).size !== runIds.length) throw new Error('runIds must contain unique IDs')
-    const result = single ? await runner.waitOwned(ctx, runIds[0], { timeoutMs }).then(item => ({
-      state: item.state, runs: [item], reason: item.state === 'pending' ? item.reason : undefined,
-    })) : await runner.waitManyOwned(ctx, runIds, { timeoutMs })
-    if (single && result.runs[0].state === 'pending') return waited(result.runs[0])
-    const runs = await Promise.all(result.runs.map(async item => {
-      if (item.state === 'pending') return item
-      const run = item.run
-      const projection = await runner.store.ownedParentProjection(ctx.tenantId, run.runId, run.lastSeq)
-      if (!projection.acknowledged || !projection.disposition) throw new Error('SUBAGENT_RESULT_PROJECTION_UNKNOWN')
-      return { state: item.state, runId: run.runId, childSessionId: run.childSessionId, status: run.status,
-        stopReason: run.stopReason, errorCode: run.error?.code, projection: projection.disposition,
-        ...(projection.disposition === 'suppressed' ? {} : { resultMessageId: 'subagent-result:' + run.runId }) }
-    }))
-    // Completed bodies already have canonical parent-history notifications. Repeating
-    // them here multiplies context and can cut a multi-result JSON receipt in half.
-    await canonical(ctx)
-    const note = 'completed为等待完成，成败看status。结果正文见resultMessageId对应父会话通知；suppressed表示通知未写入，不能据此验收。'
-    const receipt = (items: Array<Record<string, unknown>>) => single ? { ...items[0], note }
-      : { state: result.state, ...(result.reason ? { reason: result.reason } : {}), runs: items, note }
-    const limit = getToolOutputLimit(ctx.toolProfile, ctx)
-    let output = JSON.stringify(receipt(runs))
-    if (output.length > limit) output = JSON.stringify(receipt(runs.map(item => item.state === 'pending' ? item
-      : { ...item, childSessionId: undefined, stopReason: undefined, errorCode: undefined })))
-    if (output.length > limit) throw new Error('Tool output allowance is too small for the batch wait receipt; wait for fewer targets together')
-    return { success: true, output, metadata: { subagentObservation: single
-      ? { state: result.state, run: runs[0] }
-      : { state: result.state, reason: result.reason, runs } } }
+    const target = parseTargetSelector(args, 'subagent_wait')
+    const single = target.mode === 'single'
+    const result: SubagentWaitMany = target.mode === 'single'
+      ? await runner.waitOwned(ctx, target.runId, { timeoutMs }).then(item => ({
+          state: item.state, runs: [item], reason: item.state === 'pending' ? item.reason : undefined,
+        }))
+      : target.mode === 'many'
+        ? await runner.waitManyOwned(ctx, target.runIds, { timeoutMs })
+        : await runner.waitAllOwned(ctx, { timeoutMs })
+    return formatObservationReceipt(
+      ctx,
+      runner,
+      single,
+      result,
+      'completed为等待完成，成败看status。结果正文见resultMessageId对应父会话通知；suppressed表示通知未写入，不能据此验收。',
+      '当前父任务没有由本轮启动的子代理需要等待。',
+    )
   }),
 }
 export const subagentCancelTool: Tool = {
   name: 'subagent_cancel', displayName: '取消子代理',
-  description: '取消本次父任务实际启动的精确 runId，并有界等待真实执行清理与结果落盘。pending 仅代表已请求取消，不能宣称子代理已终止。', parameters: waitParameters,
-  execute: guarded(async (raw, ctx) => { const args = argsOnly(raw, ['runId', 'timeoutMs']); return waited(await getSubagentRunner().cancelOwned(ctx, text(args.runId, 'runId'), { timeoutMs: timeout(args.timeoutMs) })) }),
+  description: '取消本次父任务实际启动的子代理并有界等待真实清理与落盘。支持 runId、runIds（1–8个）或 all:true（仅取消当前父任务运行中的子代理），三者互斥；pending 仅代表已请求取消，不能宣称已终止。已结束项回执引用父会话结果通知，不重复正文。', parameters: batchCancelParameters,
+  execute: guarded(async (raw, ctx) => {
+    const args = argsOnly(raw, ['runId', 'runIds', 'all', 'timeoutMs']), runner = getSubagentRunner()
+    const timeoutMs = timeout(args.timeoutMs)
+    const target = parseTargetSelector(args, 'subagent_cancel')
+    const single = target.mode === 'single'
+    const result: SubagentWaitMany = target.mode === 'single'
+      ? await runner.cancelOwned(ctx, target.runId, { timeoutMs }).then(item => ({
+          state: item.state, runs: [item], reason: item.state === 'pending' ? item.reason : undefined,
+        }))
+      : target.mode === 'many'
+        ? await runner.cancelManyOwned(ctx, target.runIds, { timeoutMs })
+        : await runner.cancelAllOwned(ctx, { timeoutMs })
+    return formatObservationReceipt(
+      ctx,
+      runner,
+      single,
+      result,
+      'completed表示清理与落盘已完成，终态以status为准；pending仅代表已请求取消，不代表已终止。结果正文见resultMessageId对应父会话通知。',
+      '当前父任务没有运行中的子代理需要取消。',
+    )
+  }),
 }
 export const subagentParticipantsTool: Tool = {
   name: 'subagent_participants', displayName: '查看协作参与者',

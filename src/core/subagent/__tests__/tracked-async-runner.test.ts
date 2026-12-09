@@ -531,4 +531,47 @@ describe.each(['jsonl', 'sqlite'])('%s tracked async runner', selected => {
       expect(notification[0].metadata).toMatchObject({ subagentNotification: { runId: child.start.runId } })
     }
   })
+
+  it('tracks ownedRunSummaries, waits for all owned runs, and cancels many or all active runs safely', async () => {
+    const first = await held('owned-one'), second = await held('owned-two'), third = await held('owned-three')
+    expect(runner.ownedRunSummaries(parent).map(item => [item.runId, item.state])).toEqual([
+      [first.start.runId, 'running'],
+      [second.start.runId, 'running'],
+      [third.start.runId, 'running'],
+    ])
+    first.finish.release(); await first.start.completion
+    expect(runner.ownedRunSummaries(parent).find(item => item.runId === first.start.runId))
+      .toMatchObject({ state: 'completed', status: 'succeeded' })
+
+    const waitAll = runner.waitAllOwned(parent, { timeoutMs: 30_000 })
+    joins.push(waitAll.catch(() => undefined))
+    second.finish.release(); await second.start.completion
+
+    // cancelAllOwned only aborts still-running owned runs (third), never re-running completed siblings.
+    const cancelAllPending = await runner.cancelAllOwned(parent, { timeoutMs: 0 })
+    expect(cancelAllPending).toEqual({ state: 'pending', runs: [{ state: 'pending', runId: third.start.runId }] })
+    expect(third.execution.signal.aborted).toBe(true)
+    third.finish.release()
+    const allWaited = await waitAll
+    expect(allWaited.state).toBe('completed')
+    expect(allWaited.runs.map(item => item.state === 'completed' ? [item.run.runId, item.run.status] : item.state)).toEqual([
+      [first.start.runId, 'succeeded'],
+      [second.start.runId, 'succeeded'],
+      [third.start.runId, 'cancelled'],
+    ])
+    // Once all runs are terminal, cancelAllOwned is a safe empty no-op.
+    expect(await runner.cancelAllOwned(parent)).toEqual({ state: 'completed', runs: [] })
+
+    // cancelManyOwned validates every runId before cancelling any target.
+    const fourth = await held('owned-four'), fifth = await held('owned-five')
+    await expect(runner.cancelManyOwned(parent, [fourth.start.runId, randomUUID()])).rejects.toThrow('JOIN_UNKNOWN')
+    expect(fourth.execution.signal.aborted).toBe(false)
+    const cancelMany = runner.cancelManyOwned(parent, [fourth.start.runId, fifth.start.runId], { timeoutMs: 30_000 })
+    joins.push(cancelMany.catch(() => undefined))
+    fourth.finish.release(); fifth.finish.release()
+    const cancelled = await cancelMany
+    expect(cancelled.state).toBe('completed')
+    expect(cancelled.runs.map(item => item.state === 'completed' ? item.run.status : item.state)).toEqual(['cancelled', 'cancelled'])
+    expect((await roots.finishOwned(owner, { status: 'succeeded' })).status).toBe('succeeded')
+  })
 })

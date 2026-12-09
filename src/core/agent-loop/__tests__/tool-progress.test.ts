@@ -134,7 +134,7 @@ describe('output-aware progress for long-running tools', () => {
     }
   })
 
-  it('treats genuine pending batch waits as active work without accepting failed or completed waits', () => {
+  it('treats genuine pending batch waits as active work without accepting failed, completed or zero-timeout busy-poll waits', () => {
     const call = { ...read, name: 'subagent_wait', args: { runIds: ['one', 'two'] } }
     const pending = { ...succeeded('pending'), metadata: { subagentObservation: { state: 'pending', runs: [
       { state: 'completed', runId: 'one' }, { state: 'pending', runId: 'two' },
@@ -145,6 +145,15 @@ describe('output-aware progress for long-running tools', () => {
     expect(waitingOnActiveWork(call, { ...pending, success: false, status: 'failed' })).toBe(false)
     expect(waitingOnActiveWork(call, { ...succeeded('done'), metadata: { subagentObservation: { state: 'completed' } } })).toBe(false)
     expect(waitingOnActiveWork(read, pending)).toBe(false)
+
+    const zeroPoll = { ...read, name: 'subagent_wait', args: { runId: 'one', timeoutMs: 0 } }
+    const singlePending = { ...succeeded('{"state":"pending","runId":"one"}'), metadata: { subagentObservation: { state: 'pending', runId: 'one' } } }
+    expect(waitingOnActiveWork(zeroPoll, singlePending)).toBe(false)
+    const pollTracker = new ToolProgressTracker(() => 'readonly')
+    expect(pollTracker.observe([zeroPoll], [singlePending])).toBe(0)
+    expect(pollTracker.observe([zeroPoll], [singlePending])).toBe(1)
+    expect(pollTracker.observe([zeroPoll], [singlePending])).toBe(2)
+    expect(pollTracker.recoveryPrompt()).toBeDefined()
   })
   it('keeps changed reads progressing across hundreds of identical calls', () => {
     const tracker = new ToolProgressTracker()

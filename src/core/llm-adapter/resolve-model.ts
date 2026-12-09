@@ -73,7 +73,9 @@ export async function resolveModelConfig({tenantId, model, parent, overrides}: R
   })
   // Preserve intent across model changes without copying another provider's wire parameters.
   const thinkingEnabled = overrides?.thinkingEnabled ?? parent?.thinkingEnabled
-  const reasoningEffort = thinkingEnabled === false || !capabilities.thinking ? undefined : overrides?.reasoningEffort ?? parent?.reasoningEffort
+  const reasoningEffort = thinkingEnabled === false || !capabilities.thinking
+    ? undefined
+    : overrides?.reasoningEffort ?? parent?.reasoningEffort ?? capabilities.defaultReasoningEffort
   const whitelist = capabilities.thinking ? (await store.getWhitelists()).find(value => value.modelId === resolvedModel && value.thinkingMode) : undefined
   return Object.freeze({
     ...resolved, model: resolvedModel, provider, capabilities, thinkingEnabled, reasoningEffort,

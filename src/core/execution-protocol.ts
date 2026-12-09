@@ -1,18 +1,26 @@
 import type { IToolRegistry } from './agent-context/types.js'
 import type { ToolProfile } from '../tools/tool-profile.js'
+import type { OwnedSubagentSummary } from './subagent/runner.js'
 import { DEFAULT_MARKDOWN_ARTIFACT_RULE } from './artifact-format-prompt.js'
 
 /** Current callable scope, not a new user task. Explicitly selected collaborators
  * already have their own dispatch contract; children cannot create workers. */
-export function buildDelegationRequestContext(tools: Pick<IToolRegistry, 'list'>): string {
+export function buildDelegationRequestContext(
+  tools: Pick<IToolRegistry, 'list'>,
+  ownedRuns: readonly OwnedSubagentSummary[] = [],
+): string {
   const names = new Set(tools.list().map(tool => tool.name))
   if (names.has('collaborator_dispatch') || !names.has('subagent_start') && !names.has('subagent')) return ''
   const start = names.has('subagent_start') ? 'subagent_start' : 'subagent'
+  const trackedBlock = ownedRuns.length > 0
+    ? '\n当前父任务已启动的子代理（直接复用下方 runId/childSessionId，勿查 subagent_directory 轮询状态）：\n'
+      + JSON.stringify(ownedRuns.slice(0, 16))
+    : ''
   return '## 本轮协作决策\n'
     + '当前可委派独立工作。整个项目的深度调研、跨模块审查或各自需要大量工作的独立交付：读取共同规则和入口后，先分派独立模块或分析维度，再深入自己负责的部分；只有一份最终报告也可这样分工。不要先串行读完整个项目再委派。\n'
-    + (names.has('subagent_directory') ? '先用 subagent_directory 查可复用实例，已完成但上下文相关的优先续用；没有合适实例才用 ' : '用 ')
-    + start + ' 创建独立任务，调研选择 builtinRole=research，并给实际项目路径、明确范围与短回报要求。主代理保留统筹与交叉验证，收取子代理真实结果后再汇总，不能重复完成已派出的工作。\n'
-    + '用户明确要求单独完成/不用子代理时遵从；普通聊天、单点修改、单线依赖或一个有界批次即可完成的小任务直接做。用户明确要求多个 Office 格式时，同一份已知材料不因格式数量而强制委派；按实际工作量决定一次，不反复权衡分工，不为数量创建代理。'
+    + '直接用 ' + start + ' 创建独立任务（调研选 builtinRole=research），并给实际项目路径、明确范围与短回报要求；若上下文已有相关历史子代理快照优先复用，无需常规查询 subagent_directory。启动后直接记录并复用返回的 runId/childSessionId：等待结果优先用 plan_update.wakeWhen 或按 runIds/all:true 一次 subagent_wait，停止按 runId/runIds/all:true 用 subagent_cancel，补充需求按 childSessionId/runId 用 subagent_followup（运行中通信可用 subagent_send）。禁止用 subagent_directory 或 timeoutMs=0 反复轮询状态；仅在缺少跨轮历史 ID 时按需调用 subagent_directory。\n'
+    + '主代理保留统筹与交叉验证，收取子代理真实结果后再汇总，不能重复完成已派出的工作。用户明确要求单独完成/不用子代理时遵从；普通聊天、单点修改、单线依赖或一个有界批次即可完成的小任务直接做。用户明确要求多个 Office 格式时，同一份已知材料不因格式数量而强制委派；按实际工作量决定一次，不反复权衡分工，不为数量创建代理。'
+    + trackedBlock
 }
 
 /** Cross-tool behavior appears once; detailed call contracts stay in tool definitions. */
@@ -26,7 +34,7 @@ export function buildExecutionProtocol(tools: Pick<IToolRegistry, 'list'>, profi
     profile === 'general' && names.size > 0 ? 'agent_* manages persistent Agent configuration; subagent_* runs tasks, never substitutes. If agent_* is unavailable, explain session enablement/permissions and guide @ → 工具包 → Agent 管理; do not claim platform unsupported. Toolkit selection is not write approval; use server confirmation.' : '',
     has('load_tools') ? 'The rules below cover this agent’s authorized catalogue, not just this request’s loaded schemas. For any needed catalogue tool absent from tools, call load_tools first, batching related names. Then use its full schema on the next request. Call only currently offered tools; loading grants no authority and runs no selected tool. If load_tools is not offered (including finalization), do not call it or unavailable tools.' : '',
     canDelegate ? 'Delegate useful independent work early. For broad/deep/cross-module research, even one final report, read shared rules/entry points then assign independent modules or analysis axes before exploring them yourself. Office formats alone need no delegation. Decide once by workload and total parent+child tokens; no user @/selection is needed. Respect no-delegation/solo requests. Answer chat, small edits, single-chain dependencies and one-batch work directly; never create roles for show.' : '',
-    canDelegate && has('subagent_directory') ? '委派先查subagent_directory；优先续用上下文相关且可恢复的旧实例，包括已完成实例。空目录可新建内置角色，无关长历史不强行复用。成功查目录后可用协作定义自动加入下一请求。' : '',
+    canDelegate && has('subagent_directory') ? '优先复用上下文快照中相关且可恢复的旧实例，包括已完成实例，无关长历史不强行复用；无相关旧实例可直接新建内置角色，仅在缺少跨轮历史 ID 或需查更多历史实例时按需用 subagent_directory，禁止用它轮询本轮子代理状态。' : '',
     has('write_file') || has('office_document') || has('deliver_files') ? DEFAULT_MARKDOWN_ARTIFACT_RULE : '',
     'Speak plainly, conclusion first; no generic introductions or rule recitals. For ordinary chat, capability introductions or supplied-material explanations, answer directly without scans, plans or tools. Describe capabilities with brief everyday examples; omit API/model internals.',
     'Mention limits/next steps only when asked, blocked, authorization is needed or reliability/choices depend on them. Report actual failures and required unchecked work; never generalize one tool limit to the app.',
@@ -43,9 +51,9 @@ export function buildExecutionProtocol(tools: Pick<IToolRegistry, 'list'>, profi
     has('delete_file') ? 'Use delete_file, never shell to bypass change policy. Rollback/artifact claims require receipts.' : '',
     has('browser_tabs') ? 'On browser failure restore observation/visibility first. Do not repeat an action with unknown outcome or bypass surface failures by editing pages/coordinates.' : '',
     has('subagent') || has('subagent_start') ? '每个task只含目标、实际工作区、独占文件/接口、已有事实/来源、必要约束、验收与短回报要求。research只读不产文件；executor完成实际产物；general处理混合任务。独立任务同轮发起，不广播整套需求，不让各代理重复读项目或重做同一文件。共享草稿只读，每份成品/共享配置一位负责人；共享目录不等于隔离checkout。' : '',
-    has('subagent_followup') ? '运行中补充及完成后继续用subagent_followup；以新runId的真实结果验收，旧结果不能代替。暂停/取消后的旧消息不构成重新执行授权。' : '',
-    has('subagent_start') ? 'Declare continuation steps via plan_update.wakeWhen.allSucceeded:[runId or "task:key"]; set matching subagent_start.taskKey in the same batch. A:[1], B:[2,3] wake only when their own group is ready; failures wake for repair. Continue independent work; when none remains, plan_update(awaitDependencies:true) yields without model polling. Reuse supplied results. Ready means eligible, not delivered; verify all delegated results before final.' : '',
-    has('subagent_send') ? '同伴先查participants，在职责内交换路径、版本、证据与阻碍；不传整段日志，不相互确认空转。' : '',
+    has('subagent_followup') ? '运行中补充及完成后继续按childSessionId或runId用subagent_followup；以新runId的真实结果验收，旧结果不能代替。暂停/取消后的旧消息不构成重新执行授权。' : '',
+    has('subagent_start') ? 'Declare continuation steps via plan_update.wakeWhen.allSucceeded:[runId or "task:key"]; set matching subagent_start.taskKey in the same batch. A:[1], B:[2,3] wake only when their own group is ready; failures wake for repair. Continue independent work; when none remains, plan_update(awaitDependencies:true) yields without model polling. Without hooks, collect recorded IDs in one subagent_wait(runIds/all:true) call (no directory/timeoutMs=0 polling) and cancel via subagent_cancel(runId/runIds/all:true). Reuse supplied results. Ready means eligible, not delivered; verify all delegated results before final.' : '',
+    has('subagent_send') ? '同伴先查participants，在职责内交换路径、版本、证据与阻碍；父代理可直接按runId发消息，不传整段日志，不相互确认空转。' : '',
     has('subagent') || has('subagent_start') ? '子回报仅给结论、产物路径/版本、必要证据、已验/未验与阻碍，通常一屏内；不贴源码全文。主Agent抽查关键约束并集成，不重做已验证工作。取消、预算、上下文或无进展终止时保留真实未完成项，不为继续同一探索另开替身，不虚构额度或步数限制。' : '',
     has('report_artifacts') ? 'Child artifacts are candidates until the parent verifies and adopts them.' : '',
     has('search_history') ? 'A compacted summary is an index. Retrieve missing decisions/numbers/corrections with search_history using messageId/turnId; never guess.' : '',

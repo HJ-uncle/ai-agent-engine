@@ -5,7 +5,7 @@ import { AnthropicStreamError } from '../llm-adapter/anthropic-stream-error.js'
 import { isThinkingDisabled } from '../llm-adapter/thinking.js'
 import { mergeThoughtSignature } from '../llm-adapter/thought-signature.js'
 import type { LoopStrategy } from './strategy.js'
-import type { AgentContext } from '../agent-context/index.js'
+import type { AgentContext, DeferredToolCall, Pending, ToolNotExecutedReason } from '../agent-context/index.js'
 import type { LLMAdapter, LLMAdapterOptions } from '../llm-adapter/index.js'
 import type { LLMStreamDiagnostics } from '../llm-adapter/types.js'
 import type { Message, ToolResult } from '../agent-context/index.js'
@@ -20,7 +20,7 @@ import { isTaskPlanControl } from '../task-plan/control.js'
 import { TASK_PLAN_EXECUTION_PROMPT } from '../task-plan-prompt.js'
 import type { CompactionState, RunOutcome } from '../subagent/types.js'
 import { FINALIZATION_PROMPT, estimateRequestInput, finalizationMessages, partialEvidence } from './finalization.js'
-import { executeRegisteredTool, executeToolBatch, normalizeToolResult, type RegisteredToolCall, type ParsedToolCall } from './tool-batch.js'
+import { executeRegisteredTool, executeToolBatch, normalizeToolResult, notExecutedResult, type BatchExecution, type RegisteredToolCall, type ParsedToolCall } from './tool-batch.js'
 import { assertOwnedDispatch } from '../collaboration/execution-owner.js'
 import { bindSQLiteReActBoundary, readSQLiteReActHistory, consumeSQLiteReActIteration, assertSQLiteReActDispatch, maintainSQLiteReActHistory, sealSQLiteReActInput, hasPendingSQLiteControllerInput } from '../collaboration/sqlite-react-boundary.js'
 import { bindJSONLReActBoundary, readJSONLReActHistory, consumeJSONLReActIteration, assertJSONLReActDispatch, maintainJSONLReActHistory, sealJSONLReActInput, hasPendingJSONLControllerInput } from '../collaboration/jsonl-react-boundary.js'
@@ -40,6 +40,7 @@ import {
 } from './image-history.js'
 import { estimateModelHistoryTokens, estimateModelMessageTokens, modelMessageContent } from '../utils/model-context.js'
 import { createHash } from 'node:crypto'
+import { resolveSourceChangeChoice } from '../../runtime/source-change-protocol.js'
 import { browserOutputFramePayload, browserOutputPresentation } from '../utils/browser-output.js'
 import { commandOutputPresentation } from '../utils/command-output.js'
 import { DEFAULT_PUBLICATION_MAX_BYTES } from '../stream-pipeline/publication-queue.js'
@@ -56,6 +57,7 @@ import { rootRunStore } from '../../storage/root-runs/index.js'
 import { DeliveryCloseout } from './delivery-closeout.js'
 import { projectCompletedWriteHistory, restoreCompletedWriteHistory } from '../utils/completed-write-history.js'
 import { ChildResultReview, CHILD_RESULT_REVIEW_PROMPT } from './child-result-review.js'
+import { getSubagentRunner } from '../subagent/runner.js'
 import { RequestHistoryChangedError } from '../collaboration/history-budget.js'
 
 const OUTPUT_CONTINUATION_PROMPT = 'The previous model response reached its single-response output limit. Continue the same user task from the retained partial response and history, starting exactly where the response stopped. Do not repeat text already emitted, restart completed work, or repeat executed tools. Use tools only for remaining work; finish normally when the original task is complete.'
@@ -196,6 +198,12 @@ export interface ReActOptions {
   /** Code mode uses remaining context capacity without a fixed completion or cumulative budget. */
   unboundedCode?: boolean
   maxOutputTokens?: number
+  /** Model-configured output ceiling; bounds provider dispatch without shrinking context reservation. */
+  modelMaxOutputTokens?: number
+  /** Model-configured stream usage override; true forces stream_options.include_usage, false disables it. */
+  includeStreamUsage?: boolean
+  /** Validated custom chat parameters forwarded to the provider adapter. */
+  extraParams?: Record<string, unknown>
   maxIterations?: number
   maxAskUserCount?: number
   systemPrompt?: string
@@ -401,6 +409,87 @@ export class ReActStrategy implements LoopStrategy {
       if (ctx.signal?.aborted) return
     }
 
+  }
+
+  /** Both fresh and resumed batches use the same staging, durable settlement and park ordering. */
+  private async *settleToolBatch(registered: RegisteredToolCall[], batch: BatchExecution, ctx: AgentContext, partialOutput?: string): AsyncGenerator<string, {
+    pendingList: Pending[]
+    deferredToolCalls: DeferredToolCall[]
+    failedToPersist: boolean
+    blocked: boolean
+    tokens: number
+    inputCheckError?: unknown
+  }> {
+    let pendingList = batch.pendingList?.length ? [...batch.pendingList] : batch.pending ? [batch.pending] : []
+    let deferredToolCalls = batch.deferredToolCalls?.map(item => ({
+      toolCall: item.call,
+      messageId: item.messageId,
+      batchIndex: item.batchIndex,
+    })) ?? []
+    let failedToPersist = false
+    if (pendingList.length) {
+      try {
+        if (ctx.onPendingBatch) await ctx.onPendingBatch(pendingList, deferredToolCalls)
+        else if (ctx.onPending) for (const pending of pendingList) await ctx.onPending(pending)
+      } catch (error) {
+        const waitingIds = new Set(pendingList.map(item => item.toolCallId))
+        for (let index = 0; index < registered.length; index++) {
+          if (waitingIds.has(registered[index].call.id)) batch.results[index] = {
+            success: false,
+            status: 'failed',
+            output: `等待请求保存失败: ${error instanceof Error ? error.message : String(error)}`,
+            error: 'PENDING_PERSIST_FAILED',
+            durationMs: 0,
+          }
+          else if (batch.results[index]?.metadata?.deferred === true) {
+            batch.results[index] = notExecutedResult('等待请求保存失败，此工具未执行', 'run_ended', 'PENDING_PERSIST_FAILED')
+          }
+        }
+        pendingList = []
+        deferredToolCalls = []
+        failedToPersist = true
+      }
+    }
+    let blocked = false
+    let tokens = 0
+    const settledFrames: string[] = []
+    for (let index = 0; index < registered.length; index++) {
+      const result = batch.results[index]
+      const settlement = this.settleTool(registered[index], result, ctx)
+      let step = await settlement.next()
+      while (!step.done) {
+        settledFrames.push(step.value)
+        step = await settlement.next()
+      }
+      failedToPersist ||= step.value.failedToPersist
+      tokens += step.value.tokens
+      blocked ||= Boolean(result.metadata?.blocked)
+    }
+    // A consumer can disconnect after any frame. Started receipts must all be durable first.
+    for (const frame of settledFrames) yield frame
+    if (failedToPersist) throw new Error('One or more tool results could not be persisted; all started tools have settled')
+    if ('inputCheckError' in batch) throw batch.inputCheckError
+    if (ctx.signal?.aborted) {
+      await ctx.runObserver?.onOutcome?.({ status: 'cancelled', stopReason: 'cancelled', partialOutput })
+      return { pendingList: [], deferredToolCalls: [], failedToPersist, blocked, tokens }
+    }
+    if (pendingList.length) {
+      if (ctx.commitPendingBatch) await ctx.commitPendingBatch(pendingList, deferredToolCalls)
+      else if (ctx.commitPending) for (const pending of pendingList) await ctx.commitPending(pending)
+      for (const pending of pendingList) yield* pendingWireFrames(pending, ctx)
+      const primary = pendingList.find(item => item.kind === 'permission') ?? pendingList[0]
+      const hasPermission = primary.kind === 'permission'
+      await ctx.runObserver?.onOutcome?.({
+        status: 'blocked',
+        stopReason: hasPermission ? 'permission' : 'needs_user',
+        error: {
+          retryable: false,
+          code: hasPermission ? 'PERMISSION_REQUIRED' : 'NEEDS_USER',
+          message: publicPending(primary).question || 'User input required',
+        },
+      })
+    }
+    return { pendingList, deferredToolCalls, failedToPersist, blocked, tokens }
   }
 
   /** Settle one invocation without letting storage/observer failure skip siblings. */
@@ -645,7 +734,7 @@ export class ReActStrategy implements LoopStrategy {
     let finalTextPrefix = ''
     let deferredTextPrefix = ''
     let savedImage: 'only' | 'part' | undefined
-    let hasOtherWork = Boolean(this.options.delegatedTools?.length || ctx.executionContinuation || ctx.resumeToolCall || ctx.resumeToolCalls?.length)
+    let hasOtherWork = Boolean(this.options.delegatedTools?.length || ctx.executionContinuation || ctx.resumeToolCall || ctx.resumeToolCalls?.length || ctx.resumeDeferredToolCalls?.length)
     const sealFinalInput = () => ctx.sqliteDelivery ? sealSQLiteReActInput(ctx.sqliteDelivery, ctx)
       : ctx.jsonlDelivery ? sealJSONLReActInput(ctx.jsonlDelivery, ctx) : true
     let answeredAfterCollaboration = false
@@ -707,13 +796,42 @@ export class ReActStrategy implements LoopStrategy {
         : result, ctx)
       if (settled.failedToPersist) throw new Error('Approved tool result could not be persisted; execution will not be repeated automatically')
     }
-    if (resumedCalls.length > 0 && ctx.signal?.aborted) return
+    const deferred = ctx.resumeDeferredToolCalls ?? []
+    if (deferred.length > 0) {
+      const registered = deferred.map(item => ({ call: item.toolCall, messageId: item.messageId }))
+      const rejected = resumedCalls.some(resume => resume.decision === 'rejected' ||
+        resume.pendingAction?.type === 'source_change' && resolveSourceChangeChoice(resume.pendingAction, resume.output) === 'pause')
+      const abandonedReason: ToolNotExecutedReason = rejected ? 'sibling_rejected' : 'run_cancelled'
+      const abandonedOutput = rejected ? '前序确认未通过，这一步未执行' : 'Tool execution cancelled before start'
+      const deferredStartFrames: string[] = []
+      const batch = rejected || ctx.signal?.aborted
+        ? { results: registered.map(() => notExecutedResult(abandonedOutput, abandonedReason, ctx.signal?.aborted ? 'Cancelled' : undefined)) }
+        : await (async () => {
+          for (const item of registered) {
+            if (isTaskPlanControl(item.call.name)) continue
+            const frame = { name: item.call.name, toolName: item.call.name, args: item.call.args,
+              toolCallId: item.call.id, messageId: item.messageId, rootRunId: ctx.rootRunId, turnId: ctx.turnId }
+            deferredStartFrames.push(`\x00__tool_start__${JSON.stringify(frame)}`, `\x00__tool_call__${JSON.stringify(frame)}`)
+          }
+          // Deferred calls never inherit another call's approval or a stale resume action.
+          const resumedCtx: AgentContext = { ...ctx, resumeToolCall: undefined, resumeToolCalls: undefined,
+            resumeDeferredToolCalls: undefined, approvedToolCallId: undefined }
+          return executeToolBatch(registered, resumedCtx, undefined,
+            ctx.sqliteDelivery ? () => hasPendingSQLiteControllerInput(ctx.sqliteDelivery!, ctx)
+              : ctx.jsonlDelivery ? () => hasPendingJSONLControllerInput(ctx.jsonlDelivery!, ctx) : undefined)
+        })()
+      for (const frame of deferredStartFrames) yield frame
+      const settled = yield* this.settleToolBatch(registered, batch, ctx)
+      if (settled.pendingList.length > 0 || ctx.signal?.aborted) return
+    }
 
     yield* this.launchDelegations(this.options.delegatedTools ?? [], ctx)
     if (ctx.signal?.aborted) return
 
     // Build tool list from registry
-    let toolList = ctx.tools.listForRequest?.() ?? ctx.tools.listForModel?.() ?? ctx.tools.list()
+    let toolList = ctx.modelCaps?.toolCalling === false
+      ? []
+      : ctx.tools.listForRequest?.() ?? ctx.tools.listForModel?.() ?? ctx.tools.list()
 
     /** Names of tools actually called in the last iteration */
     let lastUsedToolNames: Set<string> = new Set()
@@ -772,7 +890,9 @@ export class ReActStrategy implements LoopStrategy {
 
       // Each request uses the current definitions, including registration changes
       // after a tool or continuation, rather than a run-start capability snapshot.
-      toolList = ctx.tools.listForRequest?.() ?? ctx.tools.listForModel?.() ?? ctx.tools.list()
+      toolList = ctx.modelCaps?.toolCalling === false
+        ? []
+        : ctx.tools.listForRequest?.() ?? ctx.tools.listForModel?.() ?? ctx.tools.list()
       const planEnabled = toolList.some(tool => tool.name === 'plan_update')
       let effectiveTools = toolList.filter(tool => tool.name !== 'ask_user' || askUserCount < maxAskUserCount)
 
@@ -837,12 +957,18 @@ export class ReActStrategy implements LoopStrategy {
         const codegraphContext = await prepareCodegraphRequestContext(ctx)
         // Successful structured load/call history restores request-local tool
         // definitions after restart without promoting arbitrary message text.
-        toolList = ctx.tools.listForRequest?.(current) ?? ctx.tools.listForModel?.() ?? ctx.tools.list()
+        toolList = ctx.modelCaps?.toolCalling === false
+          ? []
+          : ctx.tools.listForRequest?.(current) ?? ctx.tools.listForModel?.() ?? ctx.tools.list()
+        const ownedRuns = ctx.executionOwner && !ctx.parentSessionId
+          ? getSubagentRunner().ownedRunSummaries?.(ctx) ?? []
+          : []
+        const activeOwnedRunIds = ownedRuns.filter(run => run.state === 'running').map(run => run.runId)
         effectiveTools = deliveryCloseout.tools(toolList.filter(tool => (tool.name !== 'ask_user' || askUserCount < maxAskUserCount)
-          && (tool.name !== 'subagent_wait' || !childReview.usesDependencyHooks)))
+          && (tool.name !== 'subagent_wait' || !childReview.managesAllOwnedRuns(activeOwnedRunIds))))
         requestEnvironment = buildRuntimeCapabilitiesContext(ctx, effectiveTools)
         requestCodegraphContext = effectiveTools.some(tool => tool.name === 'codegraph') ? codegraphContext : ''
-        requestDelegationContext = buildDelegationRequestContext({ list: () => effectiveTools })
+        requestDelegationContext = buildDelegationRequestContext({ list: () => effectiveTools }, ownedRuns)
         injectedExtras = [requestEnvironment, this.options.requestContext, requestCodegraphContext, requestDelegationContext,
           ctx.executionContinuation ? EXECUTION_CONTINUATION_PROMPT : undefined,
           planContext, deliveryPrompt, recoveryPrompt, workflowReviewPrompt, readonlyHistoryNotice(readonlyHistoryPairs),
@@ -945,7 +1071,16 @@ export class ReActStrategy implements LoopStrategy {
         try {
           const summarize = buildCompactSummarizeFn(summarizeLlm, { signal: ctx.signal, onRequestAttempt: ctx.onRequestAttempt,
             contextWindow: Math.min(effectiveBudget, summarizeWindow ?? Infinity), maxOutputTokens: unboundedCode ? undefined : Math.min(4096, maxOutputTokens ?? 4096),
-            archiveAvailable: ctx.history.retainsArchive === true })
+            archiveAvailable: ctx.history.retainsArchive === true,
+            telemetryContext: {
+              rootRunId: ctx.rootRunId,
+              turnId: ctx.turnId ?? ctx.conversationId,
+              sessionId: ctx.sessionId,
+              actor: 'compaction',
+              subagentRunId: ctx.runId,
+              logicalStep: iteration,
+              requestKind: 'compaction',
+            } })
           const beforeCompression = rawTokens
           // Retained exchanges must fit alongside system/tool overhead and the
           // summary itself. Reduce retention on a second pass if the first
@@ -1073,8 +1208,15 @@ export class ReActStrategy implements LoopStrategy {
       // reasoning). Every profile gets remaining capacity unless explicitly
       // capped; omitting this field would let compatible gateways use
       // their 262K/393K protocol maxima despite a configured 100K window.
+      const configuredModelMaxOutput = this.options.modelMaxOutputTokens ?? ctx.modelCaps?.maxOutputTokens
+      const boundedModelMaxOutput = configuredModelMaxOutput !== undefined && Number.isFinite(configuredModelMaxOutput) && configuredModelMaxOutput > 0
+        ? Math.floor(configuredModelMaxOutput)
+        : undefined
       let dispatchMaxOutputTokens = maxOutputTokens ?? (Number.isFinite(effectiveBudget)
         ? Math.max(1, Math.floor(effectiveBudget - requestInputTokenEstimate)) : undefined)
+      if (boundedModelMaxOutput !== undefined) {
+        dispatchMaxOutputTokens = Math.min(dispatchMaxOutputTokens ?? Infinity, boundedModelMaxOutput)
+      }
       if (ctx.requestBudget && Number.isFinite(ctx.requestBudget.limit)) {
         // Preserve the existing general-profile finalization reserve. Reserving
         // a physical request must fit the explicitly configured cumulative
@@ -1100,7 +1242,7 @@ export class ReActStrategy implements LoopStrategy {
       const llmOptions: LLMAdapterOptions = {
         model: this.llm.model,
         maxTokens: dispatchMaxOutputTokens,
-        unboundedOutput: maxOutputTokens === undefined,
+        unboundedOutput: maxOutputTokens === undefined && boundedModelMaxOutput === undefined,
         contextWindow: Number.isFinite(effectiveBudget) ? effectiveBudget : undefined,
         requestInputTokenEstimate,
         onRequestAttempt: ctx.sqliteDelivery || ctx.jsonlDelivery ? async event => {
@@ -1116,14 +1258,26 @@ export class ReActStrategy implements LoopStrategy {
           if (event.type === 'start') recordModelDispatch()
         } : ctx.onRequestAttempt,
         requestStage: finalizationReason ? 'finalization' : 'normal',
+        telemetryContext: {
+          rootRunId: ctx.rootRunId,
+          turnId: ctx.turnId ?? ctx.conversationId,
+          sessionId: ctx.sessionId,
+          actor: ctx.runId ? 'subagent' : 'main',
+          subagentRunId: ctx.runId,
+          logicalRequestId: dependencyRequestId,
+          logicalStep: iteration,
+          requestKind: finalizationReason ? 'finalization' : 'normal',
+        },
         systemPrompt,
         requestContext,
-        temperature: this.options.temperature,
+        temperature: this.options.temperature ?? ctx.modelCaps?.defaultTemperature,
         thinkingEnabled: this.options.thinkingEnabled,
         // Finalization must retain an explicit Off instead of restoring provider defaults.
         thinkingConfig: finalizationReason && !isThinkingDisabled(this.options) ? undefined : this.options.thinkingConfig,
         responseThinkingField: this.options.responseThinkingField,
         reasoningEffort: this.options.reasoningEffort,
+        includeStreamUsage: this.options.includeStreamUsage ?? ctx.modelCaps?.streamUsage,
+        extraParams: this.options.extraParams ?? ctx.modelCaps?.extraParams,
         tools: effectiveTools.map((t) => ({
           name: t.name,
           description: t.description,
@@ -1856,49 +2010,9 @@ export class ReActStrategy implements LoopStrategy {
           ctx.tools.listForRequest || deliveryCloseout.phase ? new Set(effectiveTools.map(tool => tool.name)) : undefined,
           ctx.sqliteDelivery ? () => hasPendingSQLiteControllerInput(ctx.sqliteDelivery!, ctx)
             : ctx.jsonlDelivery ? () => hasPendingJSONLControllerInput(ctx.jsonlDelivery!, ctx) : undefined)
-        let pendingList = batch.pendingList?.length ? [...batch.pendingList] : batch.pending ? [batch.pending] : []
-        let failedToPersist = false
-        if (pendingList.length) {
-          try {
-            // Persist before emitting requests users can answer.
-            if (ctx.onPendingBatch) {
-              await ctx.onPendingBatch(pendingList)
-            } else if (ctx.onPending) {
-              for (const pending of pendingList) await ctx.onPending(pending)
-            }
-          } catch (error) {
-            for (const pending of pendingList) {
-              const index = registered.findIndex(item => item.call.id === pending.toolCallId)
-              if (index !== -1) {
-                batch.results[index] = {
-                  success: false,
-                  status: 'failed',
-                  output: `等待请求保存失败: ${error instanceof Error ? error.message : String(error)}`,
-                  error: 'PENDING_PERSIST_FAILED',
-                  durationMs: 0,
-                }
-              }
-            }
-            pendingList = []
-            batch.pending = undefined
-            batch.pendingList = undefined
-            failedToPersist = true
-          }
-        }
-        let blocked = false
-        const settledFrames: string[] = []
-        for (let index = 0; index < registered.length; index++) {
-          const result = batch.results[index]
-          const settlement = this.settleTool(registered[index], result, ctx)
-          let step = await settlement.next()
-          while (!step.done) {
-            settledFrames.push(step.value)
-            step = await settlement.next()
-          }
-          const settled = step.value
-          failedToPersist ||= settled.failedToPersist
-          blocked ||= Boolean(result.metadata?.blocked)
-        }
+        const settled = yield* this.settleToolBatch(registered, batch, ctx, emittedOutput || undefined)
+        if (ctx.signal?.aborted) return
+        const { pendingList, failedToPersist, blocked } = settled
         hasOtherWork ||= registered.some(item => item.call.name !== 'generate_image') || Boolean(pendingList.length || batch.yieldedForUserInput)
         if (!failedToPersist) for (const [i, result] of batch.results.entries()) {
           if (registered[i].call.name !== 'generate_image') continue
@@ -1908,15 +2022,6 @@ export class ReActStrategy implements LoopStrategy {
           savedImage = scope
         }
         const globalConsecutiveFailures = toolProgress.observe(calls, batch.results)
-        // The consumer may disconnect/return after any frame. All started tool
-        // results must already be durable before yielding the first terminal card.
-        for (const frame of settledFrames) yield frame
-        if (failedToPersist) throw new Error('One or more tool results could not be persisted; all started tools have settled')
-        if ('inputCheckError' in batch) throw batch.inputCheckError
-        if (ctx.signal?.aborted) {
-          await ctx.runObserver?.onOutcome?.({ status: 'cancelled', stopReason: 'cancelled', partialOutput: emittedOutput || undefined })
-          return
-        }
         if (deliveryCloseout.phase === 'answer' && !batch.yieldedForUserInput) {
           // The single reconciliation exchange already ran. A provider that
           // ignores the answer-only tool list must not restart a tool loop.
@@ -1924,30 +2029,7 @@ export class ReActStrategy implements LoopStrategy {
             error: { code: 'DELIVERY_CLOSEOUT_UNRESOLVED', message: 'Final delivery closeout requires a final answer; no further tools were executed.', retryable: false } })
           return
         }
-        if (pendingList.length) {
-          // Only now are every sibling result and its history anchor durable.
-          // Parking before this point allows an answer to race old tool receipts.
-          if (ctx.commitPendingBatch) {
-            await ctx.commitPendingBatch(pendingList)
-          } else if (ctx.commitPending) {
-            for (const pending of pendingList) await ctx.commitPending(pending)
-          }
-          for (const pending of pendingList) {
-            yield* pendingWireFrames(pending, ctx)
-          }
-          const primary = pendingList.find(item => item.kind === 'permission') ?? pendingList[0]
-          const hasPermission = primary.kind === 'permission'
-          await ctx.runObserver?.onOutcome?.({
-            status: 'blocked',
-            stopReason: hasPermission ? 'permission' : 'needs_user',
-            error: {
-              retryable: false,
-              code: hasPermission ? 'PERMISSION_REQUIRED' : 'NEEDS_USER',
-              message: publicPending(primary).question || 'User input required',
-            },
-          })
-          return
-        }
+        if (pendingList.length) return
         if (ctx.parentSessionId && ctx.runId) {
           const questionResult = batch.results.find((result, index) => {
             const question = result.metadata?.subagentQuestion
