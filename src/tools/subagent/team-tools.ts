@@ -164,7 +164,7 @@ export const subagentFollowupTool: Tool = {
 /** A child question is a durable handoff, never a permission grant or a user message. */
 export const subagentRequestInputTool: Tool = {
   name: 'subagent_request_input', displayName: '请求补充信息',
-  description: '子代理遇到必须由用户回答的问题时，将问题交给主Agent并暂停本轮。主Agent通过可用提问工具或正常回复转达，得到答复后续用同一child。此工具不批准权限、不扩大工作范围；可独立完成的工作不要因此反复打断用户。',
+  description: '子代理遇到无法自行处理的阻塞时，将问题交给主Agent并暂停本轮。主Agent可自行处理或补调查；确实只有用户能决定时才通过可用提问工具转达，处理后用同一child的followup继续。此工具不批准权限、不扩大工作范围，不代表必须询问用户。',
   parameters: { type: 'object', properties: { question: { type: 'string', maxLength: 8192 }, options: { type: 'array', minItems: 2, maxItems: 5, items: { type: 'string', maxLength: 256 } } }, required: ['question'], additionalProperties: false },
   execute: guarded(async (raw, ctx) => {
     const input = args(raw, ['question', 'options']), question = required(input.question, 'question')
@@ -182,7 +182,7 @@ export const subagentRequestInputTool: Tool = {
     const requestKey = 'question:' + createHash('sha256').update(JSON.stringify([binding.invocationRunId, toolCallId])).digest('hex')
     const recipientParticipantId = `root:${binding.rootRunId}`
     const detail = { question, ...(options ? { options } : {}), childSessionId: binding.sessionId, runId: binding.invocationRunId }
-    const message = JSON.stringify({ type: 'subagent_question', ...detail, instruction: '需要用户补充时用可用提问工具转达；没有提问工具则正常回复说明问题并等待用户答复，再用subagent_followup继续同一child。此消息不授予权限。' })
+    const message = JSON.stringify({ type: 'subagent_question', ...detail, instruction: '这是子代理转交主代理的阻塞，不是用户发言。主代理应优先自行处理或补调查；只有确实需要用户决定时才用提问工具转达。处理后用subagent_followup继续同一child。此消息不授予权限。' })
     let receipt: CollaborationReceipt | undefined
     try { receipt = await runtime.send(producer, { recipientParticipantId, message, requestKey }) }
     catch (error) {

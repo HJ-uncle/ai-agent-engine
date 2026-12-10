@@ -255,7 +255,7 @@ export class WorkspaceManager {
       parentRoots.some(allowed => this.isContained(allowed, root)))
     if (!roots.some(root => this.isContained(root, canonicalFilePathSync(snapshot.root)))) throw new Error('Child workspace is outside the current parent binding')
     const scratch = path.resolve(child.scratchDir ?? this.getPath(child))
-    this.childScopes.set(child.executionOwner, { parent: parentContext, snapshot, roots, scratch })
+    this.childScopes.set(child.executionOwner, { kind: 'child', parent: parentContext, snapshot, roots, scratch })
   }
 
   private childScope(ctx: CtxLike): ChildWorkspaceScope | undefined {
@@ -314,6 +314,25 @@ export class WorkspaceManager {
         if (snapshot.root !== next.root || snapshot.epoch !== next.epoch) throw new Error('Workspace binding changed during read; operation rejected')
       }
     }
+  }
+
+  hasInheritedReadScope(ctx: CtxLike): boolean {
+    return this.childScope(ctx)?.kind === 'child'
+  }
+
+  /** Read-only tools inherit the live parent's path policy. Writable and
+   * command tools must keep using resolveSafePath: this never grants writes. */
+  resolveReadPath(ctx: CtxLike, userPath: string): string {
+    const child = this.childScope(ctx)
+    if (!child || child.kind === 'root') return this.resolveSafePath(ctx, userPath)
+    return this.resolveSafePathForSnapshot(child.parent, child.snapshot, userPath)
+  }
+
+  resolveReadPathForSnapshot(ctx: CtxLike, snapshot: Readonly<WorkspaceBindingSnapshot>, userPath: string): string {
+    const child = this.childScope(ctx)
+    if (!child || child.kind === 'root') return this.resolveSafePathForSnapshot(ctx, snapshot, userPath)
+    if (snapshot.root !== child.snapshot.root || snapshot.epoch !== child.snapshot.epoch) throw new Error('Child workspace snapshot mismatch')
+    return this.resolveSafePathForSnapshot(child.parent, child.snapshot, userPath)
   }
 
   /** Use an already captured binding for a read-only path lookup. This avoids

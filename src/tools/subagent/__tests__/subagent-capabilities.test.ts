@@ -65,6 +65,9 @@ describe('subagent capability intersection', () => {
   it('does not expose a model-controlled step ceiling', () => {
     const properties = (subagentTool.parameters as { properties?: Record<string, unknown> }).properties ?? {}
     expect(properties).not.toHaveProperty('maxSteps')
+    expect(JSON.stringify(properties.description)).toContain('不超过50字符')
+    expect(JSON.stringify(properties.description)).toContain('不包含路径')
+    expect(JSON.stringify(properties.task)).toContain('完整路径')
   })
 
   it('blocks index creation before either preflight or execution and advertises only read actions', async () => {

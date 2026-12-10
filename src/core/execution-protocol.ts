@@ -18,7 +18,8 @@ export function buildDelegationRequestContext(
     : ''
   return '## 本轮协作决策\n'
     + '当前可委派独立工作。整个项目的深度调研、跨模块审查或各自需要大量工作的独立交付：读取共同规则和入口后，先分派独立模块或分析维度，再深入自己负责的部分；只有一份最终报告也可这样分工。不要先串行读完整个项目再委派。\n'
-    + '直接用 ' + start + ' 创建独立任务（调研选 builtinRole=research），并给实际项目路径、明确范围与短回报要求；若上下文已有相关历史子代理快照优先复用，无需常规查询 subagent_directory。启动后直接记录并复用返回的 runId/childSessionId：等待结果优先用 plan_update.wakeWhen 或按 runIds/all:true 一次 subagent_wait，停止按 runId/runIds/all:true 用 subagent_cancel，补充需求按 childSessionId/runId 用 subagent_followup（运行中通信可用 subagent_send）。禁止用 subagent_directory 或 timeoutMs=0 反复轮询状态；仅在缺少跨轮历史 ID 时按需调用 subagent_directory。\n'
+    + '创建新任务必须同时提供 description：与 task 一起生成，使用用户语言概括具体目标，不超过50字符，例如“Mod 扩展与权限调研”。description 不含路径、“只读”、文件分工、执行步骤或验收要求，也不复制 task 开头；这些完整信息留在 task。\n'
+    + '直接用 ' + start + ' 创建独立任务（调研选 builtinRole=research），在 task 中给实际项目路径、明确范围与短回报要求；若上下文已有相关历史子代理快照优先复用，无需常规查询 subagent_directory。启动后直接记录并复用返回的 runId/childSessionId：等待结果优先用 plan_update.wakeWhen 或按 runIds/all:true 一次 subagent_wait，停止按 runId/runIds/all:true 用 subagent_cancel，补充需求按 childSessionId/runId 用 subagent_followup（运行中通信可用 subagent_send）。禁止用 subagent_directory 或 timeoutMs=0 反复轮询状态；仅在缺少跨轮历史 ID 时按需调用 subagent_directory。\n'
     + '主代理保留统筹与交叉验证，收取子代理真实结果后再汇总，不能重复完成已派出的工作。用户明确要求单独完成/不用子代理时遵从；普通聊天、单点修改、单线依赖或一个有界批次即可完成的小任务直接做。用户明确要求多个 Office 格式时，同一份已知材料不因格式数量而强制委派；按实际工作量决定一次，不反复权衡分工，不为数量创建代理。'
     + trackedBlock
 }
@@ -34,6 +35,7 @@ export function buildExecutionProtocol(tools: Pick<IToolRegistry, 'list'>, profi
     profile === 'general' && names.size > 0 ? 'agent_* manages persistent Agent configuration; subagent_* runs tasks, never substitutes. If agent_* is unavailable, explain session enablement/permissions and guide @ → 工具包 → Agent 管理; do not claim platform unsupported. Toolkit selection is not write approval; use server confirmation.' : '',
     has('load_tools') ? 'The rules below cover this agent’s authorized catalogue, not just this request’s loaded schemas. For any needed catalogue tool absent from tools, call load_tools first, batching related names. Then use its full schema on the next request. Call only currently offered tools; loading grants no authority and runs no selected tool. If load_tools is not offered (including finalization), do not call it or unavailable tools.' : '',
     canDelegate ? 'Delegate useful independent work early. For broad/deep/cross-module research, even one final report, read shared rules/entry points then assign independent modules or analysis axes before exploring them yourself. Office formats alone need no delegation. Decide once by workload and total parent+child tokens; no user @/selection is needed. Respect no-delegation/solo requests. Answer chat, small edits, single-chain dependencies and one-batch work directly; never create roles for show.' : '',
+    canDelegate && has('subagent_directory') ? '创建新子代理必须同时提供 description：与 task 一起生成，使用用户语言概括具体目标，不超过50字符，例如“Mod 扩展与权限调研”。description 不含路径、“只读”、文件分工、执行步骤或验收要求，也不复制 task 开头；这些完整信息留在 task。' : '',
     canDelegate && has('subagent_directory') ? '优先复用上下文快照中相关且可恢复的旧实例，包括已完成实例，无关长历史不强行复用；无相关旧实例可直接新建内置角色，仅在缺少跨轮历史 ID 或需查更多历史实例时按需用 subagent_directory，禁止用它轮询本轮子代理状态。' : '',
     has('write_file') || has('office_document') || has('deliver_files') ? DEFAULT_MARKDOWN_ARTIFACT_RULE : '',
     'Speak plainly, conclusion first; no generic introductions or rule recitals. For ordinary chat, capability introductions or supplied-material explanations, answer directly without scans, plans or tools. Describe capabilities with brief everyday examples; omit API/model internals.',

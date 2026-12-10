@@ -59,7 +59,7 @@ function allocateReadBudgets(files: Record<string, unknown>[], ctx: AgentContext
   // as large files. Estimates affect allocation only; actual paging enforces it.
   const desired = files.map(item => {
     try {
-      const safe = workspaceManager.resolveSafePath(ctx, String(item.path))
+      const safe = workspaceManager.resolveReadPath(ctx, String(item.path))
       return Math.max(512, 900 + JSON.stringify(safe).length + fs.statSync(safe).size * 2)
     } catch { return 900 }
   })

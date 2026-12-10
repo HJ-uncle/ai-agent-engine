@@ -7,6 +7,7 @@ import { closeDb, getDb, initDb } from '../../../../storage/sqlite/db.js'
 import { modelGatewayRoutes } from '../model-gateways.js'
 import { modelsRoutes } from '../models.js'
 import { parseModelGatewayDocument, ModelGatewayError } from '../../../../core/model-gateways/contract.js'
+import { decrypt } from '../../../../utils/encryption.js'
 
 vi.hoisted(() => { process.env.ENCRYPTION_KEY = '2b'.repeat(32) })
 const gatewayLookup = vi.hoisted(() => vi.fn<(host: string, options: { all: true; verbatim: true }) => Promise<Array<{ address: string; family: number }>>>())
@@ -117,6 +118,63 @@ describe.each(['file', 'sqlite'])('HTTP gateway import (%s)', backend => {
     vi.stubEnv('AETHER_DESKTOP_OWNED', '0')
     const remote = await app.inject({ method: 'POST', url, payload: body() })
     expect(remote.statusCode).toBe(400)
+  })
+})
+
+describe.each(['file', 'sqlite'])('gateway credential recovery (%s)', backend => {
+  beforeEach(async () => { vi.stubEnv('AETHER_MODEL_STORE', backend); app = await openApp() })
+
+  it('requires confirmation and complete credentials before replacing an unreadable secret without touching other gateways', async () => {
+    const other = { ...gateway, key: 'other', name: 'Other' }
+    const first = await app.inject({ method: 'POST', url, payload: { ...body(), document: { ...body().document, gateways: [gateway, other] }, credentials: { work: { apiKey: 'synthetic-work' }, other: { apiKey: 'synthetic-other' } }, models: { work: ['preview'], other: ['preview'] } } })
+    expect(first.statusCode, first.body).toBe(200)
+    const created = first.json().data.gateways
+    const otherId = created.find((item: { gatewayKey: string }) => item.gatewayKey === 'other').created[0].id
+    const damaged = 'not-valid-ciphertext'
+    await damageSecret('work', damaged)
+
+    const partial = await app.inject({ method: 'POST', url, payload: { ...body(), replaceCredentials: { work: true }, credentials: {} } })
+    expect(partial.statusCode).toBe(400)
+    expect(partial.json().message).toContain('新建网关必须提供凭据')
+    expect(await encryptedSecret('work')).toBe(damaged)
+    const rejected = await app.inject({ method: 'POST', url, payload: body() })
+    expect(rejected.statusCode).toBe(503)
+
+    const restored = await app.inject({ method: 'POST', url, payload: { ...body(), replaceCredentials: { work: true }, credentials: { work: { apiKey: 'synthetic-new-key' } } } })
+    expect(restored.statusCode, restored.body).toBe(200)
+    expect(restored.json().data.gateways[0]).toMatchObject({ gatewayKey: 'work', gatewayId: created[0].gatewayId, created: [], existing: created[0].created, revision: created[0].revision + 1 })
+    expect(await readSecret('work')).toEqual({ apiKey: 'synthetic-new-key', extraHeaders: {} })
+    expect(await readSecret('other')).toEqual({ apiKey: 'synthetic-other', extraHeaders: {} })
+    expect(restored.json().data.models).toEqual(expect.arrayContaining([expect.objectContaining({ id: otherId, modelId: 'preview' })]))
+
+    const normal = await app.inject({ method: 'POST', url, payload: { ...body(), credentials: {} } })
+    expect(normal.statusCode, normal.body).toBe(200)
+    expect(normal.json().data.gateways[0]).toMatchObject({ revision: created[0].revision + 1 })
+    expect(await readSecret('work')).toEqual({ apiKey: 'synthetic-new-key', extraHeaders: {} })
+
+    async function damageSecret(key: string, value: string) {
+      if (backend === 'file') {
+        const file = path.join(fixture, 'model-gateways.json')
+        const document = JSON.parse(fs.readFileSync(file, 'utf8'))
+        const target = document.gateways.find((item: { key: string }) => item.key === key)
+        document.secrets.values[target.secretRef] = value
+        fs.writeFileSync(file, JSON.stringify(document))
+      } else {
+        await getDb().execute({ sql: 'UPDATE model_gateways SET credentials = ? WHERE gateway_key = ?', args: [value, key] })
+      }
+    }
+    async function encryptedSecret(key: string) {
+      if (backend === 'file') {
+        const document = JSON.parse(fs.readFileSync(path.join(fixture, 'model-gateways.json'), 'utf8'))
+        const target = document.gateways.find((item: { key: string }) => item.key === key)
+        return document.secrets.values[target.secretRef]
+      }
+      const result = await getDb().execute({ sql: 'SELECT credentials FROM model_gateways WHERE gateway_key = ?', args: [key] })
+      return result.rows[0].credentials as string
+    }
+    async function readSecret(key: string) {
+      return JSON.parse(decrypt(await encryptedSecret(key)))
+    }
   })
 })
 

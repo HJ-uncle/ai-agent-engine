@@ -26,10 +26,13 @@ import { openReadonlyCodegraphSnapshot, requiresReadonlyCodegraph } from './code
  *   - action=index 仅作用于当前工作区（不接受任意路径，防 Agent 乱建）
  */
 
-/** Every role is scoped to effective workspace roots, including non-safe sessions. */
+/** Reads inherit the live parent's effective path policy; indexing stays bound. */
 function authorizedProject(rawPath: string | undefined, ctx: AgentContext, scope: ReturnType<typeof captureSubagentWorkspace>): string {
-  const root = workspaceManager.resolveSafePathForSnapshot(ctx, scope.snapshot, rawPath ?? '.')
-  if (!scope.roots.some(allowed => workspaceContains(allowed, root))) throw new Error('Codegraph path is outside the authorized workspace')
+  const inherits = workspaceManager.hasInheritedReadScope(ctx) && requiresReadonlyCodegraph()
+  const root = inherits
+    ? workspaceManager.resolveReadPathForSnapshot(ctx, scope.snapshot, rawPath ?? '.')
+    : workspaceManager.resolveSafePathForSnapshot(ctx, scope.snapshot, rawPath ?? '.')
+  if (!inherits && !scope.roots.some(allowed => workspaceContains(allowed, root))) throw new Error('Codegraph path is outside the authorized workspace')
   if (!workspaceContains(root, projectDataPath(root))) throw new Error('Codegraph index directory is outside the authorized project')
   for (const name of ['codegraph.db', 'codegraph.db-wal', 'codegraph.db-shm', 'codegraph.db-journal']) {
     if (!workspaceContains(root, projectDataPath(root, name))) throw new Error('Codegraph index file is outside the authorized project')

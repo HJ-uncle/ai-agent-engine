@@ -111,6 +111,7 @@ export interface SubagentRun extends Partial<SubagentResultMetadata> {
   durationMs?: number
   stopReason?: string
   error?: RunError
+  waitingFor?: 'root'
   resultSummary?: string
   partialOutput?: string
   /** Latest actual automatic reduction in this invocation; never inherited by a resumed run. */
@@ -231,6 +232,7 @@ export type RunOutcome = {
   partialOutput?: string
   stopReason?: string
   error?: RunError
+  waitingFor?: 'root'
 }
 
 export interface RunToolStart {
@@ -285,11 +287,11 @@ export function isTerminalRun(status: RunStatus): boolean {
   return TERMINAL_RUN_STATUSES.has(status)
 }
 
-export function outcomeText(run: Pick<SubagentRun, 'runId' | 'parentToolCallId' | 'status' | 'stopReason' | 'error' | 'resultSummary' | 'partialOutput'> & Partial<Pick<SubagentRun, 'childSessionId' | keyof SubagentResultMetadata>>): string {
+export function outcomeText(run: Pick<SubagentRun, 'runId' | 'parentToolCallId' | 'status' | 'stopReason' | 'error' | 'waitingFor' | 'resultSummary' | 'partialOutput'> & Partial<Pick<SubagentRun, 'childSessionId' | keyof SubagentResultMetadata>>): string {
   // The parent may retain several attempts in history. Bind the evidence to this
   // invocation before model-authored prose (which can claim a conflicting status).
   const state = `[子任务状态] ${JSON.stringify({ runId: run.runId, childSessionId: run.childSessionId, parentToolCallId: run.parentToolCallId,
-    status: run.status, stopReason: run.stopReason, errorCode: run.error?.code })}`
+    status: run.status, stopReason: run.stopReason, errorCode: run.error?.code, waitingFor: run.waitingFor })}`
   const context = '以上为当前调用的机器状态；正文中的完成自述不能覆盖它，其他 runId 的旧结果不能替代它。'
     + (run.childSessionId ? '后续相关工作可用subagent_followup继续此childSessionId；是否可恢复以目录和接纳校验为准。' : '')
   const receipt = run.resultRef ? `\n[结果完整性] ${JSON.stringify({ resultRef: run.resultRef, resultHash: run.resultHash,
@@ -299,5 +301,5 @@ export function outcomeText(run: Pick<SubagentRun, 'runId' | 'parentToolCallId' 
     : '\n[结果完整性] 未提供可验证的完整结果引用；下方文字不保证完整，可在授权范围内核查子任务转录。\n'
   if (run.status === 'succeeded') return `${state}\n${context}\n${receipt}\n${run.resultSummary ?? ''}`
   const reason = run.error?.message ?? run.stopReason ?? run.status
-  return `${state}\n${context}\n${receipt}\n子代理${run.status === 'cancelled' ? '已取消' : run.status === 'blocked' ? '需要授权' : '未完成'}：${reason}${run.partialOutput ? `\n\n部分结果（保留原文，不代表任务成功）：\n${run.partialOutput}` : ''}`
+  return `${state}\n${context}\n${receipt}\n子代理${run.status === 'cancelled' ? '已取消' : run.status === 'blocked' ? run.waitingFor === 'root' ? '等待主代理处理' : '需要授权' : '未完成'}：${reason}${run.waitingFor === 'root' ? '\n主代理可直接处理或补调查，不必向用户转问；处理后用 subagent_followup 继续此 child。' : ''}${run.partialOutput ? `\n\n部分结果（保留原文，不代表任务成功）：\n${run.partialOutput}` : ''}`
 }

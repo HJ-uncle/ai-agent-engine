@@ -2204,8 +2204,8 @@ export class ReActStrategy implements LoopStrategy {
             const question = questionResult.metadata!.subagentQuestion as { question: string; options?: string[] }
             const options = Array.isArray(question.options) ? question.options.filter(option => typeof option === 'string') : []
             const evidence = [emittedOutput, question.question, options.length ? options.map((option, index) => `${index + 1}. ${option}`).join('\n') : ''].filter(Boolean).join('\n\n')
-            await ctx.runObserver?.onOutcome?.({ status: 'blocked', stopReason: 'needs_user', partialOutput: evidence,
-              error: { code: 'NEEDS_USER', message: question.question, retryable: false } })
+            await ctx.runObserver?.onOutcome?.({ status: 'blocked', stopReason: 'root_blocked', waitingFor: 'root', partialOutput: evidence,
+              error: { code: 'ROOT_BLOCKED', message: question.question, retryable: false } })
             return
           }
         }

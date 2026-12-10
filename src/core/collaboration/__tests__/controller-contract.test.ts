@@ -462,8 +462,9 @@ describe.each(['sqlite','jsonl'] as const)('%s authenticated controller consumer
     expect(model.stream).toHaveBeenCalledTimes(1)
     expect(executed).toEqual([kind === 'question' ? 'subagent_request_input' : 'subagent'])
     expect(ctx.runObserver?.onOutcome).toHaveBeenLastCalledWith(expect.objectContaining({ status: 'blocked',
-      stopReason: kind === 'question' ? 'needs_user' : 'permission',
-      error: expect.objectContaining({ code: kind === 'question' ? 'NEEDS_USER' : 'TOOL_NOT_ALLOWED' }) }))
+      stopReason: kind === 'question' ? 'root_blocked' : 'permission',
+      ...(kind === 'question' ? { waitingFor: 'root' } : {}),
+      error: expect.objectContaining({ code: kind === 'question' ? 'ROOT_BLOCKED' : 'TOOL_NOT_ALLOWED' }) }))
     const results = frames.filter(frame => frame.startsWith('\x00__tool_result__')).map(frame => JSON.parse(frame.slice('\x00__tool_result__'.length)))
     expect(results).toMatchObject([
       { toolCallId: 'control-started', status: kind === 'question' ? 'succeeded' : 'failed' },
@@ -652,6 +653,11 @@ describe.each(['sqlite','jsonl'] as const)('%s authenticated controller consumer
     const batch = await h.consume(); expect(batch.receipts).toHaveLength(2)
     const rows = await h.snapshot(), wire = JSON.stringify(rows)
     expect(wire).toContain('[用户追加指令]'); expect(wire).toContain('[对等 Agent 消息]'); expect(wire).toContain(task)
+    const peer = (await h.raw.getFullHistory(h.scope)).find(row => typeof row.id === 'string' && row.id.startsWith('peer:'))
+    expect(peer?.metadata?.collaborationDelivery).toMatchObject({ version: 1, source: 'peer-agent', kind: 'peer_message',
+      rootRunId: binding.rootRunId, recipientInvocationRunId: binding.invocationRunId,
+      senderParticipantId: c.binding.participantId, senderInvocationRunId: c.binding.invocationRunId,
+      recipientParticipantId: binding.participantId })
     const lease = await h.lease(), controllerId = batch.receipts.find(r=>r.messageId===accepted.json().data.receipt.messageId)!.historyMessageId
     expect(lease.anchorId).toBe(h.seed.id); expect(lease.peerMessageIds.has(controllerId)).toBe(false)
     expect(lease.peerMessageIds.size).toBe(1)

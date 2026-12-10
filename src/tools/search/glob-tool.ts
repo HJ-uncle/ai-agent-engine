@@ -40,7 +40,7 @@ export const globTool: Tool = {
     }
     try {
       throwIfAborted(ctx.signal)
-      const basePath = workspaceManager.resolveSafePath(ctx, cwd)
+      const basePath = workspaceManager.resolveReadPath(ctx, cwd)
       const results: string[] = []
       const started = performance.now()
       const outputLimit = getToolOutputLimit(ctx.toolProfile, ctx)
@@ -59,7 +59,7 @@ export const globTool: Tool = {
         if (performance.now() - started > SCAN_TIMEOUT_MS) { incompleteReason = 'time'; hasMore = true; break }
         // cwd alone is insufficient: a glob can contain ../ or traverse a
         // directory link. Neither path output nor counts may escape the scope.
-        workspaceManager.resolveSafePath(ctx, path.resolve(basePath, match))
+        workspaceManager.resolveReadPath(ctx, path.resolve(basePath, match))
         if (countOnly) {
           if (scanned >= COUNT_SCAN_LIMIT) { incompleteReason = 'scan-limit'; break }
           scanned++

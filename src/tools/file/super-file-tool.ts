@@ -44,7 +44,7 @@ const singleReadFileTool: Tool = {
       // A missing revision must not resolve to another task's newest namesake.
       // Keep path discovery explicit, avoiding cross-task evidence substitution
       // and an unbounded directory walk on every failed read.
-      const targetPath = workspaceManager.resolveSafePath(ctx, filePath)
+      const targetPath = workspaceManager.resolveReadPath(ctx, filePath)
       if (!fs.existsSync(targetPath)) return {
         success: false, error: 'FILE_NOT_FOUND',
         output: `File not found: ${filePath}. Reading requires the specified file and does not guess another path. Use list_files or a search tool to locate it, then read its exact path.`,
@@ -53,7 +53,7 @@ const singleReadFileTool: Tool = {
       
       return await withFileLocks([targetPath], async ([canonicalPath]) => {
         throwIfAborted(ctx.signal)
-        workspaceManager.resolveSafePath(ctx, canonicalPath)
+        workspaceManager.resolveReadPath(ctx, canonicalPath)
         const stat = fs.statSync(canonicalPath)
         if (!stat.isFile()) return { success: false, output: `Path is not a regular file: ${filePath}` }
         if (stat.size > MAX_FILE_SIZE) return { success: false, output: `File too large (${stat.size} bytes, max ${MAX_FILE_SIZE} bytes)` }

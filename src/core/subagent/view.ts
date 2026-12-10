@@ -233,6 +233,7 @@ export function projectSubagentRunView(input: SubagentRun | SubagentRunView, bud
     ...(input.durationMs === undefined ? {} : { durationMs: input.durationMs }),
     ...(input.stopReason === undefined ? {} : { stopReason: clip(input.stopReason, 1024) }),
     ...(input.error ? { error: { code: clip(input.error.code, 256) ?? '', message: clip(input.error.message, 1024) ?? '', retryable: input.error.retryable } } : {}),
+    ...(input.waitingFor === undefined ? {} : { waitingFor: input.waitingFor }),
     ...(input.resultSummary === undefined ? {} : { resultSummary: clip(input.resultSummary, 8192) }),
     ...result,
     ...(input.partialOutput === undefined ? {} : { partialOutput: clip(input.partialOutput, 8192) }),

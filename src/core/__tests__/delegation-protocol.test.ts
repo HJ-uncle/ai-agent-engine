@@ -29,6 +29,8 @@ describe('early delegation guidance respects the executable scope', () => {
     expect(prompt).toContain('无相关旧实例可直接新建内置角色')
     expect(prompt).toContain('按需用 subagent_directory')
     expect(prompt).toContain('禁止用它轮询本轮子代理状态')
+    expect(prompt).toContain('description 不含路径')
+    expect(prompt).toContain('这些完整信息留在 task')
     expect(prompt).toContain('不重做已验证工作')
   })
 

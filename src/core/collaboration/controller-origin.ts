@@ -164,7 +164,8 @@ export async function interruptControllerInvocation(q: Query, child: { tenantId:
 
 export function collaborationEnvelope(b: CollaborationBinding, row: Row, origin?: Row): {
   historyMessageId: string; content: string; modelInputContent?: string; metadata: { rootRunId: string; turnId: string; collaborationDelivery: {
-    version: number; messageId: string; rootRunId: string; recipientInvocationRunId: string; source?: 'user-controller' } }
+    version: number; messageId: string; rootRunId: string; recipientInvocationRunId: string; source?: 'user-controller' | 'peer-agent'
+    senderParticipantId?: string; senderInvocationRunId?: string; recipientParticipantId?: string; kind?: 'peer_message' } }
 } {
   const historyMessageId = (origin ? 'controller:' : 'peer:') + controllerDigest(JSON.stringify([...scope(b), row.message_id]))
   const envelope = origin ? '[用户追加指令]\n' + JSON.stringify({ source: 'authenticated-user-controller', messageId: String(row.message_id) }) + '\n\n' + String(row.body)
@@ -172,7 +173,11 @@ export function collaborationEnvelope(b: CollaborationBinding, row: Row, origin?
   // Public replay shows the user's exact words; only the provider receives the
   // authenticated source envelope. Both remain covered by physical receipts.
   return { historyMessageId, content: origin ? String(row.body) : envelope, ...(origin ? { modelInputContent: envelope } : {}), metadata: { rootRunId: b.rootRunId, turnId: b.turnId, collaborationDelivery: { version: 1, messageId: String(row.message_id),
-    rootRunId: b.rootRunId, recipientInvocationRunId: b.invocationRunId, ...(origin ? { source: 'user-controller' as const } : {}) } } }
+    rootRunId: b.rootRunId, recipientInvocationRunId: b.invocationRunId, ...(origin ? { source: 'user-controller' as const } : {
+      source: 'peer-agent' as const, senderParticipantId: String(row.sender_participant_id),
+      senderInvocationRunId: String(row.sender_invocation_run_id), recipientParticipantId: String(row.recipient_participant_id),
+      kind: 'peer_message' as const,
+    }) } } }
 }
 
 /** Projection reads revalidate SQL provenance as well as the physical history receipt. */

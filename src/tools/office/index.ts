@@ -226,9 +226,10 @@ export const officeDocumentTool: Tool = {
     let published = false
     try {
       throwIfAborted(ctx.signal)
-      const requested = workspaceManager.resolveSafePath(ctx, args.path)
+      const requested = args.operation === 'inspect' ? workspaceManager.resolveReadPath(ctx, args.path) : workspaceManager.resolveSafePath(ctx, args.path)
       return await withFileLocks([requested], async ([canonical]) => {
-        workspaceManager.resolveSafePath(ctx, canonical)
+        if (args.operation === 'inspect') workspaceManager.resolveReadPath(ctx, canonical)
+        else workspaceManager.resolveSafePath(ctx, canonical)
         throwIfAborted(ctx.signal)
         const original = readBoundedVersion(canonical)
         if (args.operation === 'inspect') {
@@ -236,8 +237,8 @@ export const officeDocumentTool: Tool = {
           if (args.expectedHash && args.expectedHash !== original.hash) return failure('OFFICE_VERSION_CONFLICT', 'The document changed between inspection pages. Restart at contentOffset=0 without the old hash.', { expectedHash: args.expectedHash, actualHash: original.hash })
           const inspection = await inspect(format, original.content)
           throwIfAborted(ctx.signal)
-          workspaceManager.resolveSafePath(ctx, canonical)
-          if (!samePath(canonicalFilePathSync(workspaceManager.resolveSafePath(ctx, args.path)), canonical) || readBoundedVersion(canonical).hash !== original.hash) return failure('OFFICE_VERSION_CONFLICT', 'The file changed during inspection. Inspect it again to obtain matching content and expectedHash.')
+          workspaceManager.resolveReadPath(ctx, canonical)
+          if (!samePath(canonicalFilePathSync(workspaceManager.resolveReadPath(ctx, args.path)), canonical) || readBoundedVersion(canonical).hash !== original.hash) return failure('OFFICE_VERSION_CONFLICT', 'The file changed during inspection. Inspect it again to obtain matching content and expectedHash.')
           const result = officeReceipt(canonical, original.hash, original.content.length, inspection, outputLimit, { offset: args.contentOffset, limit: args.contentLimit })
           if (!result.ok) return outputFailure(result, inspection)
           return { success: true, output: result.output, metadata: { path: canonical, expectedHash: original.hash, format, sizeBytes: original.content.length, fileMutationApplied: false, contentTruncated: result.contentTruncated } }

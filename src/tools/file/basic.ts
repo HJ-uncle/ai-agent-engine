@@ -42,7 +42,7 @@ export const listFilesTool: Tool = {
         throwIfAborted(ctx.signal)
         if (budget.truncated) break
         // Recheck the workspace boundary before starting each filesystem walk.
-        const safePath = workspaceManager.resolveSafePathForSnapshot(ctx, binding.snapshot, root)
+        const safePath = workspaceManager.resolveReadPathForSnapshot(ctx, binding.snapshot, root)
         let entries: string[]
         try {
           entries = await listDirectoryEntries(safePath, recursive, budget, ctx.signal, includeSizes)

@@ -233,11 +233,11 @@ export const subagentTool: Tool = {
   parameters: {
     type: 'object',
     properties: {
-      task: { type: 'string', description: '新任务或真实补充；仅继续 resumeRunId 的原任务时省略，保留原上下文且不新增委托消息。' },
+      task: { type: 'string', description: '新任务或真实补充；写清完整路径、目标、范围、文件分工、只读或写入约束与验收。仅继续 resumeRunId 的原任务时省略，保留原上下文且不新增委托消息。' },
       builtinRole: { type: 'string', enum: [...BUILTIN_AGENT_ROLES], description: 'research=严格只读调研；executor=实际执行与产物制作；general=综合任务。与 agentId、旧 role 参数互斥；同模板可多次创建独立实例。' },
       agentId: { type: 'string', description: '自定义 Agent 的精确 ID；仅使用用户明确选择或当前已注册发现工具返回的 ID。agent_list/agent_get 只在部分模式提供；未获得真实 ID 时省略，不猜测。继承该 Agent 的模型、系统提示及资源绑定。' },
       resumeRunId: { type: 'string', description: '继续子代理最新终态 runId；省略 task 为原任务无缝继续，提供 task 为真实追加任务。复用 childSession，不能并发、从旧执行分叉或改变权限；中断后先核对最后动作。' },
-      description: { type: 'string', description: '简短任务标题' },
+      description: { type: 'string', description: '新任务必填的简短标题：与task同时生成，使用用户语言概括具体目标，不超过50字符，例如“Mod 扩展与权限调研”。不包含路径、“只读”、文件分工、执行步骤或验收要求，不复制task开头；完整信息留在task。' },
       systemPrompt: { type: 'string' },
       model: { type: 'string' },
       role: { type: 'string', enum: [...ROLE_VALUES] },
@@ -324,7 +324,7 @@ export async function executeSubagent(rawArgs: unknown, ctx: AgentContext, optio
     const systemPrompt = saved?.systemPrompt ?? [
       '你是一个独立子代理，保留此前上下文并执行最新用户消息里的任务。相对路径基于运行环境的relativePathRoot；任务正文所指其他目录仅是输入/输出位置，不能更改此根。跨目录文件用回执绝对路径；若任务已给明确绝对目录与相对文件名，直接组成完整路径，不先按默认根试错或扫描同名文件。',
       readOnly ? '这是只读调研任务。仅使用提供的只读与任务管理工具。' : '只能使用本次明确提供的工具目录，遵守继承的工作区、安全模式和授权边界。',
-      '你没有递归创建子代理或直接向用户提问/审批的通道。只有缺少必须由用户提供的信息才用 subagent_request_input 向主 Agent 提交明确问题，说明已完成工作与无法继续的原因，然后暂停本轮。主 Agent 负责 ask_user，收到答案后通过同一 childSession 的 followup 继续你；deliveryUnavailable 表示问题未能投递，不代表用户已经回答。需要授权时如实说明，禁止假报完成。',
+      '你没有递归创建子代理或直接向用户提问/审批的通道。无法自行处理时，用 subagent_request_input 向主 Agent 提交阻塞原因和已尝试工作，然后暂停本轮；这不是要求主 Agent 必须问用户。主 Agent 可自行处理或补调查，只有确实需要用户决定时才负责 ask_user，处理后通过同一 childSession 的 followup 继续你。deliveryUnavailable 表示问题未能投递，不代表主 Agent 或用户已经处理。需要授权时如实说明，禁止假报完成。',
       '已完成仅表示上一轮结束：新任务可以在同一上下文继续，先核对当前文件和未完成事项。可使用协作目录和消息工具联系主 Agent 或同伴；queued 只表示接纳，不能当作对方已处理。',
       '共享文件先明确责任范围；不要覆盖用户或同伴的修改。可用 report_artifacts 时，把已完成文件登记为候选成果并向主 Agent 返回 childSessionId/runId/artifactId、用途和验证结果；否则返回真实路径与版本信息。由主 Agent 验收并登记最终交付，不能把创建文件等同于完成交付。',
       '最终结果必须用文本给出结论、证据和文件定位，不要仅写文件或复述过程。',

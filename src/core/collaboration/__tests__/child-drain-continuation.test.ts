@@ -279,8 +279,8 @@ describe.each(['jsonl', 'sqlite'] as const)('%s canonical child continuation dur
     })
     if (scenario === 'accepted') {
       expect(calls).toBe(1)
-      expect(result).toMatchObject({ status: 'blocked', stopReason: 'needs_user',
-        error: { code: 'NEEDS_USER', message: 'Which export format is required?', retryable: false } })
+      expect(result).toMatchObject({ status: 'blocked', stopReason: 'root_blocked', waitingFor: 'root',
+        error: { code: 'ROOT_BLOCKED', message: 'Which export format is required?', retryable: false } })
       expect(result.partialOutput).toContain('The document outline is ready.')
       expect(result.partialOutput).toContain('Which export format is required?')
       expect(result.partialOutput).toContain('1. PDF\n2. Markdown')

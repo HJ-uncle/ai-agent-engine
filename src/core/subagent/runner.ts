@@ -593,7 +593,7 @@ export class SubagentRunner {
           ? { ...final, status: 'cancelled' as const, stopReason: current.stopReason ?? 'cancelled', partialOutput: final.partialOutput ?? final.finalOutput ?? final.output }
           : final
         return {
-          status: settled.status, stopReason: settled.stopReason, error: settled.error,
+          status: settled.status, stopReason: settled.stopReason, error: settled.error, waitingFor: settled.waitingFor,
           ...resultFields, ...(resultFields.resultRef ? { resultKind: settled.status === 'succeeded' ? 'final' as const : 'partial' as const } : {}),
           ...(settled.status === 'succeeded' ? { resultSummary: summary } : { partialOutput: summary }),
           ...(settled.status === 'cancelled' && current.nonPlanToolCount > 0 ? { externalEffectStatus: 'unknown' as const } : {}),

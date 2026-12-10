@@ -18,6 +18,10 @@ import { WorkspaceManager, workspaceManager } from '../../../workspace/index.js'
 import { subagentDirectoryTool, subagentFollowupTool, subagentRequestInputTool, buildSubagentTeamContext } from '../team-tools.js'
 import { executeSubagent } from '../subagent-tool.js'
 import { readFileTool, writeFileTool } from '../../file/super-file-tool.js'
+import { listFilesTool } from '../../file/basic.js'
+import { globTool } from '../../search/glob-tool.js'
+import { grepTool } from '../../search/grep-tool.js'
+import { cmdTool } from '../../cmd/execute-command.js'
 import { buildRuntimeCapabilities, buildRuntimeCapabilitiesPrompt } from '../../../core/runtime-capabilities.js'
 import { setSecurityMode, clearSecurityMode } from '../../../security/policy-engine.js'
 import { subagentReadResultTool } from '../async-tools.js'
@@ -47,11 +51,14 @@ let runtime: CollaborationRuntime, owners: ExecutionOwners, parent: AgentContext
 let id = 0
 beforeEach(async () => {
   await database.closeDb()
-  fs.mkdirSync('.e2e-tmp', { recursive: true }); directory = fs.mkdtempSync(path.resolve('.e2e-tmp/team-tools-'))
+  vi.stubEnv('AUTH_ENABLED', 'true'); vi.stubEnv('AETHER_DESKTOP_OWNED', '0')
+  fs.mkdirSync('.e2e-tmp', { recursive: true }); directory = path.join(fs.mkdtempSync(path.resolve('.e2e-tmp/team-tools-')), 'project'); fs.mkdirSync(directory)
   vi.stubEnv('DATA_DIR', path.join(directory, 'fixture.db')); vi.stubEnv('HISTORY_BACKEND', 'jsonl')
-  vi.stubEnv('WORKSPACE_ROOT', path.join(directory, 'scratch'))
-  vi.stubEnv('AETHER_ALLOWED_WORKSPACE_ROOTS', directory); vi.stubEnv('AETHER_WORKSPACE_BINDINGS_FILE', path.join(directory, 'bindings.json'))
-  manager = new WorkspaceManager(path.join(directory, 'scratch'))
+  const scratch = path.join(path.dirname(directory), 'scratch')
+  vi.stubEnv('AETHER_ALLOWED_WORKSPACE_ROOTS', path.dirname(directory))
+  vi.stubEnv('AETHER_WORKSPACE_BINDINGS_FILE', path.join(directory, 'bindings.json'))
+  vi.stubEnv('WORKSPACE_ROOT', scratch)
+  manager = new WorkspaceManager(scratch)
   manager.bind({ tenantId: 'team', sessionId: 'parent' }, directory)
   vi.spyOn(workspaceManager, 'getWorkingDirectory').mockImplementation(scope => manager.getWorkingDirectory(scope))
   vi.spyOn(workspaceManager, 'getPaths').mockImplementation(scope => manager.getPaths(scope))
@@ -59,6 +66,8 @@ beforeEach(async () => {
   vi.spyOn(workspaceManager, 'bindingReadGuard').mockImplementation((scope, expected) => manager.bindingReadGuard(scope, expected))
   vi.spyOn(workspaceManager, 'getScratchDirectory').mockImplementation(scope => manager.getScratchDirectory(scope))
   vi.spyOn(workspaceManager, 'resolveSafePath').mockImplementation((scope, value) => manager.resolveSafePath(scope, value))
+  vi.spyOn(workspaceManager, 'resolveReadPath').mockImplementation((scope, value) => manager.resolveReadPath(scope, value))
+  vi.spyOn(workspaceManager, 'resolveReadPathForSnapshot').mockImplementation((scope, snapshot, value) => manager.resolveReadPathForSnapshot(scope, snapshot, value))
   vi.spyOn(workspaceManager, 'inheritChildWorkspace').mockImplementation((child, source, roots) => manager.inheritChildWorkspace(child, source, roots))
   db = new LocalSqliteProcessClient({ url: 'file:' + path.join(directory, 'fixture.db').replaceAll('\\', '/') })
   vi.spyOn(database, 'getDb').mockReturnValue(db); await database.initDb()
@@ -76,8 +85,9 @@ beforeEach(async () => {
 afterEach(async () => {
   clearSecurityMode('team', 'parent')
   await database.closeDb(); await db.closeWithReceipt(); vi.restoreAllMocks(); vi.unstubAllEnvs()
-  if (path.dirname(directory) !== path.resolve('.e2e-tmp') || !path.basename(directory).startsWith('team-tools-')) throw new Error('Unsafe test cleanup')
-  fs.rmSync(directory, { recursive: true, force: true, maxRetries: 10, retryDelay: 30 })
+  const fixture = path.dirname(directory)
+  if (path.dirname(fixture) !== path.resolve('.e2e-tmp') || !path.basename(fixture).startsWith('team-tools-')) throw new Error('Unsafe test cleanup')
+  fs.rmSync(fixture, { recursive: true, force: true, maxRetries: 10, retryDelay: 30 })
 })
 
 async function anchor(name = 'subagent_followup') {
@@ -316,6 +326,44 @@ describe('persistent child directory and follow-up', () => {
     const result = await subagentDirectoryTool.execute({}, parent)
     expect(result.success).toBe(false)
     expect(result.output).toContain('binding changed')
+  })
+
+  it('inherits the live parent read policy for external directories without granting writes or commands', async () => {
+    const project = path.join(directory, 'bound-project'), external = path.join(directory, 'external-target')
+    fs.mkdirSync(project); manager.bind(parent, project)
+    parent.workspacePaths = [project]; parent.projectRoot = project; parent.cwd = project
+    fs.mkdirSync(external); fs.writeFileSync(path.join(external, 'evidence.txt'), 'parent-readable evidence')
+    expect(manager.getWorkingDirectory(parent)).toBe(project)
+    setSecurityMode('team', 'parent', 'full-access')
+    for (const tool of [readFileTool, writeFileTool, listFilesTool, globTool, grepTool, cmdTool]) parent.tools.register(tool)
+    model.checkChild = async child => {
+      expect(child.cwd).toBe(project)
+      expect(child.tools.has('write_file')).toBe(false)
+      expect(child.tools.has('execute_cmd')).toBe(false)
+      const read = await readFileTool.execute({ path: path.join(external, 'evidence.txt'), mode: 'exact' }, child)
+      expect(read.success, read.output).toBe(true)
+      expect(read.output).toContain('parent-readable evidence')
+      const list = await listFilesTool.execute({ path: external }, child)
+      expect(list.success, `list_files: ${list.output}`).toBe(true); expect(list.output).toContain('evidence.txt')
+      const glob = await globTool.execute({ cwd: external, pattern: '*.txt' }, child)
+      expect(glob.success, glob.output).toBe(true); expect(glob.output).toContain('evidence.txt')
+      const grep = await grepTool.execute({ path: external, pattern: 'parent-readable' }, child)
+      expect(grep.success, grep.output).toBe(true); expect(grep.output).toContain('evidence.txt')
+      // Enforce the boundary even when a writable tool is supplied by a legacy context.
+      const write = await writeFileTool.execute({ path: path.join(external, 'forbidden.txt'), data: 'not granted', expectedHash: 'missing' }, child)
+      expect(write.success, write.output).toBe(false)
+      expect(fs.existsSync(path.join(external, 'forbidden.txt'))).toBe(false)
+      expect(() => manager.resolveSafePath(child, path.join(external, 'forbidden.txt'))).toThrow('outside')
+      await expect(cmdTool.execute({ command: process.execPath, args: ['-e', ''], cwd: external }, child)).rejects.toThrow('outside')
+      expect(glob.success, `glob: ${glob.output}`).toBe(true)
+      expect((await readFileTool.execute({ path: path.join(external, 'missing.txt') }, child)).success).toBe(false)
+      setSecurityMode('team', 'parent', 'safe')
+      const denied = await readFileTool.execute({ path: path.join(external, 'evidence.txt') }, child)
+      expect(denied.success).toBe(false); expect(denied.output).toContain('outside any bound workspace')
+    }
+    await anchor('subagent_start')
+    const result = await executeSubagent({ builtinRole: 'research', task: 'Inspect the explicitly named external target.' }, parent)
+    expect(result.success, result.output).toBe(true); expect(model.calls).toBe(1)
   })
 
   it('keeps the real bound relative root while sharing an absolute parent output path with an owned child', async () => {

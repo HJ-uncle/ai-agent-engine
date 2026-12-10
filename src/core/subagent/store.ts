@@ -16,7 +16,7 @@ import { isTaskPlanControl } from '../task-plan/control.js'
 import { interruptControllerInvocation } from '../collaboration/controller-origin.js'
 import { isTerminalRun, type CreateSubagentRun, type DelegatedInputAnchor, type RunInvocationUsage, type RunStatus, type SubagentEvent, type SubagentRun, type SubagentRunHeader, type SubagentMutation, type SubagentRunView, type SubagentToolCall, type SubagentToolSummary, type SubagentDeltaEvent, type SubagentIdentity, type SubagentWireEvent } from './types.js'
 
-type RunPatch = Partial<Pick<SubagentRun, 'status' | 'startedAt' | 'finishedAt' | 'durationMs' | 'stopReason' | 'error' | 'resultSummary' | 'partialOutput' | 'compaction' | 'usage' | 'toolCalls' | 'modelId' | 'externalEffectStatus' | keyof SubagentResultMetadata>>
+type RunPatch = Partial<Pick<SubagentRun, 'status' | 'startedAt' | 'finishedAt' | 'durationMs' | 'stopReason' | 'error' | 'waitingFor' | 'resultSummary' | 'partialOutput' | 'compaction' | 'usage' | 'toolCalls' | 'modelId' | 'externalEffectStatus' | keyof SubagentResultMetadata>>
 type PatchSource = RunPatch | ((current: SubagentRun) => RunPatch)
 const writes = new WeakMap<Client, Promise<unknown>>()
 type Query = Pick<Client, 'execute'> | Pick<Transaction, 'execute'>
@@ -39,7 +39,7 @@ function boundHeaderPatch(patch: HeaderPatch): HeaderPatch {
     ...(patch.error ? { error: { ...patch.error, code: utf8Prefix(patch.error.code, 256), message: utf8Prefix(patch.error.message, 1024) } } : {}),
   }
 }
-const stateKeys = ['status', 'lastSeq', 'updatedAt', 'startedAt', 'finishedAt', 'durationMs', 'stopReason', 'error', 'resultSummary', 'partialOutput', 'resultRef', 'resultHash', 'resultBytes', 'resultTruncated', 'resultKind', 'compaction', 'externalEffectStatus', 'usage', 'modelId', 'toolCount', 'activeToolCount', 'nonPlanToolCount', 'latestActivity'] as const
+const stateKeys = ['status', 'lastSeq', 'updatedAt', 'startedAt', 'finishedAt', 'durationMs', 'stopReason', 'error', 'waitingFor', 'resultSummary', 'partialOutput', 'resultRef', 'resultHash', 'resultBytes', 'resultTruncated', 'resultKind', 'compaction', 'externalEffectStatus', 'usage', 'modelId', 'toolCount', 'activeToolCount', 'nonPlanToolCount', 'latestActivity'] as const
 /** latestActivity remains in exact checkpoints for historical reads, while
  * deltas omit it because the toolUpsert already carries the same projection. */
 const stateOf = (run: SubagentRunHeader, includeLatestActivity = true) => Object.fromEntries(stateKeys

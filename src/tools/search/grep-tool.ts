@@ -237,7 +237,7 @@ export const grepTool: Tool = {
     let backend: string | undefined
     try {
       assertSearchAvailable(ctx.signal)
-      const basePath = workspaceManager.resolveSafePath(ctx, searchPath)
+      const basePath = workspaceManager.resolveReadPath(ctx, searchPath)
       const rgAvailable = await hasRipgrep()
 
       if (rgAvailable) {

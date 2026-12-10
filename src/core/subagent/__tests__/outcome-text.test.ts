@@ -33,6 +33,17 @@ describe('subagent result identity and machine outcome', () => {
     expect(old.status).toBe('failed')
   })
 
+  it('hands a blocked child to the parent without inventing a user question', () => {
+    const run = fixture({ status: 'blocked', stopReason: 'root_blocked', waitingFor: 'root',
+      error: { code: 'ROOT_BLOCKED', message: 'The selected directory cannot be read.', retryable: false } })
+    const output = outcomeText(run)
+    expect(JSON.parse(output.split('\n')[0].replace('[子任务状态] ', ''))).toMatchObject({
+      status: 'blocked', stopReason: 'root_blocked', errorCode: 'ROOT_BLOCKED', waitingFor: 'root' })
+    expect(output).toContain('等待主代理处理')
+    expect(output).toContain('不必向用户转问')
+    expect(output).toContain('subagent_followup')
+  })
+
   it.each(['cancelled', 'blocked', 'interrupted'] as const)('preserves the %s terminal state without rewriting it as success', status => {
     expect(outcomeText(fixture({ status, partialOutput: 'some evidence' })).split('\n')[0]).toContain(`"status":"${status}"`)
   })

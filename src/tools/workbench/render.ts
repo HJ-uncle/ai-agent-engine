@@ -19,15 +19,15 @@ const schema = z.object({ path: z.string().min(1).max(4096), page: z.number().in
   expectedHash: z.string().regex(/^(?:sha256:)?[a-f0-9]{64}$/).optional(), includeNavigation: z.boolean().optional() }).strict()
 class FileChanged extends Error {}
 async function readAuthorizedVersion(ctx: AgentContext, inputPath: string): Promise<{ path: string; hash: string }> {
-  const path = await fs.realpath(workspaceManager.resolveSafePath(ctx, inputPath))
-  workspaceManager.resolveSafePath(ctx, path)
+  const path = await fs.realpath(workspaceManager.resolveReadPath(ctx, inputPath))
+  workspaceManager.resolveReadPath(ctx, path)
   const handle = await fs.open(path, 'r')
   try {
     const stat = await handle.stat()
     if (!stat.isFile() || stat.size > 16 * 1024 * 1024) throw new Error('需要不超过 16 MB 的现有办公文件。')
     const checkPath = async () => {
-      const current = await fs.realpath(workspaceManager.resolveSafePath(ctx, inputPath))
-      workspaceManager.resolveSafePath(ctx, current)
+      const current = await fs.realpath(workspaceManager.resolveReadPath(ctx, inputPath))
+      workspaceManager.resolveReadPath(ctx, current)
       const currentStat = await fs.stat(current)
       if (current !== path || currentStat.dev !== stat.dev || currentStat.ino !== stat.ino) throw new FileChanged('文件路径在读取期间变化，请重新检查。')
     }
