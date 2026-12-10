@@ -29,6 +29,7 @@ const envFor = dir => ({
   AUTH_ENABLED: 'false', AETHER_INSTANCE_TOKEN: token, ENCRYPTION_KEY: '7'.repeat(64),
   WORKSPACE_ROOT: dir, AETHER_GLOBAL_DIR: path.join(dir, 'global'), LOG_LEVEL: 'silent',
   QA_LOG_ENABLED: 'false', PUBLIC_DIR: path.join(dir, 'absent-public'), HISTORY_BACKEND: 'jsonl',
+  AETHER_RUNTIME_PROFILE: 'full',
 })
 for (const kind of ['default-entry-directory', 'default-entry-file', 'custom-renamed-entry']) {
   const directory = path.join(fixture, kind)
@@ -50,8 +51,18 @@ for (const kind of ['default-entry-directory', 'default-entry-file', 'custom-ren
     const response = await fetch(baseUrl + '/meta', { headers: { 'X-Aether-Instance-Token': token } })
     assert.equal(response.status, 200)
     const metadata = await response.json()
-    const manifest = JSON.parse(fs.readFileSync(path.join(engineRoot, 'dist/runtime/build-manifest.json'), 'utf8'))
+    const manifest = JSON.parse(fs.readFileSync(path.join(engineRoot, 'sdk-package/bin/dist/runtime/build-manifest.json'), 'utf8'))
     assert.equal(metadata.data.buildId, manifest.buildId)
+    const bundleManifestFile = path.join(engineRoot, 'sdk-package/bin/dist/runtime/bundle-manifest.json')
+    if (fs.existsSync(bundleManifestFile)) {
+      const bundleManifest = JSON.parse(fs.readFileSync(bundleManifestFile, 'utf8'))
+      assert.equal(bundleManifest.buildId, manifest.buildId)
+      const externalSet = new Set(bundleManifest.externalDependencies ?? [])
+      for (const bundledDep of bundleManifest.bundledDependencies ?? []) {
+        if (externalSet.has(bundledDep)) continue
+        assert.equal(fs.existsSync(path.join(engineRoot, 'sdk-package/bin/node_modules', bundledDep, 'package.json')), false, `Bundled-only dep leaked into sdk-package/bin/node_modules: ${bundledDep}`)
+      }
+    }
     const expectedDatabase = kind === 'default-entry-directory' ? path.join(directory, 'agent.db') : dataDir
     assert(fs.statSync(expectedDatabase).isFile())
     results.push({ kind, started: true, health: true, buildId: metadata.data.buildId, database: expectedDatabase, baseUrl })

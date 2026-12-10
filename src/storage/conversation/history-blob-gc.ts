@@ -41,7 +41,7 @@ export interface HistoryBlobGCReport {
 const SEVEN_DAYS = 7 * 24 * 60 * 60 * 1000
 const MAX_BLOB_BYTES = 128 * 1024 * 1024
 const hashPattern = /^[a-f0-9]{64}$/
-const bodyFields = new Set(['content', 'modelInputContent', 'reasoningContent', 'metadata'])
+const bodyFields = new Set(['content', 'modelInputContent', 'reasoningContent', 'providerReasoning', 'metadata'])
 const updateFields = new Set([...bodyFields, 'archiveContent'])
 const rowTypes = new Set(['user', 'assistant', 'tool', 'system', 'summary', 'update', 'tombstone', 'usage'])
 const unsafe = new Set(['__proto__', 'constructor', 'prototype'])

@@ -30,6 +30,26 @@ export interface ToolCall {
   thoughtSignature?: string
 }
 
+export interface ResponsesReasoningSummaryPart {
+  type: 'summary_text'
+  text: string
+}
+
+export interface ResponsesReasoningItem {
+  type: 'reasoning'
+  id?: string
+  summary: ResponsesReasoningSummaryPart[]
+  encrypted_content: string
+}
+
+/** Provider-scoped opaque reasoning replay items; intentionally absent from public history/UI. */
+export interface ProviderReasoningReplay {
+  protocol: 'openai-responses'
+  /** Normalized route key (`baseUrl|model`); only replayed to the originating route and model. */
+  route: string
+  items: ResponsesReasoningItem[]
+}
+
 export interface Message {
   id?: string          // unique message ID
   role: MessageRole
@@ -37,6 +57,8 @@ export interface Message {
   /** Actual provider input after attachment extraction; UI content remains separate. */
   modelInputContent?: string | any[]
   reasoningContent?: string // for Deepseek R1 thinking mode
+  /** Provider-scoped opaque reasoning replay items (e.g. Responses encrypted_content). */
+  providerReasoning?: ProviderReasoningReplay
   toolCall?: ToolCall
   toolCallId?: string  // for tool result messages
   toolName?: string    // for tool result messages

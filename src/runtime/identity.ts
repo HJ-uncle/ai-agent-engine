@@ -1,9 +1,8 @@
 import { randomUUID } from 'node:crypto'
-import path from 'node:path'
-import { fileURLToPath } from 'node:url'
 import { readBuildManifest } from './build-identity.js'
+import { resolveDistPath } from './dist-paths.js'
 
-const build = readBuildManifest(path.dirname(fileURLToPath(import.meta.url)))
+const build = readBuildManifest(resolveDistPath(import.meta.url, 'runtime'))
 const instanceId = randomUUID()
 
 /** Stable for this process; a new process gets a new instance even when its build is unchanged. */

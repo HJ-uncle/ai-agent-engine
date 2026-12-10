@@ -57,7 +57,7 @@ await sdk.start()
 
 ## 构建和分发
 
-在引擎仓库先 npm run build，再进入 sdk-package：
+在引擎仓库先执行 `npm run build:bundle`（如需回退未打包的 `tsc` 形态则执行 `npm run build` 并传 `--mode=tsc`），再进入 `sdk-package`：
 
 ```powershell
 npm run typecheck
@@ -65,6 +65,6 @@ npm run build
 npm run build:full
 ```
 
-build 只生成 SDK dist；build:full 另复制引擎到 bin。package.json 的 npm files 当前只列 dist/，因此 pack:full 的名字不保证 npm 包含 bin 和完整运行时。发布前用 npm pack --dry-run 检查实际清单；内嵌部署需随宿主分发引擎或配置 binaryPath。CDN 脚本有独立打包逻辑，不能与 npm 包内容混为一谈。
+`build` 只生成 SDK `dist`；`build:full` 默认优先复制引擎 `dist-bundle` 到 `bin/dist`，并按 `bundle-manifest.json` 裁剪 `bin/node_modules`（仅保留运行时外部依赖及其传递闭包）。也可在引擎根目录直接执行 `npm run build:sdk` 或 `npm run build:cdn` 生成对齐 `bundle` 形态的平台 `.tgz`（回退旧形态使用 `build:sdk:tsc` / `build:cdn:tsc`）。`package.json` 的 npm `files` 当前只列 `dist/`，因此 `pack:full` 的名字不保证 npm 包含 `bin` 和完整运行时。发布前用 `npm pack --dry-run` 检查实际清单；内嵌部署需随宿主分发引擎或配置 `binaryPath`。CDN 脚本有独立打包逻辑，不能与 npm 包内容混为一谈。
 
 package.json 声明 Node >=18 仅是 SDK 的引擎范围，不构成所有当前引擎依赖在 Node 18 上的实测保证。真实内嵌启动检查使用既有 test:embedded，先核对脚本数据隔离和所需构建；本轮文档更新没有执行生产数据启动。

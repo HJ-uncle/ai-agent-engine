@@ -33,6 +33,7 @@ import { acknowledgeAdmissionUser, readAdmissionSeed, validateAdmissionUser, typ
 import { admissionError } from '../root-admission/index.js'
 import { registerJSONLHistory, canonicalJSONLMessage, jsonlHistoryEpoch, type JSONLAppendPlan, type JSONLPhysicalSnapshot } from './jsonl-origin.js'
 import { readJSONLBytes } from './jsonl-byte-reader.js'
+import { normalizeProviderReasoning } from './model-input-content.js'
 import { HistoryBlobStore } from './history-blobs.js'
 import { displayTurn, displayUserIdentity, displayUserTurnIds, selectDisplayTurnIds, type DisplayUserIdentity } from './display-history.js'
 import type { ConversationDisplayHistory, ConversationDisplayOptions } from '../../core/agent-context/types.js'
@@ -152,6 +153,7 @@ function applyUpdate(message: Message, update: JsonlRow, archive = false): void 
   // updates also reset it; micro-compacting tool output does not change input.
   if (typeof update.modelInputContent === 'string' || Array.isArray(update.modelInputContent)) message.modelInputContent = update.modelInputContent
   else if (update.modelInputContent === null || update.content !== undefined && !compacted) delete message.modelInputContent
+  if (update.content !== undefined && !compacted) delete message.providerReasoning
   if (compacted) {
     const metadata = message.metadata && typeof message.metadata === 'object' && !Array.isArray(message.metadata)
       ? message.metadata as Record<string, unknown> : {}
@@ -634,6 +636,8 @@ export class JSONLConversationHistory implements ConversationHistory {
     if (typeof p.modelInputContent === 'string' || Array.isArray(p.modelInputContent)) msg.modelInputContent = p.modelInputContent
     if (typeof p.tokens === 'number') msg.tokens = p.tokens
     if (typeof p.reasoningContent === 'string') msg.reasoningContent = p.reasoningContent
+    const providerReasoning = normalizeProviderReasoning(p.providerReasoning)
+    if (providerReasoning) msg.providerReasoning = providerReasoning
     if (p.toolCall !== undefined) msg.toolCall = p.toolCall as Message['toolCall']
     if (typeof p.toolCallId === 'string') msg.toolCallId = p.toolCallId
     if (typeof p.toolName === 'string') msg.toolName = p.toolName
@@ -657,6 +661,8 @@ export class JSONLConversationHistory implements ConversationHistory {
     }
     if (msg.modelInputContent !== undefined) p.modelInputContent = msg.modelInputContent
     if (msg.reasoningContent !== undefined) p.reasoningContent = msg.reasoningContent
+    const providerReasoning = normalizeProviderReasoning(msg.providerReasoning)
+    if (providerReasoning) p.providerReasoning = providerReasoning
     if (msg.toolCall !== undefined) p.toolCall = msg.toolCall
     if (msg.toolCallId !== undefined) p.toolCallId = msg.toolCallId
     if (msg.toolName !== undefined) p.toolName = msg.toolName

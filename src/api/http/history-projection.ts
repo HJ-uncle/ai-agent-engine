@@ -4,7 +4,7 @@ import { finalResults } from '../../storage/results/index.js'
 
 /** UI history uses display content; exact provider snapshots stay in storage/search_history. */
 export function publicHistoryMessage(message: Message): Message {
-  const { modelInputContent: _modelInputContent, toolCall, ...display } = message
+  const { modelInputContent: _modelInputContent, providerReasoning: _providerReasoning, toolCall, ...display } = message
   if (!toolCall) return display
   const { thoughtSignature: _thoughtSignature, ...publicToolCall } = toolCall
   return { ...display, toolCall: publicToolCall }

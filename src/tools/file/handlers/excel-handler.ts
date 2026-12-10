@@ -2,14 +2,34 @@ import ExcelJS from 'exceljs'
 import * as XLSX from 'xlsx'
 import fs from 'node:fs/promises'
 import path from 'node:path'
-import { createRequire } from 'node:module'
-const require = createRequire(import.meta.url)
-const { saveAsCsv } = require('jtcsv')
 import type { AgentContext } from '../../../core/agent-context/index.js'
 import type { FileHandler, ReadOptions, ReadResult } from './interface.js'
 import { cellValueToString } from '../utils.js'
 import { TextHandler } from './text-handler.js'
 import { assertFullReadRange } from '../read-mode.js'
+
+function serializeRecordRowsCsv(rows: Array<Record<string, unknown>>): string {
+  const headers: string[] = []
+  const seen = new Set<string>()
+  for (const row of rows) {
+    for (const key of Object.keys(row)) {
+      if (!seen.has(key)) {
+        seen.add(key)
+        headers.push(key)
+      }
+    }
+  }
+  const escapeCell = (value: unknown): string => {
+    if (value === null || value === undefined) return ''
+    const text = typeof value === 'object' ? JSON.stringify(value) : String(value)
+    return /[",\r\n]/.test(text) ? `"${text.replaceAll('"', '""')}"` : text
+  }
+  const lines = [headers.map(escapeCell).join(',')]
+  for (const row of rows) {
+    lines.push(headers.map(key => escapeCell(row[key])).join(','))
+  }
+  return lines.join('\r\n') + '\r\n'
+}
 
 export class ExcelHandler implements FileHandler {
   extensions = ['.xlsx', '.xls', '.csv']
@@ -131,7 +151,8 @@ export class ExcelHandler implements FileHandler {
       // unconditional path must preserve an existing file on invalid input.
       if (!recordRows && !matrixRows) throw new Error('CSV data must be text, an array of row arrays or non-empty row objects, or { rows: [...] }.')
       if (recordRows) {
-        await saveAsCsv(rows, filePath)
+        await fs.mkdir(path.dirname(filePath), { recursive: true })
+        await fs.writeFile(filePath, serializeRecordRowsCsv(rows), 'utf8')
         return
       }
       const workbook = new ExcelJS.Workbook()

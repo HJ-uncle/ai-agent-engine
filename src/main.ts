@@ -36,7 +36,7 @@ import { systemConfigStore, isTrustedStartupSetting } from './storage/sqlite/sys
 import { MANAGED_KEYS, applyManagedRuntimeEnvironment, resolveRuntimeLaunchConfig, resolveRuntimeWorkspaceRoot, resolveStartupProjectConfigRoot } from './core/runtime-profile.js'
 import { networkInterfaces } from 'node:os'
 import { isAbsolute, relative, sep } from 'node:path'
-import { fileURLToPath } from 'node:url'
+import { isSourceExecution, resolveDistPath } from './runtime/dist-paths.js'
 import { getStartupInstanceTokenState } from './auth/instance-token.js'
 import { commandJobs } from './core/command-jobs/index.js'
 import { readEngineListenAddress } from './server-listen.js'
@@ -50,8 +50,8 @@ const DESKTOP_OWNED = process.env.AETHER_DESKTOP_OWNED === '1'
 
 /** Preserve the launch cwd so the command reads the same .env, even in an SDK install. */
 function tokenShowCommand(): string {
-  const dev = import.meta.url.endsWith('.ts')
-  const absolute = fileURLToPath(new URL(dev ? './admin-cli.ts' : './admin-cli.js', import.meta.url))
+  const dev = isSourceExecution(import.meta.url)
+  const absolute = resolveDistPath(import.meta.url, dev ? 'admin-cli.ts' : 'admin-cli.js')
   const local = relative(process.cwd(), absolute)
   const script = (isAbsolute(local) || local.split(sep)[0] === '..' ? absolute : local).split(sep).join('/')
   const arg = /^[a-z0-9_./:-]+$/i.test(script) ? script : "'" +

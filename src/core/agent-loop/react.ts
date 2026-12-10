@@ -1449,6 +1449,7 @@ export class ReActStrategy implements LoopStrategy {
       let response: any = {
         content: '',
         reasoningContent: '',
+        providerReasoning: undefined,
         toolCalls: [],
         promptTokens: 0,
         completionTokens: 0,
@@ -1625,6 +1626,7 @@ export class ReActStrategy implements LoopStrategy {
             partialOutput = emittedOutput
           }
           if (chunk.reasoningContent) response.reasoningContent += chunk.reasoningContent
+          if (chunk.providerReasoning) response.providerReasoning = chunk.providerReasoning
           const toolFrames: string[] = []
           if (chunk.toolCalls) {
             for (const tc of chunk.toolCalls) {
@@ -2138,6 +2140,7 @@ export class ReActStrategy implements LoopStrategy {
           await appendRunHistory({
             id: messageId, role: 'assistant', content: index === 0 ? response.content || '' : '',
             reasoningContent: index === 0 ? response.reasoningContent : undefined,
+            ...(index === 0 && response.providerReasoning ? { providerReasoning: response.providerReasoning } : {}),
             toolCall: call, toolCallId: call.id, createdAt: Date.now(),
             tokens: index === 0 ? completionTokens : 0,
             usage: index === 0 ? currentUsage as unknown as Record<string, number> : undefined,
@@ -2305,7 +2308,9 @@ export class ReActStrategy implements LoopStrategy {
         if (!sealed) {
           if (pendingDelegations) delegationCorrectionUsed = true
           await appendRunHistory({ id: uuidv4(), role: 'assistant', content: deferDependencyText ? '' : response.content || '', ...dependencyDraft(),
-            reasoningContent: response.reasoningContent, createdAt: Date.now(), tokens: completionTokens,
+            reasoningContent: response.reasoningContent,
+            ...(response.providerReasoning ? { providerReasoning: response.providerReasoning } : {}),
+            createdAt: Date.now(), tokens: completionTokens,
             usage: currentUsage as unknown as Record<string, number>, modelId: response.model, conversationId,
             metadata: { rootRunId: ctx.rootRunId, turnId: ctx.turnId, collaborationContinuation: true,
               usageEstimated, contextUsageEstimated: !promptUsageReported,
@@ -2350,6 +2355,7 @@ export class ReActStrategy implements LoopStrategy {
           ...(finalizationReason ? { partial: true, stopReason: finalizationReason } : {}),
           ...(finalResult ? { finalResult } : {}) },
         reasoningContent: response.reasoningContent,
+        ...(response.providerReasoning ? { providerReasoning: response.providerReasoning } : {}),
         createdAt: Date.now(),
         tokens: completionTokens, // 使用本轮增量生成数
         usage: currentUsage as unknown as Record<string, number>, // 存储本轮增量 Usage，防止 DB 统计累加

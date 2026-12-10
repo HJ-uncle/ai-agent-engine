@@ -10,6 +10,8 @@
   "scripts": {
     "build": "tsc",
     "build:full": "tsc && node scripts/copy-bin.js",
+    "build:full:bundle": "tsc && node scripts/copy-bin.js --mode=bundle",
+    "build:full:tsc": "tsc && node scripts/copy-bin.js --mode=tsc",
     "obfuscate": "node scripts/obfuscate.js dist bin/dist",
     "build:release": "tsc && node scripts/copy-bin.js && node scripts/obfuscate.js dist bin/dist",
     "pack": "npm run build && npm pack",

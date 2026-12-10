@@ -134,8 +134,13 @@ const DEFAULT_RULES: CapabilityRule[] = [
   // ── Google Gemini 系列 ──────────────────────────────────────────────────
   {
     id: 'gemini:1.5+',
-    match: { model: [/gemini-1\.5/i, /gemini-2/i, /gemini-pro-vision/i] },
-    caps: { vision: true, video: true, audio: true, toolCalling: true, jsonMode: true, streamUsage: true, contextWindow: 1_000_000 },
+    match: { model: [/gemini-1\.5/i, /gemini-2/i, /gemini-3/i, /gemini-4/i, /gemini-pro-vision/i] },
+    caps: { vision: true, video: true, audio: true, toolCalling: true, jsonMode: true, parallelTools: true, streamUsage: true, caching: true, contextWindow: 1_000_000 },
+  },
+  {
+    id: 'gemini:thinking',
+    match: { model: [/gemini-2\.5/i, /gemini-3/i, /gemini-4/i, /gemini.*think/i] },
+    caps: { thinking: true },
   },
 
   // ── DeepSeek 系列 ───────────────────────────────────────────────────────

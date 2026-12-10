@@ -15,7 +15,7 @@ import { modelMessageContent } from '../utils/model-context.js'
 import { imageDimensionsDescription, imageToolPayload, imageVersionDescription } from '../utils/multimodal-context.js'
 import { browserSnapshotImageText } from '../utils/browser-output.js'
 import { applyChatExtraParams } from '../model-capabilities/overrides.js'
-import type { Message } from '../agent-context/index.js'
+import type { Message, ProviderReasoningReplay, ResponsesReasoningItem } from '../agent-context/index.js'
 import type { LLMAdapter, LLMAdapterOptions, LLMResponse, LLMStreamChunk } from './types.js'
 
 import { guardedHttp } from '../../security/guarded-http.js'
@@ -85,11 +85,58 @@ function toolOutput(content: Message['content'], supportsVision: boolean): strin
   return parts
 }
 
+export interface ResponsesReplayOptions {
+  /** Normalized route key (`baseUrl|model`); only replay items matching this route. */
+  replayRoute?: string
+  /** Disable opaque reasoning item replay when the route rejected reasoning inputs. */
+  replayReasoning?: boolean
+}
+
+function normalizeReplayReasoningItem(item: unknown): ResponsesReasoningItem | null {
+  if (!item || typeof item !== 'object' || Array.isArray(item)) return null
+  const record = item as { type?: unknown; id?: unknown; summary?: unknown; encrypted_content?: unknown }
+  if (record.type !== 'reasoning') return null
+  if (typeof record.encrypted_content !== 'string' || !record.encrypted_content) return null
+  const summary: ResponsesReasoningItem['summary'] = []
+  if (Array.isArray(record.summary)) {
+    for (const part of record.summary) {
+      if (part && typeof part === 'object' && (part as { type?: unknown }).type === 'summary_text' && typeof (part as { text?: unknown }).text === 'string') {
+        summary.push({ type: 'summary_text', text: (part as { text: string }).text })
+      }
+    }
+  }
+  const id = typeof record.id === 'string' && record.id.trim() ? record.id : undefined
+  return {
+    type: 'reasoning',
+    ...(id ? { id } : {}),
+    summary,
+    encrypted_content: record.encrypted_content,
+  }
+}
+
+function extractResponseReasoningItems(response: unknown): ResponsesReasoningItem[] {
+  if (!response || typeof response !== 'object') return []
+  const output = (response as { output?: unknown }).output
+  if (!Array.isArray(output)) return []
+  const items: ResponsesReasoningItem[] = []
+  for (const raw of output) {
+    const item = normalizeReplayReasoningItem(raw)
+    if (item) items.push(item)
+  }
+  return items
+}
+
+function buildProviderReasoningReplay(route: string | undefined, items: ResponsesReasoningItem[]): ProviderReasoningReplay | undefined {
+  if (!route || !items.length) return undefined
+  return { protocol: 'openai-responses', route, items }
+}
+
 export function messagesToResponses(
   messages: Message[],
   supportsVision = true,
   requestContext?: string,
   systemPrompt?: string,
+  replayOptions?: ResponsesReplayOptions,
 ): ResponseInputItem[] {
   const result: ResponseInputItem[] = []
   if (systemPrompt) {
@@ -111,6 +158,7 @@ export function messagesToResponses(
   }
   // Runtime context is an appended user-role message, but never the user's current turn.
   const currentUser = supportsVision ? -1 : messages.reduce((last, message, i) => message.role === 'user' ? i : last, -1)
+  const allowReasoningReplay = replayOptions?.replayReasoning !== false && Boolean(replayOptions?.replayRoute)
   for (const [index, message] of input.entries()) {
     if (message.role === 'tool') {
       if (!message.toolCallId) continue
@@ -126,16 +174,29 @@ export function messagesToResponses(
       continue
     }
     if (message.role === 'assistant') {
-      if (message.toolCall) {
-        const call = message.toolCall
-        const pair = calls.get(call.id)?.find(item => item.call === index)
-        if (pair?.output !== undefined) {
-          const item = { type: 'function_call', call_id: call.id, name: call.name, arguments: JSON.stringify(call.args) }
-          result.push(item as ResponseInputItem)
+      const call = message.toolCall
+      const hasPairedCall = Boolean(call && calls.get(call.id)?.find(item => item.call === index)?.output !== undefined)
+      const content = modelMessageContent(message)
+      const hasText = typeof content === 'string' && Boolean(content.trim())
+      // Replay opaque reasoning items (e.g. encrypted_content) only to the
+      // originating Responses route & model, and only when the assistant turn
+      // emits a paired call or visible text.
+      if (
+        allowReasoningReplay
+        && (hasPairedCall || hasText)
+        && message.providerReasoning?.protocol === 'openai-responses'
+        && message.providerReasoning.route === replayOptions?.replayRoute
+      ) {
+        for (const rawItem of message.providerReasoning.items) {
+          const item = normalizeReplayReasoningItem(rawItem)
+          if (item) result.push(item as unknown as ResponseInputItem)
         }
       }
-      const content = modelMessageContent(message)
-      if (typeof content === 'string' && content.trim()) result.push({ role: 'assistant', content: [{ type: 'output_text', text: content }] } as ResponseInputItem)
+      if (call && hasPairedCall) {
+        const item = { type: 'function_call', call_id: call.id, name: call.name, arguments: JSON.stringify(call.args) }
+        result.push(item as ResponseInputItem)
+      }
+      if (hasText) result.push({ role: 'assistant', content: [{ type: 'output_text', text: content }] } as ResponseInputItem)
     }
   }
   return result
@@ -196,7 +257,7 @@ function extractResponseReasoningText(response: unknown): string {
   return text
 }
 
-export function responseToLLM(response: ResponsesResponse): LLMResponse {
+export function responseToLLM(response: ResponsesResponse, replayRoute?: string): LLMResponse {
   const finishReason = response.status === 'incomplete' || response.incomplete_details?.reason === 'max_output_tokens' ? 'length' : response.status === 'completed' ? 'stop' : 'error'
   const toolCalls: NonNullable<LLMResponse['toolCalls']> = []
   for (const item of response.output ?? []) {
@@ -208,7 +269,10 @@ export function responseToLLM(response: ResponsesResponse): LLMResponse {
   }
   const usage = openAIUsageFromSnapshot(responsesUsage(response.usage))
   const reasoning = extractResponseReasoningText(response) || undefined
-  return { content: extractResponseOutputText(response), reasoningContent: reasoning, ...(toolCalls.length ? { toolCalls, finishReason: 'tool_calls' } : { finishReason }),
+  const providerReasoning = buildProviderReasoningReplay(replayRoute, extractResponseReasoningItems(response))
+  return { content: extractResponseOutputText(response), reasoningContent: reasoning,
+    ...(providerReasoning ? { providerReasoning } : {}),
+    ...(toolCalls.length ? { toolCalls, finishReason: 'tool_calls' } : { finishReason }),
     ...(usage ?? { promptTokens: 0, completionTokens: 0 }), model: response.model,
     // Only shared usage observation reads this; the wire response never reaches
     // history, logs or the renderer.
@@ -259,6 +323,7 @@ function buildResponsesGatewayError(errorLike: unknown, fallback: string): Error
 
 const MAX_REJECTED_RESPONSES_ROUTES = 256
 const SYSTEM_IN_INPUT_FALLBACK = '__system_in_input__'
+const REASONING_IN_INPUT_FALLBACK = '__reasoning_in_input__'
 const rejectedResponsesParamsByRoute = new Map<string, Set<string>>()
 
 export function clearRejectedResponsesParamsForTests(): void {
@@ -302,6 +367,7 @@ function detectUnsupportedResponsesParam(
   error: unknown,
   params: Record<string, unknown>,
   hasSystemInInput = false,
+  hasReasoningInInput = false,
 ): string | null {
   const err = error as {
     status?: number
@@ -325,6 +391,28 @@ function detectUnsupportedResponsesParam(
       || (explicitParam !== undefined && /^input(?:\[0\]|\.0)?(?:\.role)?$/i.test(explicitParam) && /\bsystem\b/i.test(message))
     if (requiresInstructions || rejectsSystemInInput) {
       return SYSTEM_IN_INPUT_FALLBACK
+    }
+  }
+  if (hasReasoningInInput) {
+    const topLevelReasoningExplicit = explicitParam !== undefined
+      && /^reasoning(?:\.|$)/i.test(explicitParam)
+      && Object.prototype.hasOwnProperty.call(params, 'reasoning')
+    if (!topLevelReasoningExplicit) {
+      const explicitInputReasoning = explicitParam !== undefined && (
+        /\bencrypted_content\b/i.test(explicitParam)
+        || (/^input(?:\[\d+\]|\.\d+)?(?:\.(?:type|encrypted_content|summary|id))?$/i.test(explicitParam)
+          && /\b(?:reasoning|encrypted_content)\b/i.test(message))
+      )
+      const rejectsEncryptedContent = /\bencrypted_content\b/i.test(message)
+      const rejectsReasoningItem = /\btype\b.*['"`]?reasoning['"`]?.*(?:not supported|not allowed|unsupported|invalid|unknown|unrecognized|disallowed)/i.test(message)
+        || /(?:invalid|unsupported|unknown|unrecognized|disallowed).*\b(?:type\s*['"`]?reasoning['"`]?|reasoning\s+(?:item|input|block))/i.test(message)
+        || /(?:invalid|unsupported|unknown|unrecognized|disallowed)\s+value[:\s]+['"`]?reasoning['"`]?/i.test(message)
+        || /\breasoning\s+(?:item|input|block)s?\b.*(?:not supported|not allowed|unsupported|invalid|unknown|unrecognized|disallowed)/i.test(message)
+        || (/\binput\b/i.test(message) && /\breasoning\b/i.test(message)
+          && /(?:not supported|not allowed|unsupported|invalid|unknown|unrecognized|disallowed|cannot|failed to decrypt|invalid signature)/i.test(message))
+      if (explicitInputReasoning || rejectsEncryptedContent || rejectsReasoningItem) {
+        return REASONING_IN_INPUT_FALLBACK
+      }
     }
   }
   const resolveKey = (candidate: string | undefined): string | null => {
@@ -408,17 +496,29 @@ export class OpenAIResponsesAdapter implements LLMAdapter {
         ? Math.max(1, Math.floor(options.maxTokens))
         : undefined
     const targetModel = options?.model ?? this.model
+    const replayRoute = responsesRouteKey(this.baseUrl, targetModel)
     const rejectsTemperature = /^(o1|o3|o4|gpt-5)([.\-]|$)/i.test(targetModel)
       || /(^|[\/-])(o1|o3|o4|gpt-5)([.\-]|$)/i.test(targetModel)
     const cachedRejected = getRejectedResponsesParams(this.baseUrl, targetModel)
     const useInstructionsFallback = Boolean(
       cachedRejected?.has(SYSTEM_IN_INPUT_FALLBACK) || droppedParams?.has(SYSTEM_IN_INPUT_FALLBACK),
     )
+    const replayReasoning = !(
+      cachedRejected?.has(REASONING_IN_INPUT_FALLBACK) || droppedParams?.has(REASONING_IN_INPUT_FALLBACK)
+    )
     // Placing systemPrompt as input[0] (role: 'system') enables KV prefix caching
     // of the system prompt on Responses gateways that do not cache top-level
     // `instructions`. Gateways requiring `instructions` or rejecting input system
     // messages fall back to top-level `instructions` and cache that per route.
     const systemInInput = Boolean(options?.systemPrompt && !useInstructionsFallback)
+    const inputItems = messagesToResponses(
+      messages,
+      this.supportsVision,
+      options?.requestContext,
+      systemInInput ? options?.systemPrompt : undefined,
+      { replayRoute, replayReasoning },
+    )
+    const reasoningInInput = inputItems.some(item => (item as { type?: unknown })?.type === 'reasoning')
     const params: Record<string, unknown> & {
       model: string
       input: ResponseInputItem[]
@@ -426,12 +526,7 @@ export class OpenAIResponsesAdapter implements LLMAdapter {
       max_output_tokens?: number
     } = {
       model: targetModel,
-      input: messagesToResponses(
-        messages,
-        this.supportsVision,
-        options?.requestContext,
-        systemInInput ? options?.systemPrompt : undefined,
-      ),
+      input: inputItems,
       ...(options?.systemPrompt && useInstructionsFallback ? { instructions: options.systemPrompt } : {}),
       stream,
       ...(explicitMaxOutputTokens !== undefined ? { max_output_tokens: explicitMaxOutputTokens } : {}),
@@ -460,7 +555,7 @@ export class OpenAIResponsesAdapter implements LLMAdapter {
     if (params.max_output_tokens !== undefined && options?.contextWindow && requestContext.maxTokens !== undefined) {
       params.max_output_tokens = requestContext.maxTokens
     }
-    return { params, requestContext, systemInInput }
+    return { params, requestContext, systemInInput, reasoningInInput, replayRoute }
   }
 
   async complete(messages: Message[], options?: LLMAdapterOptions): Promise<LLMResponse> {
@@ -468,13 +563,13 @@ export class OpenAIResponsesAdapter implements LLMAdapter {
     const droppedParams = new Set<string>()
     let clampedOutputTokens = false
     for (let attempt = 0; attempt < 6; attempt++) {
-      const { params, requestContext, systemInInput } = this.request(messages, options, false, outputTokenLimitOverride, droppedParams)
+      const { params, requestContext, systemInInput, reasoningInInput, replayRoute } = this.request(messages, options, false, outputTokenLimitOverride, droppedParams)
       let rawResponse: ResponsesResponse | undefined
       try {
         return await observeRequest(async () => {
           const response = await this.client.responses.create(params as ResponseCreateParamsNonStreaming, { signal: options?.signal })
           rawResponse = response
-          const result = responseToLLM(response)
+          const result = responseToLLM(response, replayRoute)
           if (result.finishReason === 'error') {
             throw buildResponsesGatewayError(response.error, 'Responses gateway returned an unsuccessful terminal status.')
           }
@@ -503,7 +598,7 @@ export class OpenAIResponsesAdapter implements LLMAdapter {
             continue
           }
         }
-        const bad = detectUnsupportedResponsesParam(error, params, systemInInput)
+        const bad = detectUnsupportedResponsesParam(error, params, systemInInput, reasoningInInput)
         if (bad && !droppedParams.has(bad)) {
           droppedParams.add(bad)
           rememberRejectedResponsesParam(this.baseUrl, params.model, bad)
@@ -520,7 +615,7 @@ export class OpenAIResponsesAdapter implements LLMAdapter {
     const droppedParams = new Set<string>()
     let clampedOutputTokens = false
     for (let attempt = 0; attempt < 6; attempt++) {
-      const { params, requestContext, systemInInput } = this.request(messages, options, true, outputTokenLimitOverride, droppedParams)
+      const { params, requestContext, systemInInput, reasoningInInput, replayRoute } = this.request(messages, options, true, outputTokenLimitOverride, droppedParams)
       let emitted = false
       try {
         const observed = await observeStreamRequest(async () => {
@@ -569,6 +664,8 @@ export class OpenAIResponsesAdapter implements LLMAdapter {
         let completedText = ''
         let reasoningDoneText = ''
         let completedReasoning = ''
+        const doneReasoningItems: ResponsesReasoningItem[] = []
+        let completedReasoningItems: ResponsesReasoningItem[] = []
         for await (const event of observed) {
           if (event.type === 'response.output_text.delta') {
             if (event.delta) {
@@ -592,6 +689,8 @@ export class OpenAIResponsesAdapter implements LLMAdapter {
           if (event.type === 'response.output_item.done') {
             const text = extractMessageText(event.item)
             if (text) itemDoneText += text
+            const reasoningItem = normalizeReplayReasoningItem(event.item)
+            if (reasoningItem) doneReasoningItems.push(reasoningItem)
             continue
           }
           if (event.type === 'response.reasoning_summary_text.delta') {
@@ -624,6 +723,7 @@ export class OpenAIResponsesAdapter implements LLMAdapter {
             if (event.type === 'response.completed') {
               completedText = extractResponseOutputText(event.response)
               completedReasoning = extractResponseReasoningText(event.response)
+              completedReasoningItems = extractResponseReasoningItems(event.response)
             }
             continue
           }
@@ -652,7 +752,11 @@ export class OpenAIResponsesAdapter implements LLMAdapter {
             yield { content: fallbackText, done: false }
           }
         }
-        yield { done: true, finishReason: terminal, ...usage, model }
+        const providerReasoning = buildProviderReasoningReplay(
+          replayRoute,
+          completedReasoningItems.length ? completedReasoningItems : doneReasoningItems,
+        )
+        yield { done: true, finishReason: terminal, ...usage, model, ...(providerReasoning ? { providerReasoning } : {}) }
         return
       } catch (error) {
         if (options?.signal?.aborted || isAbortError(error, options?.signal)) throw error
@@ -665,7 +769,7 @@ export class OpenAIResponsesAdapter implements LLMAdapter {
               continue
             }
           }
-          const bad = detectUnsupportedResponsesParam(error, params, systemInInput)
+          const bad = detectUnsupportedResponsesParam(error, params, systemInInput, reasoningInInput)
           if (bad && !droppedParams.has(bad)) {
             droppedParams.add(bad)
             rememberRejectedResponsesParam(this.baseUrl, params.model, bad)

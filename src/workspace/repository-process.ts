@@ -3,9 +3,9 @@ import path from 'node:path'
 import { createHash } from 'node:crypto'
 import { execFileSync, spawn, type ChildProcessWithoutNullStreams } from 'node:child_process'
 import { StringDecoder } from 'node:string_decoder'
-import { fileURLToPath } from 'node:url'
+import { resolveDistPath } from '../runtime/dist-paths.js'
 
-const packagedExecutable = fileURLToPath(new URL('./assets/repository-supervisor.exe', import.meta.url))
+const packagedExecutable = resolveDistPath(import.meta.url, 'workspace/assets/repository-supervisor.exe')
 const packagedSha256 = "3d1e0c4a6b08bd260ff82b4585545376cf4e8b02e0f9ee649c0d07f30243679c"
 let executable: string | undefined
 let identity: ProcessIdentity | undefined

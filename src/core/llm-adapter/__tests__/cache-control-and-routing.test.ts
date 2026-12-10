@@ -77,6 +77,34 @@ describe('Model capability registry (Plan 2)', () => {
       vision: true,
     })
   })
+
+  it.each(['gemini-2.5-pro', 'gemini-3-pro', 'gemini-4-argon', 'gemini-4-hydrogen'])('recognizes %s with multimodal, caching, parallelTools and thinking', model => {
+    const caps = resolveCapabilities({ model, provider: 'openai-responses' })
+    expect(caps).toMatchObject({
+      vision: true,
+      video: true,
+      audio: true,
+      toolCalling: true,
+      jsonMode: true,
+      parallelTools: true,
+      streamUsage: true,
+      caching: true,
+      thinking: true,
+      contextWindow: 1_000_000,
+    })
+  })
+
+  it('recognizes gemini-1.5-pro with caching and parallelTools without forcing thinking', () => {
+    const caps = resolveCapabilities({ model: 'gemini-1.5-pro', provider: 'google' })
+    expect(caps).toMatchObject({
+      vision: true,
+      toolCalling: true,
+      parallelTools: true,
+      caching: true,
+      contextWindow: 1_000_000,
+    })
+    expect(caps.thinking).toBeUndefined()
+  })
 })
 
 describe('OpenAI Chat cache control, usage and routing stickiness (Plan 2)', () => {
@@ -266,6 +294,164 @@ describe('OpenAI Responses cache key, fallback and incomplete usage accounting (
     // Turn 2: route cache remembers fallback and sends top-level instructions directly on first attempt
     expect(bodies[2].instructions).toBe('STATIC_SYSTEM_PROMPT')
     expect((bodies[2].input as Array<Record<string, unknown>>).some(item => item.role === 'system')).toBe(false)
+  })
+
+  it('captures reasoning.encrypted_content in stream/complete and replays it only on the originating route and model', async () => {
+    const bodies: Array<Record<string, unknown>> = []
+    let call = 0
+    vi.stubGlobal('fetch', vi.fn(async (_url: unknown, init?: RequestInit) => {
+      bodies.push(JSON.parse(String(init?.body)) as Record<string, unknown>)
+      call++
+      if (call === 1) {
+        return responsesStream([
+          {
+            type: 'response.output_item.done',
+            output_index: 0,
+            item: {
+              id: 'rs_turn1',
+              type: 'reasoning',
+              summary: [{ type: 'summary_text', text: 'Inspect alpha.ts first.' }],
+              encrypted_content: 'ENC_OPAQUE_SIG_TURN1',
+            },
+          },
+          { type: 'response.output_item.added', output_index: 1, item: { type: 'function_call', id: 'fc_1', call_id: 'call_1', name: 'read_file' } },
+          { type: 'response.function_call_arguments.delta', output_index: 1, delta: '{"path":"alpha.ts"}' },
+          {
+            type: 'response.completed',
+            response: {
+              model: 'gemini-4-argon',
+              status: 'completed',
+              output: [
+                {
+                  id: 'rs_turn1',
+                  type: 'reasoning',
+                  summary: [{ type: 'summary_text', text: 'Inspect alpha.ts first.' }],
+                  encrypted_content: 'ENC_OPAQUE_SIG_TURN1',
+                },
+                { type: 'function_call', id: 'fc_1', call_id: 'call_1', name: 'read_file', arguments: '{"path":"alpha.ts"}' },
+              ],
+              usage: { input_tokens: 1000, output_tokens: 40, input_tokens_details: { cached_tokens: 0 } },
+            },
+          },
+        ])
+      }
+      return Response.json({
+        id: 'resp_2',
+        model: 'gemini-4-argon',
+        status: 'completed',
+        output: [
+          {
+            id: 'rs_turn2',
+            type: 'reasoning',
+            summary: [],
+            encrypted_content: 'ENC_OPAQUE_SIG_TURN2',
+          },
+          { type: 'message', role: 'assistant', content: [{ type: 'output_text', text: 'done' }] },
+        ],
+        output_text: 'done',
+        usage: { input_tokens: 1200, output_tokens: 20, input_tokens_details: { cached_tokens: 900 } },
+      })
+    }))
+
+    const adapter = new OpenAIResponsesAdapter('gemini-4-argon', 'test-key', 'https://responses-reasoning.invalid/v1')
+    const chunks: LLMStreamChunk[] = []
+    for await (const chunk of adapter.stream([{ role: 'user', content: 'read alpha.ts' }], { model: 'gemini-4-argon' })) {
+      chunks.push(chunk)
+    }
+    const replay = chunks.at(-1)?.providerReasoning
+    expect(replay).toEqual({
+      protocol: 'openai-responses',
+      route: 'https://responses-reasoning.invalid/v1|gemini-4-argon',
+      items: [{
+        type: 'reasoning',
+        id: 'rs_turn1',
+        summary: [{ type: 'summary_text', text: 'Inspect alpha.ts first.' }],
+        encrypted_content: 'ENC_OPAQUE_SIG_TURN1',
+      }],
+    })
+
+    const history: Message[] = [
+      { role: 'user', content: 'read alpha.ts' },
+      {
+        role: 'assistant',
+        content: '',
+        reasoningContent: 'Inspect alpha.ts first.',
+        providerReasoning: replay,
+        toolCall: { id: 'call_1', name: 'read_file', args: { path: 'alpha.ts' } },
+      },
+      { role: 'tool', toolCallId: 'call_1', content: 'file body' },
+    ]
+
+    // Same route + same model replays the opaque reasoning item before function_call
+    const completeResult = await adapter.complete(history, { model: 'gemini-4-argon' })
+    expect(completeResult.providerReasoning).toEqual({
+      protocol: 'openai-responses',
+      route: 'https://responses-reasoning.invalid/v1|gemini-4-argon',
+      items: [{
+        type: 'reasoning',
+        id: 'rs_turn2',
+        summary: [],
+        encrypted_content: 'ENC_OPAQUE_SIG_TURN2',
+      }],
+    })
+    const inputSameRoute = bodies[1].input as Array<Record<string, unknown>>
+    expect(inputSameRoute[1]).toEqual({
+      type: 'reasoning',
+      id: 'rs_turn1',
+      summary: [{ type: 'summary_text', text: 'Inspect alpha.ts first.' }],
+      encrypted_content: 'ENC_OPAQUE_SIG_TURN1',
+    })
+    expect(inputSameRoute[2]).toMatchObject({ type: 'function_call', call_id: 'call_1' })
+
+    // Different model on the same gateway must NOT receive another model's encrypted reasoning
+    await adapter.complete(history, { model: 'gemini-4-hydrogen' })
+    expect((bodies[2].input as Array<Record<string, unknown>>).some(item => item.type === 'reasoning')).toBe(false)
+
+    // Different gateway baseUrl with the same model must NOT receive it either
+    const otherGateway = new OpenAIResponsesAdapter('gemini-4-argon', 'test-key', 'https://other-gateway.invalid/v1')
+    await otherGateway.complete(history, { model: 'gemini-4-argon' })
+    expect((bodies[3].input as Array<Record<string, unknown>>).some(item => item.type === 'reasoning')).toBe(false)
+  })
+
+  it('falls back to omitting input reasoning items on 400/422 rejection and caches fallback per route', async () => {
+    const bodies: Array<Record<string, unknown>> = []
+    let calls = 0
+    vi.stubGlobal('fetch', vi.fn(async (_url: unknown, init?: RequestInit) => {
+      bodies.push(JSON.parse(String(init?.body)) as Record<string, unknown>)
+      calls++
+      if (calls === 1) {
+        return new Response(JSON.stringify({
+          error: { message: 'Invalid input[1]: encrypted_content is not supported by this gateway', type: 'invalid_request_error' },
+        }), { status: 400, headers: { 'content-type': 'application/json' } })
+      }
+      return responsesStream([
+        { type: 'response.output_text.delta', delta: 'ok' },
+        { type: 'response.completed', response: { model: 'gemini-4-argon', status: 'completed', output: [], output_text: 'ok', usage: { input_tokens: 100, output_tokens: 5 } } },
+      ])
+    }))
+
+    const baseUrl = 'https://responses-no-reasoning-replay.invalid/v1'
+    const adapter = new OpenAIResponsesAdapter('gemini-4-argon', 'test-key', baseUrl)
+    const history: Message[] = [
+      { role: 'user', content: 'step 1' },
+      {
+        role: 'assistant',
+        content: 'done step 1',
+        providerReasoning: {
+          protocol: 'openai-responses',
+          route: `${baseUrl}|gemini-4-argon`,
+          items: [{ type: 'reasoning', id: 'rs_1', summary: [], encrypted_content: 'ENC_REJECTED' }],
+        },
+      },
+      { role: 'user', content: 'step 2' },
+    ]
+    for await (const _chunk of adapter.stream(history, { model: 'gemini-4-argon' })) { /* drain */ }
+    for await (const _chunk of adapter.stream(history, { model: 'gemini-4-argon' })) { /* drain */ }
+
+    expect(calls).toBe(3)
+    expect((bodies[0].input as Array<Record<string, unknown>>).some(item => item.type === 'reasoning')).toBe(true)
+    expect((bodies[1].input as Array<Record<string, unknown>>).some(item => item.type === 'reasoning')).toBe(false)
+    expect((bodies[2].input as Array<Record<string, unknown>>).some(item => item.type === 'reasoning')).toBe(false)
   })
 })
 

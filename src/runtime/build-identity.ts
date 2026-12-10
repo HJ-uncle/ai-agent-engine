@@ -12,7 +12,7 @@ export interface BuildManifest {
   dependencyPatchDigest?: string
 }
 
-const BUILD_INPUTS = ['package.json', 'package-lock.json', 'tsconfig.json', 'scripts/build.ts', 'scripts/apply-node-pty-patch.mjs']
+const BUILD_INPUTS = ['package.json', 'package-lock.json', 'tsconfig.json', 'scripts/build.ts', 'scripts/bundle.mjs', 'scripts/apply-node-pty-patch.mjs']
 
 /** Hash actual build inputs, including uncommitted edits, rather than identifying every dirty build by HEAD. */
 export function createBuildManifest(root: string): BuildManifest {

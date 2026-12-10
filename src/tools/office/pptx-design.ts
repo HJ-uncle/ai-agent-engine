@@ -1,10 +1,15 @@
-import { createRequire } from 'node:module'
+import PptxGenJSImport from 'pptxgenjs'
 import { encodeXml } from './office-zip.js'
 import { presentationSchema, type PptxInput, type PptxSlide } from './pptx-schema.js'
 
-// PptxGenJS 4 uses a CJS declaration; its CJS entry preserves NodeNext types.
-const PptxGenJS: typeof import('pptxgenjs').default = createRequire(import.meta.url)('pptxgenjs')
-type Deck = InstanceType<typeof PptxGenJS>
+type PptxGenJSCtor = typeof import('pptxgenjs').default
+// Unwrap CJS/ESM default interop cleanly across NodeNext (tsc) and esbuild bundles.
+const PptxGenJS: PptxGenJSCtor = (
+  typeof PptxGenJSImport === 'function'
+    ? PptxGenJSImport
+    : (PptxGenJSImport as unknown as { default: PptxGenJSCtor }).default
+) as PptxGenJSCtor
+type Deck = InstanceType<PptxGenJSCtor>
 type Slide = ReturnType<Deck['addSlide']>
 type TextOptions = NonNullable<Parameters<Slide['addText']>[1]>
 type Box = { x: number; y: number; w: number; h: number }

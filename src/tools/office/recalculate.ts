@@ -3,6 +3,7 @@ import path from 'node:path'
 import { pathToFileURL } from 'node:url'
 import { isMainThread, parentPort, Worker, workerData } from 'node:worker_threads'
 import type { WorkBook } from 'xlsx'
+import { isSourceExecution, resolveDistPath } from '../../runtime/dist-paths.js'
 import { decodeXml, encodeXml, MAX_OFFICE_FILE_BYTES, readOfficeZip, writeOfficeZip } from './office-zip.js'
 import { refreshXlsxChartCaches } from './xlsx-charts.js'
 
@@ -419,12 +420,17 @@ async function calculateInWorker(bytes: Buffer): Promise<Buffer> {
     return writeOfficeZip(entries)
   }
   rejectCycles(formulas)
-  const xlsx = await import('xlsx')
+  const xlsxModule = await import('xlsx') as typeof import('xlsx') & { default?: typeof import('xlsx') & { SSF?: NumberFormatter }; SSF?: NumberFormatter }
+  const xlsx = xlsxModule.default ?? xlsxModule
   const book = xlsx.read(bytes, { type: 'buffer', cellFormula: true, cellDates: false, cellText: false, cellNF: false, sheetStubs: true })
-  const calculate = localRequire('xlsx-calc') as Calculator
-  const functions = localRequire('@formulajs/formulajs') as Record<string, unknown>
+  const calcModule = await import('xlsx-calc') as { default?: Calculator } & Partial<Calculator>
+  const calculate = (typeof calcModule.default === 'function' ? calcModule.default : calcModule) as Calculator
+  const formulaModule = await import('@formulajs/formulajs') as Record<string, unknown> & { default?: Record<string, unknown> }
+  const functions = (formulaModule.default && typeof formulaModule.default === 'object' ? formulaModule.default : { ...formulaModule }) as Record<string, unknown>
   calculate.import_functions(functions, { override: true }); installDomainGuards(calculate, functions)
-  installDateFormatting(calculate, functions, (localRequire('xlsx') as { SSF: NumberFormatter }).SSF, book.Workbook?.WBProps?.date1904 === true)
+  const ssf = xlsxModule.SSF ?? xlsxModule.default?.SSF
+  if (!ssf) fail('xlsx number formatter unavailable')
+  installDateFormatting(calculate, functions, ssf, book.Workbook?.WBProps?.date1904 === true)
   const formulaKeys = new Set(formulas.map(formula => `${formula.sheet}!${formula.address}`)), originalCells = new Map<string, string>()
   for (const name of book.SheetNames) for (const [address, cell] of Object.entries(book.Sheets[name])) {
     if (address.startsWith('!')) continue
@@ -508,9 +514,10 @@ export async function recalculateXlsx(bytes: Buffer, signal?: AbortSignal): Prom
   try {
     release = await acquire(signal)
     if (signal?.aborted) throw abortError()
-    const sourceModule = import.meta.url
+    const sourceMode = isSourceExecution(import.meta.url)
+    const sourceModule = pathToFileURL(resolveDistPath(import.meta.url, sourceMode ? 'tools/office/recalculate.ts' : 'tools/office/recalculate.js')).href
     const request: Request = { kind: workerKind, moduleUrl: sourceModule, bytes: Uint8Array.from(bytes),
-      tsxUrl: sourceModule.endsWith('.ts') ? pathToFileURL(localRequire.resolve('tsx/esm/api')).href : undefined }
+      tsxUrl: sourceMode ? pathToFileURL(localRequire.resolve('tsx/esm/api')).href : undefined }
     const bootstrap = `const {workerData,parentPort}=require('node:worker_threads');
       (async()=>{if(workerData.tsxUrl){const {register}=await import(workerData.tsxUrl);register();}await import(workerData.moduleUrl);})()
       .catch(error=>parentPort.postMessage({ok:false,error:error instanceof Error?error.message:String(error)}));`

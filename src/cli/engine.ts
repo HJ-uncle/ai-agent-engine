@@ -1,7 +1,7 @@
 import { randomBytes } from 'node:crypto'
 import { createServer } from 'node:net'
-import { dirname, extname, join, resolve } from 'node:path'
-import { fileURLToPath } from 'node:url'
+import { dirname, join, resolve } from 'node:path'
+import { isSourceExecution, resolveDistRoot } from '../runtime/dist-paths.js'
 import { prepareRuntimeEnvironment, resolveRuntimeLaunchConfig, type RuntimeLaunchSummary, type RuntimeModelStore, type RuntimeProfile } from '../core/runtime-profile.js'
 import { spawn, type ChildProcess } from 'node:child_process'
 import type { CliOptions } from './args.js'
@@ -114,12 +114,12 @@ async function readProtectedConfig(apiUrl: string, headers: Record<string, strin
   }
 }
 function spawnSpec(): { command: string; args: string[]; root: string } {
-  const current = fileURLToPath(import.meta.url)
-  const sourceRoot = resolve(dirname(current), '../..')
-  const development = extname(current) === '.ts'
+  const distRoot = resolveDistRoot(import.meta.url)
+  const sourceRoot = dirname(distRoot)
+  const development = isSourceExecution(import.meta.url)
   const entry = process.env.AETHER_CLI_ENGINE_ENTRY?.trim()
     ? resolve(process.env.AETHER_CLI_ENGINE_ENTRY)
-    : resolve(sourceRoot, development ? 'src/main.ts' : 'dist/main.js')
+    : join(distRoot, development ? 'main.ts' : 'main.js')
   if (!development) return { command: process.execPath, args: [entry], root: sourceRoot }
   const tsx = resolve(sourceRoot, 'node_modules/tsx/dist/cli.mjs')
   return { command: process.execPath, args: [tsx, entry], root: sourceRoot }

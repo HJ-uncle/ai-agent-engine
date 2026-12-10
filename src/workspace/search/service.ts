@@ -1,9 +1,10 @@
 import { createRequire } from 'node:module'
 import { pathToFileURL } from 'node:url'
 import { Worker } from 'node:worker_threads'
+import { isSourceExecution, resolveDistPath } from '../../runtime/dist-paths.js'
 import type { WorkspaceSearchInput, WorkspaceSearchResult } from './core.js'
 
-const require = createRequire(import.meta.url)
+const localRequire = createRequire(import.meta.url)
 interface Job { owner: string; abort(): void }
 const jobs = new Map<string, Job>()
 const cancelled = new Map<string, number>()
@@ -30,15 +31,15 @@ export async function runWorkspaceSearch(owner: string, requestId: string, root:
   const key = keyOf(owner, requestId)
   jobs.get(key)?.abort()
   if (jobs.size >= 8 && !jobs.has(key)) throw new Error('搜索任务繁忙，请稍后重试')
-  const source = new URL('./worker.js', import.meta.url)
-  if (import.meta.url.endsWith('.ts')) source.pathname = source.pathname.replace(/worker\.js$/, 'worker.ts')
+  const sourceMode = isSourceExecution(import.meta.url)
+  const source = pathToFileURL(resolveDistPath(import.meta.url, sourceMode ? 'workspace/search/worker.ts' : 'workspace/search/worker.js'))
   const timeoutMs = options.timeoutMs ?? 30_000
   const bootstrap = `const {workerData,parentPort}=require('node:worker_threads');
     (async()=>{if(workerData.tsxUrl){const {register}=await import(workerData.tsxUrl);register();}await import(workerData.moduleUrl);})()
     .catch(error=>parentPort.postMessage({type:'error',error:error instanceof Error?error.message:String(error)}));`
   const worker = new Worker(bootstrap, { eval: true, execArgv: [], stdout: true, stderr: true,
     workerData: { root, input, timeoutMs, moduleUrl: source.href,
-      tsxUrl: import.meta.url.endsWith('.ts') ? pathToFileURL(require.resolve('tsx/esm/api')).href : undefined },
+      tsxUrl: sourceMode ? pathToFileURL(localRequire.resolve('tsx/esm/api')).href : undefined },
     resourceLimits: { maxOldGenerationSizeMb: 128, maxYoungGenerationSizeMb: 16, stackSizeMb: 4 } })
   worker.stdout.resume(); worker.stderr.resume()
   let job: Job | undefined

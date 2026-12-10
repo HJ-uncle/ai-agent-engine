@@ -6,7 +6,7 @@ import { promisify } from 'node:util'
 
 const compress = promisify(gzip)
 const digest = (value: string | Buffer) => crypto.createHash('sha256').update(value).digest('hex')
-const bodyFields = new Set(['content', 'modelInputContent', 'reasoningContent', 'metadata'])
+const bodyFields = new Set(['content', 'modelInputContent', 'reasoningContent', 'providerReasoning', 'metadata'])
 const updateFields = new Set([...bodyFields, 'archiveContent'])
 const unsafe = new Set(['__proto__', 'constructor', 'prototype'])
 const MAX_BYTES = 128 * 1024 * 1024

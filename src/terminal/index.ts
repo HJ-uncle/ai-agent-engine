@@ -1,11 +1,10 @@
 /** Terminal processes are owned by a tenant/user and never fall back to a host shell. */
 import { existsSync } from 'node:fs'
-import { resolve, dirname } from 'node:path'
 import { EventEmitter } from 'node:events'
-import { fileURLToPath } from 'node:url'
 import * as pty from 'node-pty'
 import { getWorkspaceRuntimeMode, prepareWorkspaceExecution, type WorkspaceExecutionPlan } from '../runtime/workspace-runtime.js'
 import { verifyTerminalDependencyPatch } from '../runtime/dependency-patches.js'
+import { resolveDistPath } from '../runtime/dist-paths.js'
 
 export interface TerminalSession {
   id: string
@@ -98,7 +97,7 @@ class TerminalManager {
           workspaceRoot: roots[0], cwd, command: '/bin/bash', args: ['--noprofile', '--norc'], interactive: true })
       }
       if (generation !== this.generation || this.cancelled.has(id)) throw new Error('Terminal creation cancelled')
-      const shellScript = resolve(dirname(fileURLToPath(import.meta.url)), './workspace-shell.mjs')
+      const shellScript = resolveDistPath(import.meta.url, 'terminal/workspace-shell.mjs')
       verifyTerminalDependencyPatch()
       const spawnOptions: pty.IPtyForkOptions = {
         name: 'xterm-256color', cols, rows, cwd: plan?.cwd ?? cwd,

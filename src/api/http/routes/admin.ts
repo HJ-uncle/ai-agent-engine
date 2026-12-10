@@ -2,6 +2,7 @@ import { readFile } from 'node:fs/promises'
 import type { FastifyInstance } from 'fastify'
 import { getStartupInstanceTokenState } from '../../../auth/instance-token.js'
 import { getRuntimeIdentity } from '../../../runtime/identity.js'
+import { resolveDistPath } from '../../../runtime/dist-paths.js'
 import { ADMIN_HTML, DESKTOP_ADMIN_HTML, ADMIN_CSS, ADMIN_JS } from '../admin/page.js'
 import { adminShell } from '../admin/surface.js'
 import { isRequestAuthenticationRequired } from '../middleware.js'
@@ -20,7 +21,7 @@ export async function adminRoutes(fastify: FastifyInstance) {
   fastify.get(adminShell.page, (req, reply) => reply.header('X-Aether-Admin-Surface', '1').header('X-Aether-Admin-Desktop', '1')
     .header('Vary', 'X-Aether-Admin-Entry').type('text/html; charset=utf-8').send(req.headers['x-aether-admin-entry'] === 'current' ? DESKTOP_ADMIN_HTML : ADMIN_HTML))
   let icon: Buffer | undefined
-  fastify.get(adminShell.icon, async (_req, reply) => reply.type('image/png').send(icon ??= await readFile(new URL('../admin/icon.png', import.meta.url))))
+  fastify.get(adminShell.icon, async (_req, reply) => reply.type('image/png').send(icon ??= await readFile(resolveDistPath(import.meta.url, 'api/http/admin/icon.png'))))
   fastify.get(adminShell.script, (_req, reply) => reply.type('text/javascript; charset=utf-8').send(ADMIN_JS))
   fastify.get(adminShell.style, (_req, reply) => reply.type('text/css; charset=utf-8').send(ADMIN_CSS))
 

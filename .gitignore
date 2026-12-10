@@ -3,6 +3,7 @@ node_modules/
 
 # Build output
 dist/
+dist-bundle/
 
 # SDK sub-package — only generated artifacts, source code is tracked
 sdk-package/dist/

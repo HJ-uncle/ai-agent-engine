@@ -65,6 +65,34 @@ describe.each(['sqlite', 'jsonl'] as const)('%s provider input snapshot', backen
     const result = await searchHistoryTool.execute({ query: 'OLD_ATTACHMENT_POLICY' }, { ...scope, history: reopened } as unknown as AgentContext)
     expect(JSON.parse(result.output).totalMatches).toBe(0)
   })
+
+  it('persists and restores providerReasoning without exposing internal metadata keys', async () => {
+    const history = create()
+    const providerReasoning = {
+      protocol: 'openai-responses' as const,
+      route: 'https://gateway.invalid/v1|gemini-4-argon',
+      items: [{
+        type: 'reasoning' as const,
+        id: 'rs_persist',
+        summary: [{ type: 'summary_text' as const, text: 'Plan' }],
+        encrypted_content: 'OPAQUE_PERSISTED_TOKEN',
+      }],
+    }
+    await history.append({
+      id: 'assistant-reasoning',
+      role: 'assistant',
+      content: 'Done.',
+      reasoningContent: 'Plan',
+      providerReasoning,
+      metadata: { turnId: 'turn-r1' },
+    }, scope)
+    const reopened = create()
+    const loaded = (await reopened.getFullHistory(scope)).find(message => message.id === 'assistant-reasoning')!
+    expect(loaded.providerReasoning).toEqual(providerReasoning)
+    expect(loaded.metadata).toEqual({ turnId: 'turn-r1' })
+    expect(JSON.stringify(loaded.metadata)).not.toContain('__aetherProviderReasoning')
+    expect(JSON.stringify(loaded.metadata)).not.toContain('OPAQUE_PERSISTED_TOKEN')
+  })
 })
 
 it('recovers actual attachment facts from the real JSONL archive after an omitting summary and restart', async () => {

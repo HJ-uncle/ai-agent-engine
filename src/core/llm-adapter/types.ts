@@ -1,8 +1,10 @@
-import type { Message, Tool } from '../agent-context/index.js'
+import type { Message, ProviderReasoningReplay, Tool } from '../agent-context/index.js'
 
 export interface LLMResponse {
   content: string
   reasoningContent?: string
+  /** Provider-scoped opaque reasoning items for same-route stateless replay; never exposed to UI/logs. */
+  providerReasoning?: ProviderReasoningReplay
   toolCalls?: Array<{
     id: string
     name: string
@@ -39,6 +41,8 @@ export interface LLMStreamDiagnostics {
 export interface LLMStreamChunk {
   content?: string
   reasoningContent?: string
+  /** Provider-scoped opaque reasoning items captured from terminal frames; never exposed to UI/logs. */
+  providerReasoning?: ProviderReasoningReplay
   toolCalls?: Array<{
     id?: string
     name?: string

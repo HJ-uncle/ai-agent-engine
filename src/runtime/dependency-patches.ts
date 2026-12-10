@@ -2,13 +2,13 @@ import { createHash } from 'node:crypto'
 import { readFileSync, lstatSync, realpathSync, existsSync } from 'node:fs'
 import path from 'node:path'
 import { createRequire } from 'node:module'
-import { fileURLToPath } from 'node:url'
 import { readBuildManifest } from './build-identity.js'
+import { isSourceExecution, resolveDistPath } from './dist-paths.js'
 
 /** Read-only production verification; a launched engine never mutates dependencies. */
 export function verifyTerminalDependencyPatch(): void {
   if (process.platform !== 'win32') return
-  const runtimeDirectory = path.dirname(fileURLToPath(import.meta.url))
+  const runtimeDirectory = resolveDistPath(import.meta.url, 'runtime')
   const build = readBuildManifest(runtimeDirectory)
   if (build.dependencyPatchSchemaVersion !== 1) throw new Error('NODE_PTY_PATCH_REQUIRED: rebuild the Windows engine')
   const packageDir = path.dirname(createRequire(import.meta.url).resolve('node-pty/package.json'))
@@ -20,7 +20,7 @@ export function verifyTerminalDependencyPatch(): void {
       receipt.manifestSha256 !== build.dependencyPatchDigest || !Array.isArray(receipt.files) || receipt.files.length !== 5 ||
       digest(path.join(packageDir, 'package.json')) !== receipt.packageSha256) throw new Error('NODE_PTY_PATCH_INVALID: dependency receipt differs from engine build')
   const bundled = path.join(runtimeDirectory, 'dependency-patches.json')
-  if (path.basename(path.dirname(runtimeDirectory)) === 'dist' && (!existsSync(bundled) || JSON.stringify(json(bundled)) !== JSON.stringify(receipt))) {
+  if (!isSourceExecution(import.meta.url) && (!existsSync(bundled) || JSON.stringify(json(bundled)) !== JSON.stringify(receipt))) {
     throw new Error('NODE_PTY_PATCH_INVALID: runtime receipt is missing or differs from installed dependency')
   }
   for (const file of receipt.files) {
