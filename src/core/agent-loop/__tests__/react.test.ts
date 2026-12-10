@@ -527,9 +527,11 @@ describe('ReActStrategy', () => {
       }),
     )
     const prompt = vi.mocked(llm.stream).mock.calls[0][1]!.systemPrompt!
+    const sentMessages = vi.mocked(llm.stream).mock.calls[0][0]
     expect(prompt.split('You are a helpful assistant.')).toHaveLength(2)
     expect(prompt).not.toContain('## 本次模型请求环境')
-    expect(vi.mocked(llm.stream).mock.calls[0][1]!.requestContext).toContain('## 本次模型请求环境')
+    expect(String(sentMessages.find(m => m.role === 'user')?.content ?? '')).toContain('## 本次模型请求环境')
+    expect(vi.mocked(llm.stream).mock.calls[0][1]!.requestContext).toBeUndefined()
   })
 })
 

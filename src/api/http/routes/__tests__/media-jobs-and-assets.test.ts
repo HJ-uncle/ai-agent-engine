@@ -562,6 +562,161 @@ describe('SessionMediaAssetStore & MediaJobManager', () => {
     expect(cancelled.upstream.billingNote).toContain('取消请求')
   })
 
+  it('contains a disconnect before the first download read and does not retry the failed job on restart', async () => {
+    let submitCount = 0
+    let downloadCount = 0
+    let failDownload: (() => void) | undefined
+    let notifyDownload!: () => void
+    const downloadStarted = new Promise<void>(resolve => { notifyDownload = resolve })
+    const origin = await startUpstream((req, res) => {
+      if (req.method === 'POST' && req.url === '/fal-ai/veo3.1/disconnect') {
+        submitCount++
+        res.writeHead(200, { 'content-type': 'application/json' }).end(JSON.stringify({
+          request_id: 'fal-disconnect',
+          status: 'COMPLETED',
+          status_url: `${origin}/status/fal-disconnect`,
+          response_url: `${origin}/result/fal-disconnect`,
+        }))
+        return
+      }
+      if (req.method === 'GET' && req.url === '/status/fal-disconnect') {
+        res.writeHead(200, { 'content-type': 'application/json' }).end(JSON.stringify({ status: 'COMPLETED' }))
+        return
+      }
+      if (req.method === 'GET' && req.url === '/result/fal-disconnect') {
+        res.writeHead(200, { 'content-type': 'application/json' }).end(JSON.stringify({
+          video: { url: `${origin}/cdn/disconnect.mp4` },
+        }))
+        return
+      }
+      if (req.method === 'GET' && req.url === '/cdn/disconnect.mp4') {
+        downloadCount++
+        res.writeHead(200, { 'content-type': 'video/mp4', 'content-length': String(FAKE_MP4.length) })
+        res.flushHeaders()
+        failDownload = () => req.socket.destroy()
+        notifyDownload()
+        return
+      }
+      res.writeHead(404).end()
+    })
+
+    const assets = new SessionMediaAssetStore({ db: getDb(), root: path.join(fixture, 'assets') })
+    const jobs = new MediaJobManager({ db: getDb(), assets })
+    activeManager = jobs
+    const server = await buildApp(assets, jobs)
+    const model = (await server.inject({
+      method: 'POST',
+      url: '/api/v1/models',
+      payload: {
+        provider: 'fal',
+        modelId: 'fal-ai/veo3.1/disconnect',
+        modelKind: 'video',
+        baseUrl: origin,
+        apiKey,
+        mediaConfig: { protocol: 'fal-queue', operation: 'text-to-video' },
+      },
+    })).json().data
+    const submitted = await jobs.submit({
+      tenantId: 'default',
+      sessionId: 'sess-disconnect',
+      modelRecordId: model.id,
+      idempotencyKey: 'disconnect-1',
+      prompt: 'offline fixture',
+    })
+    await downloadStarted
+    for (let i = 0; i < 50; i++) {
+      const current = await jobs.getById('default', 'sess-disconnect', submitted.jobId)
+      if (current?.status === 'downloading' && current.attempts.some(attempt => attempt.phase === 'download')) break
+      await new Promise(resolve => setTimeout(resolve, 20))
+    }
+    failDownload?.()
+
+    const failed = await jobs.waitForTerminal('default', 'sess-disconnect', submitted.jobId, 5000)
+    expect(failed.status).toBe('failed')
+    expect(failed.errorCode).toBe('DOWNLOAD_FAILED')
+    expect(failed.outputAssetId).toBeUndefined()
+    const downloadAttempts = failed.attempts.filter(attempt => attempt.phase === 'download')
+    expect(downloadAttempts).toHaveLength(1)
+    expect(downloadAttempts[0]).toMatchObject({ status: 'failed', errorCode: 'DOWNLOAD_FAILED' })
+    expect(await assets.listBySession('default', 'sess-disconnect')).toEqual([])
+    expect(fs.readdirSync(path.join(fixture, 'assets', 'tmp'))).toEqual([])
+
+    await jobs.shutdown()
+    const restarted = new MediaJobManager({ db: getDb(), assets })
+    activeManager = restarted
+    await restarted.initialize()
+    await new Promise(resolve => setTimeout(resolve, 50))
+    const persisted = await restarted.getById('default', 'sess-disconnect', submitted.jobId)
+    expect(persisted).toMatchObject({ status: 'failed', errorCode: 'DOWNLOAD_FAILED' })
+    expect(persisted?.attempts).toEqual(failed.attempts)
+    expect(submitCount).toBe(1)
+    expect(downloadCount).toBe(1)
+  })
+
+  it('keeps cancellation during an unread download on the existing cancellation path', async () => {
+    let notifyDownload!: () => void
+    const downloadStarted = new Promise<void>(resolve => { notifyDownload = resolve })
+    const origin = await startUpstream((req, res) => {
+      if (req.method === 'POST' && req.url === '/fal-ai/veo3.1/cancel-download') {
+        res.writeHead(200, { 'content-type': 'application/json' }).end(JSON.stringify({
+          request_id: 'fal-cancel-download',
+          status: 'COMPLETED',
+          status_url: `${origin}/status/fal-cancel-download`,
+          response_url: `${origin}/result/fal-cancel-download`,
+        }))
+        return
+      }
+      if (req.method === 'GET' && req.url === '/status/fal-cancel-download') {
+        res.writeHead(200, { 'content-type': 'application/json' }).end(JSON.stringify({ status: 'COMPLETED' }))
+        return
+      }
+      if (req.method === 'GET' && req.url === '/result/fal-cancel-download') {
+        res.writeHead(200, { 'content-type': 'application/json' }).end(JSON.stringify({
+          video: { url: `${origin}/cdn/cancel-download.mp4` },
+        }))
+        return
+      }
+      if (req.method === 'GET' && req.url === '/cdn/cancel-download.mp4') {
+        res.writeHead(200, { 'content-type': 'video/mp4', 'content-length': String(FAKE_MP4.length) })
+        res.flushHeaders()
+        notifyDownload()
+        return
+      }
+      res.writeHead(404).end()
+    })
+
+    const assets = new SessionMediaAssetStore({ db: getDb(), root: path.join(fixture, 'assets') })
+    const jobs = new MediaJobManager({ db: getDb(), assets })
+    activeManager = jobs
+    const server = await buildApp(assets, jobs)
+    const model = (await server.inject({
+      method: 'POST',
+      url: '/api/v1/models',
+      payload: {
+        provider: 'fal',
+        modelId: 'fal-ai/veo3.1/cancel-download',
+        modelKind: 'video',
+        baseUrl: origin,
+        apiKey,
+        mediaConfig: { protocol: 'fal-queue', operation: 'text-to-video' },
+      },
+    })).json().data
+    const submitted = await jobs.submit({
+      tenantId: 'default',
+      sessionId: 'sess-cancel-download',
+      modelRecordId: model.id,
+      idempotencyKey: 'cancel-download-1',
+      prompt: 'offline fixture',
+    })
+    await downloadStarted
+    const cancelled = await jobs.cancel('default', 'sess-cancel-download', submitted.jobId)
+    expect(cancelled).toMatchObject({ status: 'cancelled', errorCode: 'CANCELLED_BY_USER' })
+    await jobs.shutdown()
+    expect(await jobs.getById('default', 'sess-cancel-download', submitted.jobId)).toMatchObject({ status: 'cancelled' })
+    expect(await assets.listBySession('default', 'sess-cancel-download')).toEqual([])
+    expect(fs.readdirSync(path.join(fixture, 'assets', 'tmp'))).toEqual([])
+  })
+
   it('streams Chinese filenames with RFC 5987 Content-Disposition and blocks stored-key exfiltration on altered baseUrl', async () => {
     const assets = new SessionMediaAssetStore({ db: getDb(), root: path.join(fixture, 'assets') })
     const jobs = new MediaJobManager({ db: getDb(), assets, pollIntervalMs: 25 })

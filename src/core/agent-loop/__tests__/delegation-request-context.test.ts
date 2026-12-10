@@ -50,6 +50,12 @@ function fixture(offeredNames: string[], catalogueNames = offeredNames) {
   return { tools, loaded, requests, history, requestHistories, run }
 }
 
+function turnContextText(messages: Message[], options: LLMAdapterOptions): string {
+  const lastUser = [...messages].reverse().find(m => m.role === 'user')
+  const userText = typeof lastUser?.content === 'string' ? lastUser.content : JSON.stringify(lastUser?.content ?? '')
+  return [userText, options.requestContext ?? ''].filter(Boolean).join('\n')
+}
+
 describe('delegation decisions at the shared ReAct request boundary', () => {
   it.each(['subagent_start', 'subagent'])('guides a root with callable %s without forcing directory lookups and renders tracked owned runs', async start => {
     const f = fixture([start])
@@ -67,14 +73,15 @@ describe('delegation decisions at the shared ReAct request boundary', () => {
     expect(trackedContext).toContain('勿查 subagent_directory 轮询状态')
     await f.run()
     expect(f.requests).toHaveLength(2)
-    for (const request of f.requests) {
+    for (let i = 0; i < f.requests.length; i++) {
+      const request = f.requests[i]
       expect(request.tools?.some(tool => tool.name === start)).toBe(true)
-      expect(request.requestContext).toContain(context)
+      expect(turnContextText(f.requestHistories[i], request)).toContain(context)
       expect(request.systemPrompt).not.toContain(header)
     }
     expect(f.requests[1].systemPrompt).toBe(f.requests[0].systemPrompt)
+    expect(f.requests[1].requestContext).toBeUndefined()
     expect(JSON.stringify(f.history)).not.toContain(header)
-    expect(JSON.stringify(f.requestHistories)).not.toContain(header)
   })
 
   it.each([{ offered: [] }, { offered: ['subagent_directory'] }])('does not ask a child with $offered to create workers', async ({ offered }) => {
@@ -82,7 +89,7 @@ describe('delegation decisions at the shared ReAct request boundary', () => {
     expect(buildDelegationRequestContext({ list: f.tools.listForRequest })).toBe('')
     await f.run()
     expect(f.requests).toHaveLength(2)
-    for (const request of f.requests) expect(request.requestContext).not.toContain(header)
+    for (let i = 0; i < f.requests.length; i++) expect(turnContextText(f.requestHistories[i], f.requests[i])).not.toContain(header)
   })
 
   it('uses callable schemas rather than a deferred start in the full catalogue', async () => {
@@ -90,9 +97,10 @@ describe('delegation decisions at the shared ReAct request boundary', () => {
     expect(buildDelegationRequestContext(f.tools)).toContain(header)
     await f.run()
     expect(f.requests).toHaveLength(2)
-    for (const request of f.requests) {
+    for (let i = 0; i < f.requests.length; i++) {
+      const request = f.requests[i]
       expect(request.tools?.some(tool => tool.name === 'subagent_start')).toBe(false)
-      expect(request.requestContext).not.toContain(header)
+      expect(turnContextText(f.requestHistories[i], request)).not.toContain(header)
     }
   })
 
@@ -104,13 +112,13 @@ describe('delegation decisions at the shared ReAct request boundary', () => {
     })
     await f.run()
     expect(f.requests).toHaveLength(2)
-    expect(f.requests[0].requestContext).toContain(header)
+    expect(turnContextText(f.requestHistories[0], f.requests[0])).toContain(header)
     expect(f.requests[1].requestContext).not.toContain(header)
+    expect(f.requests[1].requestContext).toContain('子代理委派提示已失效')
     expect(f.requests[1].tools?.some(tool => tool.name === 'subagent_start')).toBe(false)
     expect(f.requests[1].systemPrompt).toBe(f.requests[0].systemPrompt)
     expect(f.requests[0].systemPrompt).not.toContain(header)
     expect(JSON.stringify(f.history)).not.toContain(header)
-    expect(JSON.stringify(f.requestHistories)).not.toContain(header)
   })
 
   it('leaves explicitly selected collaborators to their own dispatch contract', async () => {
@@ -118,9 +126,10 @@ describe('delegation decisions at the shared ReAct request boundary', () => {
     expect(buildDelegationRequestContext({ list: f.tools.listForRequest })).toBe('')
     await f.run()
     expect(f.requests).toHaveLength(2)
-    for (const request of f.requests) {
+    for (let i = 0; i < f.requests.length; i++) {
+      const request = f.requests[i]
       expect(request.tools?.some(tool => tool.name === 'collaborator_dispatch')).toBe(true)
-      expect(request.requestContext).not.toContain(header)
+      expect(turnContextText(f.requestHistories[i], request)).not.toContain(header)
     }
   })
 
@@ -128,7 +137,7 @@ describe('delegation decisions at the shared ReAct request boundary', () => {
     const f = fixture(['subagent_start', 'subagent_directory'])
     await f.run({ maxIterations: 2, finalizeOnLimit: true })
     expect(f.requests).toHaveLength(2)
-    expect(f.requests[0].requestContext).toContain(header)
+    expect(turnContextText(f.requestHistories[0], f.requests[0])).toContain(header)
     expect(f.requests[1]).toMatchObject({ requestStage: 'finalization', tools: [] })
     expect(f.requests[1].requestContext).not.toContain(header)
     expect(f.requests[1].requestContext).not.toContain('builtinRole=research')

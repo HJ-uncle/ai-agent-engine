@@ -329,6 +329,130 @@ function toolToAnthropic(tool: Tool): AnthropicTool {
   }
 }
 
+const MAX_CACHE_CONTROL_UNSUPPORTED_ROUTES = 256
+const cacheControlUnsupportedRoutes = new Set<string>()
+const EPHEMERAL_CACHE_CONTROL = { type: 'ephemeral' as const }
+const REQUEST_CONTEXT_PREFIX = '[Current runtime context]\n'
+
+function anthropicRouteKey(baseURL: string | undefined, model: string): string {
+  return `${(baseURL ?? '').replace(/\/+$/, '')}|${model}`
+}
+
+function isCacheControlUnsupportedRoute(baseURL: string | undefined, model: string): boolean {
+  return cacheControlUnsupportedRoutes.has(anthropicRouteKey(baseURL, model))
+}
+
+function rememberCacheControlUnsupportedRoute(baseURL: string | undefined, model: string): void {
+  const key = anthropicRouteKey(baseURL, model)
+  if (cacheControlUnsupportedRoutes.has(key)) return
+  if (cacheControlUnsupportedRoutes.size >= MAX_CACHE_CONTROL_UNSUPPORTED_ROUTES) {
+    const oldest = cacheControlUnsupportedRoutes.values().next().value
+    if (oldest !== undefined) cacheControlUnsupportedRoutes.delete(oldest)
+  }
+  cacheControlUnsupportedRoutes.add(key)
+}
+
+function isRequestContextBlock(block: unknown): boolean {
+  if (!block || typeof block !== 'object') return false
+  const record = block as { type?: unknown; text?: unknown }
+  return record.type === 'text' && typeof record.text === 'string' && record.text.startsWith(REQUEST_CONTEXT_PREFIX)
+}
+
+function canAttachCacheControlToBlock(block: unknown): boolean {
+  if (!block || typeof block !== 'object') return false
+  const record = block as { type?: unknown; text?: unknown }
+  if (record.type === 'text') return typeof record.text === 'string' && record.text.length > 0
+  return record.type === 'tool_result' || record.type === 'tool_use' || record.type === 'image' || record.type === 'document'
+}
+
+function attachMessageCacheBreakpoint(messages: AnthropicMessageParam[]): AnthropicMessageParam[] {
+  if (!messages.length) return messages
+  for (let msgIdx = messages.length - 1; msgIdx >= 0; msgIdx--) {
+    const msg = messages[msgIdx]
+    const isLast = msgIdx === messages.length - 1
+    if (typeof msg.content === 'string') {
+      if (isLast && msg.role === 'user' && msg.content.startsWith(REQUEST_CONTEXT_PREFIX)) continue
+      if (!msg.content.length) continue
+      const next = messages.slice()
+      next[msgIdx] = {
+        ...msg,
+        content: [{ type: 'text', text: msg.content, cache_control: EPHEMERAL_CACHE_CONTROL } as AnthropicContentBlock],
+      }
+      return next
+    }
+    if (Array.isArray(msg.content) && msg.content.length > 0) {
+      const endIndex = isLast && msg.role === 'user' && isRequestContextBlock(msg.content[msg.content.length - 1])
+        ? msg.content.length - 2
+        : msg.content.length - 1
+      for (let blockIdx = endIndex; blockIdx >= 0; blockIdx--) {
+        const block = msg.content[blockIdx]
+        if (!canAttachCacheControlToBlock(block)) continue
+        const blocks = msg.content.slice()
+        blocks[blockIdx] = { ...(block as unknown as Record<string, unknown>), cache_control: EPHEMERAL_CACHE_CONTROL } as unknown as AnthropicContentBlock
+        const next = messages.slice()
+        next[msgIdx] = { ...msg, content: blocks }
+        return next
+      }
+    }
+  }
+  return messages
+}
+
+function applyAnthropicCacheControl(params: Record<string, unknown>): { params: Record<string, unknown>; applied: boolean } {
+  const next: Record<string, unknown> = { ...params }
+  let applied = false
+
+  if (typeof next.system === 'string' && next.system.length > 0) {
+    next.system = [{ type: 'text', text: next.system, cache_control: EPHEMERAL_CACHE_CONTROL }]
+    applied = true
+  } else if (Array.isArray(next.system) && next.system.length > 0) {
+    const blocks = next.system.slice()
+    const lastIdx = blocks.length - 1
+    const last = blocks[lastIdx]
+    if (last && typeof last === 'object' && !('cache_control' in last)) {
+      blocks[lastIdx] = { ...(last as Record<string, unknown>), cache_control: EPHEMERAL_CACHE_CONTROL }
+      next.system = blocks
+      applied = true
+    }
+  }
+
+  if (Array.isArray(next.tools) && next.tools.length > 0) {
+    const tools = next.tools.slice()
+    const lastIdx = tools.length - 1
+    const last = tools[lastIdx]
+    if (last && typeof last === 'object' && !('cache_control' in last)) {
+      tools[lastIdx] = { ...(last as Record<string, unknown>), cache_control: EPHEMERAL_CACHE_CONTROL }
+      next.tools = tools
+      applied = true
+    }
+  }
+
+  if (Array.isArray(next.messages) && next.messages.length > 0) {
+    const withBreakpoint = attachMessageCacheBreakpoint(next.messages as AnthropicMessageParam[])
+    if (withBreakpoint !== next.messages) {
+      next.messages = withBreakpoint
+      applied = true
+    }
+  }
+
+  return { params: next, applied }
+}
+
+function isCacheControlRejectionError(error: unknown): boolean {
+  const err = error as {
+    status?: number
+    message?: string
+    error?: { message?: string; type?: string }
+    response?: { status?: number; data?: { error?: { message?: string; type?: string } } }
+  } | undefined
+  const status = err?.status ?? err?.response?.status
+  if (status !== 400 && status !== 422) return false
+  const message = err?.error?.message ?? err?.response?.data?.error?.message ?? err?.message ?? ''
+  if (/cache_control|ephemeral/i.test(message)) return true
+  if (/\bsystem\b/i.test(message) && /string|array|invalid|type|unsupported|expected/i.test(message)) return true
+  return false
+}
+
 export class AnthropicAdapter implements LLMAdapter {
   readonly provider = 'anthropic'
   private client: Anthropic
@@ -417,6 +541,11 @@ export class AnthropicAdapter implements LLMAdapter {
       params['tools'] = options.tools.map(toolToAnthropic)
     }
     applyChatExtraParams(params, options?.extraParams)
+    const baseUrl = (this.client as { baseURL?: string }).baseURL
+    const cached = !isCacheControlUnsupportedRoute(baseUrl, model)
+      ? applyAnthropicCacheControl(params)
+      : { params, applied: false }
+    const initialParams = cached.params
 
     type CreateFn = (p: Record<string, unknown>, requestOptions: { signal?: AbortSignal }) => Promise<{
       content: Array<{
@@ -430,26 +559,28 @@ export class AnthropicAdapter implements LLMAdapter {
         input?: unknown
         [key: string]: unknown
       }>
-      usage: { 
-        input_tokens: number; 
+      usage: {
+        input_tokens: number;
         output_tokens: number;
         cache_creation_input_tokens?: number;
         cache_read_input_tokens?: number;
       }
       stop_reason: string | null
     }>
-    const baseRequestContext = prepareRequestContext(options, params, Number(params.max_tokens))
-    if (options?.contextWindow && Number.isFinite(options.contextWindow)) params.max_tokens = baseRequestContext.maxTokens
+    const baseRequestContext = prepareRequestContext(options, initialParams, Number(initialParams.max_tokens))
+    if (options?.contextWindow && Number.isFinite(options.contextWindow)) initialParams.max_tokens = baseRequestContext.maxTokens
     const requestSignal = createRequestSignal(options?.signal)
-    let response: Awaited<ReturnType<CreateFn>>
+    let response: Awaited<ReturnType<CreateFn>> | undefined
     try {
-      let currentParams = { ...params }
-      for (let attempt = 0; ; attempt++) {
-        const requestContext = attempt === 0 ? baseRequestContext : { ...baseRequestContext, maxTokens: Number(currentParams.max_tokens) }
+      let currentParams = { ...initialParams }
+      let cacheControlActive = cached.applied
+      let clampedOutputTokens = false
+      let currentRequestContext = baseRequestContext
+      for (let attempt = 0; attempt < 3; attempt++) {
         try {
           response = await observeRequest(
             () => (this.client.messages.create as unknown as CreateFn)(currentParams, { signal: requestSignal.signal }),
-            requestContext,
+            currentRequestContext,
             this.provider,
             String(currentParams.model),
             value => anthropicUsage(value.usage),
@@ -458,7 +589,7 @@ export class AnthropicAdapter implements LLMAdapter {
                 protocol: 'anthropic',
                 provider: this.provider,
                 model: String(currentParams.model),
-                baseUrl: (this.client as { baseURL?: string }).baseURL,
+                baseUrl,
                 stream: false,
                 wireParams: currentParams,
               },
@@ -471,12 +602,28 @@ export class AnthropicAdapter implements LLMAdapter {
           break
         } catch (error) {
           if (options?.signal?.aborted || isAbortError(error, options?.signal)) throw error
-          const limit = attempt === 0 ? parseOutputTokenLimitError(error, Number(currentParams.max_tokens)) : undefined
-          if (limit === undefined) throw error
-          currentParams = { ...currentParams, max_tokens: limit }
+          if (cacheControlActive && isCacheControlRejectionError(error)) {
+            cacheControlActive = false
+            rememberCacheControlUnsupportedRoute(baseUrl, String(currentParams.model))
+            currentParams = { ...params, max_tokens: currentParams.max_tokens }
+            currentRequestContext = prepareRequestContext(options, currentParams, Number(currentParams.max_tokens))
+            if (options?.contextWindow && Number.isFinite(options.contextWindow)) currentParams.max_tokens = currentRequestContext.maxTokens
+            continue
+          }
+          if (!clampedOutputTokens) {
+            const limit = parseOutputTokenLimitError(error, Number(currentParams.max_tokens))
+            if (limit !== undefined) {
+              clampedOutputTokens = true
+              currentParams = { ...currentParams, max_tokens: limit }
+              currentRequestContext = { ...currentRequestContext, maxTokens: limit }
+              continue
+            }
+          }
+          throw error
         }
       }
     } finally { requestSignal.dispose() }
+    if (!response) throw new Error('Anthropic request completed without a response')
 
     let content = ''
     let reasoningContent = ''
@@ -576,6 +723,11 @@ export class AnthropicAdapter implements LLMAdapter {
       streamParams['tools'] = options.tools.map(toolToAnthropic)
     }
     applyChatExtraParams(streamParams, options?.extraParams)
+    const baseUrl = (this.client as { baseURL?: string }).baseURL
+    const cachedStream = !isCacheControlUnsupportedRoute(baseUrl, model)
+      ? applyAnthropicCacheControl(streamParams)
+      : { params: streamParams, applied: false }
+    const initialStreamParams = cachedStream.params
 
     type ContentBlock = {
       type: string; text?: string; thinking?: string; reasoning?: string; reasoning_content?: string
@@ -670,12 +822,15 @@ export class AnthropicAdapter implements LLMAdapter {
         args: tool.args || JSON.stringify(tool.input ?? {}), index }] }
     }
 
-    const baseRequestContext = prepareRequestContext(options, streamParams, Number(streamParams.max_tokens))
-    if (options?.contextWindow && Number.isFinite(options.contextWindow)) streamParams.max_tokens = baseRequestContext.maxTokens
+    const baseRequestContext = prepareRequestContext(options, initialStreamParams, Number(initialStreamParams.max_tokens))
+    if (options?.contextWindow && Number.isFinite(options.contextWindow)) initialStreamParams.max_tokens = baseRequestContext.maxTokens
     const requestSignal = createRequestSignal(options?.signal)
-    let currentParams = { ...streamParams }
+    let currentParams = { ...initialStreamParams }
+    let cacheControlActive = cachedStream.applied
+    let clampedOutputTokens = false
+    let currentRequestContext = baseRequestContext
     try {
-      for (let attempt = 0; attempt < 2; attempt++) {
+      for (let attempt = 0; attempt < 3; attempt++) {
         blocks.clear()
         streamDiagnostics.rawStopReason = null
         streamDiagnostics.eventTypes = {}
@@ -687,7 +842,6 @@ export class AnthropicAdapter implements LLMAdapter {
         const captureFailure = (error: unknown) => { streamFailure = error }
         let usageSnapshot: AnthropicUsageSnapshot | undefined
         let emitted = false
-        const requestContext = attempt === 0 ? baseRequestContext : { ...baseRequestContext, maxTokens: Number(currentParams.max_tokens) }
         try {
           const observed = await observeStreamRequest(async () => {
             stream = (this.client.messages as unknown as {
@@ -703,7 +857,7 @@ export class AnthropicAdapter implements LLMAdapter {
               for await (const event of sdkStream) yield event
               if (streamFailure !== undefined) throw streamFailure
             })()
-          }, requestContext, this.provider, String(currentParams.model),
+          }, currentRequestContext, this.provider, String(currentParams.model),
           originalEvent => {
             // SDK 0.20 only updates output_tokens in finalMessage().usage. Read the
             // actual events, including gateway input/cache corrections, and preserve
@@ -828,9 +982,26 @@ export class AnthropicAdapter implements LLMAdapter {
           return
         } catch (error) {
           if (options?.signal?.aborted || isAbortError(error, options?.signal)) throw error
-          const limit = attempt === 0 && !emitted ? parseOutputTokenLimitError(error, Number(currentParams.max_tokens)) : undefined
-          if (limit === undefined) throw error
-          currentParams = { ...currentParams, max_tokens: limit }
+          if (!emitted) {
+            if (cacheControlActive && isCacheControlRejectionError(error)) {
+              cacheControlActive = false
+              rememberCacheControlUnsupportedRoute(baseUrl, String(currentParams.model))
+              currentParams = { ...streamParams, max_tokens: currentParams.max_tokens }
+              currentRequestContext = prepareRequestContext(options, currentParams, Number(currentParams.max_tokens))
+              if (options?.contextWindow && Number.isFinite(options.contextWindow)) currentParams.max_tokens = currentRequestContext.maxTokens
+              continue
+            }
+            if (!clampedOutputTokens) {
+              const limit = parseOutputTokenLimitError(error, Number(currentParams.max_tokens))
+              if (limit !== undefined) {
+                clampedOutputTokens = true
+                currentParams = { ...currentParams, max_tokens: limit }
+                currentRequestContext = { ...currentRequestContext, maxTokens: limit }
+                continue
+              }
+            }
+          }
+          throw error
         } finally {
           try {
             stream?.off?.('streamEvent', snapshotStart)

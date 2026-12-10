@@ -14,7 +14,7 @@ function fixture(profile: AgentContext['toolProfile'], toolRounds = 0) {
   vi.stubEnv('ENABLE_LONG_TERM_MEMORY', 'true')
   vi.spyOn(workspaceManager, 'getPaths').mockReturnValue(['/memory-prompt-project'])
   const history: Message[] = []
-  const requests: LLMAdapterOptions[] = []
+  const requests: Array<{ messages: Message[]; options: LLMAdapterOptions }> = []
   const definitions = ['read_file', 'remember', 'recall', 'search_history'].map(name => ({
     name, description: `Full ${name} tool schema`, parameters: { type: 'object', properties: {} },
   }))
@@ -36,9 +36,9 @@ function fixture(profile: AgentContext['toolProfile'], toolRounds = 0) {
   } as unknown as AgentContext
   const llm: LLMAdapter = {
     model: 'test', provider: 'test', complete: vi.fn(), countTokens: () => 0,
-    stream: vi.fn(async function* (_messages, options) {
+    stream: vi.fn(async function* (messages, options) {
       if (!options) throw new Error('ReAct did not provide request options')
-      requests.push(options)
+      requests.push({ messages: structuredClone(messages), options })
       if (requests.length <= toolRounds) {
         yield { done: true, toolCalls: [{ index: 0, id: `read-${requests.length}`, name: 'read_file', args: '{}' }] }
       } else yield { done: true, content: 'Done.' }
@@ -52,23 +52,32 @@ function fixture(profile: AgentContext['toolProfile'], toolRounds = 0) {
   return { ctx, requests, run }
 }
 
-function snapshot(options: LLMAdapterOptions) {
-  const tail = options.requestContext!.split('## 本次模型请求环境\n')[1]
+type CapturedReq = { messages: Message[]; options: LLMAdapterOptions }
+
+function activeRuntimeContext(req: CapturedReq): string {
+  if (req.options.requestContext?.includes('## 本次模型请求环境')) return req.options.requestContext
+  const lastUser = [...req.messages].reverse().find(m => m.role === 'user')
+  return typeof lastUser?.content === 'string' ? lastUser.content : JSON.stringify(lastUser?.content ?? '')
+}
+
+function snapshot(req: CapturedReq) {
+  const tail = activeRuntimeContext(req).split('## 本次模型请求环境\n')[1]
   return JSON.parse(tail.split('\n\n')[0])
 }
 
-function expectSinglePolicy(options: LLMAdapterOptions) {
-  expect(options.requestContext!.split('## 本次模型请求环境')).toHaveLength(2)
-  expect(options.requestContext!.split('### 当前记忆能力（内部执行状态）')).toHaveLength(2)
-  expect(options.systemPrompt).toContain('Caller instructions.')
-  expect(options.systemPrompt).toContain('Internal capability guidance only')
-  expect(options.systemPrompt).toContain('mention it only when asked or task-relevant')
-  expect(options.systemPrompt).toContain('Chat history is independent and not deleted by memory switches')
-  expect(options.systemPrompt).toContain('Never claim a memory was saved without a successful write receipt')
+function expectSinglePolicy(req: CapturedReq) {
+  const ctxText = activeRuntimeContext(req)
+  expect(ctxText.split('## 本次模型请求环境')).toHaveLength(2)
+  expect(ctxText.split('### 当前记忆能力（内部执行状态）')).toHaveLength(2)
+  expect(req.options.systemPrompt).toContain('Caller instructions.')
+  expect(req.options.systemPrompt).toContain('Internal capability guidance only')
+  expect(req.options.systemPrompt).toContain('mention it only when asked or task-relevant')
+  expect(req.options.systemPrompt).toContain('Chat history is independent and not deleted by memory switches')
+  expect(req.options.systemPrompt).toContain('Never claim a memory was saved without a successful write receipt')
 }
 
-function expectUserCommunication(options: LLMAdapterOptions) {
-  const prompt = options.systemPrompt!
+function expectUserCommunication(req: CapturedReq) {
+  const prompt = req.options.systemPrompt!
   expect(prompt.split('## Execution')).toHaveLength(2)
   expect(prompt).toContain('Speak plainly, conclusion first, with detail appropriate to the question')
   expect(prompt).toContain('ordinary chat, capability introductions, or explanations supported by supplied material, answer directly')
@@ -92,8 +101,8 @@ describe('memory capabilities at the shared ReAct request boundary', () => {
     expect(snapshot(request)).toMatchObject({ profile, permissions: { memoryScopes: ['session'] } })
     expectUserCommunication(request)
     expectSinglePolicy(request)
-    expect(request.requestContext).toContain('global memory is off. Never claim cross-session preferences/decisions will be remembered')
-    expect(request.tools?.map(tool => tool.name)).toEqual(['read_file', 'remember', 'recall', 'search_history'])
+    expect(activeRuntimeContext(request)).toContain('global memory is off. Never claim cross-session preferences/decisions will be remembered')
+    expect(request.options.tools?.map(tool => tool.name)).toEqual(['read_file', 'remember', 'recall', 'search_history'])
   })
 
   it.each(['general', 'code'] as const)('%s tells the model that registered remember does not enable cross-session memory', async profile => {
@@ -101,13 +110,13 @@ describe('memory capabilities at the shared ReAct request boundary', () => {
     await f.run()
     expect(f.requests).toHaveLength(1)
     const request = f.requests[0]
-    expect(request.tools?.map(tool => tool.name)).toContain('remember')
+    expect(request.options.tools?.map(tool => tool.name)).toContain('remember')
     expect(snapshot(request)).toMatchObject({ profile, permissions: { memoryScopes: ['session'] } })
-    expect(request.requestContext).toContain('save/recall within this session')
-    expect(request.requestContext).toContain('global memory is off. Never claim cross-session preferences/decisions will be remembered')
-    expect(request.systemPrompt).toContain('Registered memory tools do not enable global memory')
-    expect(request.requestContext).not.toContain('Only global memory enabled')
-    expect(request.requestContext).not.toContain('Session and global memory enabled')
+    expect(activeRuntimeContext(request)).toContain('save/recall within this session')
+    expect(activeRuntimeContext(request)).toContain('global memory is off. Never claim cross-session preferences/decisions will be remembered')
+    expect(request.options.systemPrompt).toContain('Registered memory tools do not enable global memory')
+    expect(activeRuntimeContext(request)).not.toContain('Only global memory enabled')
+    expect(activeRuntimeContext(request)).not.toContain('Session and global memory enabled')
     expectSinglePolicy(request)
     expect(f.ctx.tools.execute).not.toHaveBeenCalled()
   })
@@ -133,16 +142,17 @@ describe('memory capabilities at the shared ReAct request boundary', () => {
     ]
     f.requests.forEach((request, index) => {
       expectSinglePolicy(request)
-      expect(request.requestContext).toContain(statements[index])
+      const ctxText = activeRuntimeContext(request)
+      expect(ctxText).toContain(statements[index])
       statements.filter((_, other) => other !== index).forEach(statement => {
-        expect(request.requestContext).not.toContain(statement)
+        expect(ctxText).not.toContain(statement)
       })
       expect(snapshot(request).registryVersion).toBe(snapshot(f.requests[0]).registryVersion)
-      expect(request.tools?.map(tool => tool.name)).toContain('remember')
+      expect(request.options.tools?.map(tool => tool.name)).toContain('remember')
     })
-    expect(f.requests[1].requestContext).toContain('new memories default to session only, never auto-promote globally')
-    expect(f.requests[2].requestContext).toContain('new writes use global memory; session memory is off')
-    expect(f.requests[3].requestContext).toContain('Do not claim to save, automatically remember, or remember preferences/decisions across sessions')
+    expect(activeRuntimeContext(f.requests[1])).toContain('new memories default to session only, never auto-promote globally')
+    expect(activeRuntimeContext(f.requests[2])).toContain('new writes use global memory; session memory is off')
+    expect(activeRuntimeContext(f.requests[3])).toContain('Do not claim to save, automatically remember, or remember preferences/decisions across sessions')
   })
 
   it('honors server-disabled memory in the finalization request even when resolved scopes and the registry still contain memory', async () => {
@@ -154,15 +164,15 @@ describe('memory capabilities at the shared ReAct request boundary', () => {
     })
     await f.run({ maxIterations: 2, finalizeOnLimit: true })
     expect(f.requests).toHaveLength(2)
-    expect(f.requests[0].requestContext).toContain('Session and global memory enabled')
+    expect(activeRuntimeContext(f.requests[0])).toContain('Session and global memory enabled')
     expect(f.ctx.tools.list().map(tool => tool.name)).toContain('remember')
     expect(f.ctx.memoryScopes).toEqual(['session', 'global'])
     const finalization = f.requests[1]
-    expect(finalization.requestStage).toBe('finalization')
-    expect(finalization.tools).toEqual([])
+    expect(finalization.options.requestStage).toBe('finalization')
+    expect(finalization.options.tools).toEqual([])
     expect(snapshot(finalization)).toMatchObject({ toolCount: 0, permissions: { memoryScopes: [] } })
-    expect(finalization.requestContext).toContain('Long-term memory is off')
-    expect(finalization.requestContext).not.toContain('Session and global memory enabled')
+    expect(finalization.options.requestContext).toContain('Long-term memory is off')
+    expect(finalization.options.requestContext).not.toContain('Session and global memory enabled')
     expectUserCommunication(finalization)
     expectSinglePolicy(finalization)
   })

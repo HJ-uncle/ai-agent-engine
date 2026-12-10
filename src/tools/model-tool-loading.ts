@@ -97,7 +97,15 @@ export function selectRequestTools(definitions: readonly Definition[], candidate
   const available = new Set(definitions.map(tool => tool.name))
   for (const name of loaded) if (!available.has(name)) loaded.delete(name)
   restoreSelection(history, new Set([...available].filter(name => !invalidatedHistory.has(name))), loaded)
-  return definitions.filter(tool => !candidates.has(tool.name) || loaded.has(tool.name)).map(tool => tool.name === 'load_tools' ? {
+  const byName = new Map(definitions.map(tool => [tool.name, tool]))
+  const baseTools = definitions.filter(tool => !candidates.has(tool.name))
+  const loadedTools: Definition[] = []
+  for (const name of loaded) {
+    if (!candidates.has(name)) continue
+    const tool = byName.get(name)
+    if (tool) loadedTools.push(tool)
+  }
+  return [...baseTools, ...loadedTools].map(tool => tool.name === 'load_tools' ? {
     ...tool,
     description: `${loadToolsTool.description}\nAvailable in this agent scope:\n${catalogue(definitions)}`,
   } : tool)

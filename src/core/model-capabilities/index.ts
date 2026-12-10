@@ -105,7 +105,7 @@ const DEFAULT_RULES: CapabilityRule[] = [
   // ── OpenAI 系列 ─────────────────────────────────────────────────────────
   {
     id: 'openai:gpt-4o',
-    match: { model: [/gpt-4o/i, /gpt-4-turbo/i, /gpt-4v/i, /gpt-4-vision/i, /gpt-5/i, /o1/i, /o3/i, /o4/i] },
+    match: { model: [/gpt-4o/i, /gpt-4-turbo/i, /gpt-4v/i, /gpt-4-vision/i, /gpt-5/i, /gpt-6/i, /o1/i, /o3/i, /o4/i] },
     caps: { vision: true, toolCalling: true, jsonMode: true, parallelTools: true, streamUsage: true, caching: true, contextWindow: 128_000 },
   },
   {

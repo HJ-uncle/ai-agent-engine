@@ -346,7 +346,7 @@ export class SessionMediaAssetStore {
    * size limits, and optional expected content-length, then atomically archive and index.
    */
   async ingestStream(
-    source: Readable | AsyncIterable<Uint8Array>,
+    source: AsyncIterable<Uint8Array>,
     input: IngestMediaAssetInput,
   ): Promise<MediaAssetRecord> {
     const maxBytes = MAX_MEDIA_BYTES[input.kind]
@@ -490,7 +490,12 @@ export class SessionMediaAssetStore {
         createdAt,
       }
     } catch (err) {
-      out.destroy()
+      // The destination can still hold the file open on Windows after destroy().
+      if (!out.destroyed) out.destroy()
+      await new Promise<void>((resolve) => {
+        if (out.closed) { resolve(); return }
+        out.once('close', resolve)
+      })
       await fsp.unlink(tempPath).catch(() => {})
       throw err
     }

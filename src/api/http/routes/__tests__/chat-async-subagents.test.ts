@@ -99,7 +99,9 @@ describe('actual chat collaborator schema', () => {
     vi.spyOn(modelResolver, 'createAdapterFromResolved').mockReturnValue({ provider: 'fixture', model: 'root-scripted', countTokens: () => 0,
       complete: vi.fn(), async *stream(messages, options) {
         prompts.push(options?.systemPrompt ?? '')
-        requestContexts.push(options?.requestContext ?? '')
+        const lastUser = [...messages].reverse().find(m => m.role === 'user')
+        const userText = typeof lastUser?.content === 'string' ? lastUser.content : JSON.stringify(lastUser?.content ?? '')
+        requestContexts.push([userText, options?.requestContext ?? ''].filter(Boolean).join('\n'))
         if (!messages.some(message => message.role === 'tool' && message.toolCallId === 'bound-write')) {
           yield { done: true, toolCalls: [{ index: 0, id: 'bound-write', name: 'write_file', args: JSON.stringify({ path: 'draft.md', data: 'BOUND_SHARED_DRAFT', expectedHash: 'missing' }) }] }
         } else yield { done: true, content: '草稿已保存。' }

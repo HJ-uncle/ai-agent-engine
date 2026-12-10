@@ -318,6 +318,66 @@ describe('opt-in per-request sanitized cache diagnostics', () => {
     expect(records[1].diff.prefixInvalidatedBy).toEqual([])
   })
 
+  it('does not falsely report history_rewritten when Anthropic slides cache_control across growing multi-step history', async () => {
+    const filePath = makeCapturePath('anthropic-sliding-cc.jsonl')
+    process.env[CACHE_DIAGNOSTICS_ENV] = filePath
+
+    vi.stubGlobal('fetch', vi.fn(async () => anthropicStreamResponse([
+      {
+        type: 'message_start',
+        message: {
+          id: 'msg_sliding',
+          type: 'message',
+          role: 'assistant',
+          model: 'claude-sonnet-test',
+          content: [],
+          stop_reason: null,
+          usage: {
+            input_tokens: 50,
+            output_tokens: 0,
+            cache_read_input_tokens: 2400,
+            cache_creation_input_tokens: 120,
+          },
+        },
+      },
+      { type: 'content_block_start', index: 0, content_block: { type: 'text', text: '' } },
+      { type: 'content_block_delta', index: 0, delta: { type: 'text_delta', text: 'ok' } },
+      { type: 'content_block_stop', index: 0 },
+      { type: 'message_delta', delta: { stop_reason: 'end_turn' }, usage: { output_tokens: 20 } },
+      { type: 'message_stop' },
+    ])))
+
+    const adapter = new AnthropicAdapter('claude-sonnet-test', 'anthropic-secret-key', 'http://fixture.invalid')
+    const commonOpts = {
+      model: 'claude-sonnet-test',
+      systemPrompt: 'ANTHROPIC_STATIC_SYSTEM',
+      tools: [makeTool('read_file')],
+      thinkingEnabled: false,
+      telemetryContext: { actor: 'main' as const, rootRunId: 'root-anth-slide', logicalStep: 0 },
+    }
+
+    // Step 1: single user message (cache_control wraps the single text block into an array)
+    const step1: Message[] = [{ role: 'user', content: 'USER_TURN_1' }]
+    for await (const _chunk of adapter.stream(step1, commonOpts)) { /* drain */ }
+
+    // Step 2: assistant tool_use + user tool_result appended; cache_control slides from step1 user msg to step2 tool_result,
+    // so step1 user msg changes from [{ type: 'text', text: 'USER_TURN_1', cache_control: ... }] back to 'USER_TURN_1'
+    const step2: Message[] = [
+      ...step1,
+      { role: 'assistant', content: '', toolCall: { id: 'toolu_slide_1', name: 'read_file', args: { q: 'a' } } },
+      { role: 'tool', toolCallId: 'toolu_slide_1', toolName: 'read_file', content: 'RESULT_1' },
+    ]
+    for await (const _chunk of adapter.stream(step2, {
+      ...commonOpts,
+      telemetryContext: { actor: 'main' as const, rootRunId: 'root-anth-slide', logicalStep: 1 },
+    })) { /* drain */ }
+
+    const records = readRecords(filePath)
+    expect(records).toHaveLength(2)
+    expect(records[1].diff.historyPrefixStatus).toBe('appended')
+    expect(records[1].diff.prefixInvalidatedBy).toEqual([])
+  })
+
   it('captures OpenAI Responses protocol fields, param-fallback retries, and isolates main vs subagent buckets', async () => {
     const filePath = makeCapturePath('responses-and-retry.jsonl')
     process.env[CACHE_DIAGNOSTICS_ENV] = filePath

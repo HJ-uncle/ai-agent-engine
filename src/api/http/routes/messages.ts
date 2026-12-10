@@ -281,15 +281,6 @@ export async function messagesRoutes(fastify: FastifyInstance) {
 
     const officeExecutionPrompt = buildOfficeExecutionPrompt(toolProfile, registry, externalSkills)
     const codeExecutionPrompt = toolProfile === 'code' ? `\n\n${CODE_AGENT_EXECUTION_PROMPT}` : ''
-    const fullSystemPrompt = finalSystemPrompt + ragPrompt + '\n\n' + MEMORY_REFERENCE_GUIDANCE + codeExecutionPrompt + officeExecutionPrompt + `
----
-# 智能交互规则
-1. 当你需要澄清用户的意图、确认关键操作或提供选择时，请调用 \`ask_user\` 工具。调用该工具后，系统将自动暂停执行，并向用户展示交互式选择界面，等待用户回复后再继续。
-2. 在向用户回复的文本中提及工具时，使用清晰的中文名称，例如写入文件、读取文件。
-3. 当用户询问你的模型身份时，必须如实告知你是 ${currentModelName} 模型，不得声称是其他模型（如Claude或GPT）。
-`
-
-    // systemPromptTokens: pure system prompt (excluding RAG)
     const pureSystemPromptForMessages = finalSystemPrompt + '\n\n' + MEMORY_REFERENCE_GUIDANCE + codeExecutionPrompt + officeExecutionPrompt + `
 ---
 # 智能交互规则
@@ -297,6 +288,7 @@ export async function messagesRoutes(fastify: FastifyInstance) {
 2. 在向用户回复的文本中提及工具时，使用清晰的中文名称，例如写入文件、读取文件。
 3. 当用户询问你的模型身份时，必须如实告知你是 ${currentModelName} 模型，不得声称是其他模型（如Claude或GPT）。
 `
+    const fullSystemPrompt = pureSystemPromptForMessages
     const systemPromptTokens = estimateTokens(pureSystemPromptForMessages)
     const ragTokens = estimateTokens(ragPrompt)
     const skillTokens = estimateTokens(skillsPrompt)
@@ -349,7 +341,7 @@ export async function messagesRoutes(fastify: FastifyInstance) {
         const llm = createAdapterFromResolved(ctx.resolvedModel)
         const strategy = new ReActStrategy(llm, {
           systemPrompt: fullSystemPrompt || undefined,
-          requestContext: buildMemoryRequestContext(memoryRecallBlock) || undefined,
+          requestContext: [buildMemoryRequestContext(memoryRecallBlock), ragPrompt.trim()].filter(Boolean).join('\n\n') || undefined,
           temperature: ctx.resolvedModel.capabilities.defaultTemperature,
           modelMaxOutputTokens: ctx.resolvedModel.capabilities.maxOutputTokens,
           includeStreamUsage: ctx.resolvedModel.capabilities.streamUsage,

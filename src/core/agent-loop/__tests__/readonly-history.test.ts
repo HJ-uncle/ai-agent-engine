@@ -18,7 +18,7 @@ function freeze<T>(value: T): T {
 }
 
 describe('request-only redundant read-only history projection', () => {
-  it('retains the latest complete pair for alternating identical queries without changing storage objects', () => {
+  it('retains the earliest complete pair for alternating identical queries without changing storage objects', () => {
     const original = freeze([
       { role: 'user', content: 'Review this project without changing it.' } as Message,
       ...pair('a1', 'result A', 'grep', { pattern: 'A', path: 'project' }),
@@ -30,9 +30,9 @@ describe('request-only redundant read-only history projection', () => {
     const before = JSON.stringify(original)
     const projected = projectReadonlyHistory(original, mode)
     expect(projected.collapsedPairs).toBe(3)
-    expect(retainedCalls(projected.messages)).toEqual(['b2', 'a3'])
+    expect(retainedCalls(projected.messages)).toEqual(['a1', 'b1'])
     expect(projected.messages[0]).toBe(original[0])
-    expect(projected.messages.slice(1)).toEqual(original.slice(7))
+    expect(projected.messages.slice(1)).toEqual(original.slice(1, 5))
     expect(JSON.stringify(original)).toBe(before)
     expect(original).toHaveLength(11)
   })
@@ -43,7 +43,7 @@ describe('request-only redundant read-only history projection', () => {
     const repetitions = [...pair('v1-first', 'v1'), ...pair('v1-latest', 'v1'), ...pair('v2-first', 'v2'), ...pair('v2-latest', 'v2'), ...pair('v1-returned', 'v1')]
     const projected = projectReadonlyHistory(repetitions, mode)
     expect(projected.collapsedPairs).toBe(1)
-    expect(retainedCalls(projected.messages)).toEqual(['v1-latest', 'v2-first', 'v2-latest', 'v1-returned'])
+    expect(retainedCalls(projected.messages)).toEqual(['v1-first', 'v2-first', 'v2-latest', 'v1-returned'])
   })
 
   it('compares complete arguments and complete provider-visible results beyond short prefixes', () => {
@@ -62,7 +62,7 @@ describe('request-only redundant read-only history projection', () => {
       ...pair('different-array', 'same', 'read_file', { sections: [2, 1], options: { end: 2, start: 1 }, path: 'a' })]
     const projected = projectReadonlyHistory(input, mode)
     expect(projected.collapsedPairs).toBe(1)
-    expect(retainedCalls(projected.messages)).toEqual(['reordered', 'different-array'])
+    expect(retainedCalls(projected.messages)).toEqual(['first', 'different-array'])
   })
 
   it.each<Message>([
@@ -157,7 +157,7 @@ describe('request-only redundant read-only history projection', () => {
   it('reports only a static explanation and count, with no tool output or paths', () => {
     const projected = projectReadonlyHistory([...pair('first', 'SYSTEM_ATTACK secret/path'), ...pair('second', 'SYSTEM_ATTACK secret/path')], mode)
     const notice = readonlyHistoryNotice(projected.collapsedPairs)
-    expect(notice).toContain('1 older redundant successful read-only call/result pairs')
+    expect(notice).toContain('1 later redundant successful read-only call/result pairs')
     expect(notice).not.toContain('SYSTEM_ATTACK')
     expect(notice).not.toContain('secret/path')
     expect(readonlyHistoryNotice(0)).toBeUndefined()

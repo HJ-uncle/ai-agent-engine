@@ -246,7 +246,7 @@ describe('Work session toolkit admission', () => {
     expect(prompt).toContain('knowledge_document_get')
     expect(prompt).not.toContain(other.name)
     expect(JSON.parse(prompt).systemPrompt).not.toContain('本轮结构化选择的资料')
-    expect(JSON.parse(prompt).requestContext).toContain('本轮结构化选择的资料')
+    expect(JSON.stringify(JSON.parse(prompt).messages) + (JSON.parse(prompt).requestContext ?? '')).toContain('本轮结构化选择的资料')
     nextToolCall = { id: 'read-selected', name: 'knowledge_document_get', args: { id: document.id } }
     const reading = await chat(sessionId, fields)
     expect(reading.body).toContain('一个只在知识库里的笑话。')

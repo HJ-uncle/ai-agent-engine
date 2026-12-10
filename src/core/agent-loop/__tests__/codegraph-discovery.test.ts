@@ -61,18 +61,24 @@ function fixture(exposeSchema = true) {
   return { ctx, tools, roots, requests, history, requestHistories, run }
 }
 
+function turnContextText(messages: Message[], options: LLMAdapterOptions): string {
+  const lastUser = [...messages].reverse().find(m => m.role === 'user')
+  const userText = typeof lastUser?.content === 'string' ? lastUser.content : JSON.stringify(lastUser?.content ?? '')
+  return [userText, options.requestContext ?? ''].filter(Boolean).join('\n')
+}
+
 describe('codegraph discovery at the shared ReAct request boundary', () => {
   it('offers the asynchronously discovered schema on the first request and keeps its hint out of system/history', async () => {
     const f = fixture()
     await f.run()
     expect(f.requests).toHaveLength(2)
     expect(f.requests[0].tools?.find(tool => tool.name === 'codegraph')).toMatchObject({ parameters: schema })
-    expect(f.requests[0].requestContext).toContain(header)
-    expect(f.requests[0].requestContext).toContain('Query codegraph status/files with explicit path "/first-indexed-project"')
+    expect(turnContextText(f.requestHistories[0], f.requests[0])).toContain(header)
+    expect(turnContextText(f.requestHistories[0], f.requests[0])).toContain('Query codegraph status/files with explicit path "/first-indexed-project"')
     expect(f.requests[0].systemPrompt).not.toContain(header)
     expect(f.requests[1].systemPrompt).toBe(f.requests[0].systemPrompt)
+    expect(f.requests[1].requestContext).toBeUndefined()
     expect(JSON.stringify(f.history)).not.toContain(header)
-    expect(JSON.stringify(f.requestHistories)).not.toContain(header)
     expect(f.tools.loadForModel).toHaveBeenCalledWith(['codegraph'])
   })
 
@@ -84,7 +90,7 @@ describe('codegraph discovery at the shared ReAct request boundary', () => {
     })
     await f.run()
     expect(f.requests).toHaveLength(2)
-    expect(f.requests[0].requestContext).toContain('Query codegraph status/files with explicit path "/first-indexed-project"')
+    expect(turnContextText(f.requestHistories[0], f.requests[0])).toContain('Query codegraph status/files with explicit path "/first-indexed-project"')
     expect(f.requests[1].requestContext).toContain('Query codegraph status/files with explicit path "/replacement-indexed-project"')
     expect(f.requests[1].requestContext).not.toContain('/first-indexed-project')
     expect(f.requests[1].systemPrompt).toBe(f.requests[0].systemPrompt)
@@ -95,7 +101,7 @@ describe('codegraph discovery at the shared ReAct request boundary', () => {
     const f = fixture()
     await f.run({ maxIterations: 2, finalizeOnLimit: true })
     expect(f.requests).toHaveLength(2)
-    expect(f.requests[0].requestContext).toContain(header)
+    expect(turnContextText(f.requestHistories[0], f.requests[0])).toContain(header)
     expect(f.requests[1]).toMatchObject({ requestStage: 'finalization', tools: [] })
     expect(f.requests[1].requestContext).not.toContain(header)
     expect(f.requests[1].requestContext).not.toContain('Query codegraph status/files')
@@ -111,10 +117,11 @@ describe('codegraph discovery at the shared ReAct request boundary', () => {
     })
     await f.run()
     expect(f.requests).toHaveLength(2)
-    expect(f.requests[0].requestContext).toContain(header)
+    expect(turnContextText(f.requestHistories[0], f.requests[0])).toContain(header)
     expect(f.requests[1].tools?.some(tool => tool.name === 'codegraph')).toBe(true)
     expect(f.requests[1].requestContext).not.toContain(header)
     expect(f.requests[1].requestContext).not.toContain('/first-indexed-project')
+    expect(f.requests[1].requestContext).toContain('无可用代码图索引')
     expect(f.requests[1].systemPrompt).toBe(f.requests[0].systemPrompt)
   })
 
@@ -123,9 +130,10 @@ describe('codegraph discovery at the shared ReAct request boundary', () => {
     await f.run()
     expect(f.requests).toHaveLength(2)
     expect(prepareCodegraphRequestContext).toHaveBeenCalled()
-    for (const request of f.requests) {
+    for (let i = 0; i < f.requests.length; i++) {
+      const request = f.requests[i]
       expect(request.tools?.some(tool => tool.name === 'codegraph')).toBe(false)
-      expect(request.requestContext).not.toContain(header)
+      expect(turnContextText(f.requestHistories[i], request)).not.toContain(header)
       expect(request.systemPrompt).not.toContain(header)
     }
   })

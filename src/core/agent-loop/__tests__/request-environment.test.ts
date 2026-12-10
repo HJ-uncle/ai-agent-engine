@@ -40,8 +40,15 @@ function fixture() {
   return { ctx, history, requests, requestHistories, parameters, run, replaceTools: (next: typeof definitions) => { definitions = next } }
 }
 
-function snapshot(options: LLMAdapterOptions) {
-  const tail = options.requestContext!.split('## 本次模型请求环境\n')[1]
+function latestRuntimeText(messages: Message[], options: LLMAdapterOptions): string {
+  if (options.requestContext?.includes('## 本次模型请求环境')) return options.requestContext
+  const lastUser = [...messages].reverse().find(m => m.role === 'user')
+  return typeof lastUser?.content === 'string' ? lastUser.content : JSON.stringify(lastUser?.content ?? '')
+}
+
+function snapshot(messages: Message[], options: LLMAdapterOptions) {
+  const source = latestRuntimeText(messages, options)
+  const tail = source.split('## 本次模型请求环境\n')[1]
   return JSON.parse(tail.split('\n\n')[0])
 }
 
@@ -61,19 +68,20 @@ describe('automatic environment at the shared ReAct request boundary', () => {
     })
     await f.run()
     expect(f.requests).toHaveLength(2)
-    expect(snapshot(f.requests[0])).toMatchObject({ clock: { currentTime: '2026-11-03T00:00:00.000Z' },
+    expect(snapshot(f.requestHistories[0], f.requests[0])).toMatchObject({ clock: { currentTime: '2026-11-03T00:00:00.000Z' },
       environment: { workspacePaths: ['/first-project', '/private'] }, permissions: { securityMode: 'safe' } })
-    expect(snapshot(f.requests[1])).toMatchObject({ clock: { currentTime: '2026-11-04T00:00:00.000Z' },
+    expect(snapshot(f.requestHistories[1], f.requests[1])).toMatchObject({ clock: { currentTime: '2026-11-04T00:00:00.000Z' },
       environment: { workspacePaths: ['/second-project', '/private'] }, permissions: { securityMode: 'standard' } })
-    expect(snapshot(f.requests[0]).registryVersion).not.toBe(snapshot(f.requests[1]).registryVersion)
+    expect(snapshot(f.requestHistories[0], f.requests[0]).registryVersion).not.toBe(snapshot(f.requestHistories[1], f.requests[1]).registryVersion)
     expect(f.requests[0].tools?.[0]).toMatchObject({ description: '完整工具说明，不应重复进系统提示', parameters: f.parameters })
     expect(f.requests[1].tools?.[0].parameters.required).toEqual(['path', 'mode'])
     expect(f.requests[1].systemPrompt).toBe(f.requests[0].systemPrompt)
     expect(f.requestHistories[1].slice(0, f.requestHistories[0].length)).toEqual(f.requestHistories[0])
     expect(JSON.stringify(f.history)).not.toContain('## 本次模型请求环境')
-    expect(JSON.stringify(f.requestHistories)).not.toContain('clock')
+    // Turn-initial state is folded into projected user message; mid-turn delta travels in trailing requestContext.
+    expect(f.requests[0].requestContext).toBeUndefined()
+    expect(f.requests[1].requestContext!.split('## 本次模型请求环境')).toHaveLength(2)
     for (const options of f.requests) {
-      expect(options.requestContext!.split('## 本次模型请求环境')).toHaveLength(2)
       expect(options.systemPrompt!.split('## Execution')).toHaveLength(2)
       expect(options.systemPrompt).toContain('Caller instructions.')
       expect(options.systemPrompt).not.toContain('currentTime')
@@ -90,8 +98,8 @@ describe('automatic environment at the shared ReAct request boundary', () => {
     expect(f.requests).toHaveLength(2)
     expect(f.requests[1].requestStage).toBe('finalization')
     expect(f.requests[1].tools).toEqual([])
-    expect(snapshot(f.requests[1]).toolCount).toBe(0)
-    expect(snapshot(f.requests[1]).tools).toBeUndefined()
+    expect(snapshot(f.requestHistories[1], f.requests[1]).toolCount).toBe(0)
+    expect(snapshot(f.requestHistories[1], f.requests[1]).tools).toBeUndefined()
     expect(f.requests[1].requestContext!.split('## 本次模型请求环境')).toHaveLength(2)
     expect(f.requests[1].requestContext).toContain('探索已停止')
     expect(f.requests[1].systemPrompt).not.toContain('探索已停止')
@@ -114,12 +122,14 @@ describe('automatic environment at the shared ReAct request boundary', () => {
     expect(f.requests).toHaveLength(2)
     expect(f.requests[1].systemPrompt).toBe(f.requests[0].systemPrompt)
     expect(JSON.stringify(f.history)).not.toContain('## 本次模型请求环境')
-    for (const options of f.requests) {
-      expect(snapshot(options).environment.workspacePaths).toEqual(['/after-compaction'])
-      expect(snapshot(options).clock.currentTime).toBeTruthy()
-      expect(snapshot(options).permissions.securityMode).toBeTruthy()
+    for (let i = 0; i < f.requests.length; i++) {
+      const options = f.requests[i]
+      const messages = f.requestHistories[i]
+      expect(snapshot(messages, options).environment.workspacePaths).toEqual(['/after-compaction'])
+      expect(snapshot(messages, options).clock.currentTime).toBeTruthy()
+      expect(snapshot(messages, options).permissions.securityMode).toBeTruthy()
       expect(options.tools?.[0].parameters).toEqual(f.parameters)
-      expect(options.requestContext!.split('## 本次模型请求环境')).toHaveLength(2)
+      expect(latestRuntimeText(messages, options).split('## 本次模型请求环境')).toHaveLength(2)
       expect(options.systemPrompt).not.toContain('old context ')
       expect(options.systemPrompt).not.toContain('完整参数说明')
     }

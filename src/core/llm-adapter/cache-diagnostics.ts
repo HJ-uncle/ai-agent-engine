@@ -329,6 +329,41 @@ function extractTextBlockValue(block: unknown): string | null {
   return null
 }
 
+function stripCacheControlForFingerprint(value: unknown): unknown {
+  if (value === null || value === undefined || typeof value !== 'object') return value
+  if (Array.isArray(value)) return value.map(stripCacheControlForFingerprint)
+  const obj = value as Record<string, unknown>
+  const next: Record<string, unknown> = {}
+  for (const [key, entry] of Object.entries(obj)) {
+    if (key === 'cache_control') continue
+    next[key] = stripCacheControlForFingerprint(entry)
+  }
+  return next
+}
+
+function normalizeHistoryBlockForFingerprint(block: unknown, protocol: CacheDiagnosticsProtocol): unknown {
+  const stripped = stripCacheControlForFingerprint(block)
+  if (protocol !== 'anthropic' || !stripped || typeof stripped !== 'object' || Array.isArray(stripped)) {
+    return stripped
+  }
+  const msg = stripped as Record<string, unknown>
+  // Anthropic's sliding cache breakpoint wraps a plain string user message as
+  // [{ type: 'text', text, cache_control }] while it is the tail message, then
+  // reverts to a plain string once newer turns follow. Canonicalize single pure
+  // text blocks so sliding breakpoints never register as history_rewritten.
+  if (Array.isArray(msg.content) && msg.content.length === 1) {
+    const only = msg.content[0]
+    if (only && typeof only === 'object' && !Array.isArray(only)) {
+      const record = only as Record<string, unknown>
+      const keys = Object.keys(record)
+      if (record.type === 'text' && typeof record.text === 'string' && keys.length === 2) {
+        return { ...msg, content: record.text }
+      }
+    }
+  }
+  return msg
+}
+
 function splitTailFromMessages(
   messages: unknown[],
   protocol: CacheDiagnosticsProtocol,
@@ -473,7 +508,9 @@ export function extractWireShapeSummary(input: CacheDiagnosticsWireInput): WireS
 
   const systemPresent = systemPayload !== null && systemCharCount > 0
   const systemFingerprint = systemPayload !== null ? hmacHex('system', canonicalJson(systemPayload)) : null
-  const historyBlockFingerprints = historyBlocks.map((block) => hmacHex('block', canonicalJson(block)))
+  const historyBlockFingerprints = historyBlocks.map((block) =>
+    hmacHex('block', canonicalJson(normalizeHistoryBlockForFingerprint(block, protocol))),
+  )
   const historyFingerprint =
     historyBlockFingerprints.length > 0
       ? hmacHex('history', historyBlockFingerprints.join('|'))

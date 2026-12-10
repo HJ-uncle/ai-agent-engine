@@ -18,7 +18,7 @@ afterEach(() => { vi.restoreAllMocks(); vi.unstubAllEnvs(); vi.unstubAllGlobals(
 const data = '原始写入正文🙂\r\n"quoted"\\path\n'.repeat(600)
 const writeArgs = { path: 'report.md', data, expectedHash: 'missing' }
 const hash = 'sha256:' + 'a'.repeat(64)
-type Case = 'write' | 'greeting' | 'short' | 'untrusted-write' | 'untrusted-recovery' | 'recovery' | 'closeout' | 'finalize'
+type Case = 'write' | 'write-low-pressure' | 'greeting' | 'short' | 'untrusted-write' | 'untrusted-recovery' | 'recovery' | 'closeout' | 'finalize'
 function fixture(kind: Case) {
   vi.stubEnv('ENABLE_LONG_TERM_MEMORY', 'false')
   vi.spyOn(workspaceManager, 'getPaths').mockReturnValue(['/completed-write-test'])
@@ -36,8 +36,12 @@ function fixture(kind: Case) {
   if (kind === 'closeout') registry.register(trustBuiltinTool({ name: 'deliver_files', description: 'Register results.',
     parameters: { type: 'object' }, execute: async () => ({ success: true, output: 'Registered report.md' }) }))
   const load = vi.spyOn(registry, 'loadForModel')
+  // Pressure-gated projection activates once request input exceeds 75% of budget;
+  // keep a tight budget for pressure cases (still large enough to accommodate
+  // restored original args on closeout) and a spacious budget for low-pressure checks.
+  const tokenBudget = kind === 'write-low-pressure' ? 200_000 : 18_000
   const ctx = { tenantId: 'completed-write', sessionId: 'projection', rootRunId: 'run', turnId: 'turn', toolProfile: 'general',
-    tokenBudget: 200_000, workspaceDir: '/completed-write-test', memoryScopes: [], tools: registry,
+    tokenBudget, workspaceDir: '/completed-write-test', memoryScopes: [], tools: registry,
     history: { append: vi.fn(async (message: Message) => { persisted.push(message); return message.id ?? 'saved' }),
       getHistory: async () => [...persisted], getFullHistory: async () => [...persisted], getRawTokenCount: async () => 0,
       getArchive: async () => ({ backend: 'jsonl', messages: [...persisted] }) },
@@ -94,7 +98,7 @@ describe('completed payload projection through real ReAct dispatch', () => {
     expect(f.write.execute).toHaveBeenCalledWith(writeArgs, expect.anything())
   })
 
-  it.each(['greeting', 'short', 'untrusted-write', 'untrusted-recovery'] as const)('does not load or project for %s', async kind => {
+  it.each(['write-low-pressure', 'greeting', 'short', 'untrusted-write', 'untrusted-recovery'] as const)('does not load or project for %s', async kind => {
     const f = fixture(kind)
     await f.run()
     expect(f.load).not.toHaveBeenCalled()

@@ -1662,12 +1662,14 @@ export async function chatRoutes(fastify: FastifyInstance, options: ChatRouteOpt
     const mediaToolPrompt = mediaToolNotes.length
       ? '\n\n## 可用的默认媒体工具\n以下工具的完整定义已在本轮请求中直接提供，可直接调用、无需通过 load_tools 加载；即使历史对话中曾提示工具不可用，也请以本轮实际挂载为准：\n' + mediaToolNotes.map(line => '- ' + line).join('\n')
       : ''
-    const attachmentPrompt = (attachments?.length
-      ? '\n\n## 本次消息已附带以下文件\n' + attachments.map(a => '- ' + attachmentDescription(a)).join('\n') + visionCapabilityNote + editNote + baseNote : '') + mediaToolPrompt
+    const attachmentPrompt = attachments?.length
+      ? '\n\n## 本次消息已附带以下文件\n' + attachments.map(a => '- ' + attachmentDescription(a)).join('\n') + visionCapabilityNote + editNote + baseNote
+      : ''
     const { fullSystemPrompt, pureSystemPrompt, requestContext: memoryRequestContext } = buildChatSystemPrompts({
       base: baseSystemPrompt, rag: ragPrompt, memory: memoryRecallBlock, modelName: currentModelName,
       inlineMemories: inlineMemoriesBlock, contextWindow: effectiveContextWindow(modelCaps.contextWindow),
-      download: buildWorkspaceDownloadPrompt(sessionId, toolProfile === 'general' && registry.has('deliver_files') ? 'cards' : 'links'), attachments: attachmentPrompt,
+      download: buildWorkspaceDownloadPrompt(sessionId, toolProfile === 'general' && registry.has('deliver_files') ? 'cards' : 'links'),
+      mediaTools: mediaToolPrompt, attachments: attachmentPrompt,
       mode: toolProfile === 'code' ? CODE_AGENT_EXECUTION_PROMPT : '', office: officeExecutionPrompt,
     })
 
@@ -2066,16 +2068,16 @@ export async function chatRoutes(fastify: FastifyInstance, options: ChatRouteOpt
         const collaboratorPrompt = selectedCollaborators.length
           ? collaboration.planningPrompt
           : !request.body.toolResponse && request.body.collaborators?.length ? '\n\n本轮协作者选择未附带实际任务，因此未启动或续跑子代理。正常回应当前消息；需要明确任务时简短询问，不把纯标点、引用或附件内容推断为继续指令。' : ''
-        const collaborationPrompt = teamContext + collaboratorPrompt
-        const strategySystemPrompt = fullSystemPrompt + collaborationPrompt
-        const measuredSystemPrompt = pureSystemPrompt + collaborationPrompt
+        const collaborationContext = [teamContext.trim(), collaboratorPrompt.trim()].filter(Boolean).join('\n\n')
+        const strategySystemPrompt = fullSystemPrompt
+        const measuredSystemPrompt = pureSystemPrompt
         const systemPromptTokens = Math.max(0, estimateTokens(measuredSystemPrompt) - skillTokens)
         const strategy = new ReActStrategy(llm, {
           delegatedTools: collaboration.delegatedTools,
           takeDelegatedTools: collaboration.takeDelegatedTools,
           hasPendingDelegations: collaboration.hasPendingDelegations,
           systemPrompt: strategySystemPrompt || undefined,
-          requestContext: [memoryRequestContext, knowledgeReadBlock].filter(Boolean).join('\n\n') || undefined,
+          requestContext: [memoryRequestContext, knowledgeReadBlock, collaborationContext].filter(Boolean).join('\n\n') || undefined,
           temperature: effectiveTemperature ?? ctx.resolvedModel.capabilities.defaultTemperature,
           modelMaxOutputTokens: ctx.resolvedModel.capabilities.maxOutputTokens,
           includeStreamUsage: ctx.resolvedModel.capabilities.streamUsage,

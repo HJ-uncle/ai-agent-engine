@@ -64,7 +64,7 @@ describe('compacted constraints reach the real provider request', () => {
       expect(text).toContain('[tool result cleared]')
       expect(text).not.toContain(archivedBrowserSemantics)
       if (provider === 'anthropic') {
-        expect(payload.system).toBe(systemPrompt)
+        expect(payload.system).toEqual([{ type: 'text', text: systemPrompt, cache_control: { type: 'ephemeral' } }])
         expect(payload.messages[0].role).toBe('user')
       }
     }

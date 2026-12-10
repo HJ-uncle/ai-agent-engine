@@ -47,9 +47,9 @@ import { DEFAULT_PUBLICATION_MAX_BYTES } from '../stream-pipeline/publication-qu
 import { pendingWireFrames, publicPending } from '../stream-pipeline/public-pending.js'
 import { imageDimensions, imageDocumentPage, imageFileVersion, imageToolFramePayload, imageToolPayload, MAX_NATIVE_IMAGE_BASE64_CHARS } from '../utils/multimodal-context.js'
 import { captureFileEvidence, captureFileBatchEvidence, captureOfficeEvidence, captureScreenshotEvidence, clearedToolModelContent, isClearedToolMessage, TOOL_FILE_EVIDENCE_KEY, TOOL_FILE_BATCH_EVIDENCE_KEY, TOOL_OFFICE_EVIDENCE_KEY, TOOL_SCREENSHOT_EVIDENCE_KEY, CLEARED_TOOL_EVIDENCE_KEY, CLEARED_TOOL_RESULT } from '../utils/tool-evidence.js'
-import { buildRuntimeCapabilitiesContext, RUNTIME_CAPABILITIES_GUIDANCE } from '../runtime-capabilities.js'
+import { buildRuntimeCapabilitiesContext, buildRuntimeCapabilitiesContextState, RUNTIME_CAPABILITIES_GUIDANCE } from '../runtime-capabilities.js'
 import { prepareCodegraphRequestContext } from '../codegraph-prompt.js'
-import { requestContextMessage } from '../llm-adapter/request-context.js'
+import { attachTurnRuntimeContext, requestContextMessage } from '../llm-adapter/request-context.js'
 import { buildExecutionProtocol, buildDelegationRequestContext } from '../execution-protocol.js'
 import { isRetryable } from '../llm-adapter/retry.js'
 import { finalResults, TOOL_RESULT_IMAGE_ASSETS } from '../../storage/results/index.js'
@@ -304,7 +304,7 @@ function formatPayloadTooLargeMessage(stats: RequestImageStats): string {
 }
 
 /** Read the complete active history so backend windows cannot hide system constraints. */
-async function requestHistory(ctx: AgentContext, recoveryToolInRequest: boolean): Promise<ReadonlyHistoryProjection & { emptyRecoveryUsed: boolean }> {
+async function requestHistory(ctx: AgentContext, recoveryToolInRequest: boolean, projectCompletedWrites = false): Promise<ReadonlyHistoryProjection & { emptyRecoveryUsed: boolean }> {
   const sqlite = ctx.sqliteDelivery ? await readSQLiteReActHistory(ctx.sqliteDelivery, ctx)
     : ctx.jsonlDelivery ? await readJSONLReActHistory(ctx.jsonlDelivery, ctx)
       : await readAuthenticatedSQLiteHistory(ctx.history, ctx) ?? await readAuthenticatedJSONLHistory(ctx.history, ctx)
@@ -324,10 +324,12 @@ async function requestHistory(ctx: AgentContext, recoveryToolInRequest: boolean)
   const argumentRecovery = ctx.tools.supportsHistoryProjection?.('search_history') === true
     && ctx.tools.executionMode?.('search_history', {}) === 'readonly'
     && (recoveryToolInRequest || ctx.tools.hasModelToolLoader?.() === true)
-  const writes = projectCompletedWriteHistory(projected.messages, {
-    argumentRecoveryAvailable: argumentRecovery,
-    canProject: call => ctx.tools.supportsHistoryProjection?.(call.name) === true,
-  })
+  const writes = projectCompletedWrites
+    ? projectCompletedWriteHistory(projected.messages, {
+      argumentRecoveryAvailable: argumentRecovery,
+      canProject: call => ctx.tools.supportsHistoryProjection?.(call.name) === true,
+    })
+    : { messages: projected.messages, projectedCalls: 0 }
   // Only load recovery when an actual completed payload is being projected.
   // Greetings and short writes keep the original small tool surface.
   if (writes.projectedCalls && !recoveryToolInRequest) ctx.tools.loadForModel?.(['search_history'])
@@ -359,6 +361,50 @@ export function projectModelMessage(message: Message, searchHistoryAvailable = f
   if (!message.metadata || typeof message.metadata !== 'object') return projected
   const { outputPreview: _preview, __aetherMicroCompactArchive: _archive, ...metadata } = message.metadata
   return { ...projected, metadata }
+}
+
+interface FoldedTurnContextEntry {
+  contentDigest: string
+  turnContext: string
+}
+
+const MAX_FOLDED_TURN_CONTEXT_ENTRIES = 512
+const foldedTurnContextCache = new Map<string, FoldedTurnContextEntry>()
+
+function foldedTurnContextKey(ctx: AgentContext, messageId: string): string {
+  return `${ctx.tenantId}\0${ctx.sessionId}\0${messageId}`
+}
+
+function messageContentDigest(content: Message['content']): string {
+  return createHash('sha256')
+    .update(typeof content === 'string' ? `s:${content}` : `j:${JSON.stringify(content ?? null)}`)
+    .digest('hex')
+    .slice(0, 24)
+}
+
+function setFoldedTurnContext(ctx: AgentContext, messageId: string, contentDigest: string, turnContext: string): void {
+  const key = foldedTurnContextKey(ctx, messageId)
+  if (foldedTurnContextCache.has(key)) foldedTurnContextCache.delete(key)
+  else if (foldedTurnContextCache.size >= MAX_FOLDED_TURN_CONTEXT_ENTRIES) {
+    const oldest = foldedTurnContextCache.keys().next().value
+    if (oldest !== undefined) foldedTurnContextCache.delete(oldest)
+  }
+  foldedTurnContextCache.set(key, { contentDigest, turnContext })
+}
+
+function getFoldedTurnContext(ctx: AgentContext, message: Message): string | undefined {
+  if (message.role !== 'user' || !message.id) return undefined
+  const key = foldedTurnContextKey(ctx, message.id)
+  const entry = foldedTurnContextCache.get(key)
+  if (!entry) return undefined
+  if (entry.contentDigest !== messageContentDigest(modelMessageContent(message))) return undefined
+  foldedTurnContextCache.delete(key)
+  foldedTurnContextCache.set(key, entry)
+  return entry.turnContext
+}
+
+export function clearFoldedTurnContextCacheForTests(): void {
+  foldedTurnContextCache.clear()
 }
 
 export class ReActStrategy implements LoopStrategy {
@@ -706,6 +752,7 @@ export class ReActStrategy implements LoopStrategy {
     // 优先使用 displayContent（原始前端格式，含 workspace_image）存入 DB，用于 UI 展示
     // LLM 收到的是处理后的 input（文本化的 prompt），两者分离
     const historyContent = (this.options.displayContent ?? input) as string | any[]
+    let currentTurnUserMessageId: string | undefined
     if (input !== null && input !== '') {
       const userMessage: Message & { conversationId?: string } = {
         id: ctx.userMessageId ?? uuidv4(),
@@ -718,6 +765,7 @@ export class ReActStrategy implements LoopStrategy {
         metadata: { ...this.options.metadata, rootRunId: ctx.rootRunId, turnId: ctx.turnId },
       }
       const savedUserMsgId = await appendRunHistory(userMessage, ctx) ?? userMessage.id
+      currentTurnUserMessageId = savedUserMsgId
       if (ctx.sqliteDelivery) await bindSQLiteReActBoundary(ctx.sqliteDelivery, ctx, savedUserMsgId, userMessage.content)
       else if (ctx.jsonlDelivery) await bindJSONLReActBoundary(ctx.jsonlDelivery, ctx, savedUserMsgId, userMessage.content)
       // ★ 把后端 message_id 回传给前端，前端用它做删除/重发的准确定位
@@ -754,8 +802,9 @@ export class ReActStrategy implements LoopStrategy {
     const childReview = new ChildResultReview()
     let delegationCorrectionUsed = false
     let staleDeliveryPrompt = ''
+    let writeProjectionActive = false
     const readModelHistory = async (): Promise<Message[]> => {
-      const projection = await requestHistory(ctx, toolList.some(tool => tool.name === 'search_history'))
+      const projection = await requestHistory(ctx, toolList.some(tool => tool.name === 'search_history'), writeProjectionActive)
       emptyOutputRecoveryUsed ||= projection.emptyRecoveryUsed
       readonlyHistoryPairs = projection.collapsedPairs
       const messages = await childReview.prepare(ctx, projection.messages)
@@ -869,6 +918,17 @@ export class ReActStrategy implements LoopStrategy {
 
     const toolProgress = new ToolProgressTracker(call => ctx.tools.executionMode?.(call.name, call.args))
     let historyBudgetRefreshes = 0
+    interface FoldedTurnBaseline {
+      userMessageId: string
+      contentDigest: string
+      turnContext: string
+      envSemanticKey: string
+      codegraph: string
+      delegation: string
+      plan: string
+    }
+    let foldedTurnBaseline: FoldedTurnBaseline | undefined
+    let foldedTurnBaselineLocked = false
 
     for (let iteration = 0; iteration < maxIterations; iteration++) {
       // ── 每轮迭代开始时检查 abort signal，确保用户中止能及时生效 ──────────────
@@ -928,16 +988,20 @@ export class ReActStrategy implements LoopStrategy {
       let injectedExtras: Array<string | undefined> = []
       let requestContext: string | undefined
       let staticExtras = ''
-      const executionPrompt = () => {
-        // Deferred definitions must not erase delegation/delivery guidance.
-        // Finalization offers no loader and therefore no callable tool policy.
-        const behavioralTools = ctx.tools.hasModelToolLoader?.() === true && effectiveTools.some(tool => tool.name === 'load_tools')
-          ? ctx.tools.list().filter(tool => tool.name !== 'ask_user' || askUserCount < maxAskUserCount) : effectiveTools
+      const executionPrompt = (finalizing = false) => {
+        // Keep system execution guidance invariant across DeliveryCloseout,
+        // ask_user caps, and deferred tool loads so the prompt prefix stays
+        // cacheable. Finalization removes all callable tools.
+        const behavioralTools = finalizing || ctx.modelCaps?.toolCalling === false
+          ? []
+          : ctx.tools.hasModelToolLoader?.() === true ? ctx.tools.list() : toolList
         return buildExecutionProtocol({ list: () => behavioralTools }, ctx.toolProfile)
       }
       let requestEnvironment = ''
       let requestCodegraphContext = ''
       let requestDelegationContext = ''
+      let steeringExtras: Array<string | undefined> = []
+      let currentTurnFoldedInMessages = false
       const readCurrentModelHistory = async (): Promise<Message[]> => {
         const current = await readModelHistory()
         const deliveryRevision = deliveryCloseout.revision
@@ -963,15 +1027,16 @@ export class ReActStrategy implements LoopStrategy {
         const ownedRuns = ctx.executionOwner && !ctx.parentSessionId
           ? getSubagentRunner().ownedRunSummaries?.(ctx) ?? []
           : []
-        const activeOwnedRunIds = ownedRuns.filter(run => run.state === 'running').map(run => run.runId)
-        effectiveTools = deliveryCloseout.tools(toolList.filter(tool => (tool.name !== 'ask_user' || askUserCount < maxAskUserCount)
-          && (tool.name !== 'subagent_wait' || !childReview.managesAllOwnedRuns(activeOwnedRunIds))))
-        requestEnvironment = buildRuntimeCapabilitiesContext(ctx, effectiveTools)
+        // Keep subagent_wait stable in tools[] once loaded instead of toggling
+        // it on/off as child review states transition.
+        effectiveTools = deliveryCloseout.tools(toolList.filter(tool => tool.name !== 'ask_user' || askUserCount < maxAskUserCount))
+        const runtimeEnvState = buildRuntimeCapabilitiesContextState(ctx, effectiveTools)
+        requestEnvironment = runtimeEnvState.text
         requestCodegraphContext = effectiveTools.some(tool => tool.name === 'codegraph') ? codegraphContext : ''
         requestDelegationContext = buildDelegationRequestContext({ list: () => effectiveTools }, ownedRuns)
-        injectedExtras = [requestEnvironment, this.options.requestContext, requestCodegraphContext, requestDelegationContext,
+        steeringExtras = [
           ctx.executionContinuation ? EXECUTION_CONTINUATION_PROMPT : undefined,
-          planContext, deliveryPrompt, recoveryPrompt, workflowReviewPrompt, readonlyHistoryNotice(readonlyHistoryPairs),
+          deliveryPrompt, recoveryPrompt, workflowReviewPrompt, readonlyHistoryNotice(readonlyHistoryPairs),
           childReview.pending ? CHILD_RESULT_REVIEW_PROMPT : undefined,
           delegationCorrectionUsed && this.options.hasPendingDelegations?.()
             ? '用户已选择的协作者尚未分工，不能直接宣称完成。现在用 collaborator_dispatch 为全部选择提交互不重复的具体任务，再收取并验收结果；不要让用户重复确认。' : undefined,
@@ -979,14 +1044,77 @@ export class ReActStrategy implements LoopStrategy {
           outputReasoningRecovery ? REASONING_OUTPUT_RECOVERY_PROMPT : undefined,
           pendingEmptyOutputRecovery ? EMPTY_OUTPUT_RECOVERY_PROMPT : undefined,
           outputToolRecovery && toolOutputRecoveryRepeats > 1
-            ? 'The last incomplete tool arguments repeated without completing. Reduce the next argument payload further or use authorized file references while preserving the task requirements. Generate a new complete call; never append to the interrupted fragment.' : undefined]
-        // Keep rules ahead of history, but send changing execution facts only
-        // after it. This tail is not persisted or treated as a new user turn.
+            ? 'The last incomplete tool arguments repeated without completing. Reduce the next argument payload further or use authorized file references while preserving the task requirements. Generate a new complete call; never append to the interrupted fragment.' : undefined,
+        ]
+        // Fold turn-initial runtime state into the turn's projected user message
+        // (never persisted) so multi-step tool loops and follow-up turns stay
+        // strictly append-only for KV prefix caching. Only mid-turn state deltas
+        // or steering prompts travel in the trailing requestContext message.
+        const currentTurnUserMsg = currentTurnUserMessageId
+          ? current.find(message => message.role === 'user' && message.id === currentTurnUserMessageId)
+          : undefined
+        if (currentTurnUserMsg && !foldedTurnBaselineLocked) {
+          const turnContext = [requestEnvironment, this.options.requestContext, requestCodegraphContext, requestDelegationContext, planContext]
+            .filter(Boolean)
+            .join('\n\n')
+          foldedTurnBaseline = turnContext ? {
+            userMessageId: currentTurnUserMsg.id!,
+            contentDigest: messageContentDigest(modelMessageContent(currentTurnUserMsg)),
+            turnContext,
+            envSemanticKey: runtimeEnvState.semanticKey,
+            codegraph: requestCodegraphContext,
+            delegation: requestDelegationContext,
+            plan: planContext,
+          } : undefined
+        }
+        currentTurnFoldedInMessages = Boolean(
+          foldedTurnBaseline
+          && currentTurnUserMsg
+          && messageContentDigest(modelMessageContent(currentTurnUserMsg)) === foldedTurnBaseline.contentDigest,
+        )
+        if (currentTurnFoldedInMessages && foldedTurnBaseline) {
+          const envChanged = runtimeEnvState.semanticKey !== foldedTurnBaseline.envSemanticKey
+          const codegraphChanged = requestCodegraphContext !== foldedTurnBaseline.codegraph
+          const delegationChanged = requestDelegationContext !== foldedTurnBaseline.delegation
+          const planChanged = planContext !== foldedTurnBaseline.plan
+          injectedExtras = [
+            envChanged ? requestEnvironment : undefined,
+            codegraphChanged
+              ? (requestCodegraphContext || '当前工作区已变更且无可用代码图索引，忽略本轮早先的代码图路径提示。')
+              : undefined,
+            delegationChanged
+              ? (requestDelegationContext || '本轮早先的子代理委派提示已失效，请仅以当前可用工具列表为准。')
+              : undefined,
+            planChanged && planContext ? planContext : undefined,
+            ...steeringExtras,
+          ]
+        } else {
+          injectedExtras = [
+            requestEnvironment, this.options.requestContext, requestCodegraphContext, requestDelegationContext,
+            planContext, ...steeringExtras,
+          ]
+        }
         staticExtras = [executionPrompt(), RUNTIME_CAPABILITIES_GUIDANCE, injectedPlanPrompt].filter(Boolean).join('\n\n')
         requestContext = injectedExtras.filter(Boolean).join('\n\n') || undefined
         baseSystemPrompt = [this.options.systemPrompt, staticExtras].filter(Boolean).join('\n\n') || undefined
         injectedSystemTokens = estimateTokens(staticExtras) + (requestContext ? estimateModelMessageTokens(requestContextMessage(requestContext)) : 0)
-        return effectiveTools.some(tool => tool.name === 'search_history') ? current : restoreCompletedWriteHistory(current)
+        const baseMessages = effectiveTools.some(tool => tool.name === 'search_history') ? current : restoreCompletedWriteHistory(current)
+        const replayPriorFoldedContext = !ctx.executionContinuation
+        return baseMessages.map((message) => {
+          if (message.role !== 'user' || !message.id) return message
+          let folded: string | undefined
+          if (foldedTurnBaseline && message.id === foldedTurnBaseline.userMessageId) {
+            if (messageContentDigest(modelMessageContent(message)) === foldedTurnBaseline.contentDigest) {
+              folded = foldedTurnBaseline.turnContext
+            }
+          } else if (replayPriorFoldedContext) {
+            folded = getFoldedTurnContext(ctx, message)
+          }
+          if (!folded) return message
+          const projected: Message = { ...message, content: attachTurnRuntimeContext(modelMessageContent(message), folded) }
+          delete projected.modelInputContent
+          return projected
+        })
       }
 
       // 1. 先检查是否需要压缩（用 raw token count，不受 window 限制）
@@ -1027,17 +1155,35 @@ export class ReActStrategy implements LoopStrategy {
       }
       // 压缩、请求准入和用量显示必须使用同一个有效窗口。
       const compressThreshold = Math.floor(effectiveBudget * compressRatio)
+      const writeProjectionThreshold = Math.floor(effectiveBudget * Math.min(0.75, compressRatio))
       let rawTokens = estimateRequestInput(messages, baseSystemPrompt, effectiveTools, requestContext) + outputReservation
+      if (!writeProjectionActive && Number.isFinite(effectiveBudget) && rawTokens > writeProjectionThreshold) {
+        // Defer completed-write argument projection until context pressure rises,
+        // avoiding mid-history rewrites and search_history schema churn on normal turns.
+        writeProjectionActive = true
+        messages = await readCurrentModelHistory()
+        rawTokens = estimateRequestInput(messages, baseSystemPrompt, effectiveTools, requestContext) + outputReservation
+      }
       if (rawTokens > compressThreshold && typeof ctx.history.microCompactToolResults === 'function') {
         // 先做 micro-compact：清理旧工具结果（不调 LLM），省下的空间可能足以
-        // 避免全量压缩——对齐 Claude Code「先轻量清理再考虑总结」的分级策略。
+        // 避免全量压缩——按阶梯目标水位一次批处理清理出余量，避免每步反复改写中段历史。
         try {
           const microOutputLimit = ctx.toolProfile === 'code' ? getCodeToolOutputMaxChars() : getToolOutputMaxChars()
-          const micro = await maintainHistory(() => ctx.history.microCompactToolResults!(ctx, { keepRecent: 10, maxChars: microOutputLimit }))
-          if (micro.cleared > 0) {
-            messages = await readCurrentModelHistory()
-            rawTokens = estimateRequestInput(messages, baseSystemPrompt, effectiveTools, requestContext) + outputReservation
-            ctx.logger.info({ ...micro, rawTokens }, 'Micro-compact done')
+          const microCompactTarget = Math.floor(effectiveBudget * Math.max(0.5, compressRatio - 0.15))
+          let totalCleared = 0
+          let totalFreedTokens = 0
+          for (const keepRecent of [10, 4, 2]) {
+            const micro = await maintainHistory(() => ctx.history.microCompactToolResults!(ctx, { keepRecent, maxChars: microOutputLimit }))
+            if (micro.cleared > 0) {
+              totalCleared += micro.cleared
+              totalFreedTokens += micro.freedTokens ?? 0
+              messages = await readCurrentModelHistory()
+              rawTokens = estimateRequestInput(messages, baseSystemPrompt, effectiveTools, requestContext) + outputReservation
+            }
+            if (rawTokens <= microCompactTarget) break
+          }
+          if (totalCleared > 0) {
+            ctx.logger.info({ cleared: totalCleared, freedTokens: totalFreedTokens, rawTokens, target: microCompactTarget }, 'Micro-compact done')
           }
         } catch (err: any) {
           ctx.logger.warn({ err: err?.message }, 'Micro-compact failed, continuing')
@@ -1172,15 +1318,23 @@ export class ReActStrategy implements LoopStrategy {
       if (finalizationReason) {
         effectiveTools = []
         // Evidence-only finalization must not contain an exploration cadence hint.
-        const finalExtras = [executionPrompt(), RUNTIME_CAPABILITIES_GUIDANCE, injectedPlanPrompt].filter(Boolean).join('\n\n')
-        requestContext = [buildRuntimeCapabilitiesContext(ctx, effectiveTools),
-          ...injectedExtras.filter(extra => extra && extra !== requestEnvironment && extra !== requestCodegraphContext && extra !== requestDelegationContext && extra !== workflowReviewPrompt), FINALIZATION_PROMPT].join('\n\n')
+        const finalExtras = [executionPrompt(true), RUNTIME_CAPABILITIES_GUIDANCE, injectedPlanPrompt].filter(Boolean).join('\n\n')
+        const buildFinalRequestContext = (includeFoldedCallerContext: boolean) => [
+          buildRuntimeCapabilitiesContext(ctx, effectiveTools),
+          includeFoldedCallerContext ? this.options.requestContext : undefined,
+          planContext && (!currentTurnFoldedInMessages || planContext !== foldedTurnBaseline?.plan || includeFoldedCallerContext) ? planContext : undefined,
+          ...steeringExtras.filter(extra => extra && extra !== workflowReviewPrompt),
+          FINALIZATION_PROMPT,
+        ].filter(Boolean).join('\n\n')
+        requestContext = buildFinalRequestContext(!currentTurnFoldedInMessages)
         systemPrompt = [this.options.systemPrompt, finalExtras].filter(Boolean).join('\n\n')
         injectedSystemTokens = estimateTokens(finalExtras) + estimateModelMessageTokens(requestContextMessage(requestContext))
         if (!unboundedCode) maxOutputTokens = Math.min(maxOutputTokens ?? Infinity, 4096)
         requestInputTokenEstimate = estimateRequestInput(messages, systemPrompt, [], requestContext)
         if (!unboundedCode && ctx.requestBudget && !ctx.requestBudget.canAfford(requestInputTokenEstimate + maxOutputTokens!)) {
           messages = [...messages.filter(message => message.role === 'system'), ...finalizationMessages(messages)]
+          requestContext = buildFinalRequestContext(true)
+          injectedSystemTokens = estimateTokens(finalExtras) + estimateModelMessageTokens(requestContextMessage(requestContext))
           requestInputTokenEstimate = estimateRequestInput(messages, systemPrompt, [], requestContext)
         }
         if (!unboundedCode && ctx.requestBudget && !ctx.requestBudget.canAfford(requestInputTokenEstimate + maxOutputTokens!)) {
@@ -1238,6 +1392,10 @@ export class ReActStrategy implements LoopStrategy {
         toolProgress.markWorkflowReviewDispatched()
         pendingEmptyOutputRecovery = false
         childReview.recordRequest(messages)
+        if (foldedTurnBaseline && !foldedTurnBaselineLocked) {
+          foldedTurnBaselineLocked = true
+          setFoldedTurnContext(ctx, foldedTurnBaseline.userMessageId, foldedTurnBaseline.contentDigest, foldedTurnBaseline.turnContext)
+        }
       }
       const llmOptions: LLMAdapterOptions = {
         model: this.llm.model,

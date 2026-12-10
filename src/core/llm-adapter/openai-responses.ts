@@ -1,4 +1,5 @@
 import OpenAI from 'openai'
+import { createHash } from 'node:crypto'
 import { isIP } from 'node:net'
 import { lookup } from 'node:dns/promises'
 import type { Response as ResponsesResponse, ResponseCreateParamsNonStreaming, ResponseCreateParamsStreaming, ResponseInputImage, ResponseInputItem, ResponseInputText, ResponseStreamEvent } from 'openai/resources/responses/responses'
@@ -84,8 +85,16 @@ function toolOutput(content: Message['content'], supportsVision: boolean): strin
   return parts
 }
 
-export function messagesToResponses(messages: Message[], supportsVision = true, requestContext?: string): ResponseInputItem[] {
+export function messagesToResponses(
+  messages: Message[],
+  supportsVision = true,
+  requestContext?: string,
+  systemPrompt?: string,
+): ResponseInputItem[] {
   const result: ResponseInputItem[] = []
+  if (systemPrompt) {
+    result.push({ role: 'system', content: [inputText(systemPrompt)] })
+  }
   const input = requestContextMessages(messages, requestContext)
   // A deferred or cancelled invocation may have no durable tool result. Responses
   // rejects both that dangling call and an output whose call was never replayed.
@@ -248,6 +257,111 @@ function buildResponsesGatewayError(errorLike: unknown, fallback: string): Error
   return Object.assign(new Error(text), code ? { providerErrorCode: code } : {})
 }
 
+const MAX_REJECTED_RESPONSES_ROUTES = 256
+const SYSTEM_IN_INPUT_FALLBACK = '__system_in_input__'
+const rejectedResponsesParamsByRoute = new Map<string, Set<string>>()
+
+export function clearRejectedResponsesParamsForTests(): void {
+  rejectedResponsesParamsByRoute.clear()
+}
+
+function responsesRouteKey(baseUrl: string, model: string): string {
+  return `${baseUrl.replace(/\/+$/, '')}|${model}`
+}
+
+function getRejectedResponsesParams(baseUrl: string, model: string): ReadonlySet<string> | undefined {
+  return rejectedResponsesParamsByRoute.get(responsesRouteKey(baseUrl, model))
+}
+
+function rememberRejectedResponsesParam(baseUrl: string, model: string, param: string): void {
+  const key = responsesRouteKey(baseUrl, model)
+  let set = rejectedResponsesParamsByRoute.get(key)
+  if (!set) {
+    if (rejectedResponsesParamsByRoute.size >= MAX_REJECTED_RESPONSES_ROUTES) {
+      const oldest = rejectedResponsesParamsByRoute.keys().next().value
+      if (oldest !== undefined) rejectedResponsesParamsByRoute.delete(oldest)
+    }
+    set = new Set<string>()
+    rejectedResponsesParamsByRoute.set(key, set)
+  }
+  set.add(param)
+}
+
+function deriveResponsesPromptCacheKey(options: LLMAdapterOptions | undefined): string | undefined {
+  const tc = options?.telemetryContext
+  if (!tc) return undefined
+  const anchor = tc.sessionId ?? tc.rootRunId
+  if (!anchor) return undefined
+  const bucket = tc.actor === 'subagent' && tc.subagentRunId
+    ? `subagent|${tc.subagentRunId}|${anchor}`
+    : `${tc.actor ?? 'default'}|${anchor}`
+  return `aether-${createHash('sha256').update(bucket).digest('hex').slice(0, 32)}`
+}
+
+function detectUnsupportedResponsesParam(
+  error: unknown,
+  params: Record<string, unknown>,
+  hasSystemInInput = false,
+): string | null {
+  const err = error as {
+    status?: number
+    message?: string
+    error?: { message?: string; param?: string }
+    response?: { status?: number; data?: { error?: { message?: string; param?: string } } }
+  } | undefined
+  const status = err?.status ?? err?.response?.status
+  if (status !== 400 && status !== 422) return null
+  const message = err?.error?.message ?? err?.response?.data?.error?.message ?? err?.message ?? ''
+  const explicitParam = err?.error?.param ?? err?.response?.data?.error?.param
+  if (hasSystemInInput) {
+    const requiresInstructions = explicitParam === 'instructions'
+      || /\binstructions\b.*(?:required|missing|must be|cannot be empty|expected)/i.test(message)
+      || /(?:missing|required|empty).*\binstructions\b/i.test(message)
+      || /must use\s+['"`]?instructions['"`]?/i.test(message)
+    const rejectsSystemInInput = /\brole\b.*['"`]?system['"`]?.*(?:not supported|not allowed|unsupported|invalid|disallowed|forbidden)/i.test(message)
+      || /(?:invalid|unsupported|disallowed).*role.*['"`]?system['"`]?/i.test(message)
+      || /\binput\b.*\bsystem\b.*(?:not supported|not allowed|unsupported|invalid|disallowed)/i.test(message)
+      || /\bsystem\b.*(?:message|role).*(?:not supported|not allowed|unsupported|invalid|disallowed)/i.test(message)
+      || (explicitParam !== undefined && /^input(?:\[0\]|\.0)?(?:\.role)?$/i.test(explicitParam) && /\bsystem\b/i.test(message))
+    if (requiresInstructions || rejectsSystemInInput) {
+      return SYSTEM_IN_INPUT_FALLBACK
+    }
+  }
+  const resolveKey = (candidate: string | undefined): string | null => {
+    if (!candidate) return null
+    if (candidate === 'model' || candidate === 'input' || candidate === 'stream') return null
+    if (Object.prototype.hasOwnProperty.call(params, candidate)) return candidate
+    const root = candidate.split('.')[0]
+    if (root && root !== 'model' && root !== 'input' && root !== 'stream' && Object.prototype.hasOwnProperty.call(params, root)) {
+      return root
+    }
+    return null
+  }
+  if (explicitParam && /unsupported|unknown|unrecognized|not allowed|not permitted|not supported/i.test(message)) {
+    const resolved = resolveKey(explicitParam)
+    if (resolved) return resolved
+  }
+  const patterns = [
+    /unsupported parameter:\s*['"`]?([a-z0-9_.]+)['"`]?/i,
+    /unknown (?:parameter|field):\s*['"`]?([a-z0-9_.]+)['"`]?/i,
+    /unrecognized (?:request argument|parameter|field)(?:\s+supplied)?:\s*['"`]?([a-z0-9_.]+)['"`]?/i,
+    /['"`]([a-z0-9_.]+)['"`]\s+(?:is not supported|is not allowed|not supported|not permitted)/i,
+    /parameter\s+['"`]?([a-z0-9_.]+)['"`]?\s+(?:is not supported|is not allowed)/i,
+  ]
+  for (const re of patterns) {
+    const m = message.match(re)
+    const resolved = resolveKey(m?.[1])
+    if (resolved) return resolved
+  }
+  if (/prompt_cache_key/i.test(message) && Object.prototype.hasOwnProperty.call(params, 'prompt_cache_key')) {
+    return 'prompt_cache_key'
+  }
+  if (/prompt_cache_retention/i.test(message) && Object.prototype.hasOwnProperty.call(params, 'prompt_cache_retention')) {
+    return 'prompt_cache_retention'
+  }
+  return null
+}
+
 export class OpenAIResponsesAdapter implements LLMAdapter {
   readonly provider = 'openai-responses'
   private readonly client: OpenAI
@@ -277,7 +391,13 @@ export class OpenAIResponsesAdapter implements LLMAdapter {
     })).then(response => preserveProviderStreamErrors(response, 'openai', init.signal))
   }
 
-  private request(messages: Message[], options: LLMAdapterOptions | undefined, stream: boolean, outputTokenLimitOverride?: number) {
+  private request(
+    messages: Message[],
+    options: LLMAdapterOptions | undefined,
+    stream: boolean,
+    outputTokenLimitOverride?: number,
+    droppedParams?: ReadonlySet<string>,
+  ) {
     // Omit max_output_tokens for unbounded turns so third-party Responses proxies
     // forwarding to lower-cap upstream models (e.g. Anthropic 128K output ceilings)
     // do not reject the request before generation starts. Explicit bounds and
@@ -290,6 +410,15 @@ export class OpenAIResponsesAdapter implements LLMAdapter {
     const targetModel = options?.model ?? this.model
     const rejectsTemperature = /^(o1|o3|o4|gpt-5)([.\-]|$)/i.test(targetModel)
       || /(^|[\/-])(o1|o3|o4|gpt-5)([.\-]|$)/i.test(targetModel)
+    const cachedRejected = getRejectedResponsesParams(this.baseUrl, targetModel)
+    const useInstructionsFallback = Boolean(
+      cachedRejected?.has(SYSTEM_IN_INPUT_FALLBACK) || droppedParams?.has(SYSTEM_IN_INPUT_FALLBACK),
+    )
+    // Placing systemPrompt as input[0] (role: 'system') enables KV prefix caching
+    // of the system prompt on Responses gateways that do not cache top-level
+    // `instructions`. Gateways requiring `instructions` or rejecting input system
+    // messages fall back to top-level `instructions` and cache that per route.
+    const systemInInput = Boolean(options?.systemPrompt && !useInstructionsFallback)
     const params: Record<string, unknown> & {
       model: string
       input: ResponseInputItem[]
@@ -297,8 +426,13 @@ export class OpenAIResponsesAdapter implements LLMAdapter {
       max_output_tokens?: number
     } = {
       model: targetModel,
-      input: messagesToResponses(messages, this.supportsVision, options?.requestContext),
-      ...(options?.systemPrompt ? { instructions: options.systemPrompt } : {}),
+      input: messagesToResponses(
+        messages,
+        this.supportsVision,
+        options?.requestContext,
+        systemInInput ? options?.systemPrompt : undefined,
+      ),
+      ...(options?.systemPrompt && useInstructionsFallback ? { instructions: options.systemPrompt } : {}),
       stream,
       ...(explicitMaxOutputTokens !== undefined ? { max_output_tokens: explicitMaxOutputTokens } : {}),
       ...(options?.temperature !== undefined && !rejectsTemperature ? { temperature: options.temperature } : {}),
@@ -306,19 +440,35 @@ export class OpenAIResponsesAdapter implements LLMAdapter {
       ...(options?.tools?.length ? { tools: options.tools.map(tool => ({ type: 'function' as const, name: tool.name, description: tool.description, parameters: tool.parameters, strict: false })), tool_choice: 'auto' as const } : {}),
     }
     applyChatExtraParams(params, options?.extraParams)
+    if (params.prompt_cache_key === undefined) {
+      const cacheKey = deriveResponsesPromptCacheKey(options)
+      if (cacheKey) params.prompt_cache_key = cacheKey
+    }
+    if (cachedRejected?.size) {
+      for (const name of cachedRejected) {
+        if (!name.startsWith('__')) delete params[name]
+      }
+    }
+    if (droppedParams?.size) {
+      for (const name of droppedParams) {
+        if (!name.startsWith('__')) delete params[name]
+      }
+    }
     // No previous_response_id: the complete local history is authoritative, so
     // a restarted engine does not depend on a remote response store.
     const requestContext = prepareRequestContext(options, params, params.max_output_tokens)
     if (params.max_output_tokens !== undefined && options?.contextWindow && requestContext.maxTokens !== undefined) {
       params.max_output_tokens = requestContext.maxTokens
     }
-    return { params, requestContext }
+    return { params, requestContext, systemInInput }
   }
 
   async complete(messages: Message[], options?: LLMAdapterOptions): Promise<LLMResponse> {
     let outputTokenLimitOverride: number | undefined
-    for (let attempt = 0; attempt < 2; attempt++) {
-      const { params, requestContext } = this.request(messages, options, false, outputTokenLimitOverride)
+    const droppedParams = new Set<string>()
+    let clampedOutputTokens = false
+    for (let attempt = 0; attempt < 6; attempt++) {
+      const { params, requestContext, systemInInput } = this.request(messages, options, false, outputTokenLimitOverride, droppedParams)
       let rawResponse: ResponsesResponse | undefined
       try {
         return await observeRequest(async () => {
@@ -345,9 +495,21 @@ export class OpenAIResponsesAdapter implements LLMAdapter {
         })
       } catch (error) {
         if (options?.signal?.aborted || isAbortError(error, options?.signal)) throw error
-        const limit = attempt === 0 ? parseOutputTokenLimitError(error, params.max_output_tokens) : undefined
-        if (limit === undefined) throw error
-        outputTokenLimitOverride = limit
+        if (!clampedOutputTokens) {
+          const limit = parseOutputTokenLimitError(error, params.max_output_tokens)
+          if (limit !== undefined) {
+            clampedOutputTokens = true
+            outputTokenLimitOverride = limit
+            continue
+          }
+        }
+        const bad = detectUnsupportedResponsesParam(error, params, systemInInput)
+        if (bad && !droppedParams.has(bad)) {
+          droppedParams.add(bad)
+          rememberRejectedResponsesParam(this.baseUrl, params.model, bad)
+          continue
+        }
+        throw error
       }
     }
     throw new Error('Responses gateway returned an unsuccessful terminal status.')
@@ -355,8 +517,10 @@ export class OpenAIResponsesAdapter implements LLMAdapter {
 
   async *stream(messages: Message[], options?: LLMAdapterOptions): AsyncIterable<LLMStreamChunk> {
     let outputTokenLimitOverride: number | undefined
-    for (let attempt = 0; attempt < 2; attempt++) {
-      const { params, requestContext } = this.request(messages, options, true, outputTokenLimitOverride)
+    const droppedParams = new Set<string>()
+    let clampedOutputTokens = false
+    for (let attempt = 0; attempt < 6; attempt++) {
+      const { params, requestContext, systemInInput } = this.request(messages, options, true, outputTokenLimitOverride, droppedParams)
       let emitted = false
       try {
         const observed = await observeStreamRequest(async () => {
@@ -465,7 +629,13 @@ export class OpenAIResponsesAdapter implements LLMAdapter {
           }
         }
         if (!terminal) throw new Error('Responses stream ended without a terminal response.')
-        if (terminal === 'length') throw Object.assign(new Error('Responses output was truncated; no further tool execution is allowed.'), { code: 'INCOMPLETE_STREAM', retryable: true })
+        if (terminal === 'length') {
+          if (usage && (usage.promptTokens !== undefined || usage.completionTokens !== undefined || usage.cacheHitTokens !== undefined)) {
+            emitted = true
+            yield { done: false, ...usage, model }
+          }
+          throw Object.assign(new Error('Responses output was truncated; no further tool execution is allowed.'), { code: 'INCOMPLETE_STREAM', retryable: true })
+        }
         // Some third-party Responses proxies omit text deltas and deliver the final
         // text only in done/completed frames; emit it once without duplicating deltas.
         if (!streamedReasoning) {
@@ -486,9 +656,23 @@ export class OpenAIResponsesAdapter implements LLMAdapter {
         return
       } catch (error) {
         if (options?.signal?.aborted || isAbortError(error, options?.signal)) throw error
-        const limit = attempt === 0 && !emitted ? parseOutputTokenLimitError(error, params.max_output_tokens) : undefined
-        if (limit === undefined) throw error
-        outputTokenLimitOverride = limit
+        if (!emitted) {
+          if (!clampedOutputTokens) {
+            const limit = parseOutputTokenLimitError(error, params.max_output_tokens)
+            if (limit !== undefined) {
+              clampedOutputTokens = true
+              outputTokenLimitOverride = limit
+              continue
+            }
+          }
+          const bad = detectUnsupportedResponsesParam(error, params, systemInInput)
+          if (bad && !droppedParams.has(bad)) {
+            droppedParams.add(bad)
+            rememberRejectedResponsesParam(this.baseUrl, params.model, bad)
+            continue
+          }
+        }
+        throw error
       }
     }
   }

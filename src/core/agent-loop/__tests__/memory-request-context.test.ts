@@ -61,16 +61,22 @@ function expectCounted(request: { messages: Message[]; options: LLMAdapterOption
   expect(options.requestInputTokenEstimate! + options.maxTokens!).toBeLessThanOrEqual(options.contextWindow!)
 }
 
+function latestTurnText(request: { messages: Message[]; options: LLMAdapterOptions }): string {
+  const lastUser = [...request.messages].reverse().find(m => m.role === 'user')
+  const userText = typeof lastUser?.content === 'string' ? lastUser.content : JSON.stringify(lastUser?.content ?? '')
+  return [userText, request.options.requestContext ?? ''].filter(Boolean).join('\n')
+}
+
 describe('memory data after the durable ReAct history', () => {
-  it('keeps recalled memory in each request tail, outside system and persisted history across a tool continuation', async () => {
+  it('keeps recalled memory in projected turn context, outside system and persisted history across a tool continuation', async () => {
     const f = fixture()
     await f.run({ requestContext: memory })
     expect(f.requests).toHaveLength(2)
     expect(f.ctx.tools.execute).toHaveBeenCalledTimes(1)
     for (const request of f.requests) {
-      expect(request.options.requestContext?.split(memory)).toHaveLength(2)
+      expect(latestTurnText(request).split(memory)).toHaveLength(2)
       expect(request.options.systemPrompt).not.toContain(memory)
-      expect(JSON.stringify(request.messages)).not.toContain(memory)
+      expect(request.options.requestContext).toBeUndefined()
       expectCounted(request)
     }
     expect(f.requests[1].options.systemPrompt).toBe(f.requests[0].options.systemPrompt)
@@ -85,8 +91,8 @@ describe('memory data after the durable ReAct history', () => {
     f.ctx.memoryScopes = []
     await f.run()
     for (const request of f.requests) {
-      expect(request.options.requestContext).toContain('Long-term memory is off')
-      expect(request.options.requestContext).not.toContain('MEMORY_FIXTURE_')
+      expect(latestTurnText(request)).toContain('Long-term memory is off')
+      expect(latestTurnText(request)).not.toContain('MEMORY_FIXTURE_')
       expect(request.options.systemPrompt).not.toContain('MEMORY_FIXTURE_')
       expectCounted(request)
     }
@@ -98,9 +104,11 @@ describe('memory data after the durable ReAct history', () => {
     await f.run({ requestContext: memory.repeat(25) })
     for (const request of f.requests) {
       expectCounted(request)
-      const contextWithoutMemory = request.options.requestContext!.replace(memory.repeat(25), '')
+      const messagesWithoutMemory = request.messages.map(m =>
+        typeof m.content === 'string' ? { ...m, content: m.content.replace(memory.repeat(25), '') } : m,
+      )
       expect(request.options.requestInputTokenEstimate).toBeGreaterThan(estimateRequestInput(
-        request.messages, request.options.systemPrompt, request.options.tools ?? [], contextWithoutMemory))
+        messagesWithoutMemory, request.options.systemPrompt, request.options.tools ?? [], request.options.requestContext))
     }
   })
 
@@ -111,23 +119,23 @@ describe('memory data after the durable ReAct history', () => {
     const nextIndex = f.requests.length
     await f.run({ requestContext: updatedMemory })
     const next = f.requests[nextIndex]
-    expect(next.options.requestContext).toContain(updatedMemory)
-    expect(next.options.requestContext).not.toContain(memory)
+    const lastUser = [...next.messages].reverse().find(m => m.role === 'user')!
+    expect(String(lastUser.content)).toContain(updatedMemory)
+    expect(String(lastUser.content)).not.toContain(memory)
     expect(next.options.systemPrompt).toBe(previous.options.systemPrompt)
     expect(next.messages.slice(0, previous.messages.length)).toEqual(previous.messages)
     expect(JSON.stringify(f.history)).not.toContain('MEMORY_FIXTURE_')
     expect(f.history.filter(message => message.role === 'user')).toHaveLength(2)
   })
 
-  it('retains authorized memory in the evidence-only finalization tail after tool schemas are removed', async () => {
+  it('retains authorized memory in the evidence-only finalization request after tool schemas are removed', async () => {
     const f = fixture()
     await f.run({ requestContext: memory, maxIterations: 2, finalizeOnLimit: true })
     expect(f.requests).toHaveLength(2)
     const final = f.requests[1]
     expect(final.options).toMatchObject({ requestStage: 'finalization', tools: [] })
-    expect(final.options.requestContext).toContain(memory)
+    expect(latestTurnText(final)).toContain(memory)
     expect(final.options.systemPrompt).not.toContain(memory)
-    expect(JSON.stringify(final.messages)).not.toContain(memory)
     expectCounted(final)
     expect(JSON.stringify(f.history)).not.toContain(memory)
   })
@@ -144,20 +152,20 @@ describe('memory data after the durable ReAct history', () => {
     await f.run({ requestContext: memory })
     expect(f.ctx.history.compress).toHaveBeenCalledTimes(1)
     for (const request of f.requests) {
-      expect(request.options.requestContext).toContain(memory)
+      expect(latestTurnText(request)).toContain(memory)
       expect(request.options.systemPrompt).not.toContain(memory)
       expectCounted(request)
     }
     expect(JSON.stringify(f.history)).not.toContain(memory)
   })
 
-  it('preserves the same nonpersistent memory tail through a transient retry and model fallback', async () => {
+  it('preserves the same nonpersistent memory context through a transient retry and model fallback', async () => {
     const f = fixture()
-    const failedAttempts: LLMAdapterOptions[] = []
+    const failedAttempts: Array<{ messages: Message[]; options: LLMAdapterOptions }> = []
     const unavailable: LLMAdapter = {
       provider: 'fixture', model: 'unavailable-primary', countTokens: () => 0, complete: vi.fn(),
-      stream: vi.fn(async function* (_messages, options) {
-        failedAttempts.push(options!)
+      stream: vi.fn(async function* (messages, options) {
+        failedAttempts.push({ messages: structuredClone(messages), options: options! })
         throw Object.assign(new Error('Fixture service unavailable'), { status: 503 })
       }),
     }
@@ -166,9 +174,9 @@ describe('memory data after the durable ReAct history', () => {
     await f.run({ requestContext: memory }, fallback)
     expect(f.requests).toHaveLength(2)
     expect(failedAttempts).toHaveLength(4)
-    for (const options of [...failedAttempts, ...f.requests.map(request => request.options)]) {
-      expect(options.requestContext).toContain(memory)
-      expect(options.systemPrompt).not.toContain(memory)
+    for (const attempt of [...failedAttempts, ...f.requests]) {
+      expect(latestTurnText(attempt)).toContain(memory)
+      expect(attempt.options.systemPrompt).not.toContain(memory)
     }
     for (const request of f.requests) expectCounted(request)
     expect(JSON.stringify(f.history)).not.toContain(memory)

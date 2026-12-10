@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto'
 import { applyThinkingPreference, isThinkingDisabled, isProtectedThinkingParameter } from './thinking.js'
 import { requestContextMessages } from './request-context.js'
 import { ThinkingTagNormalizer, splitThinkingTagPrefix } from './thinking-tags.js'
@@ -199,12 +200,62 @@ function buildSamplingParams(
   return out
 }
 
+const MAX_REJECTED_PARAM_ROUTES = 256
+const rejectedParamsByRoute = new Map<string, Set<string>>()
+
+function routeCacheKey(baseURL: string | undefined, model: string): string {
+  return `${normalizeBaseURL(baseURL) ?? ''}|${model}`
+}
+
+function getRejectedParams(baseURL: string | undefined, model: string): ReadonlySet<string> | undefined {
+  return rejectedParamsByRoute.get(routeCacheKey(baseURL, model))
+}
+
+function rememberRejectedParam(baseURL: string | undefined, model: string, param: string): void {
+  const key = routeCacheKey(baseURL, model)
+  let set = rejectedParamsByRoute.get(key)
+  if (!set) {
+    if (rejectedParamsByRoute.size >= MAX_REJECTED_PARAM_ROUTES) {
+      const oldest = rejectedParamsByRoute.keys().next().value
+      if (oldest !== undefined) rejectedParamsByRoute.delete(oldest)
+    }
+    set = new Set<string>()
+    rejectedParamsByRoute.set(key, set)
+  }
+  set.add(param)
+}
+
+function derivePromptCacheKey(options: LLMAdapterOptions | undefined): string | undefined {
+  const tc = options?.telemetryContext
+  if (!tc) return undefined
+  const anchor = tc.sessionId ?? tc.rootRunId
+  if (!anchor) return undefined
+  const bucket = tc.actor === 'subagent' && tc.subagentRunId
+    ? `subagent|${tc.subagentRunId}|${anchor}`
+    : `${tc.actor ?? 'default'}|${anchor}`
+  return `aether-${createHash('sha256').update(bucket).digest('hex').slice(0, 32)}`
+}
+
+function stripCachedRejectedParams(
+  params: Record<string, unknown>,
+  baseURL: string | undefined,
+  options?: LLMAdapterOptions,
+): void {
+  const rejected = getRejectedParams(baseURL, String(params.model ?? ''))
+  if (!rejected?.size) return
+  for (const name of rejected) {
+    if (name === 'model' || name === 'messages' || isProtectedThinkingParameter(name, options)) continue
+    delete params[name]
+  }
+}
+
 /**
- * @description 从供应商 400 错误信息中识别「不支持的参数名」，用于自动剔除后重试。
+ * @description 从供应商 400/422 错误信息中识别「不支持的参数名」，用于自动剔除后重试。
  *   兼容多种网关措辞：
  *     - "Unsupported parameter: 'temperature' is not supported with this model."
  *     - "'top_p' is not supported with this model"
  *     - "Unknown parameter: 'frequency_penalty'."
+ *     - "Extra inputs are not permitted ... prompt_cache_key"
  *   仅当能定位到 params 中真实存在的字段时才返回，避免误删。
  * @param message 供应商返回的错误文本
  * @param params 当前请求参数（用于校验字段确实存在）
@@ -212,18 +263,33 @@ function buildSamplingParams(
  */
 function detectUnsupportedParam(message: string, params: Record<string, unknown>): string | null {
   if (!message) return null
+  const resolveParamKey = (candidate: string | undefined): string | null => {
+    if (!candidate) return null
+    if (Object.prototype.hasOwnProperty.call(params, candidate)) return candidate
+    const root = candidate.split('.')[0]
+    if (root && Object.prototype.hasOwnProperty.call(params, root)) return root
+    return null
+  }
   const patterns = [
     /unsupported parameter:\s*['"`]?([a-z0-9_.]+)['"`]?/i,
-    /unknown parameter:\s*['"`]?([a-z0-9_.]+)['"`]?/i,
-    /['"`]([a-z0-9_.]+)['"`]\s+is not supported/i,
-    /parameter\s+['"`]?([a-z0-9_.]+)['"`]?\s+is not supported/i
+    /unknown (?:parameter|field):\s*['"`]?([a-z0-9_.]+)['"`]?/i,
+    /unrecognized (?:request argument|parameter|field)(?:\s+supplied)?:\s*['"`]?([a-z0-9_.]+)['"`]?/i,
+    /['"`]([a-z0-9_.]+)['"`]\s+(?:is not supported|is not allowed|not supported|not permitted)/i,
+    /parameter\s+['"`]?([a-z0-9_.]+)['"`]?\s+(?:is not supported|is not allowed)/i,
   ]
   for (const re of patterns) {
     const m = message.match(re)
-    const name = m?.[1]
-    if (name && Object.prototype.hasOwnProperty.call(params, name)) {
-      return name
-    }
+    const resolved = resolveParamKey(m?.[1])
+    if (resolved) return resolved
+  }
+  if (/stream_options|include_usage/i.test(message) && Object.prototype.hasOwnProperty.call(params, 'stream_options')) {
+    return 'stream_options'
+  }
+  if (/prompt_cache_key/i.test(message) && Object.prototype.hasOwnProperty.call(params, 'prompt_cache_key')) {
+    return 'prompt_cache_key'
+  }
+  if (/prompt_cache_retention/i.test(message) && Object.prototype.hasOwnProperty.call(params, 'prompt_cache_retention')) {
+    return 'prompt_cache_retention'
   }
   return null
 }
@@ -335,12 +401,13 @@ async function createWithParamFallback<T>(
         }
       }
       const status = error?.status ?? error?.response?.status
-      if (status !== 400) throw error
+      if (status !== 400 && status !== 422) throw error
       const msg: string =
         error?.error?.message ?? error?.response?.data?.error?.message ?? error?.message ?? ''
       const bad = detectUnsupportedParam(msg, current)
       if (!bad || dropped.has(bad) || isProtectedThinkingParameter(bad, options)) throw error
       dropped.add(bad)
+      rememberRejectedParam((client as { baseURL?: string }).baseURL, String(current.model), bad)
       const next = { ...current }
       delete next[bad]
       current = next
@@ -404,12 +471,13 @@ async function streamWithParamFallback(
         }
       }
       const status = error?.status ?? error?.response?.status
-      if (status !== 400) throw error
+      if (status !== 400 && status !== 422) throw error
       const msg: string =
         error?.error?.message ?? error?.response?.data?.error?.message ?? error?.message ?? ''
       const bad = detectUnsupportedParam(msg, current)
       if (!bad || dropped.has(bad) || isProtectedThinkingParameter(bad, options)) throw error
       dropped.add(bad)
+      rememberRejectedParam((client as { baseURL?: string }).baseURL, String(current.model), bad)
       const next = { ...current }
       delete next[bad]
       current = next
@@ -912,6 +980,11 @@ export class OpenAIAdapter implements LLMAdapter {
       params.tool_choice = 'auto'
     }
     applyChatExtraParams(params, options?.extraParams)
+    if (this.provider === 'openai' && params.prompt_cache_key === undefined) {
+      const cacheKey = derivePromptCacheKey(options)
+      if (cacheKey) params.prompt_cache_key = cacheKey
+    }
+    stripCachedRejectedParams(params, (this.client as { baseURL?: string }).baseURL, options)
     const requestContext = prepareRequestContext(options, params, params.max_completion_tokens ?? params.max_tokens)
     if (options?.contextWindow && Number.isFinite(options.contextWindow)) {
       const field = 'max_completion_tokens' in params || modelUsesMaxCompletionTokens(String(params.model))
@@ -1001,18 +1074,18 @@ export class OpenAIAdapter implements LLMAdapter {
       params.reasoning_effort = options.reasoningEffort
     }
 
-    // stream_options.include_usage：DeepSeek/OpenAI 官方端点支持，
-    // 部分第三方 GPT 兼容代理（非标准 /v1 实现）不支持此字段，传了反而返回 400/422。
+    // stream_options.include_usage：DeepSeek/OpenAI 官方端点及大多数兼容网关支持，
+    // 部分第三方 SaaS 代理不支持此字段。
     // 检测逻辑：
     //   1. 显式传 includeStreamUsage=false → 跳过
-    //   2. baseURL 特征命中已知不兼容的代理模式 → 跳过
-    //   3. 其余（官方 OpenAI / DeepSeek / SiliconFlow 等已验证）→ 开启
+    //   2. 显式传 includeStreamUsage=true → 强制开启（若网关返回 400/422 由参数回退剔除并按路由缓存）
+    //   3. 未显式声明时，仅跳过已知不支持的第三方 SaaS 域名；企业网关（api-gw/gateway/proxy）默认开启并依赖 400/422 回退
     const resolvedBaseURL = (this.client as any).baseURL as string | undefined
     const isKnownIncompatibleProxy = resolvedBaseURL
-      ? /groq\.com|together\.ai|fireworks\.ai|perplexity\.ai|novita\.ai|api\.302\.ai|api-gw\.|gateway\.|proxy\./i.test(resolvedBaseURL)
+      ? /groq\.com|together\.ai|fireworks\.ai|perplexity\.ai|novita\.ai|api\.302\.ai/i.test(resolvedBaseURL)
       : false
 
-    if (options?.includeStreamUsage !== false && !isKnownIncompatibleProxy) {
+    if (options?.includeStreamUsage === true || (options?.includeStreamUsage !== false && !isKnownIncompatibleProxy)) {
       params.stream_options = { include_usage: true }
     }
 
@@ -1030,6 +1103,11 @@ export class OpenAIAdapter implements LLMAdapter {
       params.tool_choice = 'auto'
     }
     applyChatExtraParams(params, options?.extraParams)
+    if (this.provider === 'openai' && params.prompt_cache_key === undefined) {
+      const cacheKey = derivePromptCacheKey(options)
+      if (cacheKey) params.prompt_cache_key = cacheKey
+    }
+    stripCachedRejectedParams(params, (this.client as { baseURL?: string }).baseURL, options)
     const requestContext = prepareRequestContext(options, params, params.max_completion_tokens ?? params.max_tokens)
     if (options?.contextWindow && Number.isFinite(options.contextWindow)) {
       const field = 'max_completion_tokens' in params || modelUsesMaxCompletionTokens(String(params.model))

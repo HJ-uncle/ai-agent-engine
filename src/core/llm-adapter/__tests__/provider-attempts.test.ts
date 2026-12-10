@@ -325,7 +325,7 @@ describe('physical request input reservations', () => {
     const bodies = await collectEstimateRequests(provider, mode, {})
     for (const body of bodies) {
       if (provider === 'anthropic') {
-        expect(body.system).toBe(largeSystemPrompt)
+        expect(body.system).toEqual([{ type: 'text', text: largeSystemPrompt, cache_control: { type: 'ephemeral' } }])
       } else {
         expect(body.messages).toEqual(expect.arrayContaining([{ role: 'system', content: largeSystemPrompt }]))
       }

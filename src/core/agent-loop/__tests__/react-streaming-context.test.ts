@@ -694,9 +694,12 @@ describe('D5 complete request context admission', () => {
     expect(calls).toHaveLength(2)
     for (const [messages, options] of calls) {
       expect(messages.some(message => message.id === 'old-system' || message.id === 'old-user')).toBe(false)
-      expect(messages.filter(message => message.role === 'user').map(message => message.content)).toEqual(['Current isolated request.'])
+      const userContents = messages.filter(message => message.role === 'user').map(message => String(message.content))
+      expect(userContents).toHaveLength(1)
+      expect(userContents[0]).toContain('Current isolated request.')
+      expect(userContents[0]).toContain('## 本次模型请求环境')
       expect(options?.systemPrompt).toMatch(/^Follow the explicitly approved current scope\./)
-      expect(options?.requestContext).toContain('## 本次模型请求环境')
+      expect(options?.requestContext).toBeUndefined()
     }
     expect(calls[1][0]).toEqual(expect.arrayContaining([
       expect.objectContaining({ role: 'assistant', toolCallId: 'current-read' }),

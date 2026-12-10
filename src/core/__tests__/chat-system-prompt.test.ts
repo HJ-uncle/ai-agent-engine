@@ -31,31 +31,43 @@ describe('one-source system prompt assembly', () => {
     expect(prompt).not.toMatch(/finance\/deliverables|v001|bound root company/)
   })
 
-  it('preserves custom instructions and keeps changing memory after the stable system/history prefix', () => {
+  it('preserves custom instructions and keeps changing rag/attachments/memory after the stable system/history prefix', () => {
     const base = 'User identity\r\n# Rules\nKeep my literal {{placeholder}} and RAG-looking text.'
     const rag = '\n\nRAG-looking text'
     const memory = '\nMemory context'
+    const mediaTools = 'Static media tool guidance'
     const attachments = '\nAttached: 报告 & (1).xlsx\nVision policy'
     const parts = { base, rag, memory, modelName: 'model-name', download: 'Download contract',
-      codegraph: 'Graph availability', attachments, mode: 'Code-specific rules', office: 'Office instructions' }
+      codegraph: 'Graph availability', mediaTools, attachments, mode: 'Code-specific rules', office: 'Office instructions' }
     const result = buildChatSystemPrompts(parts)
-    expect(result.fullSystemPrompt.startsWith(base + rag)).toBe(true)
-    expect(result.pureSystemPrompt.startsWith(base)).toBe(true)
-    expect(result.fullSystemPrompt.slice((base + rag).length)).toBe(result.pureSystemPrompt.slice(base.length))
-    for (const value of [base, attachments, parts.download, parts.mode, parts.office, parts.codegraph]) {
+    expect(result.fullSystemPrompt).toBe(result.pureSystemPrompt)
+    expect(result.fullSystemPrompt.startsWith(base)).toBe(true)
+    for (const value of [base, mediaTools, parts.download, parts.mode, parts.office, parts.codegraph]) {
       expect(result.fullSystemPrompt.split(value)).toHaveLength(2)
       expect(result.pureSystemPrompt.split(value)).toHaveLength(2)
     }
-    expect(result.fullSystemPrompt).not.toContain(memory)
-    expect(result.pureSystemPrompt).not.toContain(memory)
-    expect(result.requestContext).toContain(memory.trim())
-    const replacement = buildChatSystemPrompts({ ...parts, memory: 'A later recalled memory', inlineMemories: '<fact>client reference</fact>' })
+    expect(result.fullSystemPrompt.split(rag.trim())).toHaveLength(2)
+    expect(result.pureSystemPrompt.split(rag.trim())).toHaveLength(2)
+    expect(result.requestContext).toContain(rag.trim())
+    for (const dynamic of [memory, attachments]) {
+      expect(result.fullSystemPrompt).not.toContain(dynamic.trim())
+      expect(result.pureSystemPrompt).not.toContain(dynamic.trim())
+      expect(result.requestContext).toContain(dynamic.trim())
+    }
+    const replacement = buildChatSystemPrompts({
+      ...parts,
+      rag: 'Different turn RAG chunk',
+      attachments: 'Different turn attachment.pdf',
+      memory: 'A later recalled memory',
+      inlineMemories: '<fact>client reference</fact>',
+    })
     expect(replacement.fullSystemPrompt).toBe(result.fullSystemPrompt)
     expect(replacement.pureSystemPrompt).toBe(result.pureSystemPrompt)
+    expect(replacement.requestContext).toContain('Different turn RAG chunk')
+    expect(replacement.requestContext).toContain('Different turn attachment.pdf')
     expect(replacement.requestContext).toContain('client reference')
     expect(replacement.requestContext).not.toContain(memory.trim())
-    expect(estimateTokens(result.fullSystemPrompt) - estimateTokens(result.pureSystemPrompt))
-      .toBeGreaterThanOrEqual(estimateTokens(rag) - 1)
+    expect(estimateTokens(result.requestContext)).toBeGreaterThanOrEqual(estimateTokens(rag) - 1)
   })
 
   it('does not insert absent conditional data or duplicate native planning guidance', () => {
@@ -116,7 +128,8 @@ describe('one-source system prompt assembly', () => {
       if (!value) throw new Error('Missing registered tool: ' + name)
       return value
     }
-    expect(definitions.map(tool => tool.name)).toEqual(catalogue.map(tool => tool.name))
+    expect(definitions.slice(0, initial.length).map(tool => tool.name)).toEqual(initial.map(tool => tool.name))
+    expect([...definitions.map(tool => tool.name)].sort()).toEqual([...catalogue.map(tool => tool.name)].sort())
     const office = byName('office_document')
     const version = office.parameters.properties!.expectedHash
     expect(version.pattern).toBe('^(missing|sha256:[a-f0-9]{64})$')

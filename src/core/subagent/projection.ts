@@ -10,7 +10,7 @@ function resultMessage(run: SubagentRunView | SubagentRun): Message & { conversa
   // input anchor. The child-authored body never becomes a system instruction.
   return { id: 'subagent-result:' + run.runId, role: notification ? 'assistant' : 'tool', content,
     ...(notification ? {} : { toolCallId: run.parentToolCallId, toolName: 'subagent' }), conversationId: run.parentConversationId,
-    tokens: estimateTokens(content), createdAt: run.finishedAt ?? run.updatedAt,
+    tokens: estimateTokens(content), createdAt: Math.max(Date.now(), run.finishedAt ?? run.updatedAt ?? 0),
     metadata: { subagent: run, success: run.status === 'succeeded', error: run.error?.message,
       ...(notification ? { subagentNotification: { runId: run.runId, parentToolCallId: run.parentToolCallId } } : {}) } }
 }

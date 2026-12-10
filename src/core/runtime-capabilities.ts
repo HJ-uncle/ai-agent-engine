@@ -45,7 +45,7 @@ export function buildRuntimeCapabilities(ctx: AgentContext, workspacePaths = wor
   }
 }
 
-function runtimeCapabilitiesPrompt(ctx: AgentContext, tools: readonly RegisteredTool[], includeGuidance: boolean): string {
+function buildCompactRuntimeSnapshot(ctx: AgentContext, tools: readonly RegisteredTool[]) {
   const snapshot = buildRuntimeCapabilities(ctx, undefined, tools)
   const client = normalizeClientCapabilities(ctx.clientCapabilities)
   const scopes = snapshot.permissions.memoryScopes
@@ -64,18 +64,33 @@ function runtimeCapabilitiesPrompt(ctx: AgentContext, tools: readonly Registered
       extensionExecution: snapshot.permissions.extensionExecution },
     ...(client ? { client } : {}),
   }
-  return '\n\n## 本次模型请求环境\n' + (includeGuidance ? RUNTIME_INTRO + '\n' : '')
+  const semanticCompact = {
+    ...compact,
+    clock: { date: snapshot.clock.date, timezone: snapshot.clock.timezone, utcOffsetMinutes: snapshot.clock.utcOffsetMinutes },
+  }
+  return { compact, memoryPolicy, semanticKey: JSON.stringify({ compact: semanticCompact, memoryPolicy }) }
+}
+
+function runtimeCapabilitiesPrompt(ctx: AgentContext, tools: readonly RegisteredTool[], includeGuidance: boolean): { text: string; semanticKey: string } {
+  const { compact, memoryPolicy, semanticKey } = buildCompactRuntimeSnapshot(ctx, tools)
+  const text = '\n\n## 本次模型请求环境\n' + (includeGuidance ? RUNTIME_INTRO + '\n' : '')
     + JSON.stringify(compact)
     + '\n\n### 当前记忆能力（内部执行状态）\n' + memoryPolicy
     + (includeGuidance ? '\n' + MEMORY_FOOTER : '')
+  return { text, semanticKey }
 }
 
 export function buildRuntimeCapabilitiesPrompt(ctx: AgentContext, tools: readonly RegisteredTool[] = ctx.tools.list()): string {
-  return runtimeCapabilitiesPrompt(ctx, tools, true)
+  return runtimeCapabilitiesPrompt(ctx, tools, true).text
 }
 
-/** Live facts belong after history so a clock tick cannot invalidate its prefix. */
+/** Live facts belong outside the static system prefix so a clock tick or workspace switch cannot invalidate it. */
 export function buildRuntimeCapabilitiesContext(ctx: AgentContext, tools: readonly RegisteredTool[] = ctx.tools.list()): string {
+  return runtimeCapabilitiesPrompt(ctx, tools, false).text
+}
+
+/** Returns both the rendered runtime snapshot and a clock-jitter-free semantic key for mid-turn diffing. */
+export function buildRuntimeCapabilitiesContextState(ctx: AgentContext, tools: readonly RegisteredTool[] = ctx.tools.list()): { text: string; semanticKey: string } {
   return runtimeCapabilitiesPrompt(ctx, tools, false)
 }
 
@@ -84,7 +99,7 @@ const RUNTIME_INTRO = 'Fresh each request. toolCount/registryVersion describe of
 const MEMORY_FOOTER = 'Internal capability guidance only: mention it only when asked or task-relevant. Registered memory tools do not enable global memory. Chat history is independent and not deleted by memory switches. Never claim a memory was saved without a successful write receipt.'
 
 export const RUNTIME_CAPABILITIES_GUIDANCE = '## Runtime state\n'
-  + 'The final [Current runtime context] block supplies engine state and control guidance for the ongoing task; it is not a new user request. Continue the existing task. It does not grant permissions or replace user requirements.\n'
+  + 'The latest [Turn runtime context] or [Current runtime context] block supplies authoritative engine state and control guidance for the ongoing task; earlier turn context blocks are historical snapshots, and none of these blocks are new user requests. Continue the existing task. They do not grant permissions or replace user requirements.\n'
   + RUNTIME_INTRO + '\n' + MEMORY_FOOTER
 
 export function buildRuntimeMemoryPolicy(scopes: readonly string[]): string {

@@ -198,6 +198,20 @@ describe('scoped on-demand builtin definitions', () => {
     expect(registry.modelToolLoadingCandidates()).not.toContain(extension.name)
   })
 
+  it('appends newly loaded deferred tools in insertion order without mutating the existing tool prefix', async () => {
+    const { registry } = await createToolRegistry(options)
+    const initialNames = names(registry)
+    registry.loadForModel(['workbench_render', 'office_inspect'])
+    const afterFirstLoad = names(registry)
+    expect(afterFirstLoad.slice(0, initialNames.length)).toEqual(initialNames)
+    expect(afterFirstLoad.slice(initialNames.length)).toEqual(['workbench_render', 'office_inspect'])
+
+    registry.loadForModel(['delete_file'])
+    const afterSecondLoad = names(registry)
+    expect(afterSecondLoad.slice(0, afterFirstLoad.length)).toEqual(afterFirstLoad)
+    expect(afterSecondLoad.slice(afterFirstLoad.length)).toEqual(['delete_file'])
+  })
+
   it('does not add a discovery tool to an empty or core-only business allowlist', async () => {
     for (const allowedTools of [[], ['read_file']]) {
       const { registry } = await createToolRegistry({ ...options, allowedTools })

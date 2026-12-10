@@ -34,7 +34,7 @@ function carriesImagePayload(output: string): boolean {
 /** Counts and static bookkeeping cannot turn untrusted tool data into system instructions. */
 export function readonlyHistoryNotice(collapsedPairs: number): string | undefined {
   return collapsedPairs > 0
-    ? `Request context bookkeeping: ${collapsedPairs} older redundant successful read-only call/result pairs were omitted from this request only. The latest identical observation for each repeated query remains here. The full transcript remains stored and searchable. Changed observations and all user instructions were retained. This notice does not change the task or grant permissions.`
+    ? `Request context bookkeeping: ${collapsedPairs} later redundant successful read-only call/result pairs were omitted from this request only. The earliest identical observation for each repeated query remains in place to preserve conversation history. The full transcript remains stored and searchable. Changed observations and all user instructions were retained. This notice does not change the task or grant permissions.`
     : undefined
 }
 
@@ -107,14 +107,19 @@ export function projectReadonlyHistory(messages: Message[], executionMode: (call
     for (const { at, resultAt, query, outcome } of observations) {
       const previous = recent.get(query)
       if (previous?.outcome === outcome) {
-        removed.add(previous.assistant)
-        removed.add(previous.result)
+        // Omit the newer duplicate instead of rewriting earlier history so the
+        // prompt prefix stays byte-stable for KV cache reuse.
+        removed.add(at)
+        removed.add(resultAt)
         collapsedPairs++
+        recent.delete(query)
+        recent.set(query, previous)
+      } else {
+        // Only the latest distinct outcome for this query is comparable.
+        // v1 -> v2 -> v1 remains three meaningful observations.
+        recent.delete(query)
+        recent.set(query, { outcome, assistant: at, result: resultAt })
       }
-      // Only the latest outcome for this query is comparable. v1 -> v2 -> v1
-      // remains three meaningful observations, even if a past value reappears.
-      recent.delete(query)
-      recent.set(query, { outcome, assistant: at, result: resultAt })
       if (recent.size > RECENT_QUERIES) recent.delete(recent.keys().next().value!)
     }
   }

@@ -557,38 +557,43 @@ export async function fetchAndArchiveFalVideoResult(options: {
         : mimeType.includes('mp4') ? '.m4a'
           : mimeType.includes('aac') ? '.aac'
             : '.mp3'
-  const stream = Readable.fromWeb(downloadRes.body as any)
-
-  const asset = await assets.ingestStream(stream, {
-    tenantId,
-    sessionId,
-    kind: isMusic ? 'audio' : 'video',
-    role: 'generated',
-    name: isMusic ? `music-${jobId.slice(-8)}${audioExt}` : `video-${jobId.slice(-8)}.mp4`,
-    mimeType,
-    expectedLength,
-    sourceJobId: jobId,
-    sourceNodeId: snapshot.nodeId,
-    ...(reportedDurationMs !== undefined ? { durationMs: reportedDurationMs } : {}),
-    metadata: isMusic
-      ? {
-          provider: snapshot.provider,
-          modelId: snapshot.modelId,
-          operation: snapshot.operation,
-          upstreamRequestId: upstream.requestId,
-          duration: snapshot.params.duration,
-          outputFormat: snapshot.params.outputFormat,
-        }
-      : {
-          provider: snapshot.provider,
-          modelId: snapshot.modelId,
-          operation: snapshot.operation,
-          upstreamRequestId: upstream.requestId,
-          duration: snapshot.params.duration,
-          aspectRatio: snapshot.params.aspectRatio,
-          resolution: snapshot.params.resolution,
-        },
-  })
+  let asset: MediaAssetRecord
+  try {
+    asset = await assets.ingestStream(downloadRes.body, {
+      tenantId,
+      sessionId,
+      kind: isMusic ? 'audio' : 'video',
+      role: 'generated',
+      name: isMusic ? `music-${jobId.slice(-8)}${audioExt}` : `video-${jobId.slice(-8)}.mp4`,
+      mimeType,
+      expectedLength,
+      sourceJobId: jobId,
+      sourceNodeId: snapshot.nodeId,
+      ...(reportedDurationMs !== undefined ? { durationMs: reportedDurationMs } : {}),
+      metadata: isMusic
+        ? {
+            provider: snapshot.provider,
+            modelId: snapshot.modelId,
+            operation: snapshot.operation,
+            upstreamRequestId: upstream.requestId,
+            duration: snapshot.params.duration,
+            outputFormat: snapshot.params.outputFormat,
+          }
+        : {
+            provider: snapshot.provider,
+            modelId: snapshot.modelId,
+            operation: snapshot.operation,
+            upstreamRequestId: upstream.requestId,
+            duration: snapshot.params.duration,
+            aspectRatio: snapshot.params.aspectRatio,
+            resolution: snapshot.params.resolution,
+          },
+    })
+  } catch (error) {
+    // A failed preflight can leave the response body unconsumed; keep that download closed.
+    await downloadRes.body?.cancel().catch(() => {})
+    throw error
+  }
 
   return { asset, outputUrl }
 }
