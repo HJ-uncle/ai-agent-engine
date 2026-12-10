@@ -22,7 +22,6 @@ export interface ModelGatewayImportEntry {
   gateway: ModelGatewayInput
   secrets?: ModelGatewaySecrets
   modelIds?: string[]
-  replaceCredentials?: boolean
 }
 
 export interface ModelGatewayImportResult {
@@ -73,19 +72,27 @@ function readGatewayCredential(encrypted: string | undefined): { apiKey: string;
 function importGatewayCredential(
   encrypted: string | undefined,
   input: ModelGatewayInput,
-  auth: ModelGatewayInput['auth'],
+  previousNames: string[],
   secrets: ModelGatewaySecrets | undefined,
-  replaceCredentials: boolean | undefined,
-): { previous: { apiKey: string; extraHeaders: Record<string, string> }; next: { apiKey: string; extraHeaders: Record<string, string> } } {
-  let previous: { apiKey: string; extraHeaders: Record<string, string> }
-  try { previous = readGatewayCredential(encrypted) }
-  catch (error) {
-    if (!(error instanceof ModelCredentialDecryptionError) || !replaceCredentials) throw error
-    // Only an explicit replacement may discard an unreadable old record; never infer an empty secret.
+): {
+  auth: ModelGatewayInput['auth']
+  previous: { apiKey: string; extraHeaders: Record<string, string> }
+  next: { apiKey: string; extraHeaders: Record<string, string> }
+  replacedUnreadable: boolean
+} {
+  try {
+    const previous = readGatewayCredential(encrypted)
+    const auth = mergedGatewayAuth(input, previousNames)
+    return { auth, previous, next: nextGatewayCredential(input, auth, previous, secrets), replacedUnreadable: false }
+  } catch (error) {
+    if (!(error instanceof ModelCredentialDecryptionError)) throw error
+    // Reimporting with new credentials directly replaces an unreadable record; without credentials, keep the error.
+    const hasSecrets = Boolean(secrets?.apiKey || (secrets?.extraHeaders && Object.keys(secrets.extraHeaders).length))
+    if (!hasSecrets) throw error
     const empty = { apiKey: '', extraHeaders: {} }
-    return { previous: empty, next: nextGatewayCredential(input, auth, empty, secrets) }
+    const auth = mergedGatewayAuth(input)
+    return { auth, previous: empty, next: nextGatewayCredential(input, auth, empty, secrets), replacedUnreadable: true }
   }
-  return { previous, next: nextGatewayCredential(input, auth, previous, secrets) }
 }
 
 function gatewayProvider(key: string): string { return `gateway:${key}` }
@@ -211,9 +218,13 @@ export class FileModelGatewaysStore implements ModelGatewaysStore {
           gateway = { ...input, id: uuidv4(), tenantId, revision: 1, hasApiKey: false, configuredHeaders: [], secretRef: `gateway/${uuidv4()}` }
           gateways.push(gateway)
         }
-        const auth = mergedGatewayAuth(input, gateway.auth.requiredHeaders)
+        const { auth, previous, next, replacedUnreadable } = importGatewayCredential(
+          gateway.secretRef ? values[gateway.secretRef] : undefined,
+          input,
+          gateway.auth.requiredHeaders ?? [],
+          entry.secrets,
+        )
         const authChanged = JSON.stringify(auth.requiredHeaders ?? []) !== JSON.stringify(gateway.auth.requiredHeaders ?? [])
-        const { previous, next } = importGatewayCredential(gateway.secretRef ? values[gateway.secretRef] : undefined, input, auth, entry.secrets, entry.replaceCredentials)
         const summary = emptySummary(gateway)
         for (const source of input.models) {
           if (!selected.has(source.modelId)) continue
@@ -242,7 +253,7 @@ export class FileModelGatewaysStore implements ModelGatewaysStore {
             summary.created.push({ id: model.id, modelId: model.modelId })
           }
         }
-        const credentialChanged = next.apiKey !== previous.apiKey || JSON.stringify(next.extraHeaders) !== JSON.stringify(previous.extraHeaders)
+        const credentialChanged = replacedUnreadable || next.apiKey !== previous.apiKey || JSON.stringify(next.extraHeaders) !== JSON.stringify(previous.extraHeaders)
         if (credentialChanged) {
           gateway.secretRef ??= `gateway/${uuidv4()}`
           values[gateway.secretRef] = encrypt(JSON.stringify(next))
@@ -330,9 +341,13 @@ export class SqliteModelGatewaysStore implements ModelGatewaysStore {
             auth: { type: existing.auth_type as ModelGatewayInput['auth']['type'], requiredHeaders: previousNames }, models: [] }, input)
           if (needsPolicy) await db.execute({ sql: 'UPDATE model_gateways SET allow_insecure_http = ? WHERE id = ?', args: [input.allowInsecureHttp === true ? 1 : 0, existing.id] })
         }
-        const auth = mergedGatewayAuth(input, previousNames)
+        const { auth, previous: previousCredential, next: nextCredential, replacedUnreadable } = importGatewayCredential(
+          existing?.credentials as string | undefined,
+          input,
+          previousNames,
+          entry.secrets,
+        )
         const requiredHeaders = JSON.stringify(auth.requiredHeaders ?? [])
-        const { previous: previousCredential, next: nextCredential } = importGatewayCredential(existing?.credentials as string | undefined, input, auth, entry.secrets, entry.replaceCredentials)
         const gatewayId = (existing?.id as string | undefined) ?? uuidv4()
         if (!existing) await db.execute({ sql: `INSERT INTO model_gateways (id, tenant_id, gateway_key, name, api_format, base_url, allow_insecure_http, auth_type, required_headers, revision, credentials) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 1, NULL)`, args: [gatewayId, tenantId, input.key, input.name, input.apiFormat, input.baseUrl, input.allowInsecureHttp === true ? 1 : 0, auth.type, requiredHeaders] })
         const summary = emptySummary({ ...input, id: gatewayId, tenantId, revision: Number(existing?.revision ?? 1), hasApiKey: false, configuredHeaders: [] })
@@ -369,7 +384,7 @@ export class SqliteModelGatewaysStore implements ModelGatewaysStore {
             summary.created.push({ id: model.id, modelId: model.modelId })
           }
         }
-        const credentialChanged = nextCredential.apiKey !== previousCredential.apiKey || JSON.stringify(nextCredential.extraHeaders) !== JSON.stringify(previousCredential.extraHeaders)
+        const credentialChanged = replacedUnreadable || nextCredential.apiKey !== previousCredential.apiKey || JSON.stringify(nextCredential.extraHeaders) !== JSON.stringify(previousCredential.extraHeaders)
         if (credentialChanged || JSON.stringify(previousNames) !== requiredHeaders) {
           await db.execute({ sql: 'UPDATE model_gateways SET required_headers = ?, credentials = ?, revision = revision + 1, updated_at = unixepoch() WHERE id = ?', args: [requiredHeaders, credentialChanged ? encrypt(JSON.stringify(nextCredential)) : existing?.credentials ?? null, gatewayId] })
           summary.revision += 1

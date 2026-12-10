@@ -116,23 +116,13 @@ export async function modelGatewayRoutes(fastify: FastifyInstance) {
     if (!requireAdmin((request as any).authContext)) return reply.code(403).send(fail(40300, 'Forbidden: Admin role required'))
     try {
       if (!request.body || typeof request.body !== 'object' || Array.isArray(request.body)) throw new ModelGatewayError('INVALID_GATEWAY_CONFIG', '请求体必须是对象。')
-      const body = request.body as { document?: unknown; credentials?: unknown; models?: unknown; replaceCredentials?: unknown }
+      const body = request.body as { document?: unknown; credentials?: unknown; models?: unknown }
       const document = parseModelGatewayDocument(body.document)
       await assertTrustedPlaintext(document.gateways, request)
-      const entries: ModelGatewayImportEntry[] = document.gateways.map(gateway => ({ gateway }))
-      if (body.replaceCredentials !== undefined) {
-        if (!body.replaceCredentials || typeof body.replaceCredentials !== 'object' || Array.isArray(body.replaceCredentials)) {
-          throw new ModelGatewayError('INVALID_GATEWAY_CONFIG', 'replaceCredentials 必须是按网关 key 分组的布尔值。', 'replaceCredentials')
-        }
-        for (const [key, replace] of Object.entries(body.replaceCredentials)) {
-          const entry = entries.find(item => item.gateway.key === key)
-          if (!entry || replace !== true) throw new ModelGatewayError('INVALID_GATEWAY_CONFIG', '替换凭据必须明确指定对应网关，并设为 true。', `replaceCredentials.${key}`)
-          entry.replaceCredentials = true
-        }
-      }
       if (document.gateways.some(gateway => gateway.apiFormat !== 'openai-responses' && !isImagesOnlyGateway(gateway))) {
         throw new ModelGatewayError('MODEL_GATEWAY_UNSUPPORTED', '仅支持 Responses 网关及只包含 Images API 图像模型的网关。', 'gateways.apiFormat')
       }
+      const entries: ModelGatewayImportEntry[] = document.gateways.map(gateway => ({ gateway }))
       credentials(body.credentials, entries)
       selectedModels(body.models, entries)
       const tenantId = (request as any).authContext?.tenantId ?? 'default'

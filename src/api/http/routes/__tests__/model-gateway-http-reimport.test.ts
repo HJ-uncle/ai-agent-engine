@@ -124,7 +124,7 @@ describe.each(['file', 'sqlite'])('HTTP gateway import (%s)', backend => {
 describe.each(['file', 'sqlite'])('gateway credential recovery (%s)', backend => {
   beforeEach(async () => { vi.stubEnv('AETHER_MODEL_STORE', backend); app = await openApp() })
 
-  it('requires confirmation and complete credentials before replacing an unreadable secret without touching other gateways', async () => {
+  it('directly replaces an unreadable secret on reimport when complete new credentials are provided, without touching other gateways', async () => {
     const other = { ...gateway, key: 'other', name: 'Other' }
     const first = await app.inject({ method: 'POST', url, payload: { ...body(), document: { ...body().document, gateways: [gateway, other] }, credentials: { work: { apiKey: 'synthetic-work' }, other: { apiKey: 'synthetic-other' } }, models: { work: ['preview'], other: ['preview'] } } })
     expect(first.statusCode, first.body).toBe(200)
@@ -133,14 +133,11 @@ describe.each(['file', 'sqlite'])('gateway credential recovery (%s)', backend =>
     const damaged = 'not-valid-ciphertext'
     await damageSecret('work', damaged)
 
-    const partial = await app.inject({ method: 'POST', url, payload: { ...body(), replaceCredentials: { work: true }, credentials: {} } })
-    expect(partial.statusCode).toBe(400)
-    expect(partial.json().message).toContain('新建网关必须提供凭据')
+    const withoutSecrets = await app.inject({ method: 'POST', url, payload: { ...body(), credentials: {} } })
+    expect(withoutSecrets.statusCode).toBe(503)
     expect(await encryptedSecret('work')).toBe(damaged)
-    const rejected = await app.inject({ method: 'POST', url, payload: body() })
-    expect(rejected.statusCode).toBe(503)
 
-    const restored = await app.inject({ method: 'POST', url, payload: { ...body(), replaceCredentials: { work: true }, credentials: { work: { apiKey: 'synthetic-new-key' } } } })
+    const restored = await app.inject({ method: 'POST', url, payload: { ...body(), credentials: { work: { apiKey: 'synthetic-new-key' } } } })
     expect(restored.statusCode, restored.body).toBe(200)
     expect(restored.json().data.gateways[0]).toMatchObject({ gatewayKey: 'work', gatewayId: created[0].gatewayId, created: [], existing: created[0].created, revision: created[0].revision + 1 })
     expect(await readSecret('work')).toEqual({ apiKey: 'synthetic-new-key', extraHeaders: {} })
