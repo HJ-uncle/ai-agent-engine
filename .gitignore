@@ -85,3 +85,4 @@ Thumbs.db
 .e2e-remote-core-final/
 .tmp
 test-projects
+package-lock.json

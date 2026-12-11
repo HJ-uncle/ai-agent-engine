@@ -117,6 +117,7 @@ export class LocalSqliteProcessClient implements Client {
   private readiness: Promise<void> = Promise.resolve()
   private readonly config: Config
   private readonly pragmas: string[]
+  private readonly busyTimeoutMs: number
   private readonly closeTimeoutMs: number
 
   /** Changes synchronously on close as well as reconnect; object identity alone is insufficient. */
@@ -124,7 +125,8 @@ export class LocalSqliteProcessClient implements Client {
 
   constructor(config: Config, options: LocalSqliteOptions = {}) {
     if (!config.url.startsWith('file:')) throw new Error('LocalSqliteProcessClient requires a file: database URL')
-    this.config = { ...config, timeout: nonnegative(options.busyTimeoutMs ?? config.timeout, 5000) }
+    this.config = { ...config }
+    this.busyTimeoutMs = nonnegative(options.busyTimeoutMs, 5000)
     clientEpochs.set(this, () => this.sourceEpoch)
     // fetch only configures HTTP clients and cannot cross process IPC.
     delete this.config.fetch
@@ -133,7 +135,7 @@ export class LocalSqliteProcessClient implements Client {
       ...(options.preserveJournalMode ? [] : ['PRAGMA journal_mode=WAL']), 'PRAGMA synchronous=NORMAL',
       `PRAGMA cache_size=-${nonnegative(options.cacheKb, 20000)}`, 'PRAGMA temp_store=MEMORY',
       `PRAGMA mmap_size=${nonnegative(options.mmapBytes, 268435456)}`,
-      `PRAGMA busy_timeout=${this.config.timeout}`, 'PRAGMA foreign_keys=ON',
+      `PRAGMA busy_timeout=${this.busyTimeoutMs}`, 'PRAGMA foreign_keys=ON',
     ]
     this.start(options.readyAfter)
   }
