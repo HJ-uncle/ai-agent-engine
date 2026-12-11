@@ -11,6 +11,7 @@ import { up as migrateTools } from '../../storage/sqlite/migrations/008_add_agen
 import { AgentManagementService } from '../../core/agent-management.js'
 import { toolRoutes } from '../../api/http/routes/tools.js'
 import { createToolRegistry } from '../../tools/registry-factory.js'
+import { AGENT_MANAGEMENT_TOOLS } from '../../tools/toolkits.js'
 import { PluginService } from '../service.js'
 import { pluginCatalogue, pluginToolDefinitions, pluginToolkitId } from '../catalogue.js'
 import type { CreatePluginInput } from '../types.js'
@@ -84,6 +85,15 @@ describe('tenant-owned published plugin capabilities in Agent configuration', ()
     expect(selected.registry.listForRequest().some(tool => tool.name === 'plugin_own_plugin_calculate')).toBe(true)
     expect((await pluginCatalogue('alice', [allowed.allowedTools]))[0].available).toBe(true)
     expect((await pluginCatalogue('alice', [denied.allowedTools]))[0].available).toBe(false)
+  })
+
+  it('keeps published plugin toolkits restricted for the built-in developer while allowing selected management packages', async () => {
+    await published('alice')
+    const response = await app.inject('/toolkits?agentId=builtin%3Adeveloper')
+    expect(response.statusCode).toBe(200)
+    expect(response.json().data.toolkits).toContainEqual(expect.objectContaining({ id: 'agent-management', available: true }))
+    expect(response.json().data.toolkits).toContainEqual(expect.objectContaining({ id: pluginToolkitId('own-plugin', 1), available: false }))
+    expect((await pluginCatalogue('alice', [AGENT_MANAGEMENT_TOOLS]))[0].available).toBe(false)
   })
 
   it('accepts owned published plugin names and rejects other-tenant, draft-only and forged names in create/update', async () => {

@@ -4,6 +4,7 @@ import { AgentConfigurationConflict, agentConfigurationRevision } from '../stora
 import { isDefaultTool } from '../tools/tool-exposure.js'
 import { normalizeToolName, type ToolProfile } from '../tools/tool-profile.js'
 import { PLUGIN_MANAGEMENT_TOOLS } from '../tools/toolkits.js'
+import { BUILTIN_DEVELOPER_AGENT_ID, BUILTIN_DEVELOPER_AGENT_NAME, getBuiltinAgent } from './builtin-agents.js'
 
 const names = z.array(z.string().trim().min(1)).transform(values => [...new Set(values)])
 export const agentIdSchema = z.string().trim().min(1, 'Agent ID 不能为空')
@@ -56,16 +57,31 @@ export class AgentManagementService {
   constructor(private readonly store: AgentManagementStore = new SQLiteAgentStore(),
     private readonly defaults: () => Promise<string[]> = recommendedAgentTools) {}
 
-  list(tenantId: string): Promise<Agent[]> { return this.store.list(tenantId) }
+  async list(tenantId: string): Promise<Agent[]> {
+    const [builtin, stored] = await Promise.all([
+      getBuiltinAgent(BUILTIN_DEVELOPER_AGENT_ID, tenantId, this.defaults),
+      this.store.list(tenantId),
+    ])
+    return [...(builtin ? [builtin] : []), ...stored.filter(agent => agent.id !== BUILTIN_DEVELOPER_AGENT_ID)]
+  }
 
   async get(tenantId: string, rawId: unknown): Promise<Agent> {
     const id = agentIdSchema.parse(rawId)
-    const agent = await this.store.getById(id, tenantId)
+    const agent = await getBuiltinAgent(id, tenantId, this.defaults) ?? await this.store.getById(id, tenantId)
     if (!agent) throw new AgentManagementError(40400, `Agent "${id}" 不存在；请使用 agent_list 返回的完整 ID`)
     return agent
   }
 
+  private assertWritable(id: string): void {
+    if (id === BUILTIN_DEVELOPER_AGENT_ID) {
+      throw new AgentManagementError(40301, `内置${BUILTIN_DEVELOPER_AGENT_NAME}为只读配置，不能修改或删除`)
+    }
+  }
+
   private async assertAvailableName(tenantId: string, name: string, ownId?: string): Promise<void> {
+    if (name === BUILTIN_DEVELOPER_AGENT_NAME) {
+      throw new AgentManagementError(40900, `已存在同名内置 Agent "${name}" (${BUILTIN_DEVELOPER_AGENT_ID})；请使用其他名称`)
+    }
     const collision = (await this.store.list(tenantId)).find(agent => agent.name === name && agent.id !== ownId)
     if (collision) throw new AgentManagementError(40900, `已存在同名 Agent "${name}" (${collision.id})；请明确更新该 ID 或使用其他名称`)
   }
@@ -91,6 +107,7 @@ export class AgentManagementService {
   async prepareUpdate(tenantId: string, rawId: unknown, rawInput: unknown): Promise<PreparedAgentMutation & { action: 'update' }> {
     const input = agentUpdateSchema.parse(rawInput)
     const before = await this.get(tenantId, rawId)
+    this.assertWritable(before.id)
     if (input.name !== undefined) await this.assertAvailableName(tenantId, input.name, before.id)
     await this.assertPluginTools(tenantId, input.allowedTools)
     return { version: 1, action: 'update', tenantId, id: before.id, input, before, revision: agentConfigurationRevision(before) }
@@ -98,10 +115,12 @@ export class AgentManagementService {
 
   async prepareDelete(tenantId: string, rawId: unknown): Promise<PreparedAgentMutation & { action: 'delete' }> {
     const before = await this.get(tenantId, rawId)
+    this.assertWritable(before.id)
     return { version: 1, action: 'delete', tenantId, id: before.id, before, revision: agentConfigurationRevision(before) }
   }
 
   async apply(operation: PreparedAgentMutation): Promise<AgentChange> {
+    if (operation.action !== 'create') this.assertWritable(operation.id)
     if (operation.action === 'create') {
       await this.assertPluginTools(operation.tenantId, operation.input.allowedTools)
       const agent = await this.store.create(operation.tenantId, operation.input)

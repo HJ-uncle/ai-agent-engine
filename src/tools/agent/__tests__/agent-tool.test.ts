@@ -69,6 +69,7 @@ async function confirmed(name: string, args: Record<string, unknown>): Promise<T
   return byName(name).execute(args, approved(name, args, waiting))
 }
 const seed = (name = 'Existing', tenantId = 'test-tenant') => manager.create(tenantId, { name, allowedTools: ['read_file'] })
+const storedAgents = async (tenantId: string) => (await manager.list(tenantId)).filter(agent => !agent.builtIn)
 
 describe('Agent management session full access', () => {
   it('persists create, update and delete without parking an approval in the selected session', async () => {
@@ -87,7 +88,7 @@ describe('Agent management session full access', () => {
 
     const deleted = await byName('agent_delete').execute({ id: agentId }, ctx())
     expect(deleted, deleted.output).toMatchObject({ success: true, metadata: { agentChange: { action: 'delete', id: agentId } } })
-    expect(await manager.list('test-tenant')).toEqual([])
+    expect(await storedAgents('test-tenant')).toEqual([])
   })
 
   it('does not authorize another session or the same session ID in another tenant', async () => {
@@ -95,7 +96,7 @@ describe('Agent management session full access', () => {
     for (const other of [{ ...ctx(), sessionId: 'session-b' }, { ...ctx(), tenantId: 'other' }]) {
       const waiting = await byName('agent_create').execute({ name: 'Needs separate authorization', allowedTools: [] }, other)
       expect(waiting).toMatchObject({ success: false, status: 'waiting', needsConfirmation: true })
-      expect(await manager.list(other.tenantId)).toEqual([])
+      expect(await storedAgents(other.tenantId)).toEqual([])
     }
   })
 
@@ -134,7 +135,7 @@ describe('Agent management session full access', () => {
     const denied = await byName('agent_delete').execute({ id: foreign.id }, ctx())
     expect(denied).toMatchObject({ success: false, status: 'failed', metadata: { code: 40400 } })
     expect(denied.pendingAction).toBeUndefined()
-    expect(await manager.list('test-tenant')).toEqual([])
+    expect(await storedAgents('test-tenant')).toEqual([])
     expect((await manager.get('other', foreign.id)).name).toBe('Foreign')
   })
 })
@@ -170,7 +171,7 @@ describe('Agent management permissions and durable approval', () => {
     expect(tools.map(tool => tool.name)).toEqual(['agent_list', 'agent_get', 'agent_create', 'agent_update', 'agent_delete'])
     const result = await byName('agent_create').execute({ name: 'Unapproved', confirmed: true }, ctx())
     expect(result.success).toBe(false)
-    expect(await manager.list('test-tenant')).toEqual([])
+    expect(await storedAgents('test-tenant')).toEqual([])
   })
 
   it('requires real pending metadata, the exact call ID, exact args and tenant', async () => {
@@ -181,7 +182,7 @@ describe('Agent management permissions and durable approval', () => {
     expect((await byName('agent_create').execute(args, { ...authentic, resumeToolCall: undefined })).status).toBe('failed')
     expect((await byName('agent_create').execute({ ...args, name: 'Changed' }, authentic)).status).toBe('failed')
     expect((await byName('agent_create').execute(args, { ...authentic, tenantId: 'other' })).status).toBe('failed')
-    expect(await manager.list('test-tenant')).toEqual([])
+    expect(await storedAgents('test-tenant')).toEqual([])
   })
 
   it('uses a genuine batch pending record and resumes the original call after serialization', async () => {
@@ -194,12 +195,12 @@ describe('Agent management permissions and durable approval', () => {
     const item = { call: { id: 'call-1', name: 'agent_create', args: { name: 'Durable', allowedTools: [] } }, messageId: 'message-1' }
     const batch = await executeToolBatch([item], context)
     expect(batch.pending).toMatchObject({ toolCallId: 'call-1', toolName: 'agent_create', kind: 'permission', status: 'pending' })
-    expect(await manager.list('test-tenant')).toEqual([])
+    expect(await storedAgents('test-tenant')).toEqual([])
     const durable = JSON.parse(JSON.stringify(batch.pending)) as Pending
     const result = await executeRegisteredTool(item, { ...context, approvedToolCallId: durable.toolCallId,
       resumeToolCall: { toolCall: item.call, decision: 'approved', pendingAction: durable.pendingAction } })
     expect(result).toMatchObject({ success: true, metadata: { agentChange: { action: 'create' } } })
-    expect(await manager.list('test-tenant')).toHaveLength(1)
+    expect(await storedAgents('test-tenant')).toHaveLength(1)
   })
 
   it('reopens the durable waiting run and resumes its frozen operation once through a fresh tool service', async () => {
@@ -224,7 +225,7 @@ describe('Agent management permissions and durable approval', () => {
         pendingAction: accepted.pending.pendingAction as NonNullable<ToolResult['pendingAction']> } })
     expect(result).toMatchObject({ success: true, metadata: { agentChange: { action: 'create', agent: { allowedTools: ['read_file', 'write_file'] } } } })
     expect((await runs.answer('test-tenant', 'test-session', run.runId, 'call-1', 'call-1', 'agent_create', 'approved')).duplicate).toBe(true)
-    expect(await manager.list('test-tenant')).toHaveLength(1)
+    expect(await storedAgents('test-tenant')).toHaveLength(1)
   })
 
   it.each(['agent_update', 'agent_delete'])('%s rejects model-supplied confirmed:true', async name => {
@@ -251,7 +252,7 @@ describe('Agent management permissions and durable approval', () => {
   it('closes the exported legacy pending-action bypass', async () => {
     const result = await executePendingAgentAction({ type: 'agent_create', input: { name: 'Bypass' } }, ctx())
     expect(result.status).toBe('failed')
-    expect(await manager.list('test-tenant')).toEqual([])
+    expect(await storedAgents('test-tenant')).toEqual([])
   })
 
   it.each([
@@ -264,7 +265,7 @@ describe('Agent management permissions and durable approval', () => {
     expect(tool).toMatchObject({ success: false, status: 'failed', metadata: { code: 40001 } })
     expect(rest.code).toBe(40001)
     expect(rest.message).toBe(tool.output)
-    expect(await manager.list('test-tenant')).toEqual([])
+    expect(await storedAgents('test-tenant')).toEqual([])
   })
 
   it('retains omitted permissions during update and clears only explicit empty bindings', async () => {
@@ -330,11 +331,26 @@ describe('Agent management permissions and durable approval', () => {
     const agent = await seed()
     const result = await confirmed('agent_delete', { id: agent.id })
     expect(result).toMatchObject({ success: true, metadata: { agentChange: { action: 'delete', id: agent.id } } })
-    expect(await manager.list('test-tenant')).toEqual([])
+    expect(await storedAgents('test-tenant')).toEqual([])
   })
 })
 
 describe('Agent REST contract', () => {
+  it('exposes the developer identity and refuses both REST and tool mutations', async () => {
+    const listed = (await app.inject({ method: 'GET', url: '/agents' })).json()
+    expect(listed.data).toEqual([expect.objectContaining({ id: 'builtin:developer', name: '开发助手', readOnly: true, builtIn: true })])
+    const detail = (await app.inject({ method: 'GET', url: '/agents/builtin%3Adeveloper' })).json()
+    expect(detail.data.allowedTools).toEqual(['read_file', 'write_file'])
+    for (const method of ['PUT', 'DELETE'] as const) {
+      const response = (await app.inject({ method, url: '/agents/builtin%3Adeveloper', payload: method === 'PUT' ? { description: 'Override' } : undefined })).json()
+      expect(response).toMatchObject({ code: 40301 })
+      expect((await byName(method === 'PUT' ? 'agent_update' : 'agent_delete').execute({ id: 'builtin:developer', ...(method === 'PUT' ? { description: 'Override' } : {}) }, ctx())).metadata).toMatchObject({ code: 40301 })
+    }
+    expect(JSON.parse((await byName('agent_get').execute({ id: 'builtin:developer' }, ctx())).output)).toMatchObject({ readonly: true, readOnly: true, builtIn: true })
+    expect((await app.inject({ method: 'POST', url: '/agents', payload: { name: '开发助手' } })).json().code).toBe(40900)
+    expect(await storedAgents('test-tenant')).toEqual([])
+  })
+
   it('canonicalizes legacy permission names and deduplicates the saved selection', async () => {
     const result = (await app.inject({ method: 'POST', url: '/agents', payload: { name: 'Canonical permissions',
       allowedTools: ['agent_do_create', 'agent_create', 'agent_do_update', 'agent_do_delete'] } })).json()

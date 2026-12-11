@@ -74,7 +74,7 @@ function mutationTool(action: AgentMutation, manager: AgentManagementService): T
   const name = `agent_${action}`
   return createApprovedMutationTool<PreparedAgentMutation>({
     name, displayName: `${labels[action]} Agent`,
-    description: `${labels[action]}持久化 Agent 配置。不要另调 do_*。`,
+    description: `${labels[action]}持久化 Agent 配置。内置主 Agent（builtin:developer）为只读，不可修改或删除。不要另调 do_*。`,
     parameters: { type: 'object', properties: {
       ...(action === 'create' ? {} : idProperties),
       ...(action === 'delete' ? {} : AGENT_CONFIG_PROPS),
@@ -96,9 +96,10 @@ export function createAgentTools(inlineAgents: InlineAgent[] = [], manager: Agen
   const all = async (ctx: AgentContext) => {
     const local = await manager.list(ctx.tenantId)
     const project = loadProjectAgents({ workspaceRoot: workspaceManager.getWorkingDirectory(ctx) }).agents
-    const localIds = new Set(local.map(agent => agent.id))
+    const localIds = new Set(local.filter(agent => !agent.builtIn).map(agent => agent.id))
+    const managedIds = new Set(local.map(agent => agent.id))
     const projectIds = new Set(project.map(agent => agent.id))
-    return { localIds, agents: [...local, ...project.filter(agent => !localIds.has(agent.id)), ...inlineAgents.filter(agent => !localIds.has(agent.id) && !projectIds.has(agent.id))] }
+    return { localIds, agents: [...local, ...project.filter(agent => !managedIds.has(agent.id) && !agent.id.startsWith('builtin:')), ...inlineAgents.filter(agent => !managedIds.has(agent.id) && !projectIds.has(agent.id) && !agent.id.startsWith('builtin:'))] }
   }
   return [
     {

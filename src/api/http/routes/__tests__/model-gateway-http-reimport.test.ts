@@ -8,6 +8,9 @@ import { modelGatewayRoutes } from '../model-gateways.js'
 import { modelsRoutes } from '../models.js'
 import { parseModelGatewayDocument, ModelGatewayError } from '../../../../core/model-gateways/contract.js'
 import { decrypt } from '../../../../utils/encryption.js'
+import { configureInstanceToken } from '../../../../auth/instance-token.js'
+import { configureDesktopOwnership } from '../../desktop-ownership.js'
+import { ModelGatewayStore, resolveModelGatewayCredential } from '../../../../storage/models/model-gateways.js'
 
 vi.hoisted(() => { process.env.ENCRYPTION_KEY = '2b'.repeat(32) })
 const gatewayLookup = vi.hoisted(() => vi.fn<(host: string, options: { all: true; verbatim: true }) => Promise<Array<{ address: string; family: number }>>>())
@@ -118,6 +121,80 @@ describe.each(['file', 'sqlite'])('HTTP gateway import (%s)', backend => {
     vi.stubEnv('AETHER_DESKTOP_OWNED', '0')
     const remote = await app.inject({ method: 'POST', url, payload: body() })
     expect(remote.statusCode).toBe(400)
+  })
+})
+
+describe.each(['file', 'sqlite'])('Codex gateway credential storage (%s)', backend => {
+  const apiKey = '  synthetic Codex API Key  '
+  const headerValue = 'synthetic private header'
+  const instanceToken = 'synthetic desktop instance token'
+  const codexGateway = { key: 'codex-work', name: gateway.name, apiFormat: gateway.apiFormat, baseUrl: 'https://gateway.invalid/v1',
+    auth: { type: 'bearer', requiredHeaders: ['x-test-scope'] }, models: gateway.models }
+  const payload = { document: { ...body().document, gateways: [codexGateway] },
+    credentials: { 'codex-work': { apiKey, extraHeaders: { 'x-test-scope': headerValue } } } }
+  const ownedCodexHeaders = { 'x-aether-import-source': 'codex-toml', 'x-aether-instance-token': instanceToken }
+
+  beforeEach(async () => {
+    vi.stubEnv('AETHER_MODEL_STORE', backend)
+    configureInstanceToken(instanceToken)
+    configureDesktopOwnership(true, '127.0.0.1', false)
+    app = await openApp()
+  })
+  afterEach(() => {
+    configureInstanceToken('')
+    configureDesktopOwnership(false, undefined, false)
+  })
+
+  async function storedCredential(): Promise<string> {
+    if (backend === 'file') {
+      const doc = JSON.parse(fs.readFileSync(path.join(fixture, 'model-gateways.json'), 'utf8'))
+      return doc.secrets.values[doc.gateways[0].secretRef]
+    }
+    const result = await getDb().execute('SELECT credentials FROM model_gateways')
+    return result.rows[0].credentials as string
+  }
+
+  it('stores the exact Key in plaintext but not the headers, and reads it again after reopening', async () => {
+    const imported = await app.inject({ method: 'POST', url, headers: ownedCodexHeaders, payload })
+    expect(imported.statusCode, imported.json().message).toBe(200)
+    expect(imported.body.includes(apiKey.trim()) || imported.body.includes(headerValue)).toBe(false)
+    const original = await storedCredential()
+    const saved = JSON.parse(original)
+    expect(saved.apiKey === apiKey).toBe(true)
+    expect(original.includes(headerValue)).toBe(false)
+    expect(JSON.parse(decrypt(saved.encryptedHeaders))).toEqual({ 'x-test-scope': headerValue })
+
+    await app.close()
+    await closeDb()
+    app = await openApp()
+    const list = await app.inject({ method: 'GET', url: '/api/v1/model-gateways/models' })
+    expect(list.statusCode).toBe(200)
+    expect(list.body.includes(apiKey.trim()) || list.body.includes(headerValue)).toBe(false)
+    const id = imported.json().data.gateways[0].created[0].id
+    expect(list.json().data[0]).toMatchObject({ id, modelId: 'preview' })
+    const store = new ModelGatewayStore()
+    const model = await store.getModelById(id, 'default')
+    if (!model) throw new Error('Saved gateway model is missing')
+    const resolved = await resolveModelGatewayCredential(store.store, model)
+    expect(resolved.apiKey === apiKey).toBe(true)
+    expect(resolved.extraHeaders).toEqual({ 'x-test-scope': headerValue })
+
+    const repeated = await app.inject({ method: 'POST', url, headers: ownedCodexHeaders, payload })
+    expect(repeated.statusCode, repeated.json().message).toBe(200)
+    expect(repeated.json().data.gateways[0]).toMatchObject({ created: [], existing: [{ id, modelId: 'preview' }],
+      revision: imported.json().data.gateways[0].revision })
+    expect((await storedCredential()) === original).toBe(true)
+  })
+
+  it.each(['standalone engine', 'native gateway import', 'missing instance token'])('keeps the whole credential encrypted for %s', async source => {
+    if (source === 'standalone engine') configureDesktopOwnership(false, '127.0.0.1', false)
+    const headers = source === 'native gateway import' ? { 'x-aether-instance-token': instanceToken }
+      : source === 'missing instance token' ? { 'x-aether-import-source': 'codex-toml' } : ownedCodexHeaders
+    const imported = await app.inject({ method: 'POST', url, headers, payload })
+    expect(imported.statusCode, imported.json().message).toBe(200)
+    const stored = await storedCredential()
+    expect(stored.includes(apiKey.trim()) || stored.includes(headerValue)).toBe(false)
+    expect(JSON.parse(decrypt(stored)).apiKey === apiKey.trim()).toBe(true)
   })
 })
 

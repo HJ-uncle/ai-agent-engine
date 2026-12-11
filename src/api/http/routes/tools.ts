@@ -6,6 +6,7 @@ import { skillsRegistry } from '../../../skills/index.js'
 import { SQLiteAgentStore } from '../../../storage/agent/index.js'
 import { toolSource } from '../../../core/runtime-capabilities.js'
 import { recommendedAgentTools } from '../../../core/agent-management.js'
+import { resolveMainAgent, mainAgentToolkitTools } from '../../../core/builtin-agents.js'
 import { SessionStore } from '../../../storage/session/index.js'
 import { TOOLKIT_CATALOGUE, assertToolkitPermissions } from '../../../tools/toolkits.js'
 import type { AuthContext } from '../../../auth/types.js'
@@ -34,14 +35,14 @@ export async function toolRoutes(fastify: FastifyInstance) {
     const workspace = captureWorkspaceRouteBinding(request)
     const binding = request.query.sessionId ? await new SessionStore().getBinding(request.query.sessionId, tenantId) : undefined
     const agentId = binding ? binding.agentId : request.query.agentId
-    const agent = agentId ? await agentStore.getById(agentId, tenantId) : undefined
+    const agent = agentId ? await resolveMainAgent(agentId, tenantId, () => recommendedAgentTools(), agentStore) : undefined
     const canManageSkills = process.env.AUTH_ENABLED === 'false' && (!auth || auth.method === 'none') ||
       auth?.roles?.some(role => role === 'admin' || role === 'skill-manager') === true
     const builtin = TOOLKIT_CATALOGUE.map(toolkit => {
       let reason: string | undefined
       if (agentId && !agent) reason = '绑定的 Agent 已不可用，请重新选择'
       else {
-        try { assertToolkitPermissions([toolkit.id], agent?.allowedTools) }
+        try { assertToolkitPermissions([toolkit.id], mainAgentToolkitTools(agent, 'general', [toolkit.id])) }
         catch (error) { reason = error instanceof Error ? error.message : String(error) }
       }
       if (!reason && toolkit.id === 'skill-management' && !canManageSkills) reason = '需要技能管理权限'
@@ -55,7 +56,7 @@ export async function toolRoutes(fastify: FastifyInstance) {
       }
       return { ...toolkit, available: !reason, ...(reason ? { reason } : {}) }
     })
-    const plugins = await pluginCatalogue(tenantId, [agent?.allowedTools])
+    const plugins = await pluginCatalogue(tenantId, [mainAgentToolkitTools(agent, 'general', [])])
     assertWorkspaceRouteBinding(workspace)
     return reply.send(success({ toolkits: [...builtin, ...plugins.map(plugin => agentId && !agent ? { ...plugin, available: false, reason: '绑定的 Agent 已不可用，请重新选择' } : plugin)] }))
   })
@@ -73,7 +74,7 @@ export async function toolRoutes(fastify: FastifyInstance) {
     let allowedMcpServers: string[] | null = null
     let agentAvailable = !agentId
     if (agentId) {
-      const agent = await agentStore.getById(agentId, tenantId)
+      const agent = await resolveMainAgent(agentId, tenantId, () => recommendedAgentTools(toolProfile), agentStore)
       if (agent) {
         agentAvailable = true
         allowedTools = agent.allowedTools
@@ -114,7 +115,7 @@ export async function toolRoutes(fastify: FastifyInstance) {
     let allowedMcpServers: string[] | null = null
     let agentAvailable = !agentId
     if (agentId) {
-      const agent = await agentStore.getById(agentId, tenantId)
+      const agent = await resolveMainAgent(agentId, tenantId, () => recommendedAgentTools(toolProfile), agentStore)
       if (agent) {
         agentAvailable = true
         allowedTools = agent.allowedTools

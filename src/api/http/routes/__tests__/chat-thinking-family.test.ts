@@ -65,6 +65,51 @@ afterEach(async () => {
   fs.rmSync(directory, { recursive: true, force: true, maxRetries: 10, retryDelay: 30 })
 })
 
+it('sends the bound developer role in the upstream system message on first and later turns', async () => {
+  const model = 'developer-role-fixture'
+  const defaultIdentity = 'FIXTURE_TENANT_DEFAULT_IDENTITY'
+  const developerIdentity = 'Aether 的开发助手'
+  await new ModelsStore().createModel({ tenantId: 'default', provider: 'anthropic', modelId: model,
+    apiKey: 'synthetic-fixture-key', baseUrl: endpoint, isEnabled: true,
+    capabilities: { thinking: false, contextWindow: 128000 } })
+  const { tenantConfigStore } = await import('../../../../storage/sqlite/tenant-config.js')
+  await tenantConfigStore.set('default', 'default_identity', defaultIdentity)
+
+  const send = async (sessionId: string, message: string, agentId?: string) => {
+    const start = requests.length
+    const response = await app.inject({ method: 'POST', url: '/chat',
+      headers: { 'x-aether-tool-profile': 'general', 'x-aether-run-lifetime': 'durable' },
+      payload: { sessionId, message, agentId, model, workspacePaths: [directory],
+        memoryScope: 'off', skills: [], mcpServers: [], knowledgeBases: [] } })
+    expect(response.statusCode).toBe(200)
+    expect(response.body.includes('Hello.'), 'synthetic upstream reply').toBe(true)
+    const system = requests.slice(start).find(request => request.stream === true && request.model === model)?.system
+    return typeof system === 'string' ? system : Array.isArray(system)
+      ? (system as Array<{ text?: string }>).map(block => block.text ?? '').join('\n') : ''
+  }
+
+  const developerSections = ['一、先分清用户要什么', '二、按风险决定查多深', '三、按实际能力使用工具', '四、按证据交付']
+  const developerGuidance = ['只读取证，不改文件', '低风险：', '中风险：', '高风险：', '停止扩查', '工具被拒绝，不换入口绕过', '命令已启动不等于执行结束']
+  const ordinary = await send('ordinary-role', '你是谁？')
+  expect(ordinary.includes(defaultIdentity), 'tenant default identity').toBe(true)
+  expect(ordinary.includes(developerIdentity), 'developer identity absent from the default session').toBe(false)
+  for (const section of developerSections) {
+    expect(ordinary.includes(section), `default session: no developer section ${section}`).toBe(false)
+  }
+  const first = await send('developer-role', '你是谁？', 'builtin:developer')
+  const continued = await send('developer-role', '你可以做什么？')
+  for (const [turn, prompt] of [['first', first], ['continued', continued]]) {
+    expect(prompt.includes(developerIdentity), `${turn}: bound developer identity`).toBe(true)
+    expect(prompt.includes(defaultIdentity), `${turn}: no conflicting default identity`).toBe(false)
+    for (const capability of ['读代码', '查问题', '改功能', '审查', '验证']) {
+      expect(prompt.includes(capability), `${turn}: developer capability ${capability}`).toBe(true)
+    }
+    for (const guidance of [...developerSections, ...developerGuidance]) {
+      expect(prompt.includes(guidance), `${turn}: developer guidance ${guidance}`).toBe(true)
+    }
+  }
+})
+
 describe('chat thinking family on an Aliyun Anthropic endpoint', () => {
   it.each([
     { model: 'deepseek-v4.1-flash-1017', provider: 'deepseek', thinkingMode: 'low' as const, expected: { output_config: { effort: 'low' } } },

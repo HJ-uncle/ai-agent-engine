@@ -1,6 +1,8 @@
 import type { FastifyInstance, FastifyRequest } from 'fastify'
 import { SessionStore } from '../../../storage/session/index.js'
 import { SQLiteAgentStore } from '../../../storage/agent/index.js'
+import { resolveMainAgent } from '../../../core/builtin-agents.js'
+import { recommendedAgentTools } from '../../../core/agent-management.js'
 import { success, fail } from '../response.js'
 import { getSessionToolkits } from '../../../storage/session/toolkits.js'
 
@@ -40,7 +42,7 @@ export async function sessionRoutes(fastify: FastifyInstance) {
     let agent = null
     if (binding.agentId) {
       try {
-        agent = await agentStore.getById(binding.agentId, tenantId)
+        agent = await resolveMainAgent(binding.agentId, tenantId, () => recommendedAgentTools(), agentStore)
       } catch {
         // agent 已被删除，返回 null
       }

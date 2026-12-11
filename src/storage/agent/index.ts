@@ -21,6 +21,8 @@ export interface Agent {
   allowedTools: string[]
   /** Project-scoped templates default to read-only; persisted DB agents omit this legacy field. */
   readOnly?: boolean
+  /** Server-owned primary Agent identity, not a database or child-role template. */
+  builtIn?: boolean
   createdAt: number
   updatedAt: number
 }

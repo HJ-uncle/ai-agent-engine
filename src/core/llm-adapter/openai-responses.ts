@@ -4,17 +4,20 @@ import { isIP } from 'node:net'
 import { lookup } from 'node:dns/promises'
 import type { Response as ResponsesResponse, ResponseCreateParamsNonStreaming, ResponseCreateParamsStreaming, ResponseInputImage, ResponseInputItem, ResponseInputText, ResponseStreamEvent } from 'openai/resources/responses/responses'
 import type { Fetch } from 'openai/core'
+import { _iterSSEMessages } from 'openai/streaming'
 import { getDefaultSecurityMode, setSecurityMode } from '../../security/policy-engine.js'
 import { requestContextMessages } from './request-context.js'
 import { observeRequest, observeStreamRequest, openAIUsage, openAIUsageSnapshot, openAIUsageFromSnapshot, parseOutputTokenLimitError, prepareRequestContext, type OpenAIUsageSnapshot } from './request-attempt.js'
 import { mergeRawUsageObservation, rawOpenAIResponsesUsage } from './cache-diagnostics.js'
 import { preserveProviderStreamErrors } from './anthropic-stream-error.js'
+import { DataInspectionError, inspectionPayload } from './data-inspection.js'
 import { isAbortError } from '../utils/abort.js'
 import { estimateTokens } from '../utils/tokens.js'
 import { modelMessageContent } from '../utils/model-context.js'
 import { imageDimensionsDescription, imageToolPayload, imageVersionDescription } from '../utils/multimodal-context.js'
 import { browserSnapshotImageText } from '../utils/browser-output.js'
 import { applyChatExtraParams } from '../model-capabilities/overrides.js'
+import { redactGatewayApiKey } from '../model-gateways/contract.js'
 import type { Message, ProviderReasoningReplay, ResponsesReasoningItem } from '../agent-context/index.js'
 import type { LLMAdapter, LLMAdapterOptions, LLMResponse, LLMStreamChunk } from './types.js'
 
@@ -294,9 +297,9 @@ async function assertPrivatePlaintext(url: URL): Promise<void> {
   if (!addresses.length || addresses.some(item => !privateAddress(item.address))) throw new Error('Responses 明文网关只允许回环或私有网络地址，请改用 HTTPS。')
 }
 
-function sanitizeGatewayErrorDetail(value: unknown, maxLength = 500): string | undefined {
+function sanitizeGatewayErrorDetail(value: unknown, apiKey: string | undefined, maxLength = 500): string | undefined {
   if (typeof value !== 'string') return undefined
-  const collapsed = value
+  const collapsed = redactGatewayApiKey(value, apiKey)
     .replace(/[\r\n\t]+/g, ' ')
     .replace(/\bBearer\s+[A-Za-z0-9._~+/=-]{8,}/gi, 'Bearer [redacted]')
     .replace(/\b(?:sk|rk|pk|ak)-[A-Za-z0-9_-]{12,}\b/g, '[redacted]')
@@ -307,10 +310,10 @@ function sanitizeGatewayErrorDetail(value: unknown, maxLength = 500): string | u
   return collapsed.length > maxLength ? `${collapsed.slice(0, maxLength - 3)}...` : collapsed
 }
 
-function buildResponsesGatewayError(errorLike: unknown, fallback: string): Error {
+function buildResponsesGatewayError(errorLike: unknown, fallback: string, apiKey?: string): Error {
   const record = errorLike && typeof errorLike === 'object' ? errorLike as { code?: unknown; message?: unknown; type?: unknown } : undefined
-  const code = sanitizeGatewayErrorDetail(record?.code ?? record?.type, 80)
-  const message = sanitizeGatewayErrorDetail(record?.message, 500)
+  const code = sanitizeGatewayErrorDetail(record?.code ?? record?.type, apiKey, 80)
+  const message = sanitizeGatewayErrorDetail(record?.message, apiKey)
   const text = code && message
     ? `Responses gateway failed (${code}): ${message}`
     : message
@@ -319,6 +322,60 @@ function buildResponsesGatewayError(errorLike: unknown, fallback: string): Error
         ? `Responses gateway failed (${code}).`
         : fallback
   return Object.assign(new Error(text), code ? { providerErrorCode: code } : {})
+}
+
+function parseResponsesJson<T>(text: string, errorMessage: string): T {
+  try {
+    return JSON.parse(text) as T
+  } catch {
+    throw new SyntaxError(errorMessage)
+  }
+}
+
+async function* readResponsesEvents(
+  response: Awaited<ReturnType<Fetch>>, controller: AbortController, apiKey?: string,
+): AsyncGenerator<ResponseStreamEvent> {
+  try {
+    for await (const frame of _iterSSEMessages(response, controller)) {
+      if (frame.data.startsWith('[DONE]')) return
+      const payload = parseResponsesJson<{ type?: string; error?: unknown } | null>(frame.data, 'Responses gateway sent an invalid JSON event.')
+      if (frame.event === 'error' || payload?.error) {
+        const requestId = response.headers.get('request-id') ?? response.headers.get('x-request-id')
+        throw inspectionPayload(payload, requestId) ?? buildResponsesGatewayError(payload?.error ?? payload, 'Responses gateway reported an error event.', apiKey)
+      }
+      if (!payload || typeof payload.type !== 'string' || (frame.event && !/^(?:response|transcript)\./.test(frame.event))) continue
+      const event = payload as ResponseStreamEvent
+      if (event.type === 'response.failed') {
+        throw buildResponsesGatewayError(event.response?.error, 'Responses gateway reported a failed response.', apiKey)
+      }
+      if (event.type === 'error') {
+        throw buildResponsesGatewayError(event, 'Responses gateway reported an error event.', apiKey)
+      }
+      yield event
+    }
+  } finally {
+    controller.abort()
+  }
+}
+
+function redactResponsesFailure(error: unknown, apiKey?: string): unknown {
+  if (typeof error === 'string') return redactGatewayApiKey(error, apiKey)
+  if (!(error instanceof Error)) return error
+  if (error instanceof DataInspectionError && error.providerRequestId &&
+    redactGatewayApiKey(error.providerRequestId, apiKey) !== error.providerRequestId) {
+    return new DataInspectionError(error.direction)
+  }
+  const message = redactGatewayApiKey(error.message, apiKey)
+  if (error instanceof OpenAI.APIConnectionError) {
+    if (!(error.cause instanceof Error)) return message === error.message ? error : new OpenAI.APIConnectionError({ message })
+    const cause = redactGatewayApiKey(error.cause.message, apiKey)
+    return cause === error.cause.message && message === error.message ? error : new OpenAI.APIConnectionError({ message, cause: new Error(cause) })
+  }
+  if (error instanceof OpenAI.APIError) {
+    return Object.assign(new Error(message), { name: error.name, status: error.status,
+      code: typeof error.code === 'string' ? redactGatewayApiKey(error.code, apiKey) : undefined })
+  }
+  return message === error.message ? error : Object.assign(new Error(message), { name: error.name })
 }
 
 const MAX_REJECTED_RESPONSES_ROUTES = 256
@@ -476,7 +533,16 @@ export class OpenAIResponsesAdapter implements LLMAdapter {
     return assertPrivatePlaintext(url).then(() => guardedHttp(url.href, { tenantId: 'default', sessionId: 'model-gateway' }, 'model-gateway', {
       method: init.method, headers: Object.fromEntries(new Headers(init.headers)), body: typeof init.body === 'string' ? init.body : undefined,
       signal: init.signal ?? undefined, timeoutMs: 0, overridePolicyTimeout: true, followRedirects: false, stream,
-    })).then(response => preserveProviderStreamErrors(response, 'openai', init.signal))
+    })).then(async response => {
+      if (response.ok) return preserveProviderStreamErrors(response, 'openai', init.signal)
+      const headers = new Headers()
+      response.headers.forEach((value, name) => headers.set(name, redactGatewayApiKey(value, this.apiKey)))
+      headers.delete('content-length')
+      const body = response.body ? await response.text().catch(error => error instanceof Error ? error.message : 'Unable to read gateway error') : null
+      return new Response(body === null ? null : redactGatewayApiKey(body, this.apiKey), {
+        status: response.status, statusText: redactGatewayApiKey(response.statusText, this.apiKey), headers,
+      })
+    })
   }
 
   private request(
@@ -567,12 +633,14 @@ export class OpenAIResponsesAdapter implements LLMAdapter {
       let rawResponse: ResponsesResponse | undefined
       try {
         return await observeRequest(async () => {
-          const response = await this.client.responses.create(params as ResponseCreateParamsNonStreaming, { signal: options?.signal })
+          const http = await this.client.responses.create(params as ResponseCreateParamsNonStreaming, { signal: options?.signal }).asResponse()
+          const response = parseResponsesJson<ResponsesResponse | null>(await http.text(), 'Responses gateway returned invalid JSON.')
+          const failure = 'Responses gateway returned an unsuccessful terminal status.'
+          if (!response || typeof response !== 'object' || Array.isArray(response)) throw new Error(failure)
+          if (response.status === 'failed' || response.error) throw buildResponsesGatewayError(response.error, failure, this.apiKey)
           rawResponse = response
           const result = responseToLLM(response, replayRoute)
-          if (result.finishReason === 'error') {
-            throw buildResponsesGatewayError(response.error, 'Responses gateway returned an unsuccessful terminal status.')
-          }
+          if (result.finishReason === 'error') throw new Error(failure)
           return result
         }, requestContext, this.provider, params.model, result => openAIUsageFromSnapshot(responsesUsage(rawResponse?.usage ?? (result as unknown as { usage?: unknown }).usage)), {
           wire: {
@@ -589,7 +657,7 @@ export class OpenAIResponsesAdapter implements LLMAdapter {
           }),
         })
       } catch (error) {
-        if (options?.signal?.aborted || isAbortError(error, options?.signal)) throw error
+        if (options?.signal?.aborted || isAbortError(error, options?.signal)) throw redactResponsesFailure(error, this.apiKey)
         if (!clampedOutputTokens) {
           const limit = parseOutputTokenLimitError(error, params.max_output_tokens)
           if (limit !== undefined) {
@@ -604,7 +672,7 @@ export class OpenAIResponsesAdapter implements LLMAdapter {
           rememberRejectedResponsesParam(this.baseUrl, params.model, bad)
           continue
         }
-        throw error
+        throw redactResponsesFailure(error, this.apiKey)
       }
     }
     throw new Error('Responses gateway returned an unsuccessful terminal status.')
@@ -619,18 +687,10 @@ export class OpenAIResponsesAdapter implements LLMAdapter {
       let emitted = false
       try {
         const observed = await observeStreamRequest(async () => {
-          const sdkStream = await this.client.responses.create(params as ResponseCreateParamsStreaming, { signal: options?.signal })
-          return (async function* () {
-            for await (const event of sdkStream) {
-              if (event.type === 'response.failed') {
-                throw buildResponsesGatewayError(event.response?.error, 'Responses gateway reported a failed response.')
-              }
-              if (event.type === 'error') {
-                throw buildResponsesGatewayError({ code: event.code, message: event.message }, 'Responses gateway reported an error event.')
-              }
-              yield event
-            }
-          })()
+          const controller = new AbortController()
+          const signal = options?.signal ? AbortSignal.any([options.signal, controller.signal]) : controller.signal
+          const response = await this.client.responses.create(params as ResponseCreateParamsStreaming, { signal }).asResponse()
+          return readResponsesEvents(response, controller, this.apiKey)
         },
           requestContext, this.provider, params.model, event => 'response' in event && event.response ? openAIUsageFromSnapshot(responsesUsage(event.response.usage)) : undefined,
           event => ['response.completed', 'response.incomplete'].includes(event.type), {
@@ -759,7 +819,7 @@ export class OpenAIResponsesAdapter implements LLMAdapter {
         yield { done: true, finishReason: terminal, ...usage, model, ...(providerReasoning ? { providerReasoning } : {}) }
         return
       } catch (error) {
-        if (options?.signal?.aborted || isAbortError(error, options?.signal)) throw error
+        if (options?.signal?.aborted || isAbortError(error, options?.signal)) throw redactResponsesFailure(error, this.apiKey)
         if (!emitted) {
           if (!clampedOutputTokens) {
             const limit = parseOutputTokenLimitError(error, params.max_output_tokens)
@@ -776,7 +836,7 @@ export class OpenAIResponsesAdapter implements LLMAdapter {
             continue
           }
         }
-        throw error
+        throw redactResponsesFailure(error, this.apiKey)
       }
     }
   }

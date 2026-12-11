@@ -47,12 +47,13 @@ import { buildOfficeExecutionPrompt } from '../../../core/office-prompt.js'
 import { buildWorkspaceDownloadPrompt } from '../../../core/workspace-download-prompt.js'
 import { getRequestToolProfile, getRequestRunLifetime } from '../tool-profile.js'
 import { createToolRegistry } from '../../../tools/registry-factory.js'
-import { assertToolkitPermissions, normalizeToolkits, TOOLKIT_IDS } from '../../../tools/toolkits.js'
+import { assertToolkitPermissions, normalizeToolkits, TOOLKIT_IDS, toolkitToolNames } from '../../../tools/toolkits.js'
 import { normalizeToolName } from '../../../tools/tool-profile.js'
 import { forkLineageStore, type SessionForkOrigin } from '../../../storage/session/fork-lineage.js'
 import { getSessionToolkits } from '../../../storage/session/toolkits.js'
 import { resolveOSMMode } from '../../../core/osm.js'
 import { success, fail } from '../response.js'
+import { mainAgentToolkitTools } from '../../../core/builtin-agents.js'
 import { withHistoryLock, isSessionHistoryMutating } from '../../../storage/conversation/serialization.js'
 import { rootRunStore, type RootRun, type RootPending } from '../../../storage/root-runs/index.js'
 import { readPluginRootProvenance } from '../../../storage/root-admission/plugin-owner.js'
@@ -89,6 +90,8 @@ import { buildKnowledgeReadContext, knowledgeSearchQuery } from '../../../core/k
 import { prependBootstrapToSystemPrompt } from '../../../core/osm-bootstrap.js'
 import { getProjectContextBlock } from '../../../core/project-context.js'
 import { SQLiteAgentStore } from '../../../storage/agent/index.js'
+import { BUILTIN_DEVELOPER_AGENT_ID, resolveMainAgent } from '../../../core/builtin-agents.js'
+import { recommendedAgentTools } from '../../../core/agent-management.js'
 import { SessionStore } from '../../../storage/session/index.js'
 import { tenantConfigStore } from '../../../storage/sqlite/tenant-config.js'
 import { estimateTokens } from '../../../core/utils/tokens.js'
@@ -959,6 +962,8 @@ export async function chatRoutes(fastify: FastifyInstance, options: ChatRouteOpt
       effectiveAgentId = binding.agentId
     }
 
+    const usesBuiltinDeveloperIdentity = effectiveAgentId === BUILTIN_DEVELOPER_AGENT_ID
+
     // Apply agent configuration if provided
     let effectiveSystemPrompt = systemPrompt
     let effectiveModel: string | undefined = undefined
@@ -970,15 +975,15 @@ export async function chatRoutes(fastify: FastifyInstance, options: ChatRouteOpt
     // the request deliberately overrides the legacy RAG retrieval selection.
     let managementKnowledgeScope: readonly string[] | null = null
     let allowedTools: string[] | null = null
-    let toolkitAllowedTools: string[] | null = null
+    let toolkitAllowedTools: readonly string[] | null = null
 
     if (effectiveAgentId) {
       toolkitAllowedTools = []
       managementKnowledgeScope = []
-      const agent = await agentStore.getById(effectiveAgentId, tenantId)
+      const agent = await resolveMainAgent(effectiveAgentId, tenantId, () => recommendedAgentTools(toolProfile), agentStore)
       if (agent) {
         effectiveAgentName = agent.name
-        effectiveSystemPrompt = systemPrompt ?? agent.systemPrompt
+        effectiveSystemPrompt = usesBuiltinDeveloperIdentity ? agent.systemPrompt : systemPrompt ?? agent.systemPrompt
         effectiveModel = agent.model
         effectiveTemperature = agent.temperature
         allowedSkills = agent.skills
@@ -990,7 +995,7 @@ export async function chatRoutes(fastify: FastifyInstance, options: ChatRouteOpt
         //   []              = Agent 明确未选择任何工具，禁用全部
         //   ['tool_a', ...] = 只允许指定工具
         allowedTools = agent.allowedTools
-        toolkitAllowedTools = agent.allowedTools
+        toolkitAllowedTools = mainAgentToolkitTools(agent, toolProfile, selectedToolkits) ?? null
       } else {
         reqLogger.warn({ agentId }, 'Agent not found, falling back to defaults')
       }
@@ -998,10 +1003,10 @@ export async function chatRoutes(fastify: FastifyInstance, options: ChatRouteOpt
 
     // ── inlineAgent 兜底：当客户端未在 DB 注册 agent 但本地有自定义 agent 配置时 ─
     // 用 inlineAgent 提供的字段补齐 effectiveSystemPrompt / boundKnowledgeBases。
-    // 优先级：body.systemPrompt > agent.systemPrompt > inlineAgent.systemPrompt > 空
+    // 非内置角色的提示词优先级：body.systemPrompt > agent.systemPrompt > inlineAgent.systemPrompt > 空。
     // 关键约束：仅在对应"上层"字段为空时才生效，绝不覆盖 DB agent 已有配置。
     if (requestedInlineAgent) {
-      if (!effectiveSystemPrompt && requestedInlineAgent.systemPrompt) {
+      if (!usesBuiltinDeveloperIdentity && !effectiveSystemPrompt && requestedInlineAgent.systemPrompt) {
         effectiveSystemPrompt = requestedInlineAgent.systemPrompt
       }
       if ((!boundKnowledgeBases || boundKnowledgeBases.length === 0) &&
@@ -1032,12 +1037,15 @@ export async function chatRoutes(fastify: FastifyInstance, options: ChatRouteOpt
       allowedTools = requestedAllowedTools
       reqLogger.info({ count: requestedAllowedTools.length }, 'Request-level allowedTools whitelist applied')
     }
-    try { assertToolkitPermissions(selectedToolkits, toolkitAllowedTools, allowedTools) }
-    catch (error) { return reply.code(403).send(fail(40301, (error as Error).message)) }
+    try {
+      if (usesBuiltinDeveloperIdentity && toolProfile === 'general' && !Array.isArray(requestedAllowedTools)) {
+        allowedTools = [...(allowedTools ?? []), ...toolkitToolNames(selectedToolkits)]
+      }
+      assertToolkitPermissions(selectedToolkits, toolkitAllowedTools, allowedTools)
+    } catch (error) { return reply.code(403).send(fail(40301, (error as Error).message)) }
 
-    // ── 租户专属默认身份注入 ────────────────────────────────────────────────────
-    // 如果租户配置了专属默认身份（default_identity），则将其前置到系统提示词中。
-    const tenantIdentity = await tenantConfigStore.get(tenantId, 'default_identity')
+    // 内置开发角色的身份不与租户默认人设混用。
+    const tenantIdentity = usesBuiltinDeveloperIdentity ? null : await tenantConfigStore.get(tenantId, 'default_identity')
     if (tenantIdentity) {
       effectiveSystemPrompt = effectiveSystemPrompt
         ? `${tenantIdentity}\n\n${effectiveSystemPrompt}`

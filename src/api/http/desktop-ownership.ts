@@ -3,8 +3,10 @@ import type { FastifyRequest } from 'fastify'
 import { hasOwnedInstanceToken } from '../../auth/instance-token.js'
 
 let desktopOwnedLoopback = false
+let desktopBootstrapAllowed = false
 export function configureDesktopOwnership(owned: boolean, listenHost: string | undefined, authenticationRequired: boolean): boolean {
-  return desktopOwnedLoopback = owned && !authenticationRequired && isLoopbackAddress(listenHost)
+  desktopOwnedLoopback = owned && isLoopbackAddress(listenHost)
+  return desktopBootstrapAllowed = desktopOwnedLoopback && !authenticationRequired
 }
 
 const loopbackAddresses = new BlockList()
@@ -16,8 +18,12 @@ function isLoopbackAddress(address: string | undefined): boolean {
   return family !== 0 && loopbackAddresses.check(address, family === 6 ? 'ipv6' : 'ipv4')
 }
 
+export function isOwnedDesktopInstanceRequest(request: FastifyRequest): boolean {
+  return desktopOwnedLoopback && isLoopbackAddress(request.raw.socket.remoteAddress) && hasOwnedInstanceToken(request.headers)
+}
+
 /** Only the loopback desktop launcher can bootstrap through HTTP; standalone hosts provision offline. */
 export function isOwnedDesktopRequest(request: FastifyRequest): boolean {
-  return desktopOwnedLoopback && isLoopbackAddress(request.raw.socket.remoteAddress) && hasOwnedInstanceToken(request.headers)
+  return desktopBootstrapAllowed && isOwnedDesktopInstanceRequest(request)
 }
 

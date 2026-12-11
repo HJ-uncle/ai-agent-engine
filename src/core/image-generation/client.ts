@@ -1,4 +1,5 @@
 import { checkedImageHostModel, ImageHostModelError } from '../model-kind.js'
+import { redactGatewayApiKey } from '../model-gateways/contract.js'
 import type { ImageMediaConfig } from '../media-models.js'
 import { ImageResponsesError, readResponsesImageStream, responsesJsonImage } from './responses.js'
 import { MAX_RESULT_ASSET_BYTES } from '../final-result.js'
@@ -91,7 +92,8 @@ interface UpstreamFailureContext {
   detail?: string
 }
 
-async function boundedErrorText(response: Response, limit = 2048): Promise<string> {
+async function boundedErrorText(response: Response, apiKey?: string): Promise<string> {
+  const limit = 2048
   if (!response.body) return ''
   const contentType = (response.headers.get('content-type') ?? '').toLowerCase()
   if (contentType.includes('text/html')) {
@@ -133,7 +135,7 @@ async function boundedErrorText(response: Response, limit = 2048): Promise<strin
       if (typeof msg === 'string' && msg.trim()) extracted = msg
     } catch { /* keep raw bounded snippet */ }
   }
-  return extracted
+  return redactGatewayApiKey(extracted, apiKey)
     .replace(/data:image\/[a-z0-9.+-]+;base64,[A-Za-z0-9+/=]+/gi, '[image-data-omitted]')
     .replace(/[\u0000-\u001f\u007f]+/g, ' ')
     .replace(/\s+/g, ' ')
@@ -259,7 +261,7 @@ export async function generateImage(connection: ImageConnection, prompt: string,
     const response = await fetch(target, { method: 'POST', headers: requestHeaders, redirect: 'error', signal: deadline, body })
     if (!response.ok) {
       if (response.status === 413) {
-        const detail = await boundedErrorText(response)
+        const detail = await boundedErrorText(response, connection.apiKey)
         const wireBytes = typeof body === 'string' ? Buffer.byteLength(body, 'utf8') : totalReferenceBytes
         return upstreamFailure(response.status, !!host, editing, {
           referenceCount: references.length,

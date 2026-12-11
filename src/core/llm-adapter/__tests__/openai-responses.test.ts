@@ -169,11 +169,81 @@ describe('OpenAI Responses wire fidelity', () => {
         status: 'failed',
         error: {
           code: 'invalid_request_error',
-          message: 'Upstream rejected Bearer secret-token-1234567890 for model claude-fable-5-2',
+          message: 'Upstream rejected Bearer secret-token-1234567890 (configured value fixture-key) for model claude-fable-5-2',
         },
       },
     }])
-    await expect(chunks).rejects.toThrow(/Responses gateway failed \(invalid_request_error\): Upstream rejected Bearer \[redacted\] for model claude-fable-5-2/)
+    await expect(chunks).rejects.toThrow('Responses gateway failed (invalid_request_error): Upstream rejected Bearer [redacted] (configured value [redacted]) for model claude-fable-5-2')
+  })
+
+  it.each(['complete', 'stream'] as const)('redacts a gateway Key from HTTP error details and SDK logs (%s)', async mode => {
+    const key = 'plain-synthetic-gateway-credential'
+    let authenticated = false
+    vi.stubGlobal('fetch', vi.fn(async (_url: string, init?: RequestInit) => {
+      authenticated = new Headers(init?.headers).get('authorization') === `Bearer ${key}`
+      return new globalThis.Response(`Fixture rejected ${key}`, { status: 401, headers: { 'x-request-id': key } })
+    }))
+    const log = vi.spyOn(console, 'log').mockImplementation(() => {})
+    vi.stubEnv('DEBUG', 'true')
+    try {
+      const adapter = new OpenAIResponsesAdapter('fixture-model', key, 'https://fixture.invalid/v1')
+      const messages = [{ role: 'user' as const, content: 'hello' }]
+      const request = mode === 'complete' ? adapter.complete(messages) : adapter.stream(messages)[Symbol.asyncIterator]().next()
+      await expect(request).rejects.toMatchObject({ status: 401, message: expect.stringContaining('Fixture rejected [redacted]') })
+      expect(authenticated).toBe(true)
+      expect(log.mock.calls.some(([message]) => String(message).startsWith('OpenAI:DEBUG:response (error'))).toBe(true)
+      expect(JSON.stringify(log.mock.calls).includes(key)).toBe(false)
+    } finally {
+      log.mockRestore()
+      vi.unstubAllEnvs()
+    }
+  })
+
+  it('rejects an HTTP 200 failure before returning tools and never logs the raw response', async () => {
+    const key = 'synthetic-completion-credential'
+    vi.stubGlobal('fetch', vi.fn(async () => new globalThis.Response(JSON.stringify({
+      status: 'failed',
+      error: { code: 'invalid_request_error', message: `Fixture rejected ${key}` },
+      output: [{ type: 'function_call', call_id: 'failed-call', name: 'read_file', arguments: JSON.stringify({ path: key }) }],
+    }), { headers: { 'content-type': 'application/json', 'x-request-id': key } })))
+    const log = vi.spyOn(console, 'log').mockImplementation(() => {})
+    vi.stubEnv('DEBUG', 'true')
+    try {
+      const adapter = new OpenAIResponsesAdapter('fixture-model', key, 'https://fixture.invalid/v1')
+      await expect(adapter.complete([{ role: 'user', content: 'hello' }])).rejects.toThrow('Fixture rejected [redacted]')
+      expect(log.mock.calls.some(([message]) => message === 'OpenAI:DEBUG:request')).toBe(true)
+      expect(log.mock.calls.some(([message]) => message === 'OpenAI:DEBUG:response')).toBe(false)
+      expect(JSON.stringify(log.mock.calls).includes(key)).toBe(false)
+    } finally {
+      log.mockRestore()
+      vi.unstubAllEnvs()
+    }
+  })
+
+  it('delivers a split delta and rejects a malformed SSE event without logging raw frames', async () => {
+    const key = 'synthetic-stream-credential'
+    const frames = [
+      'event: response.output_text.delta\r\ndata: {"type":"response.output_text.delta",',
+      `"delta":"partial"}\r\n\r\nevent: error\r\ndata: {"message":"${key}",\r\n\r\n`,
+    ]
+    const fetch = vi.fn(async () => new globalThis.Response(new ReadableStream<Uint8Array>({
+      start(controller) {
+        for (const frame of frames) controller.enqueue(new TextEncoder().encode(frame))
+        controller.close()
+      },
+    }), { headers: { 'content-type': 'text/event-stream' } }))
+    vi.stubGlobal('fetch', fetch)
+    const log = vi.spyOn(console, 'error').mockImplementation(() => {})
+    try {
+      const adapter = new OpenAIResponsesAdapter('fixture-model', key, 'https://fixture.invalid/v1')
+      const stream = adapter.stream([{ role: 'user', content: 'hello' }])[Symbol.asyncIterator]()
+      await expect(stream.next()).resolves.toMatchObject({ value: { content: 'partial', done: false } })
+      await expect(stream.next()).rejects.toMatchObject({ name: 'SyntaxError', message: 'Responses gateway sent an invalid JSON event.' })
+      expect(fetch).toHaveBeenCalledTimes(1)
+      expect(JSON.stringify(log.mock.calls).includes(key)).toBe(false)
+    } finally {
+      log.mockRestore()
+    }
   })
 
   it('retries once with clamped max_output_tokens when response.failed reports an upstream output ceiling', async () => {

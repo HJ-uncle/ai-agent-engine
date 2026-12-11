@@ -145,7 +145,7 @@ describe('Work session toolkit admission', () => {
     const waiting = await chat(sessionId, { toolkits: [toolkit] })
     expect(waiting.status).toBe(200)
     const { rootRunStore } = await import('../../../../storage/root-runs/index.js')
-    const run = (await rootRunStore.list(tenantId, sessionId)).at(-1)!
+    const run = (await rootRunStore.listStored(tenantId, sessionId)).at(-1)!
     expect(run.status, waiting.body.split('\n').filter(line => /"toolResult"/.test(line)).join('\n')).toBe('waiting')
     const pending = run.pending[0]
     expect(pending.pendingAction?.type).toBe(name)
@@ -182,7 +182,7 @@ describe('Work session toolkit admission', () => {
     nextToolCall = { id: 'call-import', name: 'knowledge_import', args: { knowledgeBaseId: base.id, path: filename } }
     const waiting = await chat(sessionId, { toolkits: ['knowledge-management'] })
     const { rootRunStore } = await import('../../../../storage/root-runs/index.js')
-    const run = (await rootRunStore.list(tenantId, sessionId)).at(-1)!
+    const run = (await rootRunStore.listStored(tenantId, sessionId)).at(-1)!
     expect(run.status, waiting.body.split('\n').filter(line => /"toolResult"/.test(line)).join('\n')).toBe('waiting')
     expect(await repository.listDocuments(tenantId, base.id)).toEqual([])
     if (changed) fs.writeFileSync(source, 'Replacement after preview.')
@@ -289,10 +289,140 @@ describe('Work session toolkit admission', () => {
     expect((await rootRunStore.list(tenantId, 'management')).at(-1)?.requestConfig?.toolkits).toEqual([])
   }, 30_000)
 
+  it('lets the built-in developer select only requested management packages in general mode', async () => {
+    const catalogue = await (await fetch(baseUrl + '/toolkits?agentId=builtin%3Adeveloper')).json() as { data: { toolkits: Array<{ id: string; available: boolean; reason?: string }> } }
+    for (const toolkit of catalogue.data.toolkits) {
+      if (toolkit.id === 'mcp-management') continue
+      expect(toolkit, toolkit.id).toMatchObject({ available: true })
+    }
+    const sessionId = 'builtin-developer-toolkits'
+    const first = await chat(sessionId, { agentId: 'builtin:developer', toolkits: ['agent-management'] })
+    expect(first.status).toBe(200)
+    expect(first.body).toContain('TOOLKIT_MODEL_RESULT')
+    expect(offered.at(-1)?.filter(name => name.startsWith('agent_'))).toEqual(AGENT_MANAGEMENT_TOOLS)
+    for (const name of ['skill_create', 'knowledge_create', 'cron_create', 'plugin_create', 'mcp_server_create']) expect(offered.at(-1)).not.toContain(name)
+    expect(await selection(sessionId)).toEqual(['agent-management'])
+    const inherited = await chat(sessionId, { agentId: null })
+    expect(inherited.status).toBe(200)
+    expect(offered.at(-1)?.filter(name => name.startsWith('agent_'))).toEqual(AGENT_MANAGEMENT_TOOLS)
+    expect(offered.at(-1)).not.toContain('skill_create')
+    const cleared = await chat(sessionId, { toolkits: [] })
+    expect(cleared.status).toBe(200)
+    expect(offered.at(-1)?.some(name => name.startsWith('agent_'))).toBe(false)
+    const calls = offered.length
+    const narrowed = await chat(sessionId, { toolkits: ['agent-management'], allowedTools: [...AGENT_MANAGEMENT_TOOLS.slice(0, -1)] })
+    expect(narrowed.status).toBe(403)
+    expect(narrowed.body).toContain('agent_delete')
+    const code = await chat('builtin-developer-code', { agentId: 'builtin:developer', toolkits: ['agent-management'] }, 'code')
+    expect(code.status).toBe(400)
+    expect(offered).toHaveLength(calls)
+  }, 30_000)
+
+  it('keeps resource scopes and mutation approval after a developer selects a management package', async () => {
+    const repository = await import('../../../../storage/knowledge/kb-repo.js')
+    const base = await repository.createKnowledgeBase(tenantId, 'Developer management outside scope')
+    const { rootRunStore } = await import('../../../../storage/root-runs/index.js')
+    nextToolCall = { id: 'developer-outside-scope', name: 'knowledge_import', args: { knowledgeBaseId: base.id, filename: 'blocked.md', content: 'Must not be imported' } }
+    const denied = await chat('builtin-developer-knowledge', { agentId: 'builtin:developer', toolkits: ['knowledge-management'] })
+    expect(denied.status).toBe(200)
+    expect(denied.body).toContain('outside the explicitly bound resource scope')
+    expect(await repository.listDocuments(tenantId, base.id)).toHaveLength(0)
+    const { SQLiteAgentStore } = await import('../../../../storage/agent/index.js')
+    const agents = new SQLiteAgentStore()
+    expect((await agents.list(tenantId)).filter(agent => agent.name === 'Developer management approval')).toHaveLength(0)
+    nextToolCall = { id: 'developer-agent-create', name: 'agent_create', args: { name: 'Developer management approval', systemPrompt: 'Approval frozen' } }
+    const waiting = await chat('builtin-developer-agent-management', { agentId: 'builtin:developer', toolkits: ['agent-management'] })
+    expect(waiting.status).toBe(200)
+    const run = (await rootRunStore.listStored(tenantId, 'builtin-developer-agent-management')).at(-1)!
+    expect(run.status).toBe('waiting')
+    expect(run.pending[0]?.pendingAction).toMatchObject({ type: 'agent_create' })
+    expect((await agents.list(tenantId)).filter(agent => agent.name === 'Developer management approval')).toHaveLength(0)
+    const resumed = await chat('builtin-developer-agent-management', { toolkits: [], toolResponse: {
+      runId: run.runId, requestId: run.pending[0].requestId, toolCallId: run.pending[0].toolCallId, name: run.pending[0].toolName, output: 'approved',
+    } })
+    expect(resumed.status).toBe(200)
+    expect(resumed.body).toContain('TOOLKIT_MODEL_RESULT')
+    expect((await agents.list(tenantId)).filter(agent => agent.name === 'Developer management approval')).toHaveLength(1)
+    const beforeBlocked = offered.length
+    nextToolCall = { id: 'developer-agent-delete', name: 'agent_delete', args: { id: 'builtin:developer' } }
+    const blocked = await chat('builtin-developer-agent-management', { toolkits: ['agent-management'], allowedTools: ['agent_list', 'agent_get', 'agent_create', 'agent_update'] })
+    expect(blocked.status).toBe(403)
+    expect(blocked.body).toContain('agent_delete')
+    expect(offered).toHaveLength(beforeBlocked)
+    expect(await agents.getById('builtin:developer', tenantId)).toBeNull()
+    nextToolCall = undefined
+  }, 30_000)
+
+  it('binds the built-in developer identity without changing profile, model or session permissions', async () => {
+    const listed = await (await fetch(baseUrl + '/agents')).json() as { data: Array<{ id: string; readOnly: boolean }> }
+    expect(listed.data).toContainEqual(expect.objectContaining({ id: 'builtin:developer', readOnly: true }))
+    const first = await chat('builtin-developer', { agentId: 'builtin:developer', toolkits: [] })
+    expect(first.body).toContain('TOOLKIT_MODEL_RESULT')
+    expect(JSON.parse(modelInputs.at(-1)!).systemPrompt).toContain('你是 Aether 的开发助手')
+    expect(offered.at(-1)).toContain('write_file')
+    expect(offered.at(-1)).not.toContain('agent_create')
+    const binding = await (await fetch(baseUrl + '/sessions/builtin-developer/binding')).json() as { data: { started: boolean; agentId: string; agent: { id: string } } }
+    expect(binding.data).toMatchObject({ started: true, agentId: 'builtin:developer', agent: { id: 'builtin:developer', name: '开发助手' } })
+    const continued = await chat('builtin-developer', { agentId: null, toolkits: [] })
+    expect(continued.body).toContain('TOOLKIT_MODEL_RESULT')
+    expect(JSON.parse(modelInputs.at(-1)!).systemPrompt).toContain('你是 Aether 的开发助手')
+    const tools = await (await fetch(baseUrl + '/toolkits?sessionId=builtin-developer')).json() as { data: { toolkits: Array<{ available: boolean; reason?: string }> } }
+    expect(tools.data.toolkits.every(toolkit => toolkit.reason !== '绑定的 Agent 已不可用，请重新选择')).toBe(true)
+    const { CronService } = await import('../../../../scheduler/cron-service.js')
+    const plan = await new CronService().prepareCreate(tenantId, { name: '内置开发巡检', message: '检查并验证工作区', enabled: false,
+      agentId: 'builtin:developer', configuration: { version: 2, schedule: { kind: 'interval', everyMinutes: 15, anchorAt: 0 },
+        target: { kind: 'standalone' }, notificationPolicy: 'silent', toolProfile: 'general' } })
+    expect(plan.agentId).toBe('builtin:developer')
+  }, 30_000)
+
+  it('keeps the bound developer identity separate from default and request identities on every turn', async () => {
+    const identityTenant = 'developer-identity-fixture'
+    const tenantIdentity = 'FIXTURE_DEFAULT_IDENTITY'
+    const requestIdentity = 'FIXTURE_REQUEST_IDENTITY'
+    const inlineAgent = { name: 'Fixture inline Agent', systemPrompt: 'FIXTURE_INLINE_IDENTITY' }
+    const { tenantConfigStore } = await import('../../../../storage/sqlite/tenant-config.js')
+    await tenantConfigStore.set(identityTenant, 'default_identity', tenantIdentity)
+    const developerIdentity = 'Aether 的开发助手'
+    const ask = async (sessionId: string, fields: Record<string, unknown>) => {
+      const modelCalls = modelInputs.length
+      const response = await chat(sessionId, fields, 'general', identityTenant)
+      expect(response.body).toContain('TOOLKIT_MODEL_RESULT')
+      expect(modelInputs.length).toBeGreaterThan(modelCalls)
+      return (JSON.parse(modelInputs.at(-1)!) as { systemPrompt: string }).systemPrompt
+    }
+
+    const ordinary = await ask('ordinary-identity', { message: '你是谁？' })
+    expect(ordinary.includes(tenantIdentity), 'default identity').toBe(true)
+    expect(ordinary.includes(developerIdentity), 'default session must stay unbound').toBe(false)
+    const ordinaryContinued = await ask('ordinary-identity', {
+      agentId: 'builtin:developer', message: '你可以做什么？', systemPrompt: requestIdentity, inlineAgent,
+    })
+    expect(ordinaryContinued.includes(tenantIdentity), 'default identity on continuation').toBe(true)
+    expect(ordinaryContinued.includes(requestIdentity), 'ordinary request override').toBe(true)
+    expect(ordinaryContinued.includes(developerIdentity), 'default binding on continuation').toBe(false)
+    expect(ordinaryContinued.includes(inlineAgent.systemPrompt), 'ordinary inline fallback priority').toBe(false)
+
+    const first = await ask('developer-identity', {
+      agentId: 'builtin:developer', message: '你是谁？', systemPrompt: requestIdentity, inlineAgent,
+    })
+    const continued = await ask('developer-identity', {
+      message: '你可以做什么？', systemPrompt: '', inlineAgent,
+    })
+    for (const [turn, prompt] of [['first', first], ['continued', continued]]) {
+      expect(prompt.includes(developerIdentity), `${turn}: developer identity`).toBe(true)
+      for (const capability of ['读代码', '查问题', '改功能', '审查', '验证']) {
+        expect(prompt.includes(capability), `${turn}: developer capability ${capability}`).toBe(true)
+      }
+      for (const competingIdentity of [tenantIdentity, requestIdentity, inlineAgent.systemPrompt]) {
+        expect(prompt.includes(competingIdentity), `${turn}: competing identity ${competingIdentity}`).toBe(false)
+      }
+    }
+  }, 30_000)
+
   it('rejects Code and unknown packages before model execution or settings mutation', async () => {
     const calls = offered.length
     const code = await chat('code', { toolkits: ['agent-management'] }, 'code')
-    expect(code.status).toBe(400); expect(code.body).toContain('Work')
+    expect(code.status).toBe(400); expect(code.body).toContain('code 工具档位不可启用')
     expect((await chat('unknown', { toolkits: ['arbitrary-tool'] })).status).toBe(400)
     expect(offered).toHaveLength(calls)
     expect(await selection('code')).toEqual([])
@@ -326,7 +456,7 @@ describe('Work session toolkit admission', () => {
     expect(waiting.status).toBe(200)
     expect(await agents.list(tenantId)).toHaveLength(before.length)
     const { rootRunStore } = await import('../../../../storage/root-runs/index.js')
-    const run = (await rootRunStore.list(tenantId, sessionId)).at(-1)!
+    const run = (await rootRunStore.listStored(tenantId, sessionId)).at(-1)!
     expect(run.status).toBe('waiting')
     const pending = run.pending[0]
     expect(pending.pendingAction?.type).toBe('agent_create')

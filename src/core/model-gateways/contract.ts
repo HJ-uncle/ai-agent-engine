@@ -53,6 +53,18 @@ export interface ModelGatewaySecrets {
   extraHeaders?: Record<string, string>
 }
 
+export function redactGatewayApiKey(text: string, apiKey?: string): string {
+  if (!apiKey) return text
+  const values = new Set([apiKey, apiKey.trim()])
+  for (const value of values) {
+    if (!value) continue
+    const escaped = JSON.stringify(value).slice(1, -1)
+    if (escaped !== value) text = text.replaceAll(escaped, '[redacted]')
+    text = text.replaceAll(value, '[redacted]')
+  }
+  return text
+}
+
 export interface ModelGateway extends Omit<ModelGatewayInput, 'models'> {
   id: string
   tenantId: string
@@ -272,12 +284,15 @@ export function assertMatchingGateway(previous: ModelGatewayInput, next: ModelGa
   }
 }
 
-export function validateGatewaySecrets(input: ModelGatewayInput, secrets?: ModelGatewaySecrets): ModelGatewaySecrets {
+export function validateGatewaySecrets(input: ModelGatewayInput, secrets?: ModelGatewaySecrets, preserveApiKey = false): ModelGatewaySecrets {
   const result: ModelGatewaySecrets = {}
   if (secrets?.apiKey !== undefined) {
-    if (typeof secrets.apiKey !== 'string' || !secrets.apiKey.trim() || secrets.apiKey.trim().length > 4096 || /[\r\n\u0000]/.test(secrets.apiKey)) throw new ModelGatewayError('INVALID_GATEWAY_CONFIG', 'API Key 须为 1–4096 个字符，不能含换行。', 'credentials.apiKey')
+    if (typeof secrets.apiKey !== 'string' || !secrets.apiKey.trim() ||
+      (preserveApiKey ? secrets.apiKey : secrets.apiKey.trim()).length > 4096 || /[\r\n\u0000]/.test(secrets.apiKey)) {
+      throw new ModelGatewayError('INVALID_GATEWAY_CONFIG', 'API Key 须为 1–4096 个字符，不能含换行。', 'credentials.apiKey')
+    }
     if (input.auth.type === 'none') throw new ModelGatewayError('INVALID_GATEWAY_CONFIG', '无鉴权网关不需要 API Key。', 'credentials.apiKey')
-    result.apiKey = secrets.apiKey.trim()
+    result.apiKey = preserveApiKey ? secrets.apiKey : secrets.apiKey.trim()
   }
   if (secrets?.extraHeaders !== undefined) {
     if (!secrets.extraHeaders || typeof secrets.extraHeaders !== 'object' || Array.isArray(secrets.extraHeaders)) throw new ModelGatewayError('INVALID_GATEWAY_CONFIG', '附加请求头格式无效。', 'credentials.extraHeaders')

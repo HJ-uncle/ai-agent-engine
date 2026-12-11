@@ -5,6 +5,7 @@ import { createToolRegistry } from '../../registry-factory.js'
 import { skillsRegistry } from '../../../skills/index.js'
 import { isDefaultTool } from '../../tool-exposure.js'
 import type { AgentManagementStore } from '../../../core/agent-management.js'
+import { BUILTIN_DEVELOPER_AGENT_ID, BUILTIN_DEVELOPER_AGENT_NAME } from '../../../core/builtin-agents.js'
 
 vi.mock('../../../storage/sqlite/db.js', () => ({ getDb: () => { throw new Error('Defaults must not open a database') } }))
 vi.mock('../../../storage/mcp/mcp-config.js', () => ({ listServers: () => [] }))
@@ -38,6 +39,19 @@ describe('recommended Agent permissions from the real registry', () => {
     expect(created.allowedTools).toContain('write_file')
     const disabled = await service.create('test', { name: 'Empty fixture', allowedTools: [] })
     expect(disabled.allowedTools).toEqual([])
+  })
+
+  it('offers a stable read-only developer Agent without creating a stored profile', async () => {
+    const store = { list: vi.fn(async () => []), create: vi.fn() } as unknown as AgentManagementStore
+    const service = new AgentManagementService(store)
+    const listed = await service.list('test')
+    expect(listed).toHaveLength(1)
+    expect(listed[0]).toMatchObject({ id: BUILTIN_DEVELOPER_AGENT_ID, name: BUILTIN_DEVELOPER_AGENT_NAME,
+      readOnly: true, builtIn: true, allowedTools: await recommendedAgentTools(), skills: [], mcpServers: [], knowledgeBases: [] })
+    expect((await service.get('other', BUILTIN_DEVELOPER_AGENT_ID)).id).toBe(BUILTIN_DEVELOPER_AGENT_ID)
+    await expect(service.update('test', BUILTIN_DEVELOPER_AGENT_ID, { description: 'Override' })).rejects.toThrow('只读')
+    await expect(service.delete('test', BUILTIN_DEVELOPER_AGENT_ID)).rejects.toThrow('只读')
+    expect(store.create).not.toHaveBeenCalled()
   })
 
   it('uses the current OSM policy when resolving a new default profile', async () => {

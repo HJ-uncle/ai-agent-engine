@@ -10,6 +10,7 @@ import {
 } from '../../../core/model-gateways/contract.js'
 import { ModelGatewayStore, presentGatewayModel, type ModelGatewayImportEntry } from '../../../storage/models/model-gateways.js'
 import { ModelCredentialDecryptionError } from '../../../utils/encryption.js'
+import { isOwnedDesktopInstanceRequest } from '../desktop-ownership.js'
 import { fail, success } from '../response.js'
 
 function requireAdmin(authContext: any): boolean {
@@ -40,13 +41,16 @@ function selectedModels(value: unknown, entries: ModelGatewayImportEntry[]): voi
   }
 }
 
-function credentials(value: unknown, entries: ModelGatewayImportEntry[]): void {
+function credentials(value: unknown, entries: ModelGatewayImportEntry[], localCodex: boolean): void {
   if (value === undefined) return
   if (!value || typeof value !== 'object' || Array.isArray(value)) throw new ModelGatewayError('INVALID_GATEWAY_CONFIG', 'credentials 必须是按网关 key 分组的凭据对象。', 'credentials')
   for (const [key, secret] of Object.entries(value)) {
     const entry = entries.find(item => item.gateway.key === key)
     if (!entry || !secret || typeof secret !== 'object' || Array.isArray(secret)) throw new ModelGatewayError('INVALID_GATEWAY_CONFIG', '凭据必须对应导入文件中的网关。', `credentials.${key}`)
-    entry.secrets = validateGatewaySecrets(entry.gateway, secret as ModelGatewaySecrets)
+    const plaintextApiKey = localCodex && entry.gateway.key.startsWith('codex-') &&
+      entry.gateway.apiFormat === 'openai-responses' && entry.gateway.auth.type === 'bearer'
+    entry.secrets = validateGatewaySecrets(entry.gateway, secret as ModelGatewaySecrets, plaintextApiKey)
+    if (plaintextApiKey && entry.secrets.apiKey !== undefined) entry.plaintextApiKey = true
   }
 }
 
@@ -123,7 +127,8 @@ export async function modelGatewayRoutes(fastify: FastifyInstance) {
         throw new ModelGatewayError('MODEL_GATEWAY_UNSUPPORTED', '仅支持 Responses 网关及只包含 Images API 图像模型的网关。', 'gateways.apiFormat')
       }
       const entries: ModelGatewayImportEntry[] = document.gateways.map(gateway => ({ gateway }))
-      credentials(body.credentials, entries)
+      const localCodex = request.headers['x-aether-import-source'] === 'codex-toml' && entries.length === 1 && isOwnedDesktopInstanceRequest(request)
+      credentials(body.credentials, entries, localCodex)
       selectedModels(body.models, entries)
       const tenantId = (request as any).authContext?.tenantId ?? 'default'
       const result = await store.importGateways(tenantId, entries)

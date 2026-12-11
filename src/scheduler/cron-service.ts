@@ -4,6 +4,8 @@ import { SessionStore } from '../storage/session/index.js'
 import { workspaceManager } from '../workspace/manager.js'
 import { isRequestAuthenticationRequired } from '../api/http/middleware.js'
 import { CronValidationError, normalizeCronConfiguration, previewCronSchedule, type CronConfigurationV2 } from './cron-schedule.js'
+import { resolveMainAgent } from '../core/builtin-agents.js'
+import { recommendedAgentTools } from '../core/agent-management.js'
 
 const record=(value:unknown):value is Record<string,unknown>=>Boolean(value && typeof value==='object' && !Array.isArray(value))
 const fields=new Set(['name','description','cronExpr','message','sessionId','agentId','thinkingMode','timeoutSeconds','enabled','configuration','expectedRevision'])
@@ -39,12 +41,13 @@ export class CronService {
       try{if(!workspaceManager.getBoundDirectory({tenantId,sessionId:configuration.target.sourceSessionId}))throw new Error('Source session has no selected workspace')}
       catch(error){throw new CronValidationError(error instanceof Error?error.message:'Source workspace is unavailable',400,'CRON_WORKSPACE_UNAVAILABLE')}
     }
+    const available=(id:string)=>resolveMainAgent(id,tenantId,recommendedAgentTools,new SQLiteAgentStore())
     if(configuration.target.kind==='session'){
       const binding=await new SessionStore().getBinding(configuration.target.sessionId,tenantId)
       if(binding && agentId!==undefined && (binding.agentId??null)!==(agentId??null))throw new CronValidationError('The target session already has a fixed Agent; keep its binding',409,'CRON_AGENT_BINDING_CONFLICT')
-      if(binding?.agentId && !await new SQLiteAgentStore().getById(binding.agentId,tenantId))throw new CronValidationError('The target session Agent is unavailable',400,'CRON_AGENT_UNAVAILABLE')
+      if(binding?.agentId && !await available(binding.agentId))throw new CronValidationError('The target session Agent is unavailable',400,'CRON_AGENT_UNAVAILABLE')
     }
-    if(agentId && !await new SQLiteAgentStore().getById(agentId,tenantId))throw new CronValidationError('Agent is unavailable in this tenant',400,'CRON_AGENT_UNAVAILABLE')
+    if(agentId && !await available(agentId))throw new CronValidationError('Agent is unavailable in this tenant',400,'CRON_AGENT_UNAVAILABLE')
   }
   async prepareCreate(tenantId:string,raw:unknown,defaults:{sessionId?:string}={}):Promise<CreateCronJobInput>{
     const value=input(raw,true) as CreateCronJobInput
