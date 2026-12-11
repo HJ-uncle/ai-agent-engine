@@ -1,5 +1,5 @@
 import { createHash, randomUUID } from 'node:crypto'
-import type { ImageBatchProgress, ImageFramePlan, ImageFrameState } from '../../core/image-generation/batch-plan.js'
+import type { ConfirmedImageInput, ImageBatchProgress, ImageFramePlan, ImageFrameState } from '../../core/image-generation/batch-plan.js'
 
 import type { Client } from '@libsql/client'
 import { getDb, getDbEpoch } from '../sqlite/db.js'
@@ -582,7 +582,8 @@ export class RootRunStore {
     index: number,
     state: Exclude<ImageFrameState, 'queued'>,
     assetId?: string,
-    error?: string
+    error?: string,
+    confirmedInputs?: ConfirmedImageInput[]
   ): Promise<RootRun> {
     return this.imageTransaction(owner, (r) => {
       const frames = r.imageBatch?.frames
@@ -592,11 +593,19 @@ export class RootRunStore {
         !frame ||
         !(
           (frame.state === 'queued' && ['running', 'skipped', 'cancelled'].includes(state)) ||
-          (frame.state === 'running' && ['succeeded', 'failed', 'cancelled'].includes(state))
+          (frame.state === 'running' && (['succeeded', 'failed', 'cancelled'].includes(state) || state === 'running' && confirmedInputs !== undefined))
         )
       )
         throw new Error('INVALID_IMAGE_FRAME_TRANSITION')
       if (state === 'succeeded' && !assetId) throw new Error('MISSING_IMAGE_FRAME_ASSET')
+      if (confirmedInputs) {
+        if (state !== 'running' || confirmedInputs.length > 4 || confirmedInputs.some(input => !input.sourceImage && !input.sourceAttachment || input.sourceImage && input.sourceAttachment))
+          throw new Error('INVALID_IMAGE_FRAME_INPUTS')
+        frame.confirmedInputs = confirmedInputs.map(input => ({
+          ...(input.sourceImage ? { sourceImage: { ...input.sourceImage } } : {}),
+          ...(input.sourceAttachment ? { sourceAttachment: { ...input.sourceAttachment } } : {})
+        }))
+      }
       frame.state = state
       if (assetId) frame.assetId = assetId
       if (error) frame.error = error.slice(0, 480)

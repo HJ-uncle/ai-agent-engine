@@ -6,9 +6,15 @@ export interface ImageFramePlan {
   referencePaths?: string[]
 }
 export type ImageFrameState = 'queued' | 'running' | 'succeeded' | 'failed' | 'cancelled' | 'skipped'
+export interface ConfirmedImageInput {
+  sourceImage?: { runId: string; assetId: string }
+  sourceAttachment?: { messageId: string; attachmentId: string }
+}
 export interface ImageBatchFrame extends ImageFramePlan {
   index: number
   state: ImageFrameState
+  /** Set only after this frame's validated inputs are resolved; unknown files are not lineage claims. */
+  confirmedInputs?: ConfirmedImageInput[]
   assetId?: string
   error?: string
 }

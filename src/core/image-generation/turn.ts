@@ -11,7 +11,7 @@ import { workspaceManager } from '../../workspace/index.js'
 import { type WorkspaceBindingSnapshot } from '../../workspace/manager.js'
 import { finalResults } from '../../storage/results/index.js'
 import type { FinalResult } from '../final-result.js'
-import { directPlan, type DirectImageBatch, type ImageFramePlan } from './batch-plan.js'
+import { directPlan, type ConfirmedImageInput, type DirectImageBatch, type ImageFramePlan } from './batch-plan.js'
 import { rootRunStore } from '../../storage/root-runs/index.js'
 import { withFileLocks } from '../../shared/file-version.js'
 import { readOldSnapshot, commitWriteChangeWithReceipt } from '../../tools/file/change-recorder.js'
@@ -119,6 +119,17 @@ export async function executeImageBatch(
     const updated = await rootRunStore.setImageFrame(owner, index, state, asset, error)
     await ctx.emitRootActivity?.(updated)
   }
+  const confirmInputs = async (index: number, inputs: readonly ImageReference[]): Promise<void> => {
+    check()
+    const confirmedInputs: ConfirmedImageInput[] = []
+    for (const input of inputs) {
+      if (input.sourceImage) confirmedInputs.push({ sourceImage: { ...input.sourceImage } })
+      else if (input.sourceAttachment) confirmedInputs.push({ sourceAttachment: { ...input.sourceAttachment } })
+    }
+    const updated = await rootRunStore.setImageFrame(owner, index, 'running', undefined, undefined, confirmedInputs)
+    // Versioned publication also carries this signal to clients that reconnect after this frame.
+    await ctx.emitRootActivity?.(updated)
+  }
   let result: FinalResult | undefined,
     completed = 0,
     previousFailed = false,
@@ -152,6 +163,7 @@ export async function executeImageBatch(
           ? originalInputs
           : await resolveImageInputs(ctx, binding, files, frameUseLastImage, frameEditBase, frameReferencePaths)
       if (shareOriginal && !frameReferencePaths?.length) originalInputs = inputs
+      await confirmInputs(index, inputs)
       const generated = await generateWorkspaceImage(ctx, frame.prompt, currentConnection, binding, inputs)
       generated.guard.assertCurrent()
       check()
