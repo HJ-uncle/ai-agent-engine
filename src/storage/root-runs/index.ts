@@ -24,6 +24,7 @@ import { storedImageEditBase } from '../../core/model-kind.js'
 import type { ControllerSubject } from '../../core/collaboration/controller-origin.js'
 import { mergeRootRunOutputMetrics, parseRootRunOutputMetricsInput, type RootRunOutputMetrics, type RootRunOutputMetricsInput } from '../../core/turn-output.js'
 import { readDirectMedia, type DirectMediaRequest } from '../../shared/direct-media-contract.js'
+import { readMediaTurnOverrides, type MediaTurnOverrides } from '../../shared/media-turn-overrides-contract.js'
 
 export type { CompactionState } from '../../core/subagent/types.js'
 
@@ -71,6 +72,7 @@ export interface RootRunRequestConfig {
   /** A standalone generation has no resumable tool loop, even if the model is later reconfigured. */
   modelKind?: 'image'
   directMedia?: DirectMediaRequest
+  mediaTurnOverrides?: MediaTurnOverrides
   automationRunId?: string
   cronJobId?: string
   cronTimeoutSeconds?: number
@@ -167,6 +169,7 @@ export function resumableRequest(request: Record<string, unknown>): Record<strin
     ...(imageEditBase ? { imageEditBase } : {}),
     ...(request.modelKind === 'image' ? { modelKind: 'image' } : {}),
     ...(request.directMedia !== undefined ? { directMedia: clean(request.directMedia) } : {}),
+    ...(request.mediaTurnOverrides !== undefined ? { mediaTurnOverrides: clean(request.mediaTurnOverrides) } : {}),
     ...(owner ? { pluginAgentOwner: { ...owner } } : {}) }
 }
 
@@ -174,6 +177,7 @@ export function publicRequestConfig(request: Record<string, unknown>): RootRunRe
   const config: RootRunRequestConfig = {}
   if (request.modelKind === 'image') config.modelKind = 'image'
   if (request.directMedia !== undefined) config.directMedia = readDirectMedia(request.directMedia)
+  if (request.mediaTurnOverrides !== undefined) config.mediaTurnOverrides = readMediaTurnOverrides(request.mediaTurnOverrides)
   for (const key of ['automationRunId', 'cronJobId', 'agentId', 'subagentModel', 'utilityModel', 'imageGenerationModelRef', 'videoGenerationModelRef', 'audioTtsModelRef', 'audioTranscriptionModelRef', 'audioMusicModelRef'] as const) {
     if (typeof request[key] === 'string') config[key] = request[key]
   }

@@ -21,4 +21,10 @@ it('resuming a parked edit preserves its selected connection and ordered sources
   const resumedTts = resumableRequest({ model: 'text', audioTtsModelRef: 'tts-connection', attachments: [uploaded] })
   expect(resumedTts).toMatchObject({ audioTtsModelRef: 'tts-connection', attachments: [uploaded] })
   expect(publicRequestConfig(resumedTts)).toEqual({ audioTtsModelRef: 'tts-connection' })
+
+  const mediaTurnOverrides = { version: 1, image: { connectionId: 'image-connection', aspectRatio: '9:16', size: '1152x2048', quality: 'high' } }
+  const resumedImage = resumableRequest({ model: 'image-connection', modelKind: 'image', mediaTurnOverrides })
+  expect(resumedImage.mediaTurnOverrides).toEqual(mediaTurnOverrides)
+  expect(publicRequestConfig(resumedImage)).toEqual({ modelKind: 'image', mediaTurnOverrides })
+  expect(resumableRequest(resumedImage)).toEqual(resumedImage)
 })

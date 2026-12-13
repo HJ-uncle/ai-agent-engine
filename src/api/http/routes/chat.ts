@@ -13,6 +13,7 @@ import {
 } from '../../../core/media-generation/delegated-tools.js'
 import { isSupportedImageAttachment, verifyImageEditBaseAttachment } from '../../../core/image-generation/references.js'
 import { directMediaForChat, readDirectMedia, type DirectMediaRoute } from '../../../shared/direct-media-contract.js'
+import { mediaTurnOverridesForChat } from '../../../shared/media-turn-overrides-contract.js'
 import { runDirectMediaTurn } from '../../../core/media-generation/direct-turn.js'
 import { trustBuiltinTool } from '../../../security/tool-policy.js'
 import { runImageTurn } from '../../../core/image-generation/turn.js'
@@ -108,6 +109,7 @@ import { createMemoryUsageObserver } from '../../../middleware/memory/usage.js'
 
 interface ChatBody {
   directMedia?: unknown
+  mediaTurnOverrides?: unknown
   clientCapabilities?: ClientCapabilityManifest
   admission?: UserAdmissionSelector
   continuation?: RootContinuationSelector
@@ -1408,6 +1410,12 @@ export async function chatRoutes(fastify: FastifyInstance, options: ChatRouteOpt
       return reply.code(409).send(fail(40900, `所选模型属于${selectedKind === 'video' ? '视频' : '音频'}生成连接，不能用于普通对话，请在画布媒体节点中使用或切换对话模型。`))
     }
     const imageModel = selectedRecord && selectedKind === 'image' ? selectedRecord : undefined
+    let mediaTurnOverrides: ReturnType<typeof mediaTurnOverridesForChat>
+    try { mediaTurnOverrides = mediaTurnOverridesForChat(request.body as unknown as Record<string, unknown>) }
+    catch (error) { return reply.code(400).send(fail(40001, error instanceof Error ? error.message : '本轮媒体参数无效。')) }
+    if (mediaTurnOverrides && (!imageModel || Object.keys(mediaTurnOverrides).some(slot => slot !== 'version' && slot !== 'image'))) {
+      return reply.code(409).send(fail(40900, '当前仅支持独立生图主模型的本轮参数，未发送生成请求。'))
+    }
     // The catalog can change after the client's final check. Confirm the exact selected connection in this request.
     if (request.body.requiredModelKind === 'image' && (!imageModel || imageModel.id !== (requestedModelRef ?? requestedModel) ||
       (requestedModelRef && imageModel.modelId !== requestedModel))) {
@@ -1765,7 +1773,7 @@ export async function chatRoutes(fastify: FastifyInstance, options: ChatRouteOpt
         preparingWorkspace.assertCurrent()
         // The gate remains held through durable root admission and execution ownership.
         // A future resume must use this turn's server-resolved kind, not a flag from the client or a changed catalog.
-        const admittedRequest = { ...request.body, metadata: requestedMetadata, modelKind: imageModel ? 'image' : undefined, workspacePaths: admittedWorkspacePaths, toolProfile, toolkits: selectedToolkits, ...(imageEditBase ? { imageEditBase } : {}) }
+        const admittedRequest = { ...request.body, metadata: requestedMetadata, mediaTurnOverrides, modelKind: imageModel ? 'image' : undefined, workspacePaths: admittedWorkspacePaths, toolProfile, toolkits: selectedToolkits, ...(imageEditBase ? { imageEditBase } : {}) }
         if (continuation) {
           const accepted = await rootRunStore.continue(tenantId, continuation, continuationSubject, abortController.signal, registerRootPreparation)
           rootRun = accepted.run
@@ -2065,7 +2073,7 @@ export async function chatRoutes(fastify: FastifyInstance, options: ChatRouteOpt
           // A generation is one durable user turn with no ReAct loop or secondary model/utility call.
           await publishRun(await rootRunStore.update(tenantId, rootRun.runId, { actualModelId: imageModel.modelId }, attemptId))
           const connection = { model: imageModel.modelId, ...(imageModel.displayName?.trim() ? { displayName: imageModel.displayName.trim() } : {}), imageHostModel: imageModel.imageHostModel, baseUrl: imageModel.baseUrl, apiFormat: imageModel.apiFormat,
-            mediaConfig: (imageModel.mediaConfig ?? undefined) as any,
+            mediaConfig: (() => { const { connectionId: _, ...overrides } = mediaTurnOverrides?.image ?? {}; return { ...(imageModel.mediaConfig ?? {}), ...overrides } })(),
             apiKey: gatewayModel ? gatewayCredential?.apiKey : imageModel.apiKey, extraHeaders: gatewayModel ? gatewayCredential?.extraHeaders : modelInfo?.extraHeaders }
           yield* runImageTurn(ctx, messageText.trim(), connection, admittedInputContent ?? (keyedAdmission ? keyedAdmission.userContent : message) ?? messageText,
             { ...requestedMetadata, ...(attachments?.length ? { attachments: attachments.map(attachmentHistoryMetadata) } : {}), ...(imageEditBase ? { imageEditBase } : {}) }, preparingWorkspace.snapshot, attachments, request.body.imageBatch, imageEditBase)

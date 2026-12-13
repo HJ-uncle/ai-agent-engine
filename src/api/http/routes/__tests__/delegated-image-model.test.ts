@@ -15,7 +15,7 @@ vi.hoisted(() => { process.env.AETHER_GLOBAL_DIR = process.cwd() + '/.e2e-tmp/ac
 const root = path.resolve('.e2e-tmp/active-image-model/engine-integration')
 let fixture: string, project: string, base: string, app: FastifyInstance, upstream: Server
 let scenario: 'draw' | 'duplicate' | 'plain' | 'failure' | 'cutoff' | 'early-cutoff' | 'mixed-cutoff' | 'filtered' | 'edit' | 'read-upload' = 'draw'
-const calls: { url: string; model: string; auth?: string; extra?: string; tools: string[]; args?: string }[] = []
+const calls: { url: string; model: string; auth?: string; extra?: string; tools: string[]; args?: string; body?: Record<string, unknown> }[] = []
 const receivedReferences: Buffer[][] = []
 let strictText = false
 const textWire: { pixels: boolean; messages: string; user: string }[] = []
@@ -44,7 +44,12 @@ async function setup(backend: string) {
       res.writeHead(200,{'content-type':'application/json'}).end(JSON.stringify({data:[{b64_json:(strictText?merged:png).toString('base64')}]}));return
     }
     const body=JSON.parse(raw.toString() || '{}')
-    calls.push({url,model:body.model,auth:req.headers.authorization,extra:String(req.headers['x-channel'] ?? ''),tools:(body.tools??[]).map((tool:{function:{name:string}})=>tool.function.name),args:body.prompt})
+    calls.push({url,model:body.model,auth:req.headers.authorization,extra:String(req.headers['x-channel'] ?? ''),tools:(body.tools??[]).flatMap((tool:{function?:{name?:unknown}})=>typeof tool.function?.name==='string'?[tool.function.name]:[]),args:body.prompt,body})
+    if (url==='/image/responses') {
+      const item={id:'ig_fixture',type:'image_generation_call',status:'completed',result:png.toString('base64')}
+      const events=[{type:'response.output_item.done',item},{type:'response.completed',response:{id:'resp_fixture',status:'completed',output:[item]}}]
+      res.writeHead(200,{'content-type':'text/event-stream'}).end(events.map(event=>`data: ${JSON.stringify(event)}\n\n`).join('')); return
+    }
     if (url==='/image/images/generations') { res.writeHead(scenario==='failure'?503:200,{'content-type':'application/json'}).end(JSON.stringify({data:[{b64_json:(strictText?cat:png).toString('base64')}]}));return }
     if (url!=='/chat/chat/completions') { res.writeHead(400).end();return }
     if (strictText) {
@@ -74,7 +79,7 @@ async function catalog(){
     expect((await app.inject({method:'PUT',url:'/api/v1/models/'+id,payload:{isEnabled:true}})).statusCode).toBe(200); return id
   }
   const chat=await save('regular-text','chat','fixture-ordinary-key','/chat'), other=await save('shared-image-slug','image','fixture-manual-key','/manual')
-  const imported=await app.inject({method:'POST',url:'/api/v1/model-gateways/import',payload:{document:{kind:'aether-model-gateways',schemaVersion:1,gateways:[{key:'selected',name:'selected',baseUrl:base+'/image',allowInsecureHttp:true,apiFormat:'openai-responses',auth:{type:'bearer',requiredHeaders:['x-channel']},models:[{modelId:'shared-image-slug',modelKind:'image'}]}]},credentials:{selected:{apiKey:'fixture-image-key',extraHeaders:{'x-channel':'images'}}}}});expect(imported.statusCode,imported.body).toBe(200)
+  const imported=await app.inject({method:'POST',url:'/api/v1/model-gateways/import',payload:{document:{kind:'aether-model-gateways',schemaVersion:1,gateways:[{key:'selected',name:'selected',baseUrl:base+'/image',allowInsecureHttp:true,apiFormat:'openai-responses',auth:{type:'bearer',requiredHeaders:['x-channel']},models:[{modelId:'shared-responses-turn',modelKind:'image'}]}]},credentials:{selected:{apiKey:'fixture-image-key',extraHeaders:{'x-channel':'images'}}}}});expect(imported.statusCode,imported.body).toBe(200)
   return { chat,image:imported.json().data.models[0].id as string,other }
 }
 async function conversation(sessionId:string, model:string, imageGenerationModelRef?:string, others:Record<string,unknown>={}){
@@ -101,13 +106,13 @@ for(const backend of ['sqlite','file']) describe(backend+' delegated image',()=>
  it('advertises the capability and actually delegates exactly once to the selected connection, preserving the text model and decoded original',async()=>{
    expect((await app.inject('/api/v1/model-gateways/capabilities')).json().data).toMatchObject({delegatedImageGeneration:true,imageReferenceEditing:true,imageEditBase:true}); const {chat,image}=await catalog();scenario='duplicate'
    const {raw,data}=await conversation('delegated-draw', chat,image)
-   expect(calls[0].tools).toContain('generate_image'); expect(calls.filter(v=>v.url!=='/chat/chat/completions')).toEqual([{url:'/image/images/generations',model:'shared-image-slug',auth:'Bearer fixture-image-key',extra:'images',tools:[],args:'小猫坐在池塘边钓鱼'}]);expect(calls.filter(v=>v.url==='/chat/chat/completions').every(v=>v.model==='regular-text'&&v.auth==='Bearer fixture-ordinary-key')).toBe(true)
+   expect(calls[0].tools).toContain('generate_image'); expect(calls.filter(v=>v.url!=='/chat/chat/completions')).toEqual([{url:'/image/images/generations',model:'shared-responses-turn',auth:'Bearer fixture-image-key',extra:'images',tools:[],args:'小猫坐在池塘边钓鱼',body:{model:'shared-responses-turn',n:1,prompt:'小猫坐在池塘边钓鱼'}}]); expect(calls.filter(v=>v.url==='/image/images/generations')[0].body).toMatchObject({prompt:'小猫坐在池塘边钓鱼',n:1});expect(calls.filter(v=>v.url==='/chat/chat/completions').every(v=>v.model==='regular-text'&&v.auth==='Bearer fixture-ordinary-key')).toBe(true)
    expect(data.run).toMatchObject({status:'succeeded',actualModelId:'regular-text'});expect(raw).toContain('generated-image');expect(raw).not.toContain('fixture-image-key')
    const dir=path.join(project,'生成图片'),files=fs.readdirSync(dir);expect(files).toHaveLength(1);expect(fs.readFileSync(path.join(dir,files[0]))).toEqual(png);await assertPublishedOriginal('delegated-draw',data.history)
  },60000)
  it('does not offer a missing/stale/slug/text/disabled connection and keeps ordinary messages free of image requests',async()=>{
    const {chat,image,other}=await catalog();scenario='plain';await app.inject({method:'PUT',url:'/api/v1/models/'+other,payload:{isEnabled:false}})
-   for(const [i,ref] of [undefined,'missing-id','shared-image-slug',chat,other,image,image].entries()) { const before=calls.length;const res=await conversation('plain-'+i,chat,ref,i===6?{allowedTools:[]}:{});expect(res.data.run.status).toBe('succeeded');expect(calls.length).toBe(before+1);expect(calls.at(-1)?.tools.includes('generate_image')).toBe(i===5) }
+   for(const [i,ref] of [undefined,'missing-id','shared-responses-turn',chat,other,image,image].entries()) { const before=calls.length;const res=await conversation('plain-'+i,chat,ref,i===6?{allowedTools:[]}:{});expect(res.data.run.status).toBe('succeeded');expect(calls.length).toBe(before+1);expect(calls.at(-1)?.tools.includes('generate_image')).toBe(i===5) }
    expect(calls.every(v=>v.url==='/chat/chat/completions')).toBe(true)
  },60000)
  it('delivers the already saved original when only the subsequent text stream cuts off; gets no image when the initial tool call is incomplete',async()=>{
@@ -160,7 +165,7 @@ for(const backend of ['sqlite','file']) describe(backend+' delegated image',()=>
      calls.length=0;textWire.length=0;scenario='edit'
      const edit=await conversation(session,chat,image,{message:'把上传的瓶子放到上一张猫图旁边',attachments:[{name,type:'image/png',displayName:'bottle.png',referenceLabel:'瓶子'}]})
      expect(edit.data.run).toMatchObject({status:'succeeded',actualModelId:'regular-text'})
-     expect(receivedReferences).toEqual([[cat,bottle]]);expect(calls.filter(c=>c.url.startsWith('/image/'))).toEqual([{url:'/image/images/edits',model:'shared-image-slug',auth:'Bearer fixture-image-key',tools:[],args:'把上传的瓶子放到上一张猫图旁边'}])
+     expect(receivedReferences).toEqual([[cat,bottle]]);expect(calls.filter(c=>c.url.startsWith('/image/'))).toEqual([{url:'/image/images/edits',model:'shared-responses-turn',auth:'Bearer fixture-image-key',tools:[],args:'把上传的瓶子放到上一张猫图旁边'}])
      expect(calls.filter(c=>c.url==='/chat/chat/completions').every(c=>c.model==='regular-text'&&c.auth==='Bearer fixture-ordinary-key')).toBe(true)
      expect(textWire.length).toBeGreaterThanOrEqual(2);expect(textWire.every(r=>!r.pixels)).toBe(true)
      const thisTurn=edit.data.history.filter((m:{metadata?:{finalResult?:FinalResult}})=>m.metadata?.finalResult?.runId===edit.data.run.runId)
@@ -279,6 +284,36 @@ for(const backend of ['sqlite','file']) describe(backend+' delegated image',()=>
      {messageId:turn5.data.run.userMessageId,attachmentId:'att-independent'},
      {messageId:turn5.data.run.userMessageId,attachmentId:'att-forged'}
    ])
+ },60000)
+ it('applies and snapshots only this standalone image turn parameters on Images and Responses',async()=>{
+   await catalog()
+   const mediaConfig={aspectRatio:'1:1',size:'1024x1024',quality:'low'}
+   const created=await app.inject({method:'POST',url:'/api/v1/models',payload:{modelId:'gpt-image-turn',modelKind:'image',provider:'custom',baseUrl:base+'/image',apiKey:'fixture-turn-key-long-enough',mediaConfig}});expect(created.statusCode,created.body).toBe(200)
+   const manual=created.json().data.id as string
+   expect(created.json().data).toMatchObject({id:manual,modelKind:'image'})
+   const imported=await app.inject({method:'POST',url:'/api/v1/model-gateways/import',payload:{document:{kind:'aether-model-gateways',schemaVersion:1,gateways:[{key:'turn-responses',name:'turn-responses',baseUrl:base+'/image',allowInsecureHttp:true,apiFormat:'openai-responses',auth:{type:'bearer'},models:[{modelId:'shared-responses-turn',modelKind:'image',imageHostModel:'regular-text'}]}]},credentials:{'turn-responses':{apiKey:'fixture-turn-responses-key'}}}});expect(imported.statusCode,imported.body).toBe(200)
+   const image=imported.json().data.models.find((model:{id:string;imageHostModel?:string})=>model.imageHostModel==='regular-text').id as string
+   expect((await app.inject('/api/v1/models')).json().data).toContainEqual(expect.objectContaining({id:manual,modelKind:'image',isEnabled:true}))
+   for(const [index,id,url] of [[0,manual,'/image/images/generations'],[1,image,'/image/responses']] as const){
+     const mediaTurnOverrides={version:1,image:{connectionId:id,aspectRatio:'9:16',size:'1152x2048',quality:'high'}}
+     const route=index?{model:'shared-responses-turn',modelRef:id}:{}
+     const data=await conversation('standalone-turn-'+index,id,undefined,{...route,requiredModelKind:'image',...(index?{requiredImageHostModel:'regular-text'}:{}),mediaTurnOverrides})
+     expect(data.data.run.error,JSON.stringify(data.data.run)).toBeUndefined()
+     expect(data.data.run).toMatchObject({status:'succeeded',requestConfig:{modelKind:'image',mediaTurnOverrides}})
+     const provider=calls.find(call=>call.url===url)!.body!
+     const settings=url.endsWith('/responses')?(provider.tools as Record<string, unknown>[])[0]:provider
+     expect(settings).toMatchObject({size:'1152x2048',quality:'high'});expect(settings).not.toHaveProperty('aspect_ratio');expect(settings).not.toHaveProperty('connectionId')
+     const {rootRunStore}=await import('../../../../storage/root-runs/index.js')
+     expect((await rootRunStore.get('default',data.data.run.runId))?.request.mediaTurnOverrides).toEqual(mediaTurnOverrides)
+     const next=await conversation('standalone-default-'+index,id,undefined,{...route,requiredModelKind:'image',...(index?{requiredImageHostModel:'regular-text'}:{})})
+     expect(next.data.run.status).toBe('succeeded')
+   }
+   const images=calls.filter(call=>call.url==='/image/images/generations')
+   expect(images[1].body).toMatchObject({size:'1024x1024',quality:'low'})
+   expect((calls.filter(call=>call.url==='/image/responses').at(-1)?.body?.tools as Record<string, unknown>[] | undefined)?.[0]).toEqual({type:'image_generation',model:'shared-responses-turn'})
+   const before=calls.length
+   const invalid=await app.inject({method:'POST',url:'/chat',payload:{sessionId:'invalid-image-turn',message:'draw',model:manual,requiredModelKind:'image',mediaTurnOverrides:{version:1,image:{connectionId:manual,aspectRatio:'9:16',size:'1024x1024'}}}})
+   expect(invalid.statusCode).toBe(400);expect(calls.length).toBe(before)
  },60000)
  it('does not automatically repeat an ambiguous failed image request, including a model retry with a new call ID',async()=>{
    const {chat,image}=await catalog();scenario='failure';const res=await conversation('image-failure',chat,image);expect(calls.filter(call=>call.url==='/image/images/generations')).toHaveLength(1);expect(res.raw).toContain('503');expect(res.raw).not.toContain('generated-image');expect(fs.existsSync(path.join(project,'生成图片'))).toBe(false)
