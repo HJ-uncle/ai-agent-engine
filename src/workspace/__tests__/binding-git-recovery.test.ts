@@ -7,6 +7,7 @@ import { afterEach, beforeEach, expect, it, vi } from 'vitest'
 import { recoverGitBindingLease } from '../binding-git-recovery.js'
 import { acquireResourceRecoveryLease, type LeaseOwner } from '../binding-lease.js'
 import { physicalRepositoryLock, recoverRepositoryLease, type RepositoryLeaseOwner } from '../repository-lease.js'
+import { repositoryJobName, repositoryProtocol } from '../repository-platform.js'
 import * as repositoryProcess from '../repository-process.js'
 import { WorkspaceManager } from '../manager.js'
 
@@ -53,11 +54,11 @@ afterEach(() => {
 function repositoryOwner(): RepositoryLeaseOwner {
   const generation = randomUUID()
   return {
-    schema: 3, protocol: 'windows-job-v1', generation,
+    schema: 3, protocol: repositoryProtocol, generation,
     acquiredAt: new Date().toISOString(), resource: repositoryFile,
     owner: { pid: held.pid, birth: '133700000000000000', alive: false },
     supervisor: { pid: 987655, birth: '133700000000000001', alive: false },
-    jobName: `Local\\AetherGit-${generation}`, phase: 'supervising', access: 'read',
+    jobName: repositoryJobName(generation), phase: 'supervising', access: 'read',
     bindingLease: { file: sessionFile, generation: held.generation, pid: held.pid, root, epoch: randomUUID() }
   }
 }
@@ -195,7 +196,7 @@ function managerFixture(): WorkspaceManager {
   const canonicalLease = `${bindingsFile}.session-${createHash('sha256').update(context.tenantId + '\0' + context.sessionId).digest('hex')}.lock`
   fs.renameSync(sessionFile, canonicalLease)
   sessionFile = canonicalLease
-  return new WorkspaceManager(fixture)
+  return new WorkspaceManager(path.join(fixture, 'private-workspaces'))
 }
 
 it('normal asynchronous bind recovers the archived proof for a previous session missing from current mappings', async () => {
@@ -257,4 +258,62 @@ it('normal bind repairs an interrupted guard even when the session was already a
   expect(fs.existsSync(sessionFile)).toBe(false)
   expect(fs.existsSync(sessionFile + '.recovery.lock')).toBe(false)
   expect(JSON.parse(fs.readFileSync(bindingArchive(), 'utf8'))).toEqual(held)
+})
+
+function seedWorktreeFixture() {
+  const env = Object.fromEntries(Object.entries(process.env).filter(([name]) => !/^GIT_/i.test(name)))
+  const mainRepo = path.join(fixture, 'main-repo')
+  const linked = path.join(fixture, 'linked-wt')
+  fs.mkdirSync(mainRepo, { recursive: true })
+  execFileSync('git', ['-C', mainRepo, 'init', '-b', 'main', '--quiet'], { env, windowsHide: true })
+  fs.writeFileSync(path.join(mainRepo, 'tracked.txt'), 'initial\n')
+  execFileSync('git', ['-C', mainRepo, 'add', 'tracked.txt'], { env, windowsHide: true })
+  execFileSync('git', ['-C', mainRepo, '-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.invalid', '-c', 'commit.gpgSign=false', 'commit', '--quiet', '-m', 'init'], { env, windowsHide: true })
+  execFileSync('git', ['-C', mainRepo, 'worktree', 'add', '--quiet', '-b', 'wt-recovery', linked], { env, windowsHide: true })
+  const canonicalLinked = fs.realpathSync(linked)
+  const lockFile = physicalRepositoryLock(canonicalLinked)
+  return { mainRepo: fs.realpathSync(mainRepo), linked: canonicalLinked, lockFile }
+}
+
+it('recovers a stranded lease for an authorized external linked worktree', async () => {
+  const manager = managerFixture()
+  const { linked, lockFile } = seedWorktreeFixture()
+  root = linked
+  repositoryFile = lockFile
+  fs.unlinkSync(sessionFile)
+  const snapshot = manager.bindSnapshot(context, linked)
+  fs.writeFileSync(sessionFile, JSON.stringify(held) + '\n')
+  const owner = seedRepository()
+
+  const result = await manager.withBindingLease(context, snapshot, async lease => {
+    lease.assertCurrent()
+    return lease.snapshot
+  })
+  expect(result).toEqual(snapshot)
+  expect(fs.existsSync(sessionFile)).toBe(false)
+  expect(JSON.parse(fs.readFileSync(bindingArchive(), 'utf8'))).toEqual(held)
+  expect(fs.existsSync(repositoryFile)).toBe(false)
+  expect(JSON.parse(fs.readFileSync(repositoryArchive(owner), 'utf8'))).toEqual(owner)
+})
+
+it('refuses recovery when an external linked worktree commonDir is not authorized or is one-way forged', async () => {
+  const { mainRepo, linked, lockFile } = seedWorktreeFixture()
+  root = linked
+  repositoryFile = lockFile
+  seedRepository()
+
+  // Unauthorized commonDir must not release the binding lease.
+  const before = fs.readFileSync(sessionFile)
+  expect(await recoverGitBindingLease(sessionFile, linked, context, () => false)).toBe(false)
+  expect(fs.readFileSync(sessionFile)).toEqual(before)
+  expect(fs.existsSync(repositoryFile)).toBe(true)
+
+  // One-way forged pointer to mainRepo/.git must be refused even if authorizer returns true.
+  const forged = path.join(fixture, 'forged-wt')
+  fs.mkdirSync(forged, { recursive: true })
+  fs.writeFileSync(path.join(forged, '.git'), `gitdir: ${path.join(mainRepo, '.git')}\n`)
+  root = fs.realpathSync(forged)
+  seedRepository()
+  expect(await recoverGitBindingLease(sessionFile, root, context, () => true)).toBe(false)
+  expect(fs.readFileSync(sessionFile)).toEqual(before)
 })

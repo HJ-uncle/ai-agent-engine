@@ -247,6 +247,9 @@ export class MediaJobManager {
       const defaults = defaultVideoConfig(model.modelId)
       const stored = (model.mediaConfig ?? {}) as Partial<VideoMediaConfig>
       const override = (input.params ?? {}) as Partial<VideoMediaConfig> & { seed?: number }
+      if (input.operation && override.operation && input.operation !== override.operation) {
+        throw new MediaJobError('INVALID_OPERATION', '媒体任务类型与本轮操作不一致。', 400)
+      }
       const mergedExtra = (stored.extraParams || override.extraParams)
         ? { ...(stored.extraParams ?? {}), ...(override.extraParams ?? {}) }
         : undefined
@@ -273,6 +276,9 @@ export class MediaJobManager {
       const defaults = defaultAudioConfig(model.provider, model.modelId)
       const stored = (model.mediaConfig ?? {}) as Partial<AudioMediaConfig>
       const override = (input.params ?? {}) as Partial<AudioMediaConfig> & { lyrics?: string }
+      if (input.operation && override.operation && input.operation !== override.operation) {
+        throw new MediaJobError('INVALID_OPERATION', '媒体任务类型与本轮操作不一致。', 400)
+      }
       const mergedExtra = (stored.extraParams || override.extraParams)
         ? { ...(stored.extraParams ?? {}), ...(override.extraParams ?? {}) }
         : undefined
@@ -341,6 +347,9 @@ export class MediaJobManager {
     if (operation === 'text-to-speech') {
       if (!input.prompt?.trim()) throw new MediaJobError('MISSING_PROMPT', '配音必须提供文本内容。', 400)
       if (!mergedParams.voiceId) throw new MediaJobError('MISSING_VOICE_ID', '配音必须配置或指定音色 ID（voiceId）。', 400)
+      if (typeof mergedParams.speed === 'number' && (mergedParams.speed < 0.7 || mergedParams.speed > 1.2)) {
+        throw new MediaJobError('INVALID_SPEECH_SPEED', 'ElevenLabs 配音语速须为 0.7 至 1.2 倍。', 400)
+      }
     }
     if (operation === 'text-to-music') {
       const hasLyrics = typeof mergedParams.lyrics === 'string' && Boolean(mergedParams.lyrics.trim())

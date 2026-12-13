@@ -23,6 +23,7 @@ import { attachmentHistoryMetadata, type ChatAttachmentInput } from '../../core/
 import { storedImageEditBase } from '../../core/model-kind.js'
 import type { ControllerSubject } from '../../core/collaboration/controller-origin.js'
 import { mergeRootRunOutputMetrics, parseRootRunOutputMetricsInput, type RootRunOutputMetrics, type RootRunOutputMetricsInput } from '../../core/turn-output.js'
+import { readDirectMedia, type DirectMediaRequest } from '../../shared/direct-media-contract.js'
 
 export type { CompactionState } from '../../core/subagent/types.js'
 
@@ -69,6 +70,7 @@ export interface RootPending {
 export interface RootRunRequestConfig {
   /** A standalone generation has no resumable tool loop, even if the model is later reconfigured. */
   modelKind?: 'image'
+  directMedia?: DirectMediaRequest
   automationRunId?: string
   cronJobId?: string
   cronTimeoutSeconds?: number
@@ -164,12 +166,14 @@ export function resumableRequest(request: Record<string, unknown>): Record<strin
     ...(imageFiles.length ? { attachments: imageFiles } : {}),
     ...(imageEditBase ? { imageEditBase } : {}),
     ...(request.modelKind === 'image' ? { modelKind: 'image' } : {}),
+    ...(request.directMedia !== undefined ? { directMedia: clean(request.directMedia) } : {}),
     ...(owner ? { pluginAgentOwner: { ...owner } } : {}) }
 }
 
 export function publicRequestConfig(request: Record<string, unknown>): RootRunRequestConfig {
   const config: RootRunRequestConfig = {}
   if (request.modelKind === 'image') config.modelKind = 'image'
+  if (request.directMedia !== undefined) config.directMedia = readDirectMedia(request.directMedia)
   for (const key of ['automationRunId', 'cronJobId', 'agentId', 'subagentModel', 'utilityModel', 'imageGenerationModelRef', 'videoGenerationModelRef', 'audioTtsModelRef', 'audioTranscriptionModelRef', 'audioMusicModelRef'] as const) {
     if (typeof request[key] === 'string') config[key] = request[key]
   }

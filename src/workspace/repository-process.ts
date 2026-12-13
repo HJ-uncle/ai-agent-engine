@@ -4,9 +4,14 @@ import { createHash } from 'node:crypto'
 import { execFileSync, spawn, type ChildProcessWithoutNullStreams } from 'node:child_process'
 import { StringDecoder } from 'node:string_decoder'
 import { resolveDistPath } from '../runtime/dist-paths.js'
+import { repositoryProtocol, validRepositoryJobName } from './repository-platform.js'
 
-const packagedExecutable = resolveDistPath(import.meta.url, 'workspace/assets/repository-supervisor.exe')
-const packagedSha256 = "3d1e0c4a6b08bd260ff82b4585545376cf4e8b02e0f9ee649c0d07f30243679c"
+const packagedExecutable = resolveDistPath(import.meta.url, `workspace/assets/repository-supervisor${process.platform === 'win32' ? '.exe' : '-linux-amd64'}`)
+const packagedSha256 = process.platform === 'win32'
+  ? '3d1e0c4a6b08bd260ff82b4585545376cf4e8b02e0f9ee649c0d07f30243679c'
+  : process.platform === 'linux'
+    ? fs.readFileSync(resolveDistPath(import.meta.url, 'workspace/assets/repository-supervisor-linux-amd64.sha256'), 'utf8').trim().split(/\s+/, 1)[0]
+    : ''
 let executable: string | undefined
 let identity: ProcessIdentity | undefined
 export interface ProcessIdentity { pid: number; birth: string; alive: boolean }
@@ -25,8 +30,8 @@ export interface RepositoryProcessScope {
  * fall back to an untracked Git child while holding a writable repository. */
 function supervisorExecutable(): string {
   if (executable) return executable
-  if (process.platform !== 'win32') throw new Error('Audited Git process containment is unavailable on this platform')
-  if (!fs.existsSync(packagedExecutable) || fs.lstatSync(packagedExecutable).isSymbolicLink() || createHash('sha256').update(fs.readFileSync(packagedExecutable)).digest('hex') !== packagedSha256) throw new Error('Packaged Git process supervisor is missing or its integrity check failed')
+  if (process.platform !== 'win32' && (process.platform !== 'linux' || process.arch !== 'x64')) throw new Error('Audited Git process containment is unavailable on this platform')
+  if (!fs.existsSync(packagedExecutable) || !fs.lstatSync(packagedExecutable).isFile() || fs.lstatSync(packagedExecutable).isSymbolicLink() || (process.platform === 'linux' && !(fs.statSync(packagedExecutable).mode & 0o111)) || createHash('sha256').update(fs.readFileSync(packagedExecutable)).digest('hex') !== packagedSha256) throw new Error('Packaged Git process supervisor is missing or its integrity check failed')
   return executable = packagedExecutable
 }
 
@@ -38,8 +43,26 @@ export function repositoryOwnerIdentity(): Readonly<ProcessIdentity> {
   return identity ??= nativeQuery<ProcessIdentity>(['identity', String(process.pid)])
 }
 export function auditRepositoryJob(jobName: string, owner: ProcessIdentity, supervisor?: ProcessIdentity): NativeAudit {
-  if (!/^Local\\AetherGit-[0-9a-f-]{36}$/i.test(jobName) || !Number.isSafeInteger(owner.pid) || !/^\d{15,20}$/.test(owner.birth)) throw new Error('Untrusted Git lease process identity')
+  if (!validRepositoryJobName(jobName) || !Number.isSafeInteger(owner.pid) || !/^\d{15,20}$/.test(owner.birth)) throw new Error('Untrusted Git lease process identity')
   return nativeQuery<NativeAudit>(['audit',jobName,String(owner.pid),owner.birth,String(supervisor?.pid ?? 0),supervisor?.birth ?? '0'])
+}
+
+export function recoverRepositoryProcess(jobName: string, owner: ProcessIdentity, supervisor: ProcessIdentity, receipt: string): void {
+  const before = auditRepositoryJob(jobName, owner, supervisor)
+  if (before.ownerAlive || before.supervisorAlive) {
+    throw new Error('Refusing to recover a live Git process scope')
+  }
+  const reply = nativeQuery<Reply>([
+    'recover', jobName, String(owner.pid), owner.birth,
+    String(supervisor.pid), supervisor.birth, receipt
+  ])
+  if (reply.kind !== 'closed' || reply.empty !== true) {
+    throw new Error(reply.message || 'Native Git scope recovery was not confirmed')
+  }
+  const after = auditRepositoryJob(jobName, owner, supervisor)
+  if (after.jobExists || after.supervisorAlive || !after.empty) {
+    throw new Error('Recovered Git process scope remains unverified')
+  }
 }
 
 export async function openRepositoryProcessScope(jobName: string, receipt: string, onReady: (supervisor: ProcessIdentity) => void): Promise<RepositoryProcessScope> {
@@ -94,7 +117,7 @@ export async function openRepositoryProcessScope(jobName: string, receipt: strin
       if(options.signal?.aborted) throw Object.assign(new Error('Git command cancelled before dispatch'),{code:'ABORT_ERR'})
       const id=++sequence
       const env=Object.fromEntries(Object.entries(options.env).filter((pair):pair is [string,string]=>typeof pair[1]==='string'))
-      const candidate = path.isAbsolute(file) ? file : (options.env.PATH || options.env.Path || '').split(path.delimiter).map(directory => path.join(directory, /\.exe$/i.test(file) ? file : `${file}.exe`)).find(candidate=>fs.existsSync(candidate))
+      const candidate = path.isAbsolute(file) ? file : (options.env.PATH || options.env.Path || '').split(path.delimiter).map(directory => path.join(directory, process.platform === 'win32' && !/\.exe$/i.test(file) ? `${file}.exe` : file)).find(candidate=>fs.existsSync(candidate))
       if (!candidate) throw new Error(`Git executable was not found: ${file}`)
       const cancelPath=`${receipt}.command-${id}.cancel`
       const stderrDecoder=new StringDecoder('utf8')
@@ -136,13 +159,25 @@ export async function openRepositoryProcessScope(jobName: string, receipt: strin
       let completionDeadline: ReturnType<typeof setTimeout> | undefined
       await Promise.race([exited,new Promise<void>((_,reject)=>{completionDeadline=setTimeout(()=>reject(new Error('Git supervisor exit was not confirmed')),15_000)})]).finally(()=>{clearTimeout(deadline);clearTimeout(completionDeadline)})
       const final=auditRepositoryJob(jobName,owner,supervisor)
-      if(final.jobExists || final.supervisorAlive || !final.empty) throw new Error('Git process group remains unverified; repository lease is retained')
+      if((final.jobExists || !final.empty) && process.platform === 'linux') {
+        // An unexpected supervisor exit is recovered only by the generation-
+        // fenced lease recovery action. Never race the independent watcher from
+        // an ordinary close, including while the original owner is still alive.
+        throw new Error(final.supervisorAlive
+          ? 'Git process group remains active; repository lease is retained'
+          : 'Git process scope requires explicit recovery; repository lease is retained')
+      }
+      if (!acknowledgedClose && process.platform === 'linux') {
+        throw new Error('Git supervisor closed without a native close acknowledgement; repository lease is retained')
+      }
+      const closedAudit=auditRepositoryJob(jobName,owner,supervisor)
+      if(closedAudit.jobExists || closedAudit.supervisorAlive || !closedAudit.empty) throw new Error('Git process group remains unverified; repository lease is retained')
       const receiptStat=fs.lstatSync(receipt)
       if(receiptStat.isSymbolicLink() || receiptStat.size>16*1024)throw new Error('Native Git closure receipt is untrusted')
       const closure:unknown=JSON.parse(fs.readFileSync(receipt,'utf8'))
       if(!closure || typeof closure!=='object')throw new Error('Native Git closure receipt is invalid')
       const proof=closure as {protocol?:string;jobName?:string;ownerPid?:number;ownerBirth?:string;supervisorPid?:number;supervisorBirth?:string;activeProcesses?:number}
-      if(proof.protocol!=='windows-job-v1' || proof.jobName!==jobName || proof.ownerPid!==owner.pid || proof.ownerBirth!==owner.birth || proof.supervisorPid!==supervisor.pid || proof.supervisorBirth!==supervisor.birth || proof.activeProcesses!==0)throw new Error('Native Git closure does not certify this scope')
+      if(proof.protocol!==repositoryProtocol || proof.jobName!==jobName || proof.ownerPid!==owner.pid || proof.ownerBirth!==owner.birth || proof.supervisorPid!==supervisor.pid || proof.supervisorBirth!==supervisor.birth || proof.activeProcesses!==0)throw new Error('Native Git closure does not certify this scope')
       // A fatal/native crash can still close its kill-on-close job. OS audit,
       // rather than the protocol acknowledgement alone, decides release.
       if(!acknowledgedClose && audits.length) diagnostic += '\nSupervisor closed without ACK; OS job absence was independently confirmed.'

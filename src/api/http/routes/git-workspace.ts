@@ -3,6 +3,13 @@ import path from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
 import type { RepositoryProcessScope } from '../../../workspace/repository-process.js'
 import type { RepositoryLeaseOwner } from '../../../workspace/repository-lease.js'
+import {
+  isPathInside,
+  parseGitDirPointer,
+  resolveCanonicalPath,
+  verifyExternalLinkedWorktree,
+  type ExternalCommonDirAuthorizer
+} from '../../../workspace/git-worktree.js'
 
 export interface GitWorkspace {
   base: string
@@ -14,24 +21,13 @@ export interface GitWorkspace {
   unavailable?: 'missing' | 'not-directory'
 }
 
-function inside(base: string, target: string): boolean {
-  const relative = path.relative(base, target)
-  return relative === '' || (!path.isAbsolute(relative) && relative !== '..' && !relative.startsWith('..' + path.sep))
-}
-
-async function canonical(target: string): Promise<string> {
-  try { return await fs.realpath(target) }
-  catch (error) {
-    if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error
-    const parent = path.dirname(target)
-    if (parent === target) return target
-    return path.join(await canonical(parent), path.basename(target))
-  }
+export interface ResolveGitWorkspaceOptions {
+  allowExternalCommonDir?: ExternalCommonDirAuthorizer
 }
 
 async function bounded(base: string, target: string): Promise<string> {
-  const resolved = await canonical(path.resolve(target))
-  if (!inside(base, resolved)) throw new Error('Git repository points outside the current workspace')
+  const resolved = await resolveCanonicalPath(path.resolve(target))
+  if (!isPathInside(base, resolved)) throw new Error('Git repository points outside the current workspace')
   return resolved
 }
 
@@ -54,6 +50,14 @@ async function validateObjectDirectory(base: string, target: string, visited: Se
   }
 }
 
+async function validateGitDirectoryEntries(boundary: string, directory: string, names: readonly string[]): Promise<void> {
+  if (!(await fs.stat(directory)).isDirectory()) throw new Error('Git common directory is invalid')
+  for (const name of names) {
+    await bounded(boundary, path.join(directory, name))
+  }
+  await validateObjectDirectory(boundary, path.join(directory, 'objects'), new Set())
+}
+
 async function validateGitDirectory(base: string, gitDir: string): Promise<string> {
   if (!(await fs.stat(gitDir)).isDirectory()) throw new Error('Git directory is invalid')
   // Git follows these independently of cwd; a .git entry alone does not define
@@ -62,17 +66,19 @@ async function validateGitDirectory(base: string, gitDir: string): Promise<strin
   const common = await optionalText(commonFile)
   const commonDir = common === undefined ? gitDir : await bounded(base, path.resolve(gitDir, common.trim()))
   for (const directory of new Set([gitDir, commonDir])) {
-    if (!(await fs.stat(directory)).isDirectory()) throw new Error('Git common directory is invalid')
-    for (const name of ['HEAD', 'index', 'config', 'config.worktree', 'objects', 'refs']) {
-      await bounded(base, path.join(directory, name))
-    }
-    await validateObjectDirectory(base, path.join(directory, 'objects'), new Set())
+    await validateGitDirectoryEntries(base, directory, ['HEAD', 'index', 'config', 'config.worktree', 'objects', 'refs'])
   }
   return commonDir
 }
 
-export async function resolveGitWorkspace(basePath: string, cwdPath: string): Promise<GitWorkspace> {
-  const base = await canonical(path.resolve(basePath))
+async function validateExternalWorktreeDirectories(gitDir: string, commonDir: string): Promise<void> {
+  if (!(await fs.stat(gitDir)).isDirectory()) throw new Error('Git directory is invalid')
+  await validateGitDirectoryEntries(gitDir, gitDir, ['HEAD', 'index', 'config', 'config.worktree', 'objects', 'refs', 'commondir', 'gitdir'])
+  await validateGitDirectoryEntries(commonDir, commonDir, ['HEAD', 'index', 'config', 'config.worktree', 'objects', 'refs'])
+}
+
+export async function resolveGitWorkspace(basePath: string, cwdPath: string, options?: ResolveGitWorkspaceOptions): Promise<GitWorkspace> {
+  const base = await resolveCanonicalPath(path.resolve(basePath))
   const cwd = await bounded(base, cwdPath)
   const workspace: GitWorkspace = { base, cwd }
   try {
@@ -84,7 +90,7 @@ export async function resolveGitWorkspace(basePath: string, cwdPath: string): Pr
   // Do not ask Git to discover a repository: a private session commonly lives
   // below the engine checkout, whose .git is outside this session's authority.
   let candidate = cwd
-  while (inside(base, candidate)) {
+  while (isPathInside(base, candidate)) {
     const marker = path.join(candidate, '.git')
     let stat
     try { stat = await fs.lstat(marker) }
@@ -92,15 +98,25 @@ export async function resolveGitWorkspace(basePath: string, cwdPath: string): Pr
     if (stat) {
       const actualMarker = await bounded(base, marker)
       const actualStat = await fs.stat(actualMarker)
-      let gitDir = actualMarker
-      if (!actualStat.isDirectory()) {
-        const content = await fs.readFile(actualMarker, 'utf8')
-        const match = /^gitdir: ([^\r\n]+)\r?\n?$/.exec(content)
-        if (!match) throw new Error('Git directory pointer is invalid')
-        gitDir = await bounded(base, path.resolve(candidate, match[1]))
+      if (actualStat.isDirectory()) {
+        const commonDir = await validateGitDirectory(base, actualMarker)
+        workspace.repository = { workTree: candidate, gitDir: actualMarker, commonDir }
+        return workspace
       }
-      const commonDir = await validateGitDirectory(base, gitDir)
-      workspace.repository = { workTree: candidate, gitDir, commonDir }
+      const content = await fs.readFile(actualMarker, 'utf8')
+      const pointer = parseGitDirPointer(content)
+      if (!pointer) throw new Error('Git directory pointer is invalid')
+      const rawGitDir = path.resolve(candidate, pointer)
+      const resolvedGitDir = await resolveCanonicalPath(rawGitDir)
+      if (isPathInside(base, resolvedGitDir)) {
+        const commonDir = await validateGitDirectory(base, resolvedGitDir)
+        workspace.repository = { workTree: candidate, gitDir: resolvedGitDir, commonDir }
+        return workspace
+      }
+      const external = await verifyExternalLinkedWorktree(marker, rawGitDir, options?.allowExternalCommonDir)
+      if (!external) throw new Error('Git repository points outside the current workspace')
+      await validateExternalWorktreeDirectories(external.gitDir, external.commonDir)
+      workspace.repository = { workTree: candidate, gitDir: external.gitDir, commonDir: external.commonDir }
       return workspace
     }
     if (candidate === base) break
@@ -130,6 +146,20 @@ export function gitArguments(workspace: GitWorkspace, args: string[]): string[] 
 
 export async function resolveGitPath(workspace: GitWorkspace, relativePath: string): Promise<string> {
   return bounded(workspace.base, path.resolve(workspace.cwd, relativePath))
+}
+
+export async function resolveGitMetadataPath(workspace: GitWorkspace, name: string): Promise<string> {
+  if (!workspace.repository) throw new Error('The current workspace is not a Git repository')
+  if (!name || path.isAbsolute(name) || /[\\/]/.test(name) || name === '.' || name === '..') {
+    throw new Error('Git metadata path is invalid')
+  }
+  const target = path.join(workspace.repository.gitDir, name)
+  try {
+    if ((await fs.lstat(target)).isSymbolicLink()) throw new Error('Git repository points outside the current workspace')
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error
+  }
+  return bounded(workspace.repository.gitDir, target)
 }
 
 export async function resolveGitCloneSource(workspace: GitWorkspace, value: string): Promise<string> {

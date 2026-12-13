@@ -15,7 +15,8 @@ vi.mock('../../../../workspace/index.js', () => ({ workspaceManager: {
   getScratchDirectory: () => path.join(fixture, 'private', 'tenant', 'session'),
   getBindingSnapshot: () => ({ root: scope.base, epoch: 'fixture-epoch' }),
   withBindingLease: async (_context: unknown, _expected: unknown, action: (lease: { snapshot: { root: string; epoch: string }; assertCurrent(): void }) => Promise<unknown>) => action({ snapshot: { root: scope.base, epoch: 'fixture-epoch' }, assertCurrent() {} }),
-  resolveSafePath: (_context: unknown, name: string) => path.resolve(scope.base, name)
+  resolveSafePath: (_context: unknown, name: string) => path.resolve(scope.base, name),
+  canAccessExternalGitCommonDir: () => false
 } }))
 let app: FastifyInstance
 let fixture: string
@@ -304,4 +305,187 @@ it('applies the real workspace root link guard even when cwd is omitted', async 
   expect(mutation.code).not.toBe(200)
   expect(mutation.message).toContain('Workspace session root contains a symbolic link')
   expect(fs.readFileSync(path.join(outside, '.git', 'index')).equals(parentIndex)).toBe(true)
+})
+
+async function setupExternalWorktree(options: {
+  authEnabled: boolean
+  desktopOwned: boolean
+  allowedRoots?: string
+  mainDir?: string
+  worktreeDir?: string
+  bindOtherTenantToMain?: boolean
+}) {
+  const { WorkspaceManager } = await vi.importActual<typeof import('../../../../workspace/manager.js')>('../../../../workspace/manager.js')
+  const privateRoot = path.join(fixture, 'private-worktree')
+  const projects = path.join(fixture, 'projects')
+  const mainRepo = options.mainDir ?? path.join(projects, 'main-repo')
+  const linked = options.worktreeDir ?? path.join(projects, 'linked-wt')
+  const bindingsFile = path.join(fixture, 'state', 'worktree-bindings.json')
+  fs.mkdirSync(privateRoot, { recursive: true })
+  fs.mkdirSync(path.dirname(mainRepo), { recursive: true })
+  fs.mkdirSync(path.dirname(linked), { recursive: true })
+  init(mainRepo)
+  git(mainRepo, ['worktree', 'add', '-b', 'wt-feature', linked])
+
+  vi.stubEnv('AUTH_ENABLED', options.authEnabled ? 'true' : 'false')
+  vi.stubEnv('AETHER_DESKTOP_OWNED', options.desktopOwned ? '1' : '0')
+  vi.stubEnv('AETHER_ALLOWED_WORKSPACE_ROOTS', options.allowedRoots ?? '')
+  vi.stubEnv('AETHER_WORKSPACE_BINDINGS_FILE', bindingsFile)
+
+  const manager = new WorkspaceManager(privateRoot)
+  if (options.bindOtherTenantToMain) {
+    manager.bind({ tenantId: 'other-tenant', sessionId: 'other-session' }, mainRepo)
+  }
+  const canonicalLinked = fs.realpathSync(linked)
+  scope.base = canonicalLinked
+  vi.spyOn(workspaceManager, 'resolveSafePath').mockImplementation((_context, value) => path.resolve(scope.base, value))
+  vi.spyOn(workspaceManager, 'canAccessExternalGitCommonDir').mockImplementation((ctx, commonDir, root) =>
+    manager.canAccessExternalGitCommonDir(ctx, commonDir, root)
+  )
+  return { manager, privateRoot, projects, mainRepo: fs.realpathSync(mainRepo), linked: canonicalLinked }
+}
+
+it('supports authorized desktop external linked worktrees including status, diff, commit and merge state', async () => {
+  const { mainRepo, linked } = await setupExternalWorktree({ authEnabled: false, desktopOwned: true })
+  fs.writeFileSync(path.join(linked, 'wt-file.txt'), 'worktree change\n')
+
+  const initialStatus = await query('status')
+  expect(initialStatus).toMatchObject({
+    code: 200,
+    data: {
+      success: true,
+      isRepo: true,
+      branch: 'wt-feature',
+      merging: false,
+      files: [expect.objectContaining({ path: 'wt-file.txt', unstagedChange: 'untracked' })]
+    }
+  })
+
+  expect(await action('stage', { path: 'wt-file.txt' })).toMatchObject({ code: 200, data: { success: true } })
+  const diff = await query('diff', '&path=wt-file.txt&staged=true')
+  expect(diff).toMatchObject({ code: 200, data: { success: true, diff: { path: 'wt-file.txt', newContent: 'worktree change\n' } } })
+  expect(await action('commit', { message: 'worktree commit' })).toMatchObject({ code: 200, data: { success: true } })
+  expect((await query('log', '&limit=1')).data.commits[0]).toMatchObject({ subject: 'worktree commit' })
+
+  // Verify mergeState reads MERGE_HEAD / MERGE_MSG from the external linked gitDir.
+  fs.writeFileSync(path.join(mainRepo, 'tracked.txt'), 'main side\n')
+  git(mainRepo, ['add', '--', 'tracked.txt'])
+  git(mainRepo, ['-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.invalid', '-c', 'commit.gpgSign=false', 'commit', '-m', 'main edit'])
+  fs.writeFileSync(path.join(linked, 'tracked.txt'), 'wt side\n')
+  git(linked, ['add', '--', 'tracked.txt'])
+  git(linked, ['-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.invalid', '-c', 'commit.gpgSign=false', 'commit', '-m', 'wt edit'])
+  const mergeResult = await action('merge', { ref: 'workspace-main' })
+  expect(mergeResult.data.success).toBe(false)
+  const mergingStatus = await query('status')
+  expect(mergingStatus).toMatchObject({
+    code: 200,
+    data: { success: true, isRepo: true, merging: true }
+  })
+  expect(mergingStatus.data.mergeMessage).toContain('workspace-main')
+  expect(await action('merge-abort')).toMatchObject({ code: 200, data: { success: true } })
+  expect((await query('status')).data.merging).toBe(false)
+
+  // Worktree file boundaries remain strictly confined to the worktree root.
+  const escapeDiff = await query('diff', `&path=${encodeURIComponent('../main-repo/tracked.txt')}`)
+  expect(escapeDiff.code).not.toBe(200)
+}, 30_000)
+
+it('supports authenticated external linked worktrees when commonDir is inside allowed roots without tenant overlap', async () => {
+  const projects = path.join(fixture, 'projects')
+  await setupExternalWorktree({
+    authEnabled: true,
+    desktopOwned: false,
+    allowedRoots: projects
+  })
+  fs.writeFileSync(path.join(scope.base, 'allowed.txt'), 'ok\n')
+  expect((await query('status')).data).toMatchObject({
+    success: true,
+    isRepo: true,
+    branch: 'wt-feature',
+    files: [expect.objectContaining({ path: 'allowed.txt' })]
+  })
+})
+
+it('rejects authenticated external linked worktrees whose commonDir is outside allowed workspace roots', async () => {
+  const allowedOnly = path.join(fixture, 'allowed-only')
+  const outsideMain = path.join(fixture, 'disallowed-main')
+  await setupExternalWorktree({
+    authEnabled: true,
+    desktopOwned: false,
+    allowedRoots: allowedOnly,
+    mainDir: outsideMain,
+    worktreeDir: path.join(allowedOnly, 'linked-wt')
+  })
+  const response = await query('status')
+  expect(response.code).not.toBe(200)
+  expect(response.message).toContain('outside the current workspace')
+})
+
+it('rejects authenticated external linked worktrees whose main repository overlaps another tenant', async () => {
+  const projects = path.join(fixture, 'projects')
+  await setupExternalWorktree({
+    authEnabled: true,
+    desktopOwned: false,
+    allowedRoots: projects,
+    bindOtherTenantToMain: true
+  })
+  const response = await query('status')
+  expect(response.code).not.toBe(200)
+  expect(response.message).toContain('outside the current workspace')
+})
+
+it('rejects external linked worktrees inside a private scratch workspace even on desktop', async () => {
+  const privateRoot = path.join(fixture, 'private-worktree')
+  const scratchSession = path.join(privateRoot, 'default', 'session')
+  await setupExternalWorktree({
+    authEnabled: false,
+    desktopOwned: true,
+    worktreeDir: scratchSession
+  })
+  const response = await query('status')
+  expect(response.code).not.toBe(200)
+  expect(response.message).toContain('outside the current workspace')
+})
+
+it('rejects one-way forged .git pointers and tampered backlinks even when commonDir is authorized', async () => {
+  const { mainRepo, linked } = await setupExternalWorktree({ authEnabled: false, desktopOwned: true })
+  // Case 1: one-way pointer directly to mainRepo/.git (not a bidirectional worktree admin entry).
+  const forged = path.join(fixture, 'projects', 'forged-wt')
+  fs.mkdirSync(forged, { recursive: true })
+  fs.writeFileSync(path.join(forged, '.git'), `gitdir: ${path.join(mainRepo, '.git')}\n`)
+  scope.base = fs.realpathSync(forged)
+  const directPointer = await query('status')
+  expect(directPointer.code).not.toBe(200)
+  expect(directPointer.message).toContain('outside the current workspace')
+
+  // Case 2: backlink points to another directory instead of the current workspace .git marker.
+  const adminDir = fs.readFileSync(path.join(linked, '.git'), 'utf8').trim().slice('gitdir: '.length)
+  fs.writeFileSync(path.join(adminDir, 'gitdir'), path.join(forged, '.git') + '\n')
+  scope.base = linked
+  const mismatchedBacklink = await query('status')
+  expect(mismatchedBacklink.code).not.toBe(200)
+  expect(mismatchedBacklink.message).toContain('outside the current workspace')
+})
+
+it('rejects external linked worktrees with external object alternates or symlinked metadata', async () => {
+  const { mainRepo, linked } = await setupExternalWorktree({ authEnabled: false, desktopOwned: true })
+  const alternates = path.join(mainRepo, '.git', 'objects', 'info', 'alternates')
+  fs.mkdirSync(path.dirname(alternates), { recursive: true })
+  fs.writeFileSync(alternates, path.join(outside, '.git', 'objects') + '\n')
+  const withExternalAlternate = await query('status')
+  expect(withExternalAlternate.code).not.toBe(200)
+  expect(withExternalAlternate.message).toContain('outside the current workspace')
+  fs.unlinkSync(alternates)
+
+  // Symlinked MERGE_HEAD inside external gitDir must be rejected by mergeState.
+  const adminDir = fs.readFileSync(path.join(linked, '.git'), 'utf8').trim().slice('gitdir: '.length)
+  const mergeHeadLink = path.join(adminDir, 'MERGE_HEAD')
+  try {
+    fs.symlinkSync(path.join(outside, 'tracked.txt'), mergeHeadLink, 'file')
+  } catch {
+    return
+  }
+  const withSymlinkMergeHead = await query('status')
+  expect(withSymlinkMergeHead.code).not.toBe(200)
+  expect(withSymlinkMergeHead.message).toContain('outside the current workspace')
 })

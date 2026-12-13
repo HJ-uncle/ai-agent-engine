@@ -101,6 +101,7 @@ export async function modelGatewayRoutes(fastify: FastifyInstance) {
       imageEditBase: true,
       imageRequestHeaders: true,
       multimodalCatalog: true,
+      directMediaV1: true,
       mediaJobs: true,
       mediaAssetsStream: true,
       mediaGraph: true,

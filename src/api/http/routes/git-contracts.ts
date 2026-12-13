@@ -1,7 +1,7 @@
 import fs from 'node:fs/promises'
 import path from 'node:path'
 import { createHash } from 'node:crypto'
-import { resolveGitPath, type GitWorkspace } from './git-workspace.js'
+import { resolveGitMetadataPath, resolveGitPath, type GitWorkspace } from './git-workspace.js'
 
 export type GitRun = (workspace: GitWorkspace, args: string[]) => Promise<string>
 interface DiffLine { type: 'add' | 'delete' | 'context'; oldLineNumber: number | null; newLineNumber: number | null; content: string }
@@ -82,7 +82,7 @@ export async function selectedPatch(run: GitRun, workspace: GitWorkspace, file: 
 }
 export async function mergeState(workspace: GitWorkspace): Promise<{ merging: boolean; mergeMessage?: string }> {
   if (!workspace.repository) return { merging: false }
-  const resolve = (name: string) => resolveGitPath(workspace, path.relative(workspace.cwd, path.join(workspace.repository!.gitDir, name)))
+  const resolve = (name: string) => resolveGitMetadataPath(workspace, name)
   try { await fs.readFile(await resolve('MERGE_HEAD'), 'utf8') }
   catch (error) { if ((error as NodeJS.ErrnoException).code === 'ENOENT') return { merging: false }; throw error }
   try {

@@ -130,6 +130,42 @@ node dist/admin-cli.js data restore --from <备份目录>
 
 **指标口径**：主机 CPU 按操作系统可见的总容量统计；引擎进程 CPU 以单逻辑核心为 100%，可能超过 100%，不含独立子进程。容器里主机可见数据与容器配额可能不同。进入服务器概览或手动刷新会按权限采样；进入或刷新规则列表只读取规则，点击「检查当前指标」才会采样。没有持续轮询、历史趋势或后台告警推送。规则上限 100 条，导入上限 64 KiB；恢复只补缺项，冲突整批回滚。运行时配置、操作系统服务、防火墙及主机备份需使用相应部署工具管理。
 
+## 允许的工作区根目录
+
+`AETHER_ALLOWED_WORKSPACE_ROOTS` 是**整个引擎进程共享的可选目录白名单**，不是租户授权表，也不替代私有工作区根 `WORKSPACE_ROOT`。在运行引擎的服务或容器中设置：Linux / macOS 用 `:` 分隔，Windows 用 `;` 分隔；Windows 盘符内的 `:` 不是分隔符。修改后重启引擎。
+
+认证或受管引擎使用外部 linked worktree 时，需分别允许**工作树目录**和 **Git 共享元数据目录 `commonDir`**。单租户专用部署示例：
+
+```sh
+AETHER_ALLOWED_WORKSPACE_ROOTS=/srv/aether/team-a/task-wt:/srv/aether/team-a/main/.git
+```
+
+普通主仓的 `commonDir` 通常是 `main/.git`；在引擎运行环境中执行 `git rev-parse --path-format=absolute --git-common-dir` 核对，不要只加 `.git/worktrees/<名称>`。白名单只负责目录准入，Git 操作仍会检查工作树与其 Git 登记项互相指向；只绑定工作区不代表 Git 已获得元数据访问权。私有临时会话不能靠白名单获得外部元数据权限。
+
+### 跨租户隔离
+
+一个 `commonDir` 应只归属一个租户。即使多个租户的 linked worktree 工作目录互不重叠，它们仍可能共享 Git 对象、引用、配置和操作锁；分支与工作树不是租户隔离边界。目录重叠检查不能替代对 `commonDir` 归属的部署审查。
+
+不互信的租户应使用**独立克隆和独立 Git 元数据**，不要共享对象库。需要强隔离时，为每个租户配置独立引擎实例、服务账号、私有状态目录和挂载，使各实例只能看到自己的仓库；不能通过关闭认证或扩大白名单获得隔离。
+
+### 容器部署与验收
+
+Compose 中应同时在 `services.agent-engine.environment` 传入变量，并挂载工作树和主仓。填写**容器内**绝对路径；Linux 容器即使运行在 Windows 宿主上，也使用 `:`。仅在 Compose 的 `.env` 定义变量不会自动传入容器。
+
+按单租户专用项目调整挂载；以下仅为片段，不是可直接使用的完整服务配置。两组路径均在同一租户专用目录内：
+
+```yaml
+environment:
+  - AETHER_ALLOWED_WORKSPACE_ROOTS=/srv/aether/team-a/task-wt:/srv/aether/team-a/main/.git
+volumes:
+  - /srv/aether/team-a/task-wt:/srv/aether/team-a/task-wt
+  - /srv/aether/team-a/main:/srv/aether/team-a/main
+```
+
+引擎服务账号需能读取工作树，并能读写 `commonDir`。Git 状态刷新也会在 `commonDir` 创建操作锁，不能只读挂载后期待面板可用。修改环境或挂载后执行 `docker compose up -d --force-recreate agent-engine`。
+
+使用隔离测试仓库验收：合法工作树能显示状态、差异和合并状态，未授权目录及双向关系不匹配的工作树仍被拒绝，并可按既有流程恢复中断占用。跨租户验收还需确认各租户没有共享 `commonDir` 或对象库，不能仅检查工作树路径不重叠。
+
 ## 服务器刚部署后的首次入住
 
 独立服务部署完成后，推荐先设置 `AETHER_INSTANCE_TOKEN` 并重启，再把服务地址和这个实例令牌交给首位用户。生产服务必须使用 HTTPS；可信内网 HTTP 只适合明确确认过的网络。实例令牌是部署级门禁，不是个人账号密码，也不能代替后台管理员身份。

@@ -1,10 +1,11 @@
 import fs from 'node:fs'
 import path from 'node:path'
 import { randomUUID, createHash } from 'node:crypto'
-import { repositoryOwnerIdentity, openRepositoryProcessScope, auditRepositoryJob, type ProcessIdentity, type RepositoryProcessScope, type NativeAudit } from './repository-process.js'
+import { repositoryOwnerIdentity, openRepositoryProcessScope, auditRepositoryJob, recoverRepositoryProcess, type ProcessIdentity, type RepositoryProcessScope, type NativeAudit } from './repository-process.js'
+import { repositoryJobName, repositoryProtocol, type RepositoryProtocol } from './repository-platform.js'
 
 export interface RepositoryLeaseOwner {
-  schema: 3; protocol: 'windows-job-v1'; generation: string; acquiredAt: string; resource: string
+  schema: 3; protocol: RepositoryProtocol; generation: string; acquiredAt: string; resource: string
   owner: ProcessIdentity; supervisor?: ProcessIdentity; jobName: string
   phase: 'reserved' | 'supervising' | 'quarantined'; diagnostic?: string
   access?: 'read' | 'write'
@@ -42,8 +43,8 @@ function readOwner(file: string, resourceFile=file): RepositoryLeaseOwner | unde
     const value: unknown=JSON.parse(fs.readFileSync(file,'utf8'))
     if(!value || typeof value!=='object') throw new Error('Repository lease metadata is untrusted')
     const item=value as Partial<RepositoryLeaseOwner>
-    if(item.schema!==3 || item.protocol!=='windows-job-v1' || typeof item.generation!=='string' || !/^[0-9a-f-]{36}$/i.test(item.generation) ||
-       item.jobName!==`Local\\AetherGit-${item.generation}` || typeof item.resource!=='string' || !path.isAbsolute(item.resource) ||
+    if(item.schema!==3 || item.protocol!==repositoryProtocol || typeof item.generation!=='string' || !/^[0-9a-f-]{36}$/i.test(item.generation) ||
+       item.jobName!==repositoryJobName(item.generation) || typeof item.resource!=='string' || !path.isAbsolute(item.resource) ||
        !item.owner || !Number.isSafeInteger(item.owner.pid) || item.owner.pid<=0 || !/^\d{15,20}$/.test(item.owner.birth) ||
        !['reserved','supervising','quarantined'].includes(item.phase??'') || typeof item.acquiredAt!=='string') throw new Error('Repository lease is legacy or unverifiable; verified migration is required')
     if(item.supervisor && (!Number.isSafeInteger(item.supervisor.pid) || item.supervisor.pid<=0 || !/^\d{15,20}$/.test(item.supervisor.birth))) throw new Error('Repository supervisor identity is untrusted')
@@ -64,7 +65,7 @@ export function repositoryLeaseStatus(file: string): RepositoryLeaseState {
   if(!owner) return{busy:false,recoverable:false}
   try {
     const native=auditRepositoryJob(owner.jobName,owner.owner,owner.supervisor)
-    const verified=native.verified && (owner.phase==='reserved' && !owner.supervisor || !!nativeClosure(owner))
+    const verified=native.verified && (!owner.supervisor || !!nativeClosure(owner))
     return{busy:true,recoverable:verified,generation:owner.generation,owner,native,reason:verified?'Original owner and supervisor have ended; native closure recorded zero members and the named job no longer exists.':'The original operation is still running or its process group has not been verified closed.'}
   } catch(error) {return{busy:true,recoverable:false,generation:owner.generation,owner,reason:error instanceof Error?error.message:String(error)}}
 }
@@ -116,8 +117,8 @@ export async function acquireRepositoryLease(file: string, waitMs=0, bindingLeas
   let nextOrphanAudit = 0
   for(;;) {
     if(fs.existsSync(file+'.recovery.lock')) {if(Date.now()>=deadline)throw new Error('Git recovery is in progress; retry after it completes');await new Promise(resolve=>setTimeout(resolve,25));continue}
-    const owner: RepositoryLeaseOwner={schema:3,protocol:'windows-job-v1',generation:randomUUID(),acquiredAt:new Date().toISOString(),resource:path.resolve(file),owner:{...repositoryOwnerIdentity()},jobName:'',phase:'reserved',access,...(bindingLease?{bindingLease}:{})}
-    owner.jobName=`Local\\AetherGit-${owner.generation}`
+    const owner: RepositoryLeaseOwner={schema:3,protocol:repositoryProtocol,generation:randomUUID(),acquiredAt:new Date().toISOString(),resource:path.resolve(file),owner:{...repositoryOwnerIdentity()},jobName:'',phase:'reserved',access,...(bindingLease?{bindingLease}:{})}
+    owner.jobName=repositoryJobName(owner.generation)
     fs.mkdirSync(path.dirname(file),{recursive:true})
     let descriptor: number
     try {descriptor=fs.openSync(file,'wx',0o600)} catch(error) {
@@ -160,7 +161,14 @@ export function recoverRepositoryLease(file: string, expectedGeneration: string)
   try {
     fs.writeFileSync(descriptor,JSON.stringify({pid:process.pid,generation:expectedGeneration})+'\n');fs.fsyncSync(descriptor)
     const state=repositoryLeaseStatus(file)
-    if(!state.busy || state.generation!==expectedGeneration || !state.owner || !state.recoverable || !state.native?.verified) throw new Error(`Git lease recovery was refused: ${state.reason??'generation changed'}`)
+    if(!state.busy || state.generation!==expectedGeneration || !state.owner || state.native?.ownerAlive || state.native?.supervisorAlive) throw new Error(`Git lease recovery was refused: ${state.reason??'generation changed'}`)
+    // Status queries never kill a scope. Only the explicit, generation-fenced
+    // recovery action may remove descendants left by a dead owner/supervisor.
+    if(state.owner.supervisor && process.platform==='linux') {
+      recoverRepositoryProcess(state.owner.jobName,state.owner.owner,state.owner.supervisor,`${state.owner.resource}.native-close-${state.owner.generation}.json`)
+    }
+    const recovered=repositoryLeaseStatus(file)
+    if(!recovered.owner || !recovered.recoverable || !recovered.native?.verified) throw new Error(`Git lease recovery was refused: ${recovered.reason??'native closure is unverified'}`)
     // Recheck immediately before moving evidence: a newly acquired lease is
     // never removed on the strength of a previous owner's audit.
     const current=readOwner(file)
@@ -191,6 +199,10 @@ export async function withRepositoryLease<T>(file: string, action: (scope: Repos
     const proof=auditRepositoryJob(lease.owner.jobName,lease.owner.owner,lease.owner.supervisor)
     if(proof.jobExists || proof.supervisorAlive || !proof.empty) throw new Error('Git process scope cleanup is unconfirmed')
     const closure=lease.owner.supervisor?nativeClosure(lease.owner):undefined
+    // An empty, absent scope can also mean that containment never started.
+    // Without a native receipt, retain the lease instead of certifying an
+    // admission failure as a successful operation on Linux.
+    if(process.platform==='linux' && !closure)throw new Error('Linux Git process containment did not close successfully; repository lease is retained')
     // A repository that has not been initialised yet uses the workspace
     // fallback lock under `.ae/`.  Persisting the audit beside that lock
     // makes the audit receipt look like an untracked project file as soon as

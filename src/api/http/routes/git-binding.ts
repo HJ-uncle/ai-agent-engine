@@ -3,7 +3,17 @@ import fs from 'node:fs'
 import { workspaceManager } from '../../../workspace/index.js'
 import { withRepositoryLease, repositoryLeaseStatus, recoverRepositoryLease, recoveredRepositoryOwner, activeCloneRepositoryLease, rejectBusyRepositoryLease } from '../../../workspace/repository-lease.js'
 import type { WorkspaceBindingSnapshot } from '../../../workspace/manager.js'
+import type { ExternalCommonDirAuthorizer } from '../../../workspace/git-worktree.js'
 import { resolveGitWorkspace, type GitWorkspace } from './git-workspace.js'
+
+function externalCommonDirAuthorizer(
+  context: { tenantId: string; sessionId: string },
+  workspaceRoot: string
+): ExternalCommonDirAuthorizer | undefined {
+  const checker = (workspaceManager as { canAccessExternalGitCommonDir?: typeof workspaceManager.canAccessExternalGitCommonDir }).canAccessExternalGitCommonDir
+  if (typeof checker !== 'function') return undefined
+  return (commonDir: string) => checker.call(workspaceManager, context, commonDir, workspaceRoot)
+}
 
 export function expectedBinding(value: { expectedRoot?: string; bindingEpoch?: string }, required: boolean): WorkspaceBindingSnapshot | undefined {
   if (!required && value.expectedRoot === undefined && value.bindingEpoch === undefined) return undefined
@@ -28,7 +38,8 @@ export async function withGitBinding<T>(context: { tenantId: string; sessionId: 
   const bindingWaitMs = 30_000
   return workspaceManager.withBindingLease(context, expected, async binding => {
     const cwd=workspaceManager.resolveSafePath(context,cwdRelative||'.')
-    let workspace = await resolveGitWorkspace(binding.snapshot.root, cwd)
+    const allowExternalCommonDir = externalCommonDirAuthorizer(context, binding.snapshot.root)
+    let workspace = await resolveGitWorkspace(binding.snapshot.root, cwd, { allowExternalCommonDir })
     binding.assertCurrent()
     // A new task's private root is lazy. Scanning reports no repository without
     // creating that directory (even a repository lease would create it).
@@ -90,7 +101,8 @@ function repositoryLock(workspace: GitWorkspace, prepareInit=false): string {
 async function inspectGitBinding(context: {tenantId:string;sessionId:string},cwdRelative:string,expected:WorkspaceBindingSnapshot|undefined):Promise<GitWorkspace> {
   const snapshot=workspaceManager.getBindingSnapshot(context)
   if(expected && (expected.root!==snapshot.root || expected.epoch!==snapshot.epoch))throw new Error('Workspace binding changed before lease inspection')
-  const workspace=await resolveGitWorkspace(snapshot.root,workspaceManager.resolveSafePath(context,cwdRelative||'.'))
+  const allowExternalCommonDir = externalCommonDirAuthorizer(context, snapshot.root)
+  const workspace=await resolveGitWorkspace(snapshot.root,workspaceManager.resolveSafePath(context,cwdRelative||'.'),{allowExternalCommonDir})
   const current=workspaceManager.getBindingSnapshot(context)
   if(current.root!==snapshot.root || current.epoch!==snapshot.epoch)throw new Error('Workspace binding changed during lease inspection')
   return workspace

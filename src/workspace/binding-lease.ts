@@ -2,6 +2,7 @@ import fs from 'node:fs'
 import path from 'node:path'
 import { randomUUID } from 'node:crypto'
 import { auditRepositoryJob, repositoryOwnerIdentity } from './repository-process.js'
+import { repositoryJobName } from './repository-platform.js'
 
 export interface LeaseOwner { pid: number; generation: string; acquiredAt: string; resource: string; tenantId?: string; sessionId?: string; recoveryKind?: 'workspace-binding-metadata'; birth?: string }
 export interface ResourceLease { owner: Readonly<LeaseOwner>; assertOwned(): void; release(): void }
@@ -33,7 +34,7 @@ export function acquireResourceRecoveryLease(file: string, context: { tenantId: 
     if (held.recoveryKind !== 'workspace-binding-metadata' || held.tenantId !== context.tenantId || held.sessionId !== context.sessionId
       || typeof held.birth !== 'string' || !/^\d{15,20}$/.test(held.birth))
       throw new Error('Workspace recovery guard identity is unverifiable')
-    const proof = auditRepositoryJob(`Local\\AetherGit-${held.generation}`, { pid: held.pid, birth: held.birth, alive: true })
+    const proof = auditRepositoryJob(repositoryJobName(held.generation), { pid: held.pid, birth: held.birth, alive: true })
     if (!proof.verified) throw new Error('Workspace recovery is still running')
     const latest = current(guard)
     if (!latest || latest.generation !== held.generation || latest.pid !== held.pid || latest.birth !== held.birth)

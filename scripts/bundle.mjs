@@ -1,5 +1,6 @@
 import { spawnSync } from 'node:child_process'
-import { copyFileSync, cpSync, existsSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs'
+import { chmodSync, copyFileSync, cpSync, existsSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs'
+import { createHash } from 'node:crypto'
 import { builtinModules } from 'node:module'
 import path from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
@@ -99,11 +100,17 @@ copyFileSync(path.join(root, 'src/api/http/admin/icon.png'), adminIcon)
 
 const supervisorAssets = path.join(outDir, 'workspace/assets')
 mkdirSync(supervisorAssets, { recursive: true })
-for (const name of ['repository-supervisor.exe', 'repository-supervisor.sha256', 'repository-supervisor.cs']) {
-  const source = path.join(root, 'src/workspace/assets', name)
+for (const name of ['repository-supervisor.exe', 'repository-supervisor.sha256', 'repository-supervisor.cs', 'repository-supervisor-linux-amd64', 'repository-supervisor-linux-amd64.sha256', 'repository-supervisor-linux.go']) {
+  const source = path.join(root, 'src/workspace', name.endsWith('.go') ? name : `assets/${name}`)
   const destination = path.join(supervisorAssets, name)
   if (!existsSync(destination) || !readFileSync(destination).equals(readFileSync(source))) {
     copyFileSync(source, destination)
+  }
+  if (name === 'repository-supervisor-linux-amd64') {
+    chmodSync(destination, 0o755)
+    const actual = createHash('sha256').update(readFileSync(destination)).digest('hex')
+    const expected = readFileSync(`${source}.sha256`, 'utf8').trim().split(/\s+/, 1)[0]
+    if (actual !== expected) throw new Error('Linux Git supervisor integrity check failed during bundle')
   }
 }
 
@@ -207,6 +214,9 @@ const bundleManifest = {
     'workspace/assets/repository-supervisor.exe',
     'workspace/assets/repository-supervisor.sha256',
     'workspace/assets/repository-supervisor.cs',
+    'workspace/assets/repository-supervisor-linux-amd64',
+    'workspace/assets/repository-supervisor-linux-amd64.sha256',
+    'workspace/assets/repository-supervisor-linux.go',
     'skills/builtin',
     'runtime/build-manifest.json',
     'runtime/dependency-patches.json',

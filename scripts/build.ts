@@ -1,5 +1,6 @@
 import { spawnSync } from 'node:child_process'
-import { copyFileSync, cpSync, existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs'
+import { chmodSync, copyFileSync, cpSync, existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs'
+import { createHash } from 'node:crypto'
 import path from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
 import { createBuildManifest } from '../src/runtime/build-identity.js'
@@ -35,12 +36,18 @@ copyFileSync(path.join(root,'src/api/http/admin/icon.png'), path.join(root,'dist
 // Git jobs require the build-time packaged supervisor; tsc does not copy assets.
 const supervisorAssets=path.join(root,'dist/workspace/assets')
 mkdirSync(supervisorAssets,{recursive:true})
-for(const name of ['repository-supervisor.exe','repository-supervisor.sha256','repository-supervisor.cs']) {
-  const source = path.join(root, 'src/workspace/assets', name)
+for(const name of ['repository-supervisor.exe','repository-supervisor.sha256','repository-supervisor.cs','repository-supervisor-linux-amd64','repository-supervisor-linux-amd64.sha256','repository-supervisor-linux.go']) {
+  const source = path.join(root, 'src/workspace', name.endsWith('.go') ? name : `assets/${name}`)
   const destination = path.join(supervisorAssets, name)
   // An existing desktop may hold the audited native helper open. Rebuilding
   // identical bytes must not replace its inode or require stopping that app.
   if (!existsSync(destination) || !readFileSync(destination).equals(readFileSync(source))) copyFileSync(source, destination)
+  if (name === 'repository-supervisor-linux-amd64') {
+    chmodSync(destination, 0o755)
+    const actual = createHash('sha256').update(readFileSync(destination)).digest('hex')
+    const expected = readFileSync(`${source}.sha256`, 'utf8').trim().split(/\s+/, 1)[0]
+    if (actual !== expected) throw new Error('Linux Git supervisor integrity check failed during build')
+  }
 }
 // Skill Markdown and references are runtime assets, included under dist/**.
 cpSync(path.join(root, 'src/skills/builtin'), path.join(root, 'dist/skills/builtin'), { recursive: true })

@@ -1,6 +1,13 @@
 import fs from 'node:fs'
 import path from 'node:path'
 import { acquireResourceRecoveryLease, readResourceLease, type LeaseOwner } from './binding-lease.js'
+import {
+  isPathInside,
+  isSamePath,
+  parseGitDirPointer,
+  verifyExternalLinkedWorktreeSync,
+  type ExternalCommonDirAuthorizer
+} from './git-worktree.js'
 import { physicalRepositoryLock, recoveredRepositoryOwner, recoverRepositoryLease, repositoryLeaseStatus, type RepositoryLeaseOwner } from './repository-lease.js'
 
 function samePath(left: string, right: string): boolean {
@@ -16,13 +23,27 @@ function matches(owner: RepositoryLeaseOwner, held: Readonly<LeaseOwner>, file: 
     && binding.generation === held.generation && binding.pid === held.pid && owner.owner?.pid === held.pid
 }
 
+function isAuthorizedLockLocation(root: string, lockDir: string, allowExternalCommonDir?: ExternalCommonDirAuthorizer): boolean {
+  if (isPathInside(root, lockDir)) return true
+  if (!allowExternalCommonDir) return false
+  const marker = path.join(root, '.git')
+  let stat: fs.Stats
+  try { stat = fs.lstatSync(marker) } catch { return false }
+  if (stat.isSymbolicLink() || !stat.isFile() || stat.size > 8192) return false
+  const pointer = parseGitDirPointer(fs.readFileSync(marker, 'utf8'))
+  if (!pointer) return false
+  const external = verifyExternalLinkedWorktreeSync(marker, path.resolve(root, pointer), allowExternalCommonDir)
+  return !!external && isSamePath(external.commonDir, lockDir)
+}
+
 /** A missing process alone proves nothing about its Git descendants. Only an
  * exact repository receipt plus the existing native job audit can release a
  * stranded binding, including after that session's persisted mapping is gone. */
 export async function recoverGitBindingLease(
   sessionFile: string,
   workspaceRoot: string,
-  context: { tenantId: string; sessionId: string }
+  context: { tenantId: string; sessionId: string },
+  allowExternalCommonDir?: ExternalCommonDirAuthorizer
 ): Promise<boolean> {
   if (!fs.existsSync(sessionFile) && !fs.existsSync(sessionFile + '.recovery.lock')) return false
   let recovery: ReturnType<typeof acquireResourceRecoveryLease>
@@ -35,10 +56,10 @@ export async function recoverGitBindingLease(
     if (!initial || initial.resource !== 'workspace session' || initial.tenantId !== context.tenantId || initial.sessionId !== context.sessionId) return false
     const root = fs.realpathSync(workspaceRoot)
     const file = physicalRepositoryLock(root)
-    // Recovery cannot use a parent checkout or linked metadata outside the
-    // selected workspace to obtain authority over this session's lease.
-    const relative = path.relative(root, fs.realpathSync(path.dirname(file)))
-    if (path.isAbsolute(relative) || relative === '..' || relative.startsWith('..' + path.sep)) return false
+    // Recovery cannot use a parent checkout or unverified linked metadata outside
+    // the selected workspace to obtain authority over this session's lease.
+    const lockDir = fs.realpathSync(path.dirname(file))
+    if (!isAuthorizedLockLocation(root, lockDir, allowExternalCommonDir)) return false
     let verified: RepositoryLeaseOwner | undefined
     const active = repositoryLeaseStatus(file)
     if (active.busy && !active.recoverable) return false

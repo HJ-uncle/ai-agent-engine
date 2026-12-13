@@ -12,6 +12,8 @@ services:
       - OPENAI_API_KEY=${OPENAI_API_KEY}
       - ANTHROPIC_API_KEY=${ANTHROPIC_API_KEY}
       - WORKSPACE_ROOT=/app/workspace
+      # Optional process-wide directory allow-list; use container paths, not host paths.
+      - AETHER_ALLOWED_WORKSPACE_ROOTS
       - DATA_DIR=/app/data/agent.db
       - AUTH_ENABLED=${AUTH_ENABLED:-false}
       # Pass unset through as absent: an explicitly empty instance token closes the gate.

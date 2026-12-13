@@ -1,10 +1,11 @@
-/** Actual Windows job closure and index writes, plus bounded admission failure. */
+/** Actual native containment closure and index writes, plus bounded admission failure. */
 import fs from 'node:fs'
 import path from 'node:path'
 import { randomUUID } from 'node:crypto'
 import { execFileSync } from 'node:child_process'
 import { beforeEach, afterEach, expect, it, vi } from 'vitest'
 import { acquireRepositoryLease, withRepositoryLease } from '../repository-lease.js'
+import { repositoryJobName } from '../repository-platform.js'
 
 let fixture: string
 const env = () => Object.fromEntries(Object.entries(process.env).filter(([name]) => !/^GIT_/i.test(name)))
@@ -16,7 +17,7 @@ afterEach(() => {
   if (!fixture.startsWith(path.resolve('.e2e-tmp') + path.sep) || !path.basename(fixture).startsWith('repository-read-contention-')) throw new Error('Unsafe fixture cleanup')
   fs.rmSync(fixture, { recursive: true, force: true })
 })
-it.skipIf(process.platform !== 'win32')('stage waits for a native read scope and changes the index after closure', async () => {
+it.skipIf(!['win32', 'linux'].includes(process.platform))('stage waits for a native read scope and changes the index after closure', async () => {
   git(fixture, ['init']); fs.writeFileSync(path.join(fixture, 'report.txt'), 'reader then writer\n')
   const file = path.join(fixture, '.git', '.aether-operation.lock'), entered = gate(), release = gate()
   const reader = withRepositoryLease(file, async scope => {
@@ -56,7 +57,7 @@ it.skipIf(process.platform !== 'win32')('a new writer replacing a read lease is 
   const file = path.join(fixture, 'replacement.lock'), held = await acquireRepositoryLease(file, 0, undefined, 'read')
   const waiting = acquireRepositoryLease(file).then(value => { value.release(); return null }, error => error)
   const next = { ...held.owner, generation: randomUUID(), access: 'write' }
-  next.jobName = 'Local\\AetherGit-' + next.generation
+  next.jobName = repositoryJobName(next.generation)
   fs.writeFileSync(file, JSON.stringify(next))
   try {
     expect(await waiting).toMatchObject({ code: 'GIT_REPOSITORY_BUSY', executionDisposition: 'not_started' })

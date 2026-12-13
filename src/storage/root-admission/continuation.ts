@@ -136,6 +136,7 @@ export async function validateContinuationTarget(tx: Query, tenantId: string, in
     || previous.version !== input.predecessor.version || previous.turnId !== input.turnId) admissionError('CONTINUATION_PREDECESSOR_CHANGED')
   await assertRootContinuationSubject(tx, tenantId, previous, actor)
   if (previous.request.modelKind === 'image') admissionError(IMAGE_TURN_CANNOT_CONTINUE)
+  if (previous.request.directMedia !== undefined) admissionError('媒体生成无法续跑，避免重复提交，请用新消息明确开始一次生成。')
   if (!['failed', 'interrupted', 'cancelled', ...(input.childRunId ? ['succeeded'] : [])].includes(previous.status)) admissionError('CONTINUATION_NOT_RESUMABLE')
   if (previous.pending.some(item => item.status === 'pending')) admissionError('CONTINUATION_REQUIRES_PENDING_RESPONSE')
   if (readPluginRootProvenance(previous.request) || previous.serverAdmissionReceipt?.provenance.kind === 'plugin-agent'

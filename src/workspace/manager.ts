@@ -375,7 +375,12 @@ export class WorkspaceManager {
     this.assertContext(ctx)
     if (fs.existsSync(this.sessionLeaseFile(ctx)) || fs.existsSync(this.sessionLeaseFile(ctx) + '.recovery.lock')) {
       const current = this.getBindingSnapshot(ctx)
-      await recoverGitBindingLease(this.sessionLeaseFile(ctx), current.root, { tenantId: ctx.tenantId!, sessionId: ctx.sessionId! })
+      await recoverGitBindingLease(
+        this.sessionLeaseFile(ctx),
+        current.root,
+        { tenantId: ctx.tenantId!, sessionId: ctx.sessionId! },
+        commonDir => this.canAccessExternalGitCommonDir(ctx, commonDir, current.root)
+      )
     }
     const held = await acquireResourceLeaseAsync(this.sessionLeaseFile(ctx), 'workspace session', { tenantId: ctx.tenantId!, sessionId: ctx.sessionId! }, waitMs)
     try {
@@ -582,7 +587,12 @@ export class WorkspaceManager {
     if (fs.existsSync(this.sessionLeaseFile(ctx)) || fs.existsSync(this.sessionLeaseFile(ctx) + '.recovery.lock')) {
       const allowDesktopSelection = process.env.AETHER_DESKTOP_OWNED === '1' && !this.isAuthenticated(ctx.tenantId)
       const selected = this.validateSelectedDirectory(ctx.tenantId, workspaceRoot, this.readBindings(), !allowDesktopSelection)
-      await recoverGitBindingLease(this.sessionLeaseFile(ctx), selected, { tenantId: ctx.tenantId!, sessionId: ctx.sessionId! })
+      await recoverGitBindingLease(
+        this.sessionLeaseFile(ctx),
+        selected,
+        { tenantId: ctx.tenantId!, sessionId: ctx.sessionId! },
+        commonDir => this.canAccessExternalGitCommonDir(ctx, commonDir, selected)
+      )
     }
     const session = await acquireResourceLeaseAsync(
       this.sessionLeaseFile(ctx),
@@ -608,6 +618,49 @@ export class WorkspaceManager {
         return Object.freeze({ root: canonical, epoch })
       } finally { state.release() }
     } finally { session.release() }
+  }
+
+  /** Authorize an external linked worktree's shared common Git directory under
+   * the same directory and tenant boundaries as workspace selection, while
+   * keeping private scratch workspaces strictly self-contained. */
+  canAccessExternalGitCommonDir(ctx: CtxLike, commonDir: string, workspaceRoot?: string): boolean {
+    try {
+      this.assertContext(ctx)
+      const child = this.childScope(ctx)
+      if (child && child.kind !== 'root') return false
+      if (typeof commonDir !== 'string' || !commonDir.trim() || !path.isAbsolute(commonDir)
+        || commonDir.length > 4096 || /[\u0000-\u001f\u007f]/.test(commonDir)) return false
+      const resolvedCommon = path.resolve(commonDir)
+      const commonLstat = fs.lstatSync(resolvedCommon)
+      if (commonLstat.isSymbolicLink() || !commonLstat.isDirectory()) return false
+      const actualCommon = canonicalFilePathSync(resolvedCommon)
+      const privateRoot = this.canonicalPrivateRoot()
+      const currentRoot = workspaceRoot ?? this.getBindingSnapshot(ctx).root
+      const actualWorkspace = canonicalFilePathSync(path.resolve(currentRoot))
+      // Private scratch workspaces may never reach outside their session folder
+      // via linked worktree metadata, and no external commonDir (or its parent
+      // repository root) may enter or enclose the private workspace root.
+      if (this.isContained(privateRoot, actualWorkspace)) return false
+      if (this.isContained(privateRoot, actualCommon) || this.isContained(actualCommon, privateRoot)) return false
+      const repoRoot = path.basename(actualCommon).toLowerCase() === '.git' ? path.dirname(actualCommon) : undefined
+      if (repoRoot && repoRoot !== actualCommon
+        && (this.isContained(privateRoot, repoRoot) || this.isContained(repoRoot, privateRoot))) {
+        return false
+      }
+      const allowDesktopSelection = process.env.AETHER_DESKTOP_OWNED === '1' && !this.isAuthenticated(ctx.tenantId)
+      if (!allowDesktopSelection && !this.allowedRoots.some(base => this.isContained(canonicalFilePathSync(base), actualCommon))) {
+        return false
+      }
+      if (this.shouldEnforceTenantDirectory(ctx.tenantId, actualCommon)
+        || (repoRoot && repoRoot !== actualCommon && this.shouldEnforceTenantDirectory(ctx.tenantId, repoRoot))) {
+        const bindings = this.readBindings()
+        this.assertTenantDirectory(ctx.tenantId, actualCommon, bindings)
+        if (repoRoot && repoRoot !== actualCommon) this.assertTenantDirectory(ctx.tenantId, repoRoot, bindings)
+      }
+      return true
+    } catch {
+      return false
+    }
   }
 
   /** Catalogue discovery checks the same directory boundary as binding, without

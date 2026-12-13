@@ -12,6 +12,8 @@ import {
   resolveDelegatedAudioMusicConnection,
 } from '../../../core/media-generation/delegated-tools.js'
 import { isSupportedImageAttachment, verifyImageEditBaseAttachment } from '../../../core/image-generation/references.js'
+import { directMediaForChat, readDirectMedia, type DirectMediaRoute } from '../../../shared/direct-media-contract.js'
+import { runDirectMediaTurn } from '../../../core/media-generation/direct-turn.js'
 import { trustBuiltinTool } from '../../../security/tool-policy.js'
 import { runImageTurn } from '../../../core/image-generation/turn.js'
 import { directPlan, type DirectImageBatch } from '../../../core/image-generation/batch-plan.js'
@@ -105,6 +107,7 @@ import { getSessionMemorySettings, setSessionMemoryScope, type MemoryMode } from
 import { createMemoryUsageObserver } from '../../../middleware/memory/usage.js'
 
 interface ChatBody {
+  directMedia?: unknown
   clientCapabilities?: ClientCapabilityManifest
   admission?: UserAdmissionSelector
   continuation?: RootContinuationSelector
@@ -635,6 +638,7 @@ export async function chatRoutes(fastify: FastifyInstance, options: ChatRouteOpt
         // message 不再强制要求 minLength: 1，因为在 toolResponse 场景下可能为空
         properties: {
           message: { type: ['string', 'null', 'array'] },
+          directMedia: {},
           sessionId: { type: 'string' },
           agentId: { type: 'string' },
           collaborators: { type: 'array', maxItems: 8, items: { type: 'object', properties: {
@@ -682,7 +686,7 @@ export async function chatRoutes(fastify: FastifyInstance, options: ChatRouteOpt
           mcpServers: { type: 'array' },
           knowledgeBases: { type: 'array', items: { type: 'string', minLength: 1, maxLength: 128 }, maxItems: 100, uniqueItems: true },
           allowedTools: { type: 'array' },
-          toolkits: { type: 'array', maxItems: 32, uniqueItems: true, items: { type: 'string', maxLength: 80 } },
+          toolkits: {},
           inlineSkills: { type: 'array' },
           inlineMcpServers: { type: 'array' },
           inlineAgents: { type: 'array' },
@@ -697,11 +701,17 @@ export async function chatRoutes(fastify: FastifyInstance, options: ChatRouteOpt
       },
     },
   }, async (request, reply) => {
+    let directMedia: ReturnType<typeof directMediaForChat>
+    try {
+      directMedia = directMediaForChat(request.body)
+    } catch (error) {
+      return reply.code(400).send(fail(40001, (error as Error).message))
+    }
     const subagentProtocol = getRequestSubagentProtocol(request)
     const toolProfile = getRequestToolProfile(request)
     const continuationAuth = (request as FastifyRequest & { authContext?: AuthContext }).authContext
       ?? { tenantId: getTenantId(request), method: 'none' as const }
-    try { normalizeToolkits(request.body.toolkits, toolProfile) }
+    try { if (!directMedia) normalizeToolkits(request.body.toolkits, toolProfile) }
     catch (error) { return reply.code(400).send(fail(40001, (error as Error).message)) }
     const runLifetime = getRequestRunLifetime(request)
     if (request.body.imageEditBase !== undefined) {
@@ -844,6 +854,10 @@ export async function chatRoutes(fastify: FastifyInstance, options: ChatRouteOpt
       request.body = { ...resumeRecord.request, message: '', sessionId: resumeRecord.sessionId,
         model: resumeRecord.modelId, workspacePaths: resumeRecord.workspacePaths, continuation } as ChatBody
     }
+    if (resumeRecord?.request.directMedia !== undefined) {
+      try { directMedia = readDirectMedia(resumeRecord.request.directMedia) }
+      catch { return reply.code(409).send(fail(40900, '原媒体请求无法恢复，请用新消息明确开始一次生成。')) }
+    }
     if (request.body.toolResponse) {
       const response = request.body.toolResponse
       if (!response.runId || !response.requestId || !request.body.sessionId) {
@@ -925,7 +939,7 @@ export async function chatRoutes(fastify: FastifyInstance, options: ChatRouteOpt
     const reqLogger = createRequestLogger(requestId, tenantId, sessionId)
     // A parked run keeps its admitted selection; a later UI choice cannot grant
     // old pending work new capabilities. Automations never inherit this UI opt-in.
-    const selectedToolkits = normalizeToolkits(requestedToolkits, toolProfile)
+    const selectedToolkits = directMedia ? [] : normalizeToolkits(requestedToolkits, toolProfile)
       ?? (resumeRecord || request.body.automationRunId || toolProfile !== 'general' ? [] : await getSessionToolkits(tenantId, sessionId))
 
     // A fresh legacy request may update the session override. A parked run's
@@ -1096,6 +1110,8 @@ export async function chatRoutes(fastify: FastifyInstance, options: ChatRouteOpt
       effectiveModel = requestedModel.trim()
       reqLogger.info({ requestedModel: effectiveModel }, 'Request-level model override applied')
     }
+
+    if (directMedia) effectiveModel = directMedia.connectionId
 
     // Persisted selection is authoritative even when a reconnect omits or sends
     // stale request paths. Use one captured binding for project skill discovery,
@@ -1347,7 +1363,7 @@ export async function chatRoutes(fastify: FastifyInstance, options: ChatRouteOpt
     const currentModelName = effectiveModel ?? process.env.LLM_PRIMARY_MODEL ?? process.env.LLM_MODEL ?? '当前配置 of AI'
     const gatewayStore = new ModelGatewayStore()
     const gatewayModel = requestedModelRef ? await gatewayStore.getModelById(requestedModelRef, tenantId) : null
-    if (requestedModelRef && (!gatewayModel || !gatewayModel.isEnabled)) return reply.code(409).send(fail(40900, '所选网关模型已不可用，请重新选择模型。'))
+    if (requestedModelRef && (gatewayModel && !gatewayModel.isEnabled || !gatewayModel && !directMedia)) return reply.code(409).send(fail(40900, '所选网关模型已不可用，请重新选择模型。'))
     // Check thinking mode support
     let finalThinkingConfig: Record<string, unknown> | null = null
     let finalResponseThinkingField: string | null = null
@@ -1363,7 +1379,8 @@ export async function chatRoutes(fastify: FastifyInstance, options: ChatRouteOpt
     let gatewayCredential: Awaited<ReturnType<typeof resolveModelGatewayCredential>> | undefined
     try {
       if (gatewayModel) gatewayCredential = await resolveModelGatewayCredential(gatewayStore.store, gatewayModel)
-      else modelInfo = await findModelForUse(modelsStore, tenantId, currentModelName)
+      else modelInfo = directMedia ? await modelsStore.getModelById(currentModelName, tenantId) ?? undefined
+        : await findModelForUse(modelsStore, tenantId, currentModelName)
     } catch (error) {
       if (error instanceof ModelCredentialError) {
         reqLogger.warn({ code: error.code }, 'Selected model credential is unavailable')
@@ -1373,7 +1390,21 @@ export async function chatRoutes(fastify: FastifyInstance, options: ChatRouteOpt
     }
     const selectedRecord = gatewayModel ?? modelInfo
     const selectedKind = selectedRecord ? modelKindOf(selectedRecord) : undefined
-    if (selectedKind === 'video' || selectedKind === 'audio') {
+    if (directMedia && (!selectedRecord || !selectedRecord.isEnabled || selectedRecord.id !== directMedia.connectionId ||
+      selectedKind !== (directMedia.slot === 'video' ? 'video' : 'audio'))) {
+      return reply.code(409).send(fail(40900, '所选媒体连接已变化或不可用，请重新选择，未发送生成请求。'))
+    }
+    if (directMedia) {
+      try {
+        directMedia = readDirectMedia(directMedia, { ...request.body, mediaConfig: (selectedRecord?.mediaConfig ?? undefined) as DirectMediaRoute['mediaConfig'] })
+      } catch (error) {
+        return reply.code(400).send(fail(40001, (error as Error).message))
+      }
+      const limit = directMedia.slot === 'video' ? 32000 : directMedia.slot === 'audioTts' ? 20000 : 8000
+      const prompt = extractPlainText(message).trim()
+      if (!prompt || prompt.length > limit) return reply.code(400).send(fail(40001, `请提供 1 至 ${limit} 字的媒体描述。`))
+    }
+    if (!directMedia && (selectedKind === 'video' || selectedKind === 'audio')) {
       return reply.code(409).send(fail(40900, `所选模型属于${selectedKind === 'video' ? '视频' : '音频'}生成连接，不能用于普通对话，请在画布媒体节点中使用或切换对话模型。`))
     }
     const imageModel = selectedRecord && selectedKind === 'image' ? selectedRecord : undefined
@@ -2023,6 +2054,13 @@ export async function chatRoutes(fastify: FastifyInstance, options: ChatRouteOpt
       try {
         // 提取消息中的纯文本部分（message 可能是数组格式）
         const messageText = extractPlainText(message)
+        if (directMedia) {
+          await publishRun(await rootRunStore.update(tenantId, rootRun.runId, { actualModelId: selectedRecord!.modelId }, attemptId))
+          yield* runDirectMediaTurn(ctx, messageText.trim(), directMedia,
+            admittedInputContent ?? (keyedAdmission ? keyedAdmission.userContent : message) ?? messageText,
+            requestedMetadata, preparingWorkspace.snapshot)
+          return
+        }
         if (imageModel) {
           // A generation is one durable user turn with no ReAct loop or secondary model/utility call.
           await publishRun(await rootRunStore.update(tenantId, rootRun.runId, { actualModelId: imageModel.modelId }, attemptId))
@@ -2259,7 +2297,7 @@ export async function chatRoutes(fastify: FastifyInstance, options: ChatRouteOpt
         try {
           await publishRun(await finishRoot(cancelled
             ? { status: 'cancelled', stopReason: abortController.signal.reason instanceof Error ? abortController.signal.reason.message : 'Execution cancelled' }
-            : { status: 'failed', error: { code: imageError?.code ?? 'CHAT_FAILED', message: imageError?.message ?? (err.message || String(err)), retryable: false } }))
+            : { status: 'failed', error: { code: imageError?.code ?? (directMedia ? 'DIRECT_MEDIA_FAILED' : 'CHAT_FAILED'), message: imageError?.message ?? (err.message || String(err)), retryable: false } }))
         } catch (persistenceError) {
           if (imageModel) {
             reqLogger.error({ runId: rootRun.runId }, 'Image generation outcome could not be persisted')
@@ -2272,6 +2310,7 @@ export async function chatRoutes(fastify: FastifyInstance, options: ChatRouteOpt
         // cancellation. Expected stops must not become assistant error text.
         if (cancelled) return
         // DeepSeek 特有错误：附加 errorType 以便前端分级处理
+        if (directMedia) { yield err instanceof Error ? err.message : '媒体生成失败，未自动重试。'; return }
         if (imageError) { yield imageError.message; return }
         const dsErrorType: string | null =
           err?.constructor?.name?.startsWith('DeepSeek') ? err.constructor.name : null
