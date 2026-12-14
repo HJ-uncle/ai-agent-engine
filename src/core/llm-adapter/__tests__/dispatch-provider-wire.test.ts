@@ -261,3 +261,38 @@ describe('transient request context preserves the provider cache prefix', () => 
     expect(fetchMock).not.toHaveBeenCalled()
   })
 })
+
+describe('opaque provider reasoning signature estimation', () => {
+  it('excludes encrypted_content, thought_signature and thinking.signature from provider input token estimates', async () => {
+    const { estimateProviderRequestInput } = await import('../../utils/multimodal-context.js')
+    const hugeBlob = 'A'.repeat(200_000)
+    const baseline = estimateProviderRequestInput({
+      system: 'sys',
+      tools: [],
+      messages: [
+        { role: 'user', content: 'hello' },
+        { role: 'assistant', content: 'ok', tool_calls: [{ id: 'c1', type: 'function', function: { name: 'read_file', arguments: '{}' } }] },
+      ],
+    })
+    const withSignatures = estimateProviderRequestInput({
+      system: 'sys',
+      tools: [],
+      messages: [
+        { role: 'user', content: 'hello' },
+        { type: 'reasoning', id: 'rs_1', summary: [], encrypted_content: hugeBlob },
+        {
+          role: 'assistant',
+          thought_signature: hugeBlob,
+          content: [{ type: 'thinking', thinking: 'short', signature: hugeBlob }, { type: 'text', text: 'ok' }],
+          tool_calls: [{
+            id: 'c1',
+            type: 'function',
+            function: { name: 'read_file', arguments: '{}' },
+            extra_content: { google: { thought_signature: hugeBlob } },
+          }],
+        },
+      ],
+    })
+    expect(withSignatures - baseline).toBeLessThan(200)
+  })
+})

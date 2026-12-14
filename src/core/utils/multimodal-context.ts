@@ -172,11 +172,32 @@ export function estimateMultimodalContent(content: unknown): number {
 }
 
 /** Accurate observation must not re-count provider image bytes as dense text. */
+/**
+ * Strip opaque cryptographic reasoning signatures (OpenAI Responses encrypted_content,
+ * Gemini thought_signature, Anthropic thinking.signature) before token estimation.
+ * These base64/encrypted blobs are server-side state tokens, not plaintext prompt tokens;
+ * counting them as plaintext inflates local estimates by 100k+ tokens and causes
+ * react.ts compaction budgeting and adapter pre-dispatch checks to diverge.
+ */
+function stripOpaqueProviderSignatures(value: unknown): unknown {
+  if (!value || typeof value !== 'object') return value
+  if (Array.isArray(value)) return value.map(stripOpaqueProviderSignatures)
+  const record = value as Record<string, unknown>
+  const out: Record<string, unknown> = {}
+  const isThinkingBlock = record.type === 'thinking'
+  for (const [key, val] of Object.entries(record)) {
+    if (key === 'encrypted_content' || key === 'thought_signature' || key === 'thoughtSignature') continue
+    if (isThinkingBlock && key === 'signature') continue
+    out[key] = stripOpaqueProviderSignatures(val)
+  }
+  return out
+}
+
 export function estimateProviderRequestInput(request: { messages?: unknown; tools?: unknown; system?: unknown }): number {
   const messages = Array.isArray(request.messages) ? request.messages : []
   return Math.ceil((estimateTokens(JSON.stringify({ tools: request.tools, system: request.system }))
-    + messages.reduce((sum, message) => sum + estimateTokens(JSON.stringify({ ...message, content: null }))
-      + estimateMultimodalContent(message.content), 0)) * 1.2)
+    + messages.reduce((sum, message) => sum + estimateTokens(JSON.stringify(stripOpaqueProviderSignatures({ ...message, content: null })))
+      + estimateMultimodalContent(stripOpaqueProviderSignatures(message.content)), 0)) * 1.2)
 }
 
 function imageDescription(image: ImageIdentity): string {

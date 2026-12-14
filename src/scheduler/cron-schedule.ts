@@ -1,4 +1,5 @@
 export type CronSchedule =
+  | { kind: 'once'; runAt: number; timeZone: string }
   | { kind: 'interval'; everyMinutes: number; anchorAt: number }
   | { kind: 'calendar'; localTime: string; daysOfWeek?: number[]; timeZone: string }
   | { kind: 'legacy'; expression: string; timeZone: string }
@@ -121,6 +122,10 @@ export function normalizeCronSchedule(value: unknown, options: { allowInvalidLeg
     }
     return { kind: 'calendar', localTime, timeZone: validTimeZone(value.timeZone), ...(daysOfWeek ? { daysOfWeek } : {}) }
   }
+  if (value.kind === 'once') {
+    supportedFields(value, ['kind', 'runAt', 'timeZone'])
+    return { kind: 'once', runAt: timestamp(value.runAt, 'runAt'), timeZone: validTimeZone(value.timeZone) }
+  }
   if (value.kind === 'legacy') {
     supportedFields(value,['kind','expression','timeZone'])
     const expression = text(value.expression,'expression')
@@ -147,6 +152,9 @@ export function normalizeCronConfiguration(value: unknown, options: { allowInval
 export function nextOccurrence(schedule: CronSchedule, after: number): number | null {
   after = timestamp(after,'after')
   const normalized = normalizeCronSchedule(schedule)
+  if (normalized.kind === 'once') {
+    return normalized.runAt > after ? normalized.runAt : null
+  }
   if (normalized.kind === 'interval') {
     const period = normalized.everyMinutes * minute
     const next = normalized.anchorAt + Math.max(0,Math.floor((after-normalized.anchorAt)/period)+1)*period
@@ -181,6 +189,11 @@ export function nextOccurrence(schedule: CronSchedule, after: number): number | 
 }
 export function summarizeCronSchedule(schedule: CronSchedule): string {
   const value=normalizeCronSchedule(schedule)
+  if(value.kind==='once') {
+    const p=localParts(value.runAt,value.timeZone)
+    const pad=(n:number)=>String(n).padStart(2,'0')
+    return `仅一次 ${p.year}-${pad(p.month)}-${pad(p.day)} ${pad(p.hour)}:${pad(p.minute)} · ${value.timeZone}`
+  }
   if(value.kind==='interval')return '每 '+value.everyMinutes+' 分钟'
   if(value.kind==='legacy')return value.expression+' · '+value.timeZone
   const week=['日','一','二','三','四','五','六']

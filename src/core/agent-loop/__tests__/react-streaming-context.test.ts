@@ -701,6 +701,32 @@ describe('D5 complete request context admission', () => {
         message: expect.stringMatching(/200000.*70000.*268000.*未发送本次模型请求/) } })
   })
 
+  it('forces compaction and retries once when CONTEXT_WINDOW_EXCEEDED is thrown and history is reducible', async () => {
+    const f = fixture()
+    f.ctx.modelCaps = { contextWindow: 256_000 }
+    let calls = 0
+    f.llm.stream = vi.fn(async function* () {
+      calls++
+      if (calls === 1) {
+        throw Object.assign(new Error('Provider request input exceeds its configured context window'), {
+          code: 'CONTEXT_WINDOW_EXCEEDED', retryable: false, requestInputTokenEstimate: 257_022, contextWindow: 256_000,
+        })
+      }
+      yield { content: 'Recovered after forced compaction.', done: true, finishReason: 'stop' }
+    }) as any
+    let microCompactCalls = 0
+    f.ctx.history.microCompactToolResults = async () => {
+      microCompactCalls++
+      return { cleared: 1, freedTokens: 50_000 }
+    }
+    const output = await f.run({ maxOutputTokens: 8192 })
+    expect(microCompactCalls).toBe(1)
+    expect(f.outcomes).toEqual(expect.arrayContaining([expect.objectContaining({ status: 'succeeded' })]))
+    expect(calls).toBe(2)
+    expect(output.join('')).toContain('Recovered after forced compaction.')
+    expect(f.outcomes.at(-1)).toMatchObject({ status: 'succeeded' })
+  })
+
   it('reserves code completion headroom even though its wire output cap is omitted', async () => {
     const f = fixture()
     f.ctx.toolProfile = 'code'

@@ -6,6 +6,7 @@ import type { CronJob, CreateCronJobInput, UpdateCronJobInput } from '../../stor
 import { createApprovedMutationTool } from '../management/approved-mutation.js'
 
 const schedule:JSONSchema={oneOf:[
+  {type:'object',additionalProperties:false,properties:{kind:{const:'once'},runAt:{type:'integer',minimum:0,description:'Epoch milliseconds to run once'},timeZone:{type:'string',description:'IANA time zone'}},required:['kind','runAt','timeZone']},
   {type:'object',additionalProperties:false,properties:{kind:{const:'interval'},everyMinutes:{type:'integer',minimum:1},anchorAt:{type:'integer',minimum:0}},required:['kind','everyMinutes','anchorAt']},
   {type:'object',additionalProperties:false,properties:{kind:{const:'calendar'},localTime:{type:'string',description:'HH:mm'},timeZone:{type:'string',description:'IANA time zone'},daysOfWeek:{type:'array',items:{type:'integer',minimum:0,maximum:6},minItems:1}},required:['kind','localTime','timeZone']},
   {type:'object',additionalProperties:false,properties:{kind:{const:'legacy'},expression:{type:'string'},timeZone:{type:'string'}},required:['kind','expression','timeZone']}

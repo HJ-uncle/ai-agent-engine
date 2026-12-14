@@ -1,4 +1,6 @@
-import { MANAGEMENT_TOOL_NAMES } from './toolkits.js'
+import { AUTOMATION_TOOLS, MANAGEMENT_TOOL_NAMES } from './toolkits.js'
+
+const DEFAULT_ENABLED_MANAGEMENT_TOOLS: ReadonlySet<string> = new Set(AUTOMATION_TOOLS)
 
 /** Model-facing defaults only. Optional tools remain selectable; this is not an authorization policy. */
 export interface OptionalToolExposure {
@@ -31,5 +33,7 @@ export const REMOVED_TOOL_NAMES: ReadonlySet<string> = new Set([
 ])
 
 export function isDefaultTool(name: string): boolean {
-  return !REMOVED_TOOL_NAMES.has(name) && !MANAGEMENT_TOOL_NAMES.has(name) && !Object.hasOwn(OPTIONAL_TOOL_EXPOSURES, name)
+  return !REMOVED_TOOL_NAMES.has(name)
+    && (!MANAGEMENT_TOOL_NAMES.has(name) || DEFAULT_ENABLED_MANAGEMENT_TOOLS.has(name))
+    && !Object.hasOwn(OPTIONAL_TOOL_EXPOSURES, name)
 }

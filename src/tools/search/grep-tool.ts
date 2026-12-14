@@ -12,6 +12,118 @@ import { workspaceManager } from '../../workspace/index.js'
 
 const execFileAsync = promisify(execFile)
 
+const DEFAULT_GREP_TIMEOUT_MS = 30_000
+const MAX_FALLBACK_FILE_BYTES = 2 * 1024 * 1024
+
+const SKIPPED_DIRS = new Set([
+  'node_modules', '.git', '.hg', '.svn',
+  'dist', 'out', 'build', 'coverage',
+  '.next', '.nuxt', '.turbo', '.cache', '.parcel-cache', '.vite',
+  '.e2e-tmp', '.tmp', '.ae', '.codegraph', '.codemaker',
+  '__pycache__', '.venv', 'venv', 'target',
+])
+
+const BINARY_EXTENSIONS = new Set([
+  '.db', '.db-wal', '.db-shm', '.db-journal', '.sqlite', '.sqlite3',
+  '.tar', '.gz', '.tgz', '.zip', '.7z', '.rar', '.xz', '.bz2',
+  '.png', '.jpg', '.jpeg', '.gif', '.webp', '.ico', '.bmp', '.tiff', '.avif',
+  '.mp3', '.mp4', '.wav', '.ogg', '.webm', '.mov', '.avi', '.flac',
+  '.pdf', '.doc', '.docx', '.xls', '.xlsx', '.ppt', '.pptx',
+  '.woff', '.woff2', '.ttf', '.otf', '.eot',
+  '.exe', '.dll', '.so', '.dylib', '.node', '.wasm', '.pyc', '.class', '.jar',
+  '.o', '.a', '.lib', '.bin', '.dat', '.pak', '.asar',
+])
+
+interface GitignoreRule {
+  baseDir: string
+  negated: boolean
+  dirOnly: boolean
+  hasSlash: boolean
+  regex: RegExp
+}
+
+function compileGitignorePattern(pattern: string): RegExp {
+  let source = '^'
+  for (let i = 0; i < pattern.length; i++) {
+    const ch = pattern[i]
+    if (ch === '*') {
+      if (pattern[i + 1] === '*') {
+        if (pattern[i + 2] === '/') {
+          source += '(?:.*/)?'
+          i += 2
+        } else {
+          source += '.*'
+          i += 1
+        }
+      } else {
+        source += '[^/]*'
+      }
+    } else if (ch === '?') {
+      source += '[^/]'
+    } else {
+      source += ch.replace(/[\\^$+?.()|{}[\]]/g, '\\$&')
+    }
+  }
+  return new RegExp(`${source}$`)
+}
+
+async function loadGitignoreRules(dir: string): Promise<GitignoreRule[]> {
+  let content: string
+  try {
+    content = await fsPromises.readFile(path.join(dir, '.gitignore'), 'utf8')
+  } catch {
+    return []
+  }
+  const rules: GitignoreRule[] = []
+  for (const rawLine of content.split(/\r?\n/)) {
+    const line = rawLine.trim()
+    if (!line || line.startsWith('#')) continue
+    const negated = line.startsWith('!')
+    let pattern = negated ? line.slice(1) : line
+    if (!pattern) continue
+    const dirOnly = pattern.endsWith('/')
+    if (dirOnly) pattern = pattern.slice(0, -1)
+    if (!pattern) continue
+    const anchored = pattern.startsWith('/')
+    if (anchored) pattern = pattern.slice(1)
+    const hasSlash = anchored || pattern.includes('/')
+    rules.push({
+      baseDir: dir,
+      negated,
+      dirOnly,
+      hasSlash,
+      regex: compileGitignorePattern(pattern),
+    })
+  }
+  return rules
+}
+
+function isIgnoredByGitignore(fullPath: string, isDir: boolean, rules: GitignoreRule[]): boolean {
+  let ignored = false
+  for (const rule of rules) {
+    if (rule.dirOnly && !isDir) continue
+    const rel = path.relative(rule.baseDir, fullPath).split(path.sep).join('/')
+    if (!rel || rel.startsWith('..')) continue
+    const target = rule.hasSlash ? rel : path.posix.basename(rel)
+    if (rule.regex.test(target)) {
+      ignored = !rule.negated
+    }
+  }
+  return ignored
+}
+
+class SearchTimeoutError extends Error {
+  constructor(message = 'Search timed out') {
+    super(message)
+    this.name = 'SearchTimeoutError'
+  }
+}
+
+interface GrepRunResult {
+  lines: string[]
+  timedOut: boolean
+}
+
 /** Keep the fallback search cooperative when ripgrep is unavailable. */
 const yieldToEventLoop = (): Promise<void> => new Promise(resolve => setImmediate(resolve))
 
@@ -24,7 +136,7 @@ async function hasRipgrep(): Promise<boolean> {
   }
 }
 
-function grepWithRipgrep(args: string[], maxResults: number, signal?: AbortSignal, timeoutMs?: number): Promise<string[]> {
+function grepWithRipgrep(args: string[], maxResults: number, signal?: AbortSignal, timeoutMs?: number): Promise<GrepRunResult> {
   return new Promise((resolve, reject) => {
     if (signal?.aborted) { reject(signal.reason ?? new Error('Search cancelled')); return }
     const child = spawn('rg', args, { windowsHide: true })
@@ -55,9 +167,9 @@ function grepWithRipgrep(args: string[], maxResults: number, signal?: AbortSigna
       reader.close()
       if (commandError) { reject(commandError); return }
       if (cancelled) { reject(signal?.reason ?? new Error('Search cancelled')); return }
-      if (timedOut) { reject(new Error(`ripgrep search timed out after ${timeoutMs} ms`)); return }
+      if (timedOut) { resolve({ lines, timedOut: true }); return }
       // Exit 1 means no matches; exit 2 remains a command/search error even if it produced partial output.
-      if (code === 0 || code === 1 || (limited && code !== 2)) { resolve(lines); return }
+      if (code === 0 || code === 1 || (limited && code !== 2)) { resolve({ lines, timedOut: false }); return }
       reject(new Error(stderr.trim() || `ripgrep exited with code ${String(code)}`))
     })
   })
@@ -75,7 +187,7 @@ interface FallbackSearchOptions {
 
 function assertSearchAvailable(signal?: AbortSignal, deadline?: number): void {
   if (signal?.aborted) throw signal.reason ?? new Error('Search cancelled')
-  if (deadline !== undefined && Date.now() >= deadline) throw new Error('Search timed out')
+  if (deadline !== undefined && Date.now() >= deadline) throw new SearchTimeoutError('Search timed out')
 }
 
 function globMatches(pattern: string | undefined, relativePath: string): boolean {
@@ -124,9 +236,12 @@ async function grepInFile(filePath: string, regex: RegExp, options: FallbackSear
   }
 }
 
-async function grepDir(dir: string, regex: RegExp, options: FallbackSearchOptions): Promise<string[]> {
+async function grepDir(dir: string, regex: RegExp, options: FallbackSearchOptions): Promise<GrepRunResult> {
+  let timedOut = false
   const results: string[] = []
-  const walk = async (d: string): Promise<void> => {
+  const walk = async (d: string, inheritedRules: GitignoreRule[]): Promise<void> => {
+    const localRules = await loadGitignoreRules(d)
+    const rules = localRules.length ? [...inheritedRules, ...localRules] : inheritedRules
     assertSearchAvailable(options.signal, options.deadline)
     if (results.length >= options.maxLines) return
     // Keep deterministic traversal for the fallback, but do the directory read
@@ -142,23 +257,36 @@ async function grepDir(dir: string, regex: RegExp, options: FallbackSearchOption
         // cycle would otherwise keep a long-running agent walking forever.
         const stat = await fsPromises.lstat(full)
         if (stat.isDirectory()) {
-          await walk(full)
+          if (SKIPPED_DIRS.has(name)) continue
+          if (rules.length && isIgnoredByGitignore(full, true, rules)) continue
+          await walk(full, rules)
         } else if (stat.isFile()) {
+          if (stat.size > MAX_FALLBACK_FILE_BYTES) continue
+          if (BINARY_EXTENSIONS.has(path.extname(name).toLowerCase())) continue
+          if (rules.length && isIgnoredByGitignore(full, false, rules)) continue
           const rel = path.relative(options.root, full)
           if (!globMatches(options.filePattern, rel)) continue
           const matches = await grepInFile(full, regex, { ...options, maxLines: options.maxLines - results.length })
           for (const m of matches) results.push(`${rel}:${m}`)
         }
       } catch (error) {
-        if (options.signal?.aborted || (options.deadline !== undefined && Date.now() >= options.deadline)) throw error
+        if (options.signal?.aborted || error instanceof SearchTimeoutError || (options.deadline !== undefined && Date.now() >= options.deadline)) throw error
         /* skip unreadable entries */
       }
     }
     assertSearchAvailable(options.signal, options.deadline)
   }
-  await walk(dir)
-  assertSearchAvailable(options.signal, options.deadline)
-  return results
+  try {
+    await walk(dir, [])
+    assertSearchAvailable(options.signal, options.deadline)
+  } catch (error) {
+    if (error instanceof SearchTimeoutError && !options.signal?.aborted) {
+      timedOut = true
+    } else {
+      throw error
+    }
+  }
+  return { lines: results, timedOut }
 }
 
 interface GrepArguments {
@@ -194,7 +322,7 @@ function validateArguments(raw: unknown): string | undefined {
 }
 
 /** Pagination must reach the model in output even when the adapter omits metadata. */
-function searchPage(lines: string[], pattern: string, backend: string, offset: number, maxResults: number): ToolResult {
+function searchPage(lines: string[], pattern: string, backend: string, offset: number, maxResults: number, timedOut = false, effectiveTimeoutMs?: number): ToolResult {
   const page = lines.slice(offset, offset + maxResults)
   const hasMore = lines.length > offset + maxResults
   const nextOffset = hasMore ? offset + maxResults : null
@@ -206,8 +334,8 @@ function searchPage(lines: string[], pattern: string, backend: string, offset: n
       : `No matches found for "${pattern}" [${backend}]: ${progress}`
   return {
     success: true,
-    output: page.length ? `${heading}\n${page.join('\n')}` : heading,
-    metadata: { count: page.length, offset, maxResults, hasMore, nextOffset, backend },
+    output: (page.length ? `${heading}\n${page.join('\n')}` : heading) + (timedOut ? `\n⚠️ 搜索在 ${effectiveTimeoutMs ?? DEFAULT_GREP_TIMEOUT_MS}ms 后超时，仅返回已命中的部分结果；请缩小 path/filePattern 范围，查符号定义或调用关系时改用 codegraph。` : ''),
+    metadata: { count: page.length, offset, maxResults, hasMore, nextOffset, backend, ...(timedOut ? { timedOut: true } : {}) },
   }
 }
 
@@ -225,7 +353,7 @@ export const grepTool: Tool = {
       caseSensitive: { type: 'boolean' },
       maxResults: { type: 'integer', minimum: 1, description: '本页返回的最大匹配行数，默认50' },
       offset: { type: 'integer', minimum: 0, description: '跳过前 offset 条匹配，用于继续分页' },
-      timeoutMs: { type: 'integer', minimum: 0, description: '可选搜索超时毫秒数；省略或 0 表示不设超时' },
+      timeoutMs: { type: 'integer', minimum: 0, description: '可选搜索超时毫秒数；省略默认 30000ms，0 表示不设超时' },
     },
     required: ['pattern'],
   },
@@ -240,6 +368,7 @@ export const grepTool: Tool = {
       const basePath = workspaceManager.resolveReadPath(ctx, searchPath)
       const rgAvailable = await hasRipgrep()
 
+      const effectiveTimeoutMs = timeoutMs === undefined ? DEFAULT_GREP_TIMEOUT_MS : timeoutMs > 0 ? timeoutMs : undefined
       if (rgAvailable) {
         // 使用 ripgrep
         const fetchCount = offset + maxResults + 1
@@ -249,8 +378,8 @@ export const grepTool: Tool = {
         if (filePattern) args.push('--glob', filePattern)
         args.push('--', pattern, basePath)
 
-        const lines = await grepWithRipgrep(args, fetchCount, ctx.signal, timeoutMs)
-        return searchPage(lines, pattern, backend, offset, maxResults)
+        const { lines, timedOut } = await grepWithRipgrep(args, fetchCount, ctx.signal, effectiveTimeoutMs)
+        return searchPage(lines, pattern, backend, offset, maxResults, timedOut, effectiveTimeoutMs)
       }
 
       // 降级：Node.js 实现
@@ -258,14 +387,14 @@ export const grepTool: Tool = {
       const flags = caseSensitive ? '' : 'i'
       let regex: RegExp
       try { regex = new RegExp(pattern, flags) } catch { regex = new RegExp(pattern.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'), flags) }
-      const deadline = timeoutMs !== undefined && timeoutMs > 0 ? Date.now() + timeoutMs : undefined
+      const deadline = effectiveTimeoutMs !== undefined ? Date.now() + effectiveTimeoutMs : undefined
       assertSearchAvailable(ctx.signal, deadline)
       const options = { maxLines: offset + maxResults + 1, filePattern, root: basePath, signal: ctx.signal, deadline }
       const stat = await fsPromises.stat(basePath)
-      const results = stat.isDirectory() ? await grepDir(basePath, regex, options)
-        : stat.isFile() ? await grepInFile(basePath, regex, { ...options, strictRead: true })
+      const { lines: results, timedOut } = stat.isDirectory() ? await grepDir(basePath, regex, options)
+        : stat.isFile() ? { lines: await grepInFile(basePath, regex, { ...options, strictRead: true }), timedOut: false }
         : (() => { throw new Error('grep: path must be a file or directory') })()
-      return searchPage(results, pattern, backend, offset, maxResults)
+      return searchPage(results, pattern, backend, offset, maxResults, timedOut, effectiveTimeoutMs)
     } catch (err) {
       return { success: false, output: err instanceof Error ? err.message : 'Unknown error', metadata: { status: 'failed', error: 'SEARCH_FAILED', offset, maxResults, backend } }
     }

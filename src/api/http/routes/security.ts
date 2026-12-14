@@ -9,11 +9,30 @@ import {
 import { requireRoles } from '../../../auth/guards.js'
 import { canUseDesktopSessionFullAccess } from '../middleware.js'
 import { workspaceManager } from '../../../workspace/index.js'
+import { loadSourceChangeProtection, saveSourceChangeProtection } from '../../../security/source-change-policy.js'
 
 // ── Helpers ──────────────────────────────────────────────────────────────────
 const getTenantId = (req: FastifyRequest) => (req as any).authContext?.tenantId ?? 'default'
 
 export async function securityRoutes(fastify: FastifyInstance) {
+  // ── Source change protection toggle (opt-in, default false) ──────────
+  fastify.get('/security/source-change-protection', async (_request, reply) => {
+    const enabled = await loadSourceChangeProtection()
+    return reply.code(200).send(success({ enabled }))
+  })
+
+  fastify.put<{ Body: { enabled?: unknown } }>(
+    '/security/source-change-protection',
+    { preHandler: requireRoles('admin') },
+    async (request, reply) => {
+      if (typeof request.body?.enabled !== 'boolean') {
+        return reply.code(200).send(fail(40001, 'enabled must be a boolean'))
+      }
+      const enabled = await saveSourceChangeProtection(request.body.enabled)
+      return reply.code(200).send(success({ enabled }))
+    },
+  )
+
   // ── Policy rules CRUD ────────────────────────────────────────────────
   fastify.get<{ Querystring: { current?: number; pageSize?: number } }>(
     '/security/policies',

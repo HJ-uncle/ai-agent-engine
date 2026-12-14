@@ -11,6 +11,7 @@ import { handlerRegistry } from './handlers/registry.js'
 import { commitWriteChangeWithReceipt, discardUnpublishedSnapshot, readOldSnapshot, type ChangeSnapshot } from './change-recorder.js'
 import { formatWriteReceipt } from './write-receipt.js'
 import { captureSourceFiles, resolveSourceChangeChoice, sourceChangePendingAction, type SourceChangeChoice, type SourceFileSnapshot } from '../../runtime/source-change-protocol.js'
+import { clearWriteVersionConflict, isSourceChangeProtectionEnabled, recordWriteVersionConflict } from '../../security/source-change-policy.js'
 
 const failure = (code: string, output: string, details: Record<string, unknown> = {}): ToolResult => ({
   success: false, error: code, output: `${code}: ${output}`, metadata: { code, fileMutationApplied: false, ...details },
@@ -35,13 +36,31 @@ export interface CopySourceSnapshot {
 export async function writeConditionalFile(args: NormalizedWriteFileArgs, canonicalPath: string, ctx: AgentContext, copySource?: CopySourceSnapshot): Promise<ToolResult> {
   if (args.copyFrom && !copySource) return failure('WRITE_INVALID_ARGUMENTS', 'copyFrom requires the caller to lock and validate its source snapshot.')
   const requestedExpected = args.expectedHash ?? 'missing'
+  const protectionEnabled = await isSourceChangeProtectionEnabled()
+  const turnKey = ctx.turnId || ctx.runId || ctx.sessionId || 'default'
+  const conflictFailure = (expectedHash: string, actualHash: string | undefined, message: string): ToolResult => {
+    const state = recordWriteVersionConflict(turnKey, canonicalPath)
+    if (state.exhausted) {
+      return failure(
+        'WRITE_VERSION_CONFLICT_EXHAUSTED',
+        `该文件在本轮已连续超过 ${state.limit} 次因外部修改发生版本冲突，已停止自动重试；请向用户说明冲突情况。`,
+        { expectedHash, ...(actualHash !== undefined ? { actualHash } : {}), conflictCount: state.count, conflictLimit: state.limit },
+      )
+    }
+    return failure('WRITE_VERSION_CONFLICT', message, {
+      expectedHash,
+      ...(actualHash !== undefined ? { actualHash } : {}),
+      conflictCount: state.count,
+      conflictLimit: state.limit,
+    })
+  }
   let expected = requestedExpected
   let sourceChoice: SourceChangeChoice | undefined
   const resumeAction = ctx.resumeToolCall?.pendingAction
   if (resumeAction?.type === 'source_change') sourceChoice = resolveSourceChangeChoice(resumeAction, ctx.resumeToolCall?.output)
   const initial = version(canonicalPath)
   if (initial !== expected) {
-    if (!sourceChoice) return failure('WRITE_VERSION_CONFLICT', 'File changed or already exists. Read its current version before writing.', { expectedHash: expected, actualHash: initial })
+    if (!sourceChoice) return conflictFailure(expected, initial, 'File changed or already exists. Read its current version before writing.')
     const resumedSourceAction = resumeAction?.type === 'source_change' ? resumeAction : undefined
     const frozenAfter = resumedSourceAction?.after && typeof resumedSourceAction.after === 'object'
       && Array.isArray((resumedSourceAction.after as { files?: unknown }).files) ? (resumedSourceAction.after as { files: Array<{ hash?: unknown }> }).files[0]?.hash : undefined
@@ -96,6 +115,9 @@ export async function writeConditionalFile(args: NormalizedWriteFileArgs, canoni
     if (!samePath(canonicalFilePathSync(canonicalPath), canonicalPath) || !samePath(canonicalFilePathSync(submittedPath), canonicalPath)) return failure('WRITE_PATH_CONFLICT', 'Target path changed during format generation.')
     const current = version(canonicalPath)
     if (current !== expected) {
+      if (!protectionEnabled) {
+        return conflictFailure(expected, current, '写入期间文件已被外部修改，请先读取最新版本后再重新提交编辑。')
+      }
       const after = captureSourceFiles([canonicalPath], path.dirname(canonicalPath))
       const check = { changed: true, before: baseline, after, changes: [{ path: canonicalPath,
         before: baseline.files[0], after: after.files[0], kind: baseline.files[0].hash === 'missing' ? 'created' as const : after.files[0].hash === 'missing' ? 'deleted' as const : 'modified' as const }] }
@@ -131,11 +153,12 @@ export async function writeConditionalFile(args: NormalizedWriteFileArgs, canoni
       fs.mkdirSync(path.dirname(canonicalPath), { recursive: true })
       try { fs.linkSync(temporary, canonicalPath) }
       catch (error) {
-        if ((error as NodeJS.ErrnoException).code === 'EEXIST') return failure('WRITE_VERSION_CONFLICT', 'Another writer created the destination; its bytes were preserved.', { expectedHash: expected })
+        if ((error as NodeJS.ErrnoException).code === 'EEXIST') return conflictFailure(expected, undefined, 'Another writer created the destination; its bytes were preserved.')
         throw error
       }
     } else fs.renameSync(temporary, canonicalPath)
     published = true
+    clearWriteVersionConflict(turnKey, canonicalPath)
     const { change, receipt } = await commitWriteChangeWithReceipt(ctx, args.path, canonicalPath, snapshot)
     if (copySource && receipt.expectedHash !== copySource.expectedHash) return {
       success: false, error: 'COPY_VERIFICATION_FAILED',

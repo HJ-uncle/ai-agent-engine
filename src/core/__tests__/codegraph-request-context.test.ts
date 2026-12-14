@@ -44,20 +44,29 @@ afterEach(() => {
 })
 
 describe('request-local existing codegraph discovery', () => {
-  it('exposes a ready index query schema without executing a tool or opening/building its database', async () => {
+  it('exposes a ready index query schema with lightweight summary and strong trigger rules', async () => {
+    const close = vi.fn()
+    sdk.openSync.mockReturnValue({
+      getStats: () => ({ fileCount: 42, nodeCount: 320, edgeCount: 810 }),
+      getIndexState: () => 'complete',
+      isIndexStale: () => false,
+      close,
+    })
     const context = await prepareCodegraphRequestContext(ctx)
     expect(ctx.tools.loadForModel).toHaveBeenCalledTimes(1)
     expect(ctx.tools.loadForModel).toHaveBeenCalledWith(['codegraph'])
     expect(ctx.tools.execute).not.toHaveBeenCalled()
-    for (const method of [sdk.openSync, sdk.init, sdk.recreate]) expect(method).not.toHaveBeenCalled()
+    for (const method of [sdk.init, sdk.recreate]) expect(method).not.toHaveBeenCalled()
+    expect(close).toHaveBeenCalledTimes(1)
     expect(context).toContain(JSON.stringify(roots[0]))
     expect(context).not.toContain(JSON.stringify(roots[1]))
-    expect(context).toContain('尚未验证索引是否完整、最新或可查询')
-    expect(context).toContain('项目架构梳理、整体/深度调研')
+    expect(context).not.toContain('尚未验证索引是否完整、最新或可查询')
+    expect(context).toContain('状态: complete，42 文件 / 320 符号 / 810 关系')
+    expect(context).toContain('单索引工作区可直接省略 path 参数')
+    expect(context).toContain('【必须优先使用 codegraph 的场景】')
     expect(context).toContain('AGENTS.md')
-    expect(context).toContain('status/files')
     expect(context).toContain('partial/failed/stale')
-    expect(context).toContain('普通聊天或与项目结构无关的任务无需')
+    expect(context).toContain('普通聊天或与代码无关的任务无需调用')
     await prepareCodegraphRequestContext(ctx)
     expect(ctx.tools.loadForModel).toHaveBeenCalledTimes(1)
   })
@@ -139,7 +148,7 @@ describe('request-local existing codegraph discovery', () => {
     loaded = true
     ctx.tools.hasModelToolLoader = () => false
     const before = JSON.stringify(ctx.tools.list())
-    expect(await prepareCodegraphRequestContext(ctx)).toContain('已有索引文件')
+    expect(await prepareCodegraphRequestContext(ctx)).toContain('当前工作区代码图索引已就绪')
     expect(ctx.tools.loadForModel).not.toHaveBeenCalled()
     expect(JSON.stringify(ctx.tools.list())).toBe(before)
     expect(ctx.tools.list()[0].parameters.properties?.action.enum).not.toContain('index')

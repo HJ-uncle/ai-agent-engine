@@ -107,7 +107,7 @@ describe('executable tool profiles', () => {
     const reduced = (await createToolRegistry({ toolkits: ['skill-management'], allowedMcpServers: [] })).registry
     expect(reduced.has('skill_update')).toBe(true)
     expect(reduced.has('knowledge_create')).toBe(false)
-    expect(reduced.has('cron_create')).toBe(false)
+    expect(reduced.has('cron_create')).toBe(true)
     expect(reduced.has('agent_create')).toBe(false)
   })
 
@@ -354,12 +354,12 @@ describe('executable tool profiles', () => {
     const code = await createToolRegistry({ toolProfile: 'code' })
     const second = await createToolRegistry({ toolProfile: 'general' })
     expect(first.registry.list().map(item => item.name)).toEqual(second.registry.list().map(item => item.name))
-    expect(first.registry.has('cron_create')).toBe(false)
-    expect(second.registry.has('cron_create')).toBe(false)
+    expect(first.registry.has('cron_create')).toBe(true)
+    expect(second.registry.has('cron_create')).toBe(true)
     expect(code.registry.has('cron_create')).toBe(false)
     code.registry.register(tool('cron_create'))
     await expect(code.registry.execute('cron_create', {}, context)).rejects.toBeInstanceOf(ToolNotFoundError)
-    expect(first.registry.has('cron_create')).toBe(false)
+    expect(first.registry.has('cron_create')).toBe(true)
     expectExactCategories(first)
     expectExactCategories(code)
     expectExactCategories(second)
@@ -501,7 +501,7 @@ describe('lean execution defaults and selectable compatibility catalogue', () =>
     const catalogue = await createToolRegistry({ ...options, toolExposure: 'catalogue' })
     const later = await createToolRegistry(options)
     expect(later.registry.list()).toEqual(normal.registry.list())
-    const optional = [...new Set([...Object.keys(OPTIONAL_TOOL_EXPOSURES), ...MANAGEMENT_TOOL_NAMES])].filter(name => toolProfile === 'general' || CODE_BUILTIN_TOOLS.has(name))
+    const optional = [...new Set([...Object.keys(OPTIONAL_TOOL_EXPOSURES), ...[...MANAGEMENT_TOOL_NAMES].filter(name => !name.startsWith('cron_'))])].filter(name => toolProfile === 'general' || CODE_BUILTIN_TOOLS.has(name))
     expect(catalogue.registry.list().length - normal.registry.list().length).toBe(optional.length)
     for (const name of optional) {
       expect(catalogue.registry.has(name), name).toBe(true)

@@ -11,14 +11,14 @@ const record=(value:unknown):value is Record<string,unknown>=>Boolean(value && t
 const fields=new Set(['name','description','cronExpr','message','sessionId','agentId','thinkingMode','timeoutSeconds','enabled','configuration','expectedRevision'])
 export interface CronCapabilities {
   version:2;executionSupported:boolean;reason?:'authenticated_dispatch_not_supported'
-  schedules:Array<'interval'|'calendar'|'legacy'>;targets:Array<'session'|'standalone'|'workspace'>
+  schedules:Array<'once'|'interval'|'calendar'|'legacy'>;targets:Array<'session'|'standalone'|'workspace'>
   notificationPolicies:Array<'all_runs'|'silent'>;overlapPolicy:'skip';missedRunPolicy:'skip';manualRun:false;authEnabledDispatch:false
   runHistory:boolean;ownedCancellation:boolean;persistentNotifications:boolean
 }
 export function cronCapabilities():CronCapabilities {
   const executionSupported=!isRequestAuthenticationRequired()
   return {version:2,executionSupported,...(!executionSupported?{reason:'authenticated_dispatch_not_supported' as const}:{}),
-    schedules:['interval','calendar','legacy'],targets:['session','standalone','workspace'],notificationPolicies:['all_runs','silent'],
+    schedules:['once','interval','calendar','legacy'],targets:['session','standalone','workspace'],notificationPolicies:['all_runs','silent'],
     overlapPolicy:'skip',missedRunPolicy:'skip',manualRun:false,authEnabledDispatch:false,runHistory:true,ownedCancellation:true,persistentNotifications:true}
 }
 function input(value:unknown,create:boolean):CreateCronJobInput|UpdateCronJobInput{

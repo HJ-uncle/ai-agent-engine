@@ -172,9 +172,10 @@ export class CronRunStore {
       const rows=await tx.execute({sql:'SELECT * FROM cron_jobs WHERE tenant_id=? AND id=?',args:[job.tenantId,job.id]})
       const current=rows.rows[0] ? cronJobFromRow(rows.rows[0]) : null
       if (!current || !current.enabled || current.revision !== job.revision || current.scheduleRevision !== job.scheduleRevision || current.nextRunAt !== scheduledAt || scheduledAt > now) return null
+      const nextEnabled=current.configuration.schedule.kind==='once' ? 0 : 1
       const existing=await tx.execute({sql:'SELECT 1 FROM cron_runs WHERE tenant_id=? AND job_id=? AND scheduled_at=?',args:[job.tenantId,job.id,scheduledAt]})
       if (existing.rows.length) {
-        await tx.execute({sql:'UPDATE cron_jobs SET next_run_at=? WHERE tenant_id=? AND id=?',args:[nextRunAt,job.tenantId,job.id]})
+        await tx.execute({sql:'UPDATE cron_jobs SET next_run_at=?,enabled=? WHERE tenant_id=? AND id=?',args:[nextRunAt,nextEnabled,job.tenantId,job.id]})
         return null
       }
       const target=current.configuration.target
@@ -186,7 +187,7 @@ export class CronRunStore {
       const run:CronAutomationRun={id:randomUUID(),tenantId:job.tenantId,jobId:job.id,jobRevision:current.revision,scheduleRevision:current.scheduleRevision,scheduledAt,status:reason ? 'skipped' : 'claimed',reason,sessionId,
         snapshot:{name:current.name,message:current.message,configuration:current.configuration,agentId:current.agentId,thinkingMode:current.thinkingMode,timeoutSeconds:current.timeoutSeconds},finishedAt:reason ? now : undefined}
       await tx.execute({sql:'INSERT INTO cron_runs(id,tenant_id,job_id,job_revision,schedule_revision,scheduled_at,status,reason,session_id,snapshot_json,finished_at) VALUES(?,?,?,?,?,?,?,?,?,?,?)',args:[run.id,run.tenantId,run.jobId,run.jobRevision,run.scheduleRevision,scheduledAt,run.status,reason ?? null,sessionId,JSON.stringify(run.snapshot),run.finishedAt ?? null]})
-      await tx.execute({sql:'UPDATE cron_jobs SET last_run_at=?,next_run_at=? WHERE tenant_id=? AND id=?',args:[scheduledAt,nextRunAt,job.tenantId,job.id]})
+      await tx.execute({sql:'UPDATE cron_jobs SET last_run_at=?,next_run_at=?,enabled=? WHERE tenant_id=? AND id=?',args:[scheduledAt,nextRunAt,nextEnabled,job.tenantId,job.id]})
       return run
     })
   }

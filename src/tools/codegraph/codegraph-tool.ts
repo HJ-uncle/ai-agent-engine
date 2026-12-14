@@ -99,11 +99,10 @@ export const codegraphTool: Tool = {
   name: 'codegraph',
   displayName: '代码图查询',
   description:
-    '查询代码知识图谱（codegraph 索引）：项目调研、架构梳理、符号搜索、调用方/被调方、影响面分析、文件清单、索引状态。' +
-    '整体或深度调研项目时，先读项目规则，再用已有索引的 status/files 查看结构，从入口用 search/callers/callees 追踪关系，并读当前源码验证。每次显式传索引项目根目录 path。' +
-    '工作区已建索引时，凡是涉及「某符号定义在哪」「X 被谁调用」「X 调用了谁」「改 X 会影响哪些地方」的问题，' +
-    '优先查询本工具；索引可能过期或不完整，结论需要当前源码佐证。' +
-    '纯文本检索（字符串常量、报错信息、注释）才用 grep。' +
+    '查询代码知识图谱（codegraph 索引）：符号定义搜索、调用方/被调方、重构影响面分析、项目架构与文件清单、索引状态。' +
+    '工作区已建索引时：查函数/类/接口定义、查「X 被谁调用」「X 调用了谁」必须优先用本工具（search/callers/callees），不要用 grep 搜符号名；' +
+    '修改公共函数、类型或 IPC 契约前先跑 impact/callers 评估影响面；大项目调研先用 files/search 定位模块与入口。' +
+    '单索引工作区可直接省略 path 参数；定位后用 read_file 核对当前源码。纯文本、报错文案、注释和配置检索仍用 grep。' +
     'action=index 可为当前工作区创建索引（异步，用 status 查进度；仅当用户明确要求时调用）。',
   parameters: {
     type: 'object',
@@ -147,14 +146,26 @@ export const codegraphTool: Tool = {
     }
     try {
       const workspace = captureSubagentWorkspace(ctx)
-      const root = authorizedProject(args.path, ctx, workspace)
+      const resolveTargetRoot = (cgModule?: { isInitialized: (root: string) => boolean }): string => {
+        const primary = authorizedProject(args.path, ctx, workspace)
+        if (args.path || action === 'index' || !cgModule || cgModule.isInitialized(primary)) return primary
+        const indexed = workspace.roots.flatMap(candidate => {
+          try {
+            const resolved = authorizedProject(candidate, ctx, workspace)
+            return cgModule.isInitialized(resolved) ? [resolved] : []
+          } catch { return [] }
+        })
+        return indexed.length === 1 ? indexed[0] : primary
+      }
+      let root = authorizedProject(args.path, ctx, workspace)
       const assertCurrent = () => {
         workspace.assertCurrent()
-        if (authorizedProject(args.path, ctx, workspace) !== root) throw new Error('Codegraph project changed during query')
+        if (authorizedProject(args.path ?? root, ctx, workspace) !== root) throw new Error('Codegraph project changed during query')
       }
       try {
       assertCurrent()
       const CodeGraph = await loadCodeGraph()
+      root = resolveTargetRoot(CodeGraph)
       assertCurrent()
 
       // 建索引 action：只作用于当前工作区，显式拒绝其它目标。

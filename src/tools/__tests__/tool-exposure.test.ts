@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest'
 import { isDefaultTool, OPTIONAL_TOOL_EXPOSURES, REMOVED_TOOL_NAMES } from '../tool-exposure.js'
-import { MANAGEMENT_TOOL_NAMES } from '../toolkits.js'
+import { AUTOMATION_TOOLS, MANAGEMENT_TOOL_NAMES } from '../toolkits.js'
 
 describe('default tool exposure', () => {
   it('keeps canonical optional tools discoverable with a Chinese explanation', () => {
@@ -24,7 +24,11 @@ describe('default tool exposure', () => {
     expect(isDefaultTool(name)).toBe(true)
   })
 
-  it.each([...MANAGEMENT_TOOL_NAMES])('keeps management capability %s opt-in', name => {
+  it.each([...AUTOMATION_TOOLS])('includes automation capability %s in the default set', name => {
+    expect(isDefaultTool(name)).toBe(true)
+  })
+
+  it.each([...MANAGEMENT_TOOL_NAMES].filter(name => !(AUTOMATION_TOOLS as readonly string[]).includes(name)))('keeps management capability %s opt-in', name => {
     expect(isDefaultTool(name)).toBe(false)
   })
 

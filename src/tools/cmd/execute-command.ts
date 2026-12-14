@@ -11,6 +11,7 @@ import { formatCommandReceipt, readCommandReceipt, type CommandReceiptResult } f
 import { getToolOutputLimit } from '../../core/agent-loop/tool-output-limit.js'
 import { createCommandEnvironment } from './command-environment.js'
 import { captureBuildSource, resolveSourceChangeChoice, sourceChangePendingAction, verifySourceSnapshot, type BuildSourceSnapshot, type SourceChangeChoice, type SourceChangeWait } from '../../runtime/source-change-protocol.js'
+import { isSourceChangeProtectionEnabled } from '../../security/source-change-policy.js'
 import { getSourceChangeWaitStatus, SOURCE_CHANGE_WAIT_DEFAULTS } from '../../runtime/source-change-wait.js'
 
 export interface CMDToolOptions { timeoutMs?: number; allowedCommands?: string[] }
@@ -125,7 +126,8 @@ export const cmdTool: Tool = {
     if (sourceAction && sourceChoice === 'pause') return { success: false, status: 'interrupted', output: '已暂停构建：外部源码变化仍需重新检查。', error: 'SOURCE_CHANGE_PAUSED', metadata: { sourceChange: { choice: sourceChoice, risk: false } } }
     // A recheck/rebuild choice starts this exact tool call again against a
     // fresh source identity. Full-access approvals never bypass this guard.
-    const buildSnapshot = tryBuildSourceSnapshot(cwd, command, args)
+    const protectionEnabled = await isSourceChangeProtectionEnabled()
+    const buildSnapshot = protectionEnabled ? tryBuildSourceSnapshot(cwd, command, args) : undefined
     // An omitted deadline is unlimited in every profile. A caller can still
     // opt into an explicit positive timeout for a bounded probe.
     if (background && buildSnapshot) return { success: false, status: 'failed', output: '构建源码保护要求前台执行，以便在结束时完成最终版本复核；请将 background 设为 false 后重试。', error: 'SOURCE_GUARD_REQUIRES_FOREGROUND', metadata: { sourceChange: { code: 'SOURCE_GUARD_REQUIRES_FOREGROUND', fileMutationApplied: false } } }

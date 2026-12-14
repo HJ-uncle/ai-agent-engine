@@ -919,6 +919,8 @@ export class ReActStrategy implements LoopStrategy {
 
     const toolProgress = new ToolProgressTracker(call => ctx.tools.executionMode?.(call.name, call.args))
     let historyBudgetRefreshes = 0
+    let contextWindowRecoveryAttempts = 0
+    let pendingContextWindowExceeded: { requestInputTokenEstimate: number; contextWindow: number } | undefined
     interface FoldedTurnBaseline {
       userMessageId: string
       contentDigest: string
@@ -1165,7 +1167,11 @@ export class ReActStrategy implements LoopStrategy {
         messages = await readCurrentModelHistory()
         rawTokens = estimateRequestInput(messages, baseSystemPrompt, effectiveTools, requestContext) + outputReservation
       }
-      if (rawTokens > compressThreshold && typeof ctx.history.microCompactToolResults === 'function') {
+      const forcedContextRecovery = pendingContextWindowExceeded
+      pendingContextWindowExceeded = undefined
+      const forceCompact = forcedContextRecovery !== undefined
+      let forcedCompactionReduced = false
+      if ((rawTokens > compressThreshold || forceCompact) && typeof ctx.history.microCompactToolResults === 'function') {
         // 先做 micro-compact：清理旧工具结果（不调 LLM），省下的空间可能足以
         // 避免全量压缩——按阶梯目标水位一次批处理清理出余量，避免每步反复改写中段历史。
         try {
@@ -1184,13 +1190,14 @@ export class ReActStrategy implements LoopStrategy {
             if (rawTokens <= microCompactTarget) break
           }
           if (totalCleared > 0) {
+            forcedCompactionReduced = true
             ctx.logger.info({ cleared: totalCleared, freedTokens: totalFreedTokens, rawTokens, target: microCompactTarget }, 'Micro-compact done')
           }
         } catch (err: any) {
           ctx.logger.warn({ err: err?.message }, 'Micro-compact failed, continuing')
         }
       }
-      for (let compressionPass = 0; compressionPass < 4 && rawTokens > compressThreshold
+      for (let compressionPass = 0; compressionPass < 4 && (rawTokens > compressThreshold || (forceCompact && compressionPass === 0))
         && typeof ctx.history.compress === 'function'
         && (!ctx.requestBudget || ctx.requestBudget.canAfford(rawTokens * 3 + 16_384)); compressionPass++) {
         ctx.logger.info({ rawTokens, threshold: compressThreshold }, 'Compressing conversation history')
@@ -1258,6 +1265,7 @@ export class ReActStrategy implements LoopStrategy {
           ctx.logger.info({ preTokens: stats.preTokens, postTokens: stats.postTokens,
             preRequestTokens: rawTokens, postRequestTokens: compressedRequestTokens, compressionPass }, 'Compression done')
           rawTokens = compressedRequestTokens
+          if (rawTokens < beforeCompression) forcedCompactionReduced = true
           if (rawTokens >= beforeCompression) break
         } catch (err: any) {
           if (compaction?.phase === 'running') await notifyCompaction({ ...compaction, phase: 'failed', finishedAt: Date.now(),
@@ -1267,7 +1275,15 @@ export class ReActStrategy implements LoopStrategy {
         }
       }
 
-      // Read again after compaction without silently windowing away constraints.
+      if (forcedContextRecovery && !forcedCompactionReduced) {
+        const reservation = maxOutputTokens ?? outputReservation
+        const message = `模型请求发送前发现输入预算不足：估算输入 ${forcedContextRecovery.requestInputTokenEstimate} token，加上输出预留 ${reservation} token，超过本次采用的上下文上限 ${forcedContextRecovery.contextWindow} token。未发送本次模型请求，已完成的工具和文件改动保持原样。`
+        await ctx.runObserver?.onOutcome?.({ status: 'failed', stopReason: 'context_limit', partialOutput: emittedOutput || undefined,
+          error: { code: 'CONTEXT_WINDOW_EXCEEDED', message, retryable: false } })
+        yield '\n\n' + message
+        return
+      }
+            // Read again after compaction without silently windowing away constraints.
       // New mail enters the final exact budget check, never a fresh summary request.
       // Private maintenance preserves the exact seed and retained origins;
       // unrelated history mutations still revoke this invocation's epoch.
@@ -1390,6 +1406,7 @@ export class ReActStrategy implements LoopStrategy {
         if (requestRecorded) return
         requestRecorded = true
         historyBudgetRefreshes = 0
+        contextWindowRecoveryAttempts = 0
         toolProgress.markWorkflowReviewDispatched()
         pendingEmptyOutputRecovery = false
         childReview.recordRequest(messages)
@@ -1722,6 +1739,21 @@ export class ReActStrategy implements LoopStrategy {
           historyBudgetRefreshes++
           rebudgetBeforeDispatch = true
           ctx.logger.debug({ iteration, historyBudgetRefreshes, backend: err.backend }, 'Refreshing changed history before provider dispatch')
+          iteration--
+          continue
+        }
+        if (err?.code === 'CONTEXT_WINDOW_EXCEEDED' && streamChunkCount === 0 && !ctx.signal?.aborted
+          && contextWindowRecoveryAttempts < 2
+          && (typeof ctx.history.microCompactToolResults === 'function' || typeof ctx.history.compress === 'function')) {
+          contextWindowRecoveryAttempts++
+          pendingContextWindowExceeded = {
+            requestInputTokenEstimate: Number.isFinite(err?.requestInputTokenEstimate)
+              ? Math.floor(err.requestInputTokenEstimate) : requestInputTokenEstimate,
+            contextWindow: Number.isFinite(err?.contextWindow) ? Math.floor(err.contextWindow) : effectiveBudget,
+          }
+          rebudgetBeforeDispatch = true
+          ctx.logger.warn({ iteration, contextWindowRecoveryAttempts, ...pendingContextWindowExceeded },
+            'Context window exceeded before completion; forcing history compaction and retrying')
           iteration--
           continue
         }
