@@ -1,6 +1,8 @@
 import { describe, expect, it } from 'vitest'
 import { estimateRequestInput } from '../../agent-loop/finalization.js'
-import { modelMessageInput } from '../model-context.js'
+import { estimateModelHistoryTokens, modelMessageInput, modelRequestObservationMessage } from '../model-context.js'
+import { estimateProviderRequestInput } from '../multimodal-context.js'
+import { estimateTokens } from '../tokens.js'
 import type { Message } from '../../agent-context/types.js'
 
 describe('model request fields', () => {
@@ -16,5 +18,24 @@ describe('model request fields', () => {
       .toBeLessThan(estimateRequestInput([message], undefined, []) / 100)
     expect(message.toolCall).toBe(toolCall)
     expect(toolCall._rawArgs).toBe(JSON.stringify(args))
+  })
+
+  it('uses the provider request envelope and applies its safety margin once', () => {
+    const messages: Message[] = [
+      { role: 'user', content: 'Inspect the patch.', metadata: { outputPreview: 'not model input '.repeat(100) } },
+      { role: 'assistant', content: '', toolCall: { id: 'read-1', name: 'read_file', args: { path: 'a.ts' } } },
+      { role: 'tool', toolCallId: 'read-1', toolName: 'read_file', content: 'retained evidence' },
+    ]
+    const system = 'Retain the approved scope.'
+    const tools = [{ name: 'read_file', description: 'Read a file.', parameters: { type: 'object' } }]
+    const observation = { messages: messages.map(modelRequestObservationMessage), system, tools }
+    expect(estimateRequestInput(messages, system, tools)).toBe(estimateProviderRequestInput(observation))
+    expect(observation.messages[0]).not.toHaveProperty('metadata')
+    expect(observation.messages[1].tool_calls).toEqual([{ id: 'read-1', type: 'function',
+      function: { name: 'read_file', arguments: JSON.stringify({ path: 'a.ts' }) } }])
+    expect(observation.messages[2]).toMatchObject({ role: 'tool', tool_call_id: 'read-1' })
+    expect(estimateRequestInput(messages, system, tools, 'Fresh task state')).toBeGreaterThan(
+      estimateRequestInput(messages, system, tools))
+    expect(JSON.stringify(observation)).not.toContain('not model input')
   })
 })

@@ -1,6 +1,6 @@
 import type { Message } from '../agent-context/types.js'
-import { estimateTokens } from '../utils/tokens.js'
-import { estimateModelHistoryTokens } from '../utils/model-context.js'
+import { modelRequestObservationMessage } from '../utils/model-context.js'
+import { estimateProviderRequestInput } from '../utils/multimodal-context.js'
 import { requestContextMessages, stripTurnRuntimeContextText } from '../llm-adapter/request-context.js'
 
 export const FINALIZATION_PROMPT = [
@@ -34,6 +34,11 @@ export function finalizationMessages(messages: Message[]): Message[] {
 }
 
 export function estimateRequestInput(messages: Message[], systemPrompt: string | undefined, tools: unknown[], requestContext?: string): number {
-  return estimateModelHistoryTokens(requestContextMessages(messages, requestContext))
-    + Math.ceil(estimateTokens(JSON.stringify({ system: systemPrompt, tools })) * 1.2)
+  // Match the adapter's final-wire observation so compression sees the same
+  // request envelope and safety margin before a tool result is dispatched.
+  return estimateProviderRequestInput({
+    messages: requestContextMessages(messages, requestContext).map(modelRequestObservationMessage),
+    system: systemPrompt,
+    tools,
+  })
 }

@@ -803,6 +803,7 @@ export class ReActStrategy implements LoopStrategy {
     let delegationCorrectionUsed = false
     let staleDeliveryPrompt = ''
     let writeProjectionActive = false
+    let finalOutputReservation = 0
     const readModelHistory = async (): Promise<Message[]> => {
       const projection = await requestHistory(ctx, toolList.some(tool => tool.name === 'search_history'), writeProjectionActive)
       emptyOutputRecoveryUsed ||= projection.emptyRecoveryUsed
@@ -1347,7 +1348,7 @@ export class ReActStrategy implements LoopStrategy {
         yield '\n\n' + finalizationNotice + '\n\n'
       }
 
-      const finalOutputReservation = maxOutputTokens ?? outputReservation
+      finalOutputReservation = maxOutputTokens ?? outputReservation
       const exceedsContext = Number.isFinite(effectiveBudget)
         && requestInputTokenEstimate + finalOutputReservation > effectiveBudget
       if (exceedsContext) {
@@ -1727,7 +1728,13 @@ export class ReActStrategy implements LoopStrategy {
         failureReason = err.name === 'AbortError' || ctx.signal?.aborted ? 'cancelled'
           : err?.code === 'TOKEN_BUDGET_EXCEEDED' ? 'budget' : 'provider_error'
         const refusal = failureReason === 'provider_error' ? inspectionFailure(err) : undefined
-        const payloadTooLarge = failureReason === 'provider_error' && !refusal && isPayloadTooLargeError(err)
+        const contextWindowExceeded = failureReason === 'provider_error' && err?.code === 'CONTEXT_WINDOW_EXCEEDED'
+          ? {
+            requestInputTokenEstimate: Number.isFinite(err?.requestInputTokenEstimate)
+              ? Math.floor(err.requestInputTokenEstimate) : requestInputTokenEstimate,
+            contextWindow: Number.isFinite(err?.contextWindow) ? Math.floor(err.contextWindow) : effectiveBudget,
+          } : undefined
+        const payloadTooLarge = failureReason === 'provider_error' && !refusal && !contextWindowExceeded && isPayloadTooLargeError(err)
         const requestImageStats = payloadTooLarge ? collectRequestImageStats(messages) : undefined
         const payloadTooLargeMessage = payloadTooLarge && requestImageStats
           ? formatPayloadTooLargeMessage(requestImageStats)
@@ -1782,6 +1789,13 @@ export class ReActStrategy implements LoopStrategy {
             await ctx.runObserver?.onOutcome?.({ status: 'failed', stopReason: 'budget', partialOutput: evidence,
               error: { code: 'TOKEN_BUDGET_EXCEEDED', message, retryable: false } })
             failureNotice = '\n\n' + message + (partialOutput ? '' : '\n\n' + evidence)
+          } else if (contextWindowExceeded) {
+            const message = `模型请求发送前发现输入预算不足：估算输入 ${contextWindowExceeded.requestInputTokenEstimate} token，加上输出预留 ${finalOutputReservation} token，超过本次采用的上下文上限 ${contextWindowExceeded.contextWindow} token。未发送本次模型请求，已完成的工具和文件改动保持原样。`
+            ctx.logger.warn({ code: 'CONTEXT_WINDOW_EXCEEDED', ...contextWindowExceeded,
+              outputReservation: finalOutputReservation }, 'Local provider request admission rejected context overflow')
+            await ctx.runObserver?.onOutcome?.({ status: 'failed', stopReason: 'context_limit', partialOutput,
+              error: { code: 'CONTEXT_WINDOW_EXCEEDED', message, retryable: false } })
+            failureNotice = '\n\n' + message
           } else if (refusal) {
             ctx.logger.warn({ code: refusal.code, direction: refusal.direction, providerRequestId: refusal.providerRequestId }, 'Provider content inspection rejected call')
             await ctx.runObserver?.onOutcome?.({ status: 'failed', stopReason: 'provider_error', partialOutput,

@@ -11,6 +11,7 @@ import type { LLMAdapter, LLMAdapterOptions, LLMRequestAttemptEvent } from '../t
 import type { Message } from '../../agent-context/types.js'
 import { requestContextMessage, requestContextMessages } from '../request-context.js'
 import { FallbackAdapter, RetryingAdapter } from '../retry.js'
+import { estimateRequestInput } from '../../agent-loop/finalization.js'
 
 type Provider = 'anthropic' | 'openai' | 'ollama' | 'deepseek' | 'qwen'
 type Mode = 'complete' | 'stream'
@@ -177,6 +178,42 @@ describe('transient request context preserves the provider cache prefix', () => 
     await expect(adapter.complete(history, { model: adapter.model, systemPrompt: 'Policy',
       requestContext: 'Fresh state '.repeat(10_000), contextWindow: 2_000 })).rejects.toMatchObject({ code: 'CONTEXT_WINDOW_EXCEEDED' })
     expect(fetchMock).not.toHaveBeenCalled()
+  })
+
+  it('admits the shared tool-request estimate through real Chat serialization', async () => {
+    const fetchMock = vi.fn(async (_url: unknown, _init?: RequestInit) => response('openai', 'complete'))
+    vi.stubGlobal('fetch', fetchMock)
+    const adapter = adapterFor('openai')
+    const requestInputTokenEstimate = estimateRequestInput(history, 'Stable policy.', [], 'Current task state')
+    await adapter.complete(history, {
+      model: adapter.model,
+      systemPrompt: 'Stable policy.',
+      requestContext: 'Current task state',
+      contextWindow: requestInputTokenEstimate + 100,
+      requestInputTokenEstimate,
+    })
+    expect(fetchMock).toHaveBeenCalledTimes(1)
+    const body = JSON.parse(String(vi.mocked(fetchMock).mock.calls[0][1]?.body))
+    expect(body.messages).toEqual(expect.arrayContaining([
+      expect.objectContaining({ role: 'tool', tool_call_id: 'read-1' }),
+      expect.objectContaining({ role: 'user', content: expect.stringContaining('Current task state') }),
+    ]))
+  })
+
+  it('distinguishes local context admission from a gateway rejection with the same message', async () => {
+    const fetchMock = vi.fn(async () => new Response(JSON.stringify({
+      error: { message: 'Provider request input exceeds its configured context window', type: 'invalid_request_error' },
+    }), { status: 400, headers: { 'content-type': 'application/json' } }))
+    vi.stubGlobal('fetch', fetchMock)
+    const adapter = adapterFor('openai')
+    await expect(adapter.complete(history, { model: adapter.model, maxTokens: 100, contextWindow: 2_000,
+      requestContext: 'Fresh state '.repeat(10_000) }))
+      .rejects.toMatchObject({ code: 'CONTEXT_WINDOW_EXCEEDED', retryable: false })
+    expect(fetchMock).not.toHaveBeenCalled()
+
+    await expect(adapter.complete(history, { model: adapter.model, contextWindow: 100_000 }))
+      .rejects.not.toMatchObject({ code: 'CONTEXT_WINDOW_EXCEEDED' })
+    expect(fetchMock).toHaveBeenCalledTimes(1)
   })
 
   it('creates a fresh projection and never appends transient state to persisted history', () => {

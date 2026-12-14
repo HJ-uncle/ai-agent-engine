@@ -315,9 +315,10 @@ export async function executeSubagent(rawArgs: unknown, ctx: AgentContext, optio
     // 循环只由用户取消、模型/上下文能力、明确的请求预算以及无进展保护收口。
     const maxSteps = Number.POSITIVE_INFINITY
     const configuredDefaultModel = process.env.SUBAGENT_DEFAULT_MODEL?.trim() || undefined
+    const inheritedModel = ctx.resolvedModel?.connectionId ?? ctx.modelName
     const requestedModel = typeof args.model === 'string' && args.model.trim() ? args.model.trim()
-      : continueTask ? prior!.modelId : configuredAgent ? prior?.modelId || configuredAgent.model || configuredDefaultModel || ctx.subagentModel || ctx.modelName
-        : configuredDefaultModel || ctx.subagentModel || prior?.modelId || ctx.modelName
+      : continueTask ? prior!.modelId : configuredAgent ? prior?.modelId || configuredAgent.model || configuredDefaultModel || ctx.subagentModel || inheritedModel
+        : configuredDefaultModel || ctx.subagentModel || prior?.modelId || inheritedModel
     const description = (typeof args.description === 'string' && args.description.trim() ? args.description.trim() : continueTask ? prior!.description : task.replace(/\s+/g, ' ')).slice(0, 100)
     const mode = resolveOSMMode(ctx.logger)
     const rolePrompt = role && OSM_MODE_CONFIG[mode].methodology ? loadRoleTemplate(role) : null

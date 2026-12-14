@@ -1077,7 +1077,7 @@ export function bootstrapRuntimeEnvironment(
   if (profile === 'cli-lite') {
     if (env.AETHER_MODEL_STORE === undefined || env.AETHER_MODEL_STORE === '') markDerived(env, 'AETHER_MODEL_STORE', 'file')
     if (env.HISTORY_BACKEND === undefined || env.HISTORY_BACKEND === '') markDerived(env, 'HISTORY_BACKEND', 'jsonl')
-    if (env.ENABLE_LONG_TERM_MEMORY === undefined || env.ENABLE_LONG_TERM_MEMORY === '') markDerived(env, 'ENABLE_LONG_TERM_MEMORY', 'false')
+    if (env.ENABLE_LONG_TERM_MEMORY === undefined || env.ENABLE_LONG_TERM_MEMORY === '') markDerived(env, 'ENABLE_LONG_TERM_MEMORY', 'true')
     if (env.AETHER_CRON_ENABLED === undefined || env.AETHER_CRON_ENABLED === '') markDerived(env, 'AETHER_CRON_ENABLED', 'false')
     if (env.AUDIT_MAINTENANCE_ENABLED === undefined || env.AUDIT_MAINTENANCE_ENABLED === '') markDerived(env, 'AUDIT_MAINTENANCE_ENABLED', 'false')
     if (env.HISTORY_MAINTENANCE_ENABLED === undefined || env.HISTORY_MAINTENANCE_ENABLED === '') markDerived(env, 'HISTORY_MAINTENANCE_ENABLED', 'false')
@@ -1374,7 +1374,7 @@ export function applyRuntimeProfileDefaults(
     setDefault(env, 'AETHER_MODEL_STORE', 'file')
     setDefault(env, 'AETHER_CONFIG_STORE', 'file')
     setDefault(env, 'HISTORY_BACKEND', 'jsonl')
-    setDefault(env, 'ENABLE_LONG_TERM_MEMORY', 'false')
+    setDefault(env, 'ENABLE_LONG_TERM_MEMORY', 'true')
     setDefault(env, 'AETHER_CRON_ENABLED', 'false')
     setDefault(env, 'AUDIT_MAINTENANCE_ENABLED', 'false')
     setDefault(env, 'HISTORY_MAINTENANCE_ENABLED', 'false')

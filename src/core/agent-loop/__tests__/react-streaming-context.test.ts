@@ -7,6 +7,9 @@ import { ReActStrategy, projectModelMessage, type ReActOptions } from '../react.
 import { estimateRequestInput } from '../finalization.js'
 import { buildCompactSummarizeFn } from '../compact-prompt.js'
 import { clearedToolEvidence, CLEARED_TOOL_EVIDENCE_KEY, CLEARED_TOOL_RESULT } from '../../utils/tool-evidence.js'
+import { estimateModelHistoryTokens } from '../../utils/model-context.js'
+import { estimateTokens } from '../../utils/tokens.js'
+import { requestContextMessages } from '../../llm-adapter/request-context.js'
 
 vi.mock('../../../storage/todo/index.js', () => ({ TodoStore: class { async list() { return [] } } }))
 afterEach(() => { vi.unstubAllEnvs() })
@@ -582,6 +585,120 @@ describe('D5 complete request context admission', () => {
     expect(options!.maxTokens! + options!.requestInputTokenEstimate!).toBe(128_000)
     expect(request.find(message => message.id === 'prior-result')?.metadata.change).toEqual(metadata.change)
     expect(f.history.find(message => message.id === 'prior-result')?.metadata).toEqual(metadata)
+  })
+
+  it('compacts a tool-grown request before the second model call without repeating the write', async () => {
+    vi.stubEnv('COMPRESS_THRESHOLD_RATIO', '0.92')
+    vi.stubEnv('CODE_TOOL_OUTPUT_MAX_CHARS', '60000')
+    const f = fixture([
+      { id: 'old-user', role: 'user', content: 'Review the patch.' },
+      { id: 'old-call', role: 'assistant', content: '', toolCall: { id: 'old', name: 'read_file', args: { path: 'old.ts' } } },
+      { id: 'old-result', role: 'tool', toolCallId: 'old', toolName: 'read_file', content: 'OLD_EVIDENCE '.repeat(100) },
+    ])
+    f.ctx.toolProfile = 'code'
+    f.ctx.modelCaps = { contextWindow: 100_000 }
+    f.ctx.tools.list = () => [{ name: 'write_file', description: 'Write a file.', parameters: { type: 'object' } }]
+    const written: unknown[] = []
+    const freshOutput = 'FRESH_RESULT '.repeat(700)
+    f.ctx.tools.execute = vi.fn(async (_call: unknown) => {
+      written.push(_call)
+      return { success: true, output: freshOutput }
+    })
+    const oldEstimate = (messages: Message[], options?: LLMAdapterOptions) => estimateModelHistoryTokens(
+      requestContextMessages(messages, options?.requestContext))
+      + Math.ceil(estimateTokens(JSON.stringify({ system: options?.systemPrompt, tools: options?.tools ?? [] })) * 1.2)
+    let secondEstimate = 0
+    f.llm.stream = vi.fn(async function* (_messages, options) {
+      if (written.length === 0) yield { done: true, content: '',
+        toolCalls: [{ id: 'fresh', name: 'write_file', args: '{"path":"new.ts","content":"approved change"}', index: 0 }] }
+      else {
+        secondEstimate = options?.requestInputTokenEstimate ?? 0
+        yield { done: true, content: 'Change retained and verified.' }
+      }
+    })
+    await f.run({ maxOutputTokens: 256, systemPrompt: 'Use tools to implement the requested change.' })
+    expect(secondEstimate).toBeGreaterThan(0)
+    const reserve = 256
+    const threshold = secondEstimate + reserve - 1
+    expect(oldEstimate(f.history, vi.mocked(f.llm.stream).mock.calls[1][1]) + reserve).toBeLessThanOrEqual(threshold)
+
+    // Re-run with fresh history: compaction must not inherit the calibration run's writes.
+    const pressured = fixture([
+      { id: 'old-user', role: 'user', content: 'Review the patch.' },
+      { id: 'old-call', role: 'assistant', content: '', toolCall: { id: 'old', name: 'read_file', args: { path: 'old.ts' } } },
+      { id: 'old-result', role: 'tool', toolCallId: 'old', toolName: 'read_file', content: 'OLD_EVIDENCE '.repeat(100) },
+    ])
+    pressured.ctx.toolProfile = 'code'
+    pressured.ctx.tools.list = f.ctx.tools.list
+    const pressuredWrites: unknown[] = []
+    pressured.ctx.tools.execute = vi.fn(async (_call: unknown) => {
+      pressuredWrites.push(_call)
+      return { success: true, output: freshOutput }
+    })
+    const pressure: { legacy: number; current: number }[] = []
+    pressured.ctx.history.microCompactToolResults = vi.fn(async () => {
+      const [firstRequest, firstOptions] = vi.mocked(pressured.llm.stream).mock.calls[0]
+      const requestById = new Map(firstRequest.map(message => [message.id, message]))
+      const projected = pressured.history.map(message => {
+        const folded = requestById.get(message.id)
+        return projectModelMessage(folded ? { ...message, content: folded.content } : message, false)
+      })
+      pressure.push({ legacy: oldEstimate(projected, firstOptions),
+        current: estimateRequestInput(projected, firstOptions?.systemPrompt, firstOptions?.tools ?? [], firstOptions?.requestContext) })
+      const index = pressured.history.findIndex(message => message.id === 'old-result')
+      const old = pressured.history[index]
+      pressured.history.splice(index, 1,
+        { ...old, content: CLEARED_TOOL_RESULT, metadata: { [CLEARED_TOOL_EVIDENCE_KEY]: clearedToolEvidence(old) } })
+      return { cleared: 1, freedTokens: 300 }
+    })
+    pressured.llm.stream = vi.fn(async function* () {
+      if (pressuredWrites.length === 0) yield { done: true, content: '',
+        toolCalls: [{ id: 'fresh', name: 'write_file', args: '{"path":"new.ts","content":"approved change"}', index: 0 }] }
+      else yield { done: true, content: 'Change retained and verified.' }
+    })
+    pressured.ctx.modelCaps = { contextWindow: Math.ceil(threshold / 0.92) }
+    await pressured.run({ maxOutputTokens: reserve, systemPrompt: 'Use tools to implement the requested change.' })
+    expect(vi.mocked(pressured.llm.stream).mock.calls).toHaveLength(2)
+    const [, after] = vi.mocked(pressured.llm.stream).mock.calls
+    expect(pressure[0].legacy).toBeLessThan(pressure[0].current)
+    expect(pressured.ctx.history.microCompactToolResults).toHaveBeenCalled()
+    expect(pressured.ctx.history.compress).not.toHaveBeenCalled()
+    expect(after[1]?.requestInputTokenEstimate! + reserve).toBeLessThanOrEqual(threshold)
+    expect(pressuredWrites).toHaveLength(1)
+    expect(after[0]).toEqual(expect.arrayContaining([
+      expect.objectContaining({ role: 'assistant', toolCall: expect.objectContaining({ id: 'fresh' }) }),
+      expect.objectContaining({ role: 'tool', toolCallId: 'fresh', content: expect.stringContaining('FRESH_RESULT') }),
+    ]))
+    const oldResult = after[0].find(message => message.id === 'old-result')
+    expect(oldResult?.content).toContain(CLEARED_TOOL_RESULT)
+    expect(oldResult?.content).toContain('Evidence index only')
+    expect(oldResult?.content).not.toContain('OLD_EVIDENCE')
+    expect(pressured.history.find(message => message.id === 'old-result')?.metadata?.[CLEARED_TOOL_EVIDENCE_KEY]).toBeDefined()
+    expect(pressured.outcomes.at(-1)).toMatchObject({ status: 'succeeded' })
+  })
+
+  it('preserves local context admission details after a completed tool without replaying it', async () => {
+    const f = fixture()
+    f.ctx.toolProfile = 'code'
+    f.ctx.tools.list = () => [{ name: 'write_file', description: 'Write a file.', parameters: { type: 'object' } }]
+    const written: unknown[] = []
+    f.ctx.tools.execute = vi.fn(async (_call: unknown) => {
+      written.push(_call)
+      return { success: true, output: 'File written once.' }
+    })
+    f.llm.stream = vi.fn(async function* () {
+      if (written.length === 0) yield { done: true, content: '',
+        toolCalls: [{ id: 'fresh', name: 'write_file', args: '{"path":"new.ts"}', index: 0 }] }
+      else throw Object.assign(new Error('Provider request input exceeds its configured context window'), {
+        code: 'CONTEXT_WINDOW_EXCEEDED', retryable: false, requestInputTokenEstimate: 200_000, contextWindow: 268_000,
+      })
+    })
+    await f.run({ maxOutputTokens: 70_000 })
+    expect(written).toHaveLength(1)
+    expect(f.llm.stream).toHaveBeenCalledTimes(2)
+    expect(f.outcomes.at(-1)).toMatchObject({ status: 'failed', stopReason: 'context_limit',
+      error: { code: 'CONTEXT_WINDOW_EXCEEDED', retryable: false,
+        message: expect.stringMatching(/200000.*70000.*268000.*未发送本次模型请求/) } })
   })
 
   it('reserves code completion headroom even though its wire output cap is omitted', async () => {

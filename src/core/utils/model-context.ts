@@ -37,13 +37,25 @@ export function modelMessageInput(message: Message): Pick<Message, 'role' | 'con
   }
 }
 
-export function estimateModelMessageTokens(message: Message): number {
+export function modelRequestObservationMessage(message: Message): Record<string, unknown> {
   const input = modelMessageInput(message)
   const imageTool = input.role === 'tool' ? imageToolPayload(input.content) : undefined
   const content = imageTool ? [
     { type: 'text', text: JSON.stringify({ ...imageTool, dataUrl: '[native image payload]' }) },
     { type: 'image_url', image_url: { url: imageTool.dataUrl } },
   ] : input.content
+  const toolCall = input.toolCall
+  return { role: input.role, content,
+    ...(toolCall ? { tool_calls: [{ id: toolCall.id, type: 'function',
+      function: { name: toolCall.name, arguments: JSON.stringify(toolCall.args) } }] } : {}),
+    ...(input.toolCallId ? { tool_call_id: input.toolCallId } : {}),
+    ...(input.reasoningContent ? { reasoning_content: input.reasoningContent } : {}),
+  }
+}
+
+export function estimateModelMessageTokens(message: Message): number {
+  const input = modelMessageInput(message)
+  const content = modelRequestObservationMessage(message).content
   return Math.ceil((estimateTokens(JSON.stringify({ ...input, content: null })) + estimateMultimodalContent(content)) * 1.2)
 }
 

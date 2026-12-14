@@ -15,7 +15,7 @@ describe('runtime profile', () => {
     expect(features.sqliteMode).toBe('memory')
     expect(features.associationStore).toBe('sqlite')
     expect(features.associationSchema).toBe('coordination-only')
-    expect(features.memory).toBe(false)
+    expect(features.memory).toBe(true)
     expect(features.cron).toBe(false)
     expect(env.AETHER_MODEL_STORE).toBe('file')
     expect(env.HISTORY_BACKEND).toBe('jsonl')

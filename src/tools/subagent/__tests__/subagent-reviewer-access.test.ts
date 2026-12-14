@@ -28,7 +28,7 @@ import * as knowledge from '../../../storage/knowledge/kb-repo.js'
 import { knowledgeFixture } from '../../../storage/knowledge/__tests__/fixture.js'
 
 const captured = vi.hoisted(() => ({ child: undefined as AgentContext | undefined, prior: null as SubagentRun | null, input: undefined as CreateSubagentRun | undefined,
-  getRunHeader: vi.fn() }))
+  getRunHeader: vi.fn(), modelRequest: undefined as { model?: string; parent?: unknown } | undefined }))
 
 vi.mock('../../../core/subagent/runner.js', () => ({
   getSubagentRunner: () => ({
@@ -51,7 +51,10 @@ vi.mock('../../../core/agent-loop/react.js', () => ({
   },
 }))
 vi.mock('../../../core/llm-adapter/resolve-model.js', () => ({
-  resolveModelConfig: async ({ model }: { model?: string }) => ({ model: model ?? 'fixture', provider: 'fixture', capabilities: { contextWindow: 100_000 } }),
+  resolveModelConfig: async (request: { model?: string; parent?: unknown }) => {
+    captured.modelRequest = request
+    return { model: request.model ?? 'fixture', provider: 'fixture', capabilities: { contextWindow: 100_000 } }
+  },
   createAdapterFromResolved: () => ({}),
 }))
 vi.mock('../../../storage/conversation/factory.js', () => ({ createConversationHistory: () => ({}) }))
@@ -73,6 +76,7 @@ beforeEach(() => {
   captured.child = undefined
   captured.input = undefined
   captured.prior = null
+  captured.modelRequest = undefined
   captured.getRunHeader.mockReset().mockImplementation(async (_tenant: string, _run: string, fullRecord: boolean) => {
     expect(fullRecord).toBe(true)
     if (!captured.prior) return null
@@ -204,6 +208,14 @@ describe('subagent continuation tool preserves original capabilities', () => {
     expect(captured.child?.tools.list().map(tool => tool.name)).toEqual(['read_file', 'plan_update'])
     expect(captured.child?.sessionId).toBe('fixture-child')
     expect(captured.getRunHeader).toHaveBeenCalledWith('fixture', 'previous', true)
+  })
+  it('passes the resolved parent connection to a default inherited child', async () => {
+    const resolvedModel = { model: 'upstream-parent-model', connectionId: 'parent-connection-id', provider: 'fixture', capabilities: { contextWindow: 100_000 } }
+    const parent = { ...parentAndPrior(), modelName: 'upstream-parent-model', resolvedModel }
+    const result = await subagentTool.execute({ task: 'review with inherited model' }, parent)
+    expect(result.success).toBe(true)
+    expect(captured.input?.modelId).toBe('parent-connection-id')
+    expect(captured.modelRequest).toMatchObject({ model: 'parent-connection-id', parent: resolvedModel })
   })
   it('refuses role or access escalation and does not enter child execution', async () => {
     const parent = parentAndPrior()
