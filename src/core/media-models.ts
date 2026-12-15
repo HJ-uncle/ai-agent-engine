@@ -127,7 +127,6 @@ const FORBIDDEN_EXTRA_PARAM_KEYS = new Set([
   'prototype',
   'api_key',
   'apikey',
-  'authorization',
   'xi-api-key',
   'image_url',
   'first_frame_url',

@@ -47,12 +47,16 @@ function prefix(connection: ImageConnection): string {
   return url.toString().replace(/\/+$/, '')
 }
 function headers(connection: ImageConnection): Record<string, string> {
-  const auth: Record<string, string> = {}
+  // Headers.set 按大小写不敏感去重：用户显式配置的 Authorization 等鉴权头须覆盖 API Key 生成的默认值，
+  // 而普通对象展开会把 Authorization/authorization 当成两个键叠加发送。
+  const result = new Headers()
   if (connection.apiKey) {
-    if (connection.apiFormat === 'anthropic') auth['x-api-key'] = connection.apiKey
-    else auth.authorization = `Bearer ${connection.apiKey}`
+    if (connection.apiFormat === 'anthropic') result.set('x-api-key', connection.apiKey)
+    else result.set('authorization', `Bearer ${connection.apiKey}`)
   }
-  return { ...connection.extraHeaders, ...auth, 'content-type': 'application/json' }
+  result.set('content-type', 'application/json')
+  for (const [name, value] of Object.entries(connection.extraHeaders ?? {})) result.set(name, value)
+  return Object.fromEntries(result)
 }
 async function boundedJson(response: Response, limit: number): Promise<unknown> {
   if (!response.body || Number(response.headers.get('content-length') ?? 0) > limit) {

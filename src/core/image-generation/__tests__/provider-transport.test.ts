@@ -24,6 +24,13 @@ describe('image provider transport', () => {
     expect(requests[1].options.redirect).toBe('manual'); const fileHeaders = new Headers(requests[1].options.headers)
     expect(fileHeaders.has('authorization') || fileHeaders.has('x-test-route') || fileHeaders.has('cookie')).toBe(false)
   })
+  it('lets an explicit custom authorization header override the API key default', async () => {
+    const send = vi.fn(async () => result({ b64_json: image().toString('base64') })); vi.stubGlobal('fetch', send)
+    await generateImage({ ...connection, extraHeaders: { ...connection.extraHeaders, Authorization: 'Custom fixture-token' } }, 'a tree')
+    const sent = new Headers((send.mock.calls[0] as unknown as [string, RequestInit])[1].headers)
+    expect(sent.get('authorization')).toBe('Custom fixture-token')
+    expect(sent.get('x-test-route')).toBe('images')
+  })
   it('declines a third-party original or a redirected download without regenerating', async () => {
     const cross = vi.fn(async () => result({ url: 'https://elsewhere.example/original.png' })); vi.stubGlobal('fetch', cross)
     await expect(generateImage(connection, 'a tree')).rejects.toThrow(/不属于当前图像网关/); expect(cross).toHaveBeenCalledTimes(1)

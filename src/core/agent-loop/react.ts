@@ -52,6 +52,7 @@ import { prepareCodegraphRequestContext } from '../codegraph-prompt.js'
 import { attachTurnRuntimeContext, requestContextMessage } from '../llm-adapter/request-context.js'
 import { buildExecutionProtocol, buildDelegationRequestContext } from '../execution-protocol.js'
 import { isRetryable } from '../llm-adapter/retry.js'
+import { enrichEmptyBodyHttpError } from '../llm-adapter/empty-http-error.js'
 import { finalResults, TOOL_RESULT_IMAGE_ASSETS } from '../../storage/results/index.js'
 import { rootRunStore } from '../../storage/root-runs/index.js'
 import { DeliveryCloseout } from './delivery-closeout.js'
@@ -1867,11 +1868,21 @@ export class ReActStrategy implements LoopStrategy {
               error: { retryable: false, code: 'PAYLOAD_TOO_LARGE', message: payloadTooLargeMessage } })
             failureNotice = '\n\n' + payloadTooLargeMessage
           } else {
-            ctx.logger.error({ err }, 'LLM call failed')
+            const enrichedErr = enrichEmptyBodyHttpError(err, {
+              provider: this.llm.provider,
+              model: this.llm.model,
+              messages,
+            }) as Error & { providerRequestId?: string; responseHeaders?: Record<string, string>; requestSummary?: unknown }
+            ctx.logger.error({
+              err: enrichedErr,
+              ...(enrichedErr?.providerRequestId ? { providerRequestId: enrichedErr.providerRequestId } : {}),
+              ...(enrichedErr?.responseHeaders ? { responseHeaders: enrichedErr.responseHeaders } : {}),
+              ...(enrichedErr?.requestSummary ? { requestSummary: enrichedErr.requestSummary } : {}),
+            }, 'LLM call failed')
             const interruptedMessage = textCutOff && savedImage ? '原图已保存到工作区，后续回复中断。本轮任务未全部完成。' : undefined
             await ctx.runObserver?.onOutcome?.({ status: 'failed', stopReason: 'provider_error', partialOutput,
-              error: { retryable: isRetryable(err), code: 'PROVIDER_ERROR', message: interruptedMessage ?? (err instanceof Error ? err.message : String(err)) } })
-            failureNotice = interruptedMessage ? '\n\n' + interruptedMessage : '\n\n[Error: LLM call failed - ' + (err instanceof Error ? err.message : 'unknown error') + ']'
+              error: { retryable: isRetryable(enrichedErr), code: 'PROVIDER_ERROR', message: interruptedMessage ?? (enrichedErr instanceof Error ? enrichedErr.message : String(enrichedErr)) } })
+            failureNotice = interruptedMessage ? '\n\n' + interruptedMessage : '\n\n[Error: LLM call failed - ' + (enrichedErr instanceof Error ? enrichedErr.message : 'unknown error') + ']'
           }
         }
         if (partialSaved) yield `\x00__usage__${JSON.stringify({

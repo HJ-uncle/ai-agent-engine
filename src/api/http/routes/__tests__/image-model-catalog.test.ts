@@ -260,7 +260,7 @@ describe.each(['file', 'sqlite'] as const)('image model catalog (%s)', backend =
     const probe = (id: string, payload: Record<string, unknown> = {}) => server.inject({ method: 'POST', url: `${collection}/${id}/test`, payload })
     for (const response of [await put({ baseUrl: origin + '/other' }), await put({ baseUrl: origin + '/other', extraHeaders: { 'x-project': current } }),
       await probe(modelId, { baseUrl: origin + '/other' }), await probe(modelId, { baseUrl: origin + '/other', extraHeaders: { 'x-project': current } }),
-      await put({ modelKind: 'chat' }), await put({ extraHeaders: { authorization: initial } }), await put({ apiKey: null, extraHeaders: { 'x-project': null } })]) {
+      await put({ modelKind: 'video' }), await put({ apiKey: null, extraHeaders: { 'x-project': null } })]) {
       safe(response.body); expect(response.statusCode).toBe(400)
     }
     expect(seen).toEqual([])

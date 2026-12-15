@@ -4,7 +4,8 @@ import { randomUUID } from 'node:crypto'
 import { auditRepositoryJob, repositoryOwnerIdentity } from './repository-process.js'
 import { repositoryJobName } from './repository-platform.js'
 
-export interface LeaseOwner { pid: number; generation: string; acquiredAt: string; resource: string; tenantId?: string; sessionId?: string; recoveryKind?: 'workspace-binding-metadata'; birth?: string }
+export type LeaseKind = 'in-process' | 'repository-child'
+export interface LeaseOwner { pid: number; generation: string; acquiredAt: string; resource: string; tenantId?: string; sessionId?: string; recoveryKind?: 'workspace-binding-metadata'; birth?: string; leaseKind?: LeaseKind }
 export interface ResourceLease { owner: Readonly<LeaseOwner>; assertOwned(): void; release(): void }
 
 function current(file: string): LeaseOwner | undefined {
@@ -49,9 +50,10 @@ export function acquireResourceRecoveryLease(file: string, context: { tenantId: 
 
 /** Exclusive files work across manager instances and processes. A crashed owner
  * is reported, never guessed dead or silently displaced while its child may live. */
-export function acquireResourceLease(file: string, resource: string, context?: { tenantId: string; sessionId: string }, recovery?: Pick<LeaseOwner, 'recoveryKind' | 'birth'>): ResourceLease {
+export function acquireResourceLease(file: string, resource: string, context?: { tenantId: string; sessionId: string }, recovery?: Pick<LeaseOwner, 'recoveryKind' | 'birth' | 'leaseKind'>): ResourceLease {
   fs.mkdirSync(path.dirname(file), { recursive: true })
-  const owner: LeaseOwner = Object.freeze({ pid: process.pid, generation: randomUUID(), acquiredAt: new Date().toISOString(), resource, ...context, ...recovery })
+  const birth = recovery?.birth ?? (recovery?.leaseKind === 'in-process' ? repositoryOwnerIdentity().birth : undefined)
+  const owner: LeaseOwner = Object.freeze({ pid: process.pid, generation: randomUUID(), acquiredAt: new Date().toISOString(), resource, ...context, ...recovery, ...(birth ? { birth } : {}) })
   let descriptor: number
   try {
     if (fs.existsSync(file + '.recovery.lock')) throw Object.assign(new Error('Resource recovery is in progress'), { code: 'EEXIST' })
@@ -82,14 +84,76 @@ export function acquireResourceLease(file: string, resource: string, context?: {
   return { owner, assertOwned, release() { if (released) return; assertOwned(); fs.unlinkSync(file); released = true } }
 }
 
+/** Pure in-process leases (uploads, metadata binds/unbinds, state writes) never
+ * spawn persistent external descendants; verifying exact (pid, birth) exit via
+ * native audit is sufficient to archive an orphan lease safely. */
+export function recoverOrphanInProcessLease(file: string, context?: { tenantId?: string; sessionId?: string }): boolean {
+  if (!fs.existsSync(file) && !fs.existsSync(file + '.recovery.lock')) return false
+  const guardContext = { tenantId: context?.tenantId ?? '*', sessionId: context?.sessionId ?? '*' }
+  let recovery: ResourceLease
+  try { recovery = acquireResourceRecoveryLease(file, guardContext) }
+  catch { return false }
+  try {
+    const initial = readResourceLease(file)
+    if (!initial || initial.leaseKind !== 'in-process' || typeof initial.birth !== 'string' || !/^\d{15,20}$/.test(initial.birth)) return false
+    if (context?.tenantId !== undefined && initial.tenantId !== context.tenantId) return false
+    if (context?.sessionId !== undefined && initial.sessionId !== context.sessionId) return false
+    const proof = auditRepositoryJob(repositoryJobName(initial.generation), { pid: initial.pid, birth: initial.birth, alive: true })
+    if (!proof.verified) return false
+    const latest = readResourceLease(file)
+    if (!latest || latest.pid !== initial.pid || latest.generation !== initial.generation
+      || latest.birth !== initial.birth || latest.leaseKind !== 'in-process') return false
+    const archived = `${file}.recovered-${latest.generation}.json`
+    if (fs.existsSync(archived)) return false
+    recovery.assertOwned()
+    fs.renameSync(file, archived)
+    return true
+  } catch {
+    return false
+  } finally { recovery.release() }
+}
+
+/** Startup sweep: archive verified orphan in-process session/state locks beside
+ * the bindings file so an earlier crash cannot block the next engine boot. */
+export function sweepOrphanInProcessLeases(bindingsFile: string): string[] {
+  const dir = path.dirname(bindingsFile)
+  const base = path.basename(bindingsFile)
+  const recovered: string[] = []
+  let entries: string[]
+  try { entries = fs.readdirSync(dir) } catch { return recovered }
+  for (const name of entries) {
+    const isSessionLock = name.startsWith(`${base}.session-`) && name.endsWith('.lock') && !name.endsWith('.recovery.lock')
+    const isWriteLock = name === `${base}.write.lock`
+    if (!isSessionLock && !isWriteLock) continue
+    const target = path.join(dir, name)
+    try {
+      if (recoverOrphanInProcessLease(target)) recovered.push(target)
+    } catch { /* Never block engine startup on an unreadable lock file. */ }
+  }
+  return recovered
+}
+
 /** Read requests may queue behind a short lease. A fixed deadline preserves
- * failure visibility; stale owner files are never removed by this wait. */
-export async function acquireResourceLeaseAsync(file: string, resource: string, context: { tenantId: string; sessionId: string } | undefined, waitMs = 0): Promise<ResourceLease> {
+ * failure visibility; stale owner files are never removed by this wait unless
+ * verified as an exited in-process orphan lease. */
+export async function acquireResourceLeaseAsync(
+  file: string,
+  resource: string,
+  context: { tenantId: string; sessionId: string } | undefined,
+  waitMs = 0,
+  options?: Pick<LeaseOwner, 'leaseKind'>
+): Promise<ResourceLease> {
   const deadline = Date.now() + Math.max(0, Math.min(waitMs, 30_000))
+  let triedRecovery = false
   for (;;) {
-    try { return acquireResourceLease(file, resource, context) }
+    try { return acquireResourceLease(file, resource, context, options) }
     catch (error) {
-      if ((error as NodeJS.ErrnoException).code !== 'WORKSPACE_LEASE_BUSY' || Date.now() >= deadline) throw error
+      if ((error as NodeJS.ErrnoException).code !== 'WORKSPACE_LEASE_BUSY') throw error
+      if (!triedRecovery) {
+        triedRecovery = true
+        if (recoverOrphanInProcessLease(file, context)) continue
+      }
+      if (Date.now() >= deadline) throw error
       await new Promise(resolve => setTimeout(resolve, Math.min(20, Math.max(1, deadline - Date.now()))))
     }
   }

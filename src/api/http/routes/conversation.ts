@@ -26,6 +26,10 @@ import { ImageThumbnailError } from '../../../storage/results/image-thumbnail.js
 import { ChangeStore, type RevertBatchResult } from '../../../storage/changes/index.js'
 import { RollbackJournal } from '../../../storage/changes/rollback-journal.js'
 import { registerConversationForkRoute } from './conversation-fork.js'
+import { searchConversationSessions, validateConversationSearchInput, type ConversationSearchEvent } from './conversation-search.js'
+import { searchConversationSessionsHybrid, HYBRID_INDEX_UNAVAILABLE } from '../../../storage/conversation/hybrid-search.js'
+import { isSearchIndexAvailable } from '../../../storage/conversation/search-index-sync.js'
+import { getDb } from '../../../storage/sqlite/db.js'
 
 // ── Helpers ──────────────────────────────────────────────────────────────────
 const getTenantId = (req: FastifyRequest) => (req as any).authContext?.tenantId ?? 'default'
@@ -318,6 +322,66 @@ export async function conversationRoutes(fastify: FastifyInstance) {
       } : {}),
     }
     return reply.code(200).send(response)
+  })
+
+  // POST /conversation/search/stream — 只读扫描对话正文，SSE 推送 start/progress/hit/done/error。
+  // 不写入、不触发压缩，仅按租户隔离读取可见历史（默认归档优先）。
+  fastify.post('/conversation/search/stream', async (request, reply) => {
+    const validation = validateConversationSearchInput(request.body)
+    if (!validation.ok) return reply.code(400).send(fail(40001, validation.message))
+    const tenantId = getTenantId(request)
+    const controller = new AbortController()
+    const response = reply.raw
+    // 断连立即取消扫描：请求对象在流式响应期间关闭即表示客户端已离开。
+    const onClose = () => { if (!response.writableEnded) controller.abort() }
+    request.raw.once('close', onClose)
+    response.once('close', onClose)
+    reply.hijack()
+    response.writeHead(200, {
+      'Content-Type': 'text/event-stream; charset=utf-8',
+      'Cache-Control': 'no-cache',
+      'Connection': 'keep-alive',
+    })
+    const send = (event: ConversationSearchEvent | { type: 'error'; data: { code: number; message: string } }) => {
+      if (response.writableEnded || response.destroyed) return
+      try { response.write(`event: ${event.type}\ndata: ${JSON.stringify(event.data)}\n\n`) } catch { controller.abort() }
+    }
+    try {
+      // 索引可用时优先走混合检索（新鲜索引桶 FTS5 + 未索引桶实时扫描）；
+      // 索引探测或查询出错时静默回退纯扫描，对外 SSE 协议不变。
+      let handled = false
+      let hybridStarted = false
+      let hybridAdvanced = false
+      const hybridSend = (event: ConversationSearchEvent) => {
+        if (event.type === 'start') hybridStarted = true
+        else hybridAdvanced = true
+        return send(event)
+      }
+      try {
+        const db = getDb()
+        const result = await searchConversationSessionsHybrid(db, history, tenantId, validation.value, hybridSend, controller.signal)
+        handled = result !== HYBRID_INDEX_UNAVAILABLE
+      } catch (error) {
+        // Only a failed preflight (start already emitted, no progress/hits yet)
+        // can fall back silently; a mid-stream failure is surfaced below.
+        if (hybridAdvanced) throw error
+      }
+      if (!handled) {
+        // Hybrid already sent the start frame; suppress the scan's duplicate.
+        const scanSend = hybridStarted
+          ? (event: ConversationSearchEvent) => (event.type === 'start' ? undefined : send(event))
+          : send
+        await searchConversationSessions(history, tenantId, validation.value, scanSend, controller.signal)
+      }
+    } catch (error) {
+      if (!controller.signal.aborted) {
+        send({ type: 'error', data: { code: 50000, message: error instanceof Error ? error.message : String(error) } })
+      }
+    } finally {
+      request.raw.removeListener('close', onClose)
+      response.removeListener('close', onClose)
+      if (!response.destroyed) response.end()
+    }
   })
 
   // DELETE /conversation/history?sessionId=xxx  — 清空 session 历史

@@ -59,10 +59,12 @@ export async function diffPatch(run: GitRun, workspace: GitWorkspace, file: stri
   const raw = await run(scoped.repo, args)
   return { raw, parsed: parsePatch(raw), repo: scoped.repo }
 }
-export async function readDiff(run: GitRun, workspace: GitWorkspace, file: string, staged: boolean, base?: string) {
+export async function readDiff(run: GitRun, workspace: GitWorkspace, file: string, staged: boolean, base?: string, includeContent = true) {
   const scoped = await rootFile(workspace, file)
   const patch = await diffPatch(run, workspace, file, staged, base)
-  const old = await version(run, scoped.repo, `${staged || base === 'head' ? 'HEAD' : ':0'}:${scoped.file}`)
+  const old = includeContent
+    ? await version(run, scoped.repo, `${staged || base === 'head' ? 'HEAD' : ':0'}:${scoped.file}`)
+    : { exists: true, content: '' }
   let next: { exists: boolean; content: string }
   if (staged) next = await version(run, scoped.repo, `:0:${scoped.file}`)
   else {
@@ -70,7 +72,19 @@ export async function readDiff(run: GitRun, workspace: GitWorkspace, file: strin
     catch (error) { if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error; next = { exists: false, content: '' } }
   }
   const binary = patch.raw.includes('Binary files ') || old.content.includes('\0') || next.content.includes('\0')
-  return { success: true, diff: { path: file, changeType: !old.exists ? 'added' : !next.exists ? 'deleted' : 'modified', binary, oldContent: old.content, newContent: next.content, hunks: binary ? [] : patch.parsed.hunks.map(item => item.hunk) } }
+  const newContentHash = next.exists && !binary ? `sha256:${createHash('sha256').update(next.content, 'utf8').digest('hex')}` : undefined
+  return {
+    success: true,
+    diff: {
+      path: file,
+      changeType: !old.exists ? 'added' : !next.exists ? 'deleted' : 'modified',
+      binary,
+      oldContent: includeContent ? old.content : '',
+      newContent: includeContent ? next.content : '',
+      newContentHash,
+      hunks: binary ? [] : patch.parsed.hunks.map(item => item.hunk),
+    },
+  }
 }
 /** Worktree edits reverse only on worktree; stage/unstage mutate only index.
  * An opaque ID has to match the current complete patch header and block. */

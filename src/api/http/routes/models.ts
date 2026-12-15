@@ -278,6 +278,7 @@ export async function modelsRoutes(fastify: FastifyInstance) {
         if (
           data.baseUrl !== undefined ||
           data.apiKey !== undefined ||
+          data.extraHeaders !== undefined ||
           data.mediaConfig !== undefined ||
           data.imageHostModel !== undefined ||
           data.modelKind !== undefined
@@ -407,7 +408,7 @@ export async function modelsRoutes(fastify: FastifyInstance) {
         apiKey,
         baseUrl,
         apiFormat,
-        extraHeaders: gatewayCredential?.extraHeaders,
+        extraHeaders,
       })
       const CONNECTION_TEST_TIMEOUT_MS = 90_000
       const abort = new AbortController()

@@ -150,17 +150,9 @@ export function normalizeGateway(value: unknown, index = 0): ModelGatewayInput {
   const headerSet = new Set<string>()
   for (const header of headers) {
     let normalized: string
-    if (source.apiFormat === 'openai-responses') {
-      if (typeof header !== 'string' || !/^[A-Za-z0-9][A-Za-z0-9-]{0,63}$/.test(header)) throw new ModelGatewayError('INVALID_GATEWAY_CONFIG', '请求头名称只能包含英文字母、数字和连字符，最长 64 字符。', `${path}.auth.requiredHeaders`)
-      normalized = header.toLowerCase()
-      if (['authorization', 'x-api-key', 'cookie', 'host', 'content-length', 'transfer-encoding', 'connection', 'proxy-authorization'].includes(normalized)
-        || /^(?:forwarded|x-forwarded-|x-aether-)/.test(normalized)) {
-        throw new ModelGatewayError('INVALID_GATEWAY_CONFIG', '此请求头不能在导入配置中覆盖。', `${path}.auth.requiredHeaders`)
-      }
-    } else {
-      try { normalized = requestHeaderName(header) }
-      catch (error) { throw new ModelGatewayError('INVALID_GATEWAY_CONFIG', (error as Error).message, `${path}.auth.requiredHeaders`) }
-    }
+    // 保留头黑名单已移除：所有协议统一只做键名格式校验，鉴权头由用户显式配置时优先生效。
+    try { normalized = requestHeaderName(header) }
+    catch (error) { throw new ModelGatewayError('INVALID_GATEWAY_CONFIG', (error as Error).message, `${path}.auth.requiredHeaders`) }
     if (headerSet.has(normalized)) throw new ModelGatewayError('INVALID_GATEWAY_CONFIG', '请求头名称不能重复（不区分大小写）。', `${path}.auth.requiredHeaders`)
     headerSet.add(normalized)
   }

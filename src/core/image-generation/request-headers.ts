@@ -2,10 +2,6 @@ import { modelKindOf } from '../model-kind.js'
 
 export class ImageRequestHeaderError extends Error {}
 
-const reserved = new Set([
-  'authorization', 'x-api-key', 'cookie', 'cookie2', 'host', 'content-type', 'content-length',
-  'content-encoding', 'transfer-encoding', 'connection', 'keep-alive', 'te', 'trailer', 'upgrade', 'expect',
-])
 export const imageHeaderLimit = 16
 export type ImageHeaderPatch = Record<string, string | null>
 
@@ -13,11 +9,8 @@ export function requestHeaderName(name: unknown): string {
   if (typeof name !== 'string' || !/^[A-Za-z0-9][A-Za-z0-9-]{0,63}$/.test(name)) {
     throw new ImageRequestHeaderError('请求头名称只能包含英文字母、数字和连字符，最长 64 字符。')
   }
-  const lower = name.toLowerCase()
-  if (reserved.has(lower) || /^(?:forwarded|x-forwarded-|x-aether-|proxy-|sec-)/.test(lower)) {
-    throw new ImageRequestHeaderError('不能用自定义请求头覆盖标准鉴权、连接或转发字段。')
-  }
-  return lower
+  // 标准鉴权/转发头不再拦截：用户显式配置的请求头优先于 API Key 生成的鉴权头。
+  return name.toLowerCase()
 }
 
 export function requestHeaderValue(value: unknown): string {
@@ -62,8 +55,9 @@ export function resolveImageHeaders(target: HeaderTarget, apiKey: string, patch?
     throw new ImageRequestHeaderError('接口地址已变更，请重新填写 API Key，或改为仅使用自定义请求头。')
   }
   if (next.size > imageHeaderLimit) throw new ImageRequestHeaderError('最多配置 16 个自定义请求头。')
-  if (next.size && (modelKindOf(target) !== 'image' || target.imageHostModel)) {
-    throw new ImageRequestHeaderError('自定义请求头仅用于图像接口（Images API）。')
+  const kind = modelKindOf(target)
+  if (next.size && !(kind === 'chat' || (kind === 'image' && !target.imageHostModel))) {
+    throw new ImageRequestHeaderError('自定义请求头仅用于对话模型或独立图像接口（Images API）。')
   }
   if (next.size) {
     let endpoint: URL | undefined

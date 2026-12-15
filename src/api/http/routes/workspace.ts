@@ -151,10 +151,13 @@ export async function workspaceRoutes(fastify: FastifyInstance) {
 
   // Explicit recovery from a missing/renamed project. Ordinary bind retains its
   // strict current-binding validation; only this route may replace an unavailable root.
-  fastify.post<{ Body: { sessionId: string; workspaceRoot: string } }>('/workspace/rebind', {
+  fastify.post<{ Body: { sessionId: string; workspaceRoot: string | null } }>('/workspace/rebind', {
     schema: { body: {
       type: 'object', additionalProperties: false, required: ['sessionId', 'workspaceRoot'],
-      properties: { sessionId: { type: 'string', minLength: 1 }, workspaceRoot: { type: 'string', minLength: 1 } },
+      properties: {
+        sessionId: { type: 'string', minLength: 1 },
+        workspaceRoot: { anyOf: [{ type: 'string', minLength: 1 }, { type: 'null' }] },
+      },
     } },
   }, async (request, reply) => {
     const tenantId = getTenantId(request)
@@ -163,12 +166,19 @@ export async function workspaceRoutes(fastify: FastifyInstance) {
       const selected = await withWorkspaceRebindGate(tenantId, sessionId, async () => {
         await assertWorkspaceRebindAllowed(tenantId, sessionId)
         const previous = workspaceManager.getStoredBindingSnapshot({ tenantId, sessionId })
-        const next = await workspaceManager.bindSnapshotAsync({ tenantId, sessionId }, workspaceRoot)
+        const next = workspaceRoot === null
+          ? await workspaceManager.unbindSnapshotAsync({ tenantId, sessionId })
+          : await workspaceManager.bindSnapshotAsync({ tenantId, sessionId }, workspaceRoot)
         await terminalManager.killForSession(tenantId, sessionId)
         await commandJobs.cancelForWorkspaceChange(tenantId, sessionId, previous, next)
         return next
       })
-      return reply.code(200).send(success({ workspaceRoot: selected.root, bindingEpoch: selected.epoch, contractVersion: 2 }))
+      return reply.code(200).send(success({
+        workspaceRoot: selected.root,
+        bindingEpoch: selected.epoch,
+        bound: workspaceRoot !== null,
+        contractVersion: 2,
+      }))
     } catch (e: any) {
       const code = e?.statusCode === 409 ? 40900 : 40300
       return reply.code(200).send(fail(code, e?.message ?? '无法改绑远端工作区'))

@@ -19,7 +19,7 @@ import { fillStatusStats, type StatusStatFile } from './git-status-stats.js'
 
 
 const tenant = (req: FastifyRequest) => (req as any).authContext?.tenantId ?? 'default'
-interface Query { sessionId?: string; cwd?: string; path?: string; staged?: string; base?: string; limit?: string; skip?: string; hash?: string; index?: string; search?: string; author?: string; refs?: string; expectedRoot?: string; bindingEpoch?: string }
+interface Query { sessionId?: string; cwd?: string; path?: string; staged?: string; base?: string; includeContent?: string; limit?: string; skip?: string; hash?: string; index?: string; search?: string; author?: string; refs?: string; expectedRoot?: string; bindingEpoch?: string }
 interface ActionBody {
   sessionId?: string; cwd?: string; op?: string; path?: string; paths?: string[]; message?: string;
   branch?: string; oldName?: string; newName?: string; ref?: string; remote?: string; name?: string;
@@ -441,7 +441,7 @@ export async function gitRoutes(fastify: FastifyInstance) {
         case 'incoming': { const limit = Math.min(Math.max(Number(request.query.limit ?? 50), 1), 500); const out = await run(cwd, ['log', '--topo-order', `-${limit}`, '--date=iso-strict', '--pretty=format:%H%x1f%h%x1f%an%x1f%aI%x1f%s%x1f%b%x1f%P%x1f%D%x1e', 'HEAD..@{u}']).catch(() => ''); return success({ success: true, commits: parseLog(out) }) }
         case 'diff': {
           const file = relative(request.query.path, 'path')
-          return success(await readDiff(run, cwd, file, request.query.staged === 'true', request.query.base))
+          return success(await readDiff(run, cwd, file, request.query.staged === 'true', request.query.base, request.query.includeContent !== 'false'))
         }
         case 'blame': return success(await blame(run, cwd, relative(request.query.path, 'path')))
         case 'user-name': return success(await userName(run, cwd))

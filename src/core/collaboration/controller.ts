@@ -6,6 +6,8 @@ import { CollaborationError, type CollaborationBinding, type CollaborationPartic
 import { assertControllerRoot, authenticatedControllerOrigin, canonicalizeControllerAttachments, controllerInvocation, controllerPayload, controllerSender,
   MAX_CONTROLLER_ATTACHMENTS_BYTES, type ControllerSubject } from './controller-origin.js'
 import { collaborationReceipt, projectCollaborationReceipts } from './receipt-projection.js'
+import { ensureSQLiteDeliverySchema } from './delivery-schema.js'
+import { ensureJSONLDeliverySchema } from './jsonl-delivery-schema.js'
 
 const scope = (b: CollaborationRootScope) => [b.tenantId, b.rootRunId, b.rootAttemptId]
 const fail = (code: ConstructorParameters<typeof CollaborationError>[0], message: string): never => { throw new CollaborationError(code, message) }
@@ -121,6 +123,8 @@ export class CollaborationController {
     // Resolve only an existing owner; a controller never admits or restarts a child.
     const { owner, binding } = this.live(b, input.recipientParticipantId)
     await this.store.prepare()
+    await ensureSQLiteDeliverySchema(this.store.db)
+    await ensureJSONLDeliverySchema(this.store.db)
     const tx = await this.store.db.transaction('write')
     try {
       this.owners.controllerBinding(owner, input.recipientParticipantId)
