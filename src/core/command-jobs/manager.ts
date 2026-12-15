@@ -131,7 +131,19 @@ export class CommandJobManager {
   private captureLaunchBinding(input: CommandJobLaunch): WorkspaceBindingGuard {
     const expected = expectedBinding(input)
     const guard = workspaceManager.bindingReadGuard(workspaceContext(input.tenantId, input.sessionId, input.cwd), expected)
-    if (!isContained(guard.snapshot.root, input.cwd)) {
+    // Align command cwd checks with file tools: safe mode allows any bound
+    // workspace root (plus session scratch), while non-safe modes allow valid
+    // absolute paths outside the primary workspace.
+    const safePathCtx = {
+      tenantId: input.tenantId,
+      sessionId: input.sessionId,
+      cwd: guard.snapshot.root,
+      projectRoot: guard.snapshot.root,
+      workspacePaths: input.workspacePaths,
+    }
+    try {
+      workspaceManager.resolveSafePathForSnapshot(safePathCtx, guard.snapshot, input.cwd)
+    } catch {
       throw Object.assign(new Error('Command cwd is outside the session workspace'), { statusCode: 403, code: 'COMMAND_WORKSPACE_PATH_INVALID' })
     }
     return guard

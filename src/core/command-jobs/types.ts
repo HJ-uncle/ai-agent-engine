@@ -113,6 +113,8 @@ export interface CommandJobLaunch {
   /** Optional caller-captured binding; the manager always captures/validates it itself. */
   workspaceRoot?: string
   workspaceBindingEpoch?: string
+  /** Additional bound workspace roots allowed in safe mode. */
+  workspacePaths?: string[]
   background: boolean
   /** Optional deadline. Omit for a command that runs until it exits or is cancelled. */
   timeoutMs?: number

@@ -338,7 +338,7 @@ describe('Agent management permissions and durable approval', () => {
 describe('Agent REST contract', () => {
   it('exposes the developer identity and refuses both REST and tool mutations', async () => {
     const listed = (await app.inject({ method: 'GET', url: '/agents' })).json()
-    expect(listed.data).toEqual([expect.objectContaining({ id: 'builtin:developer', name: '开发助手', readOnly: true, builtIn: true })])
+    expect(listed.data).toEqual([expect.objectContaining({ id: 'builtin:developer', name: 'Aether Code', readOnly: true, builtIn: true })])
     const detail = (await app.inject({ method: 'GET', url: '/agents/builtin%3Adeveloper' })).json()
     expect(detail.data.allowedTools).toEqual(['read_file', 'write_file'])
     for (const method of ['PUT', 'DELETE'] as const) {
@@ -347,7 +347,7 @@ describe('Agent REST contract', () => {
       expect((await byName(method === 'PUT' ? 'agent_update' : 'agent_delete').execute({ id: 'builtin:developer', ...(method === 'PUT' ? { description: 'Override' } : {}) }, ctx())).metadata).toMatchObject({ code: 40301 })
     }
     expect(JSON.parse((await byName('agent_get').execute({ id: 'builtin:developer' }, ctx())).output)).toMatchObject({ readonly: true, readOnly: true, builtIn: true })
-    expect((await app.inject({ method: 'POST', url: '/agents', payload: { name: '开发助手' } })).json().code).toBe(40900)
+    expect((await app.inject({ method: 'POST', url: '/agents', payload: { name: 'Aether Code' } })).json().code).toBe(40900)
     expect(await storedAgents('test-tenant')).toEqual([])
   })
 

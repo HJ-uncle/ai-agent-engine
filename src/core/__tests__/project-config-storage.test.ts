@@ -181,6 +181,20 @@ describe('project settings and context reads', () => {
     expect(fs.readFileSync(projectFile('AE.md'), 'utf8')).toBe('root-marker')
   })
 
+  it('falls back to root AE.md when canonical .ae/AE.md exists but is blank', () => {
+    write(projectFile('.ae', 'AE.md'), '  \n\t ')
+    write(projectFile('AE.md'), 'root-fallback-marker')
+    const blank = loadProjectInstructions({ projectRoot: project })
+    expect(blank.sources.map(source => path.relative(project, source.file).replace(/\\/g, '/'))).toEqual(['AE.md'])
+    expect(blank.text).toContain('root-fallback-marker')
+
+    write(projectFile('.ae', 'AE.md'), 'canonical-marker')
+    const canonical = loadProjectInstructions({ projectRoot: project })
+    expect(canonical.sources.map(source => path.relative(project, source.file).replace(/\\/g, '/'))).toEqual(['.ae/AE.md'])
+    expect(canonical.text).toContain('canonical-marker')
+    expect(canonical.text).not.toContain('root-fallback-marker')
+  })
+
   it('merges one instruction per directory from root to the selected subdirectory', () => {
     const nested = path.join(project, 'packages', 'api', 'src')
     fs.mkdirSync(nested, { recursive: true })

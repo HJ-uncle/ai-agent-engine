@@ -357,10 +357,59 @@ export async function registerConversationForkRoute(
           throw new ForkHttpError(404, 40400, '源会话不存在或没有可分支的历史记录', { code: 'SOURCE_SESSION_NOT_FOUND' })
         }
 
-        const compacted = fullHistory.some(isCompactSummaryMessage)
+        const sourceCompacted = fullHistory.some(isCompactSummaryMessage)
         const runsById = new Map(storedRuns.map(run => [run.runId, run]))
         const runsByTurnId = new Map(storedRuns.map(run => [run.turnId, run]))
         const runsByAssistantId = new Map(storedRuns.map(run => [run.assistantMessageId, run]))
+
+        let sourceHistory: HistoryMessage[] = fullHistory
+        let archiveHistoryCache: HistoryMessage[] | null = null
+        const loadArchiveHistory = async (): Promise<HistoryMessage[]> => {
+          if (archiveHistoryCache !== null) return archiveHistoryCache
+          if (typeof history.getArchive !== 'function') {
+            archiveHistoryCache = []
+            return archiveHistoryCache
+          }
+          const archive = await history.getArchive({ tenantId, sessionId: sourceSessionId })
+          archiveHistoryCache = (archive.messages as HistoryMessage[]).filter(m => !isCompactSummaryMessage(m))
+          return archiveHistoryCache
+        }
+
+        const findByMessageId = (messages: HistoryMessage[], messageId: string, runForAssistant?: StoredRun): number => {
+          const direct = messages.findIndex(m => m.id === messageId)
+          if (direct >= 0) return direct
+          for (let i = messages.length - 1; i >= 0; i--) {
+            const msg = messages[i]
+            if (msg.role === 'assistant' && !msg.toolCall && msg.metadata?.assistantSegmentId === messageId) {
+              return i
+            }
+          }
+          if (runForAssistant) {
+            for (let i = messages.length - 1; i >= 0; i--) {
+              const msg = messages[i]
+              if (msg.role === 'assistant' && msg.conversationId === runForAssistant.turnId && !msg.toolCall) {
+                return i
+              }
+            }
+          }
+          return -1
+        }
+
+        const findByRunOrTurn = (messages: HistoryMessage[], run?: StoredRun, turnId?: string | null): number => {
+          if (run) {
+            const byAssistant = messages.findIndex(m => m.role === 'assistant' && m.id === run.assistantMessageId)
+            if (byAssistant >= 0) return byAssistant
+          }
+          if (turnId) {
+            for (let i = messages.length - 1; i >= 0; i--) {
+              const msg = messages[i]
+              if (msg.role === 'assistant' && msg.conversationId === turnId && !msg.toolCall) {
+                return i
+              }
+            }
+          }
+          return -1
+        }
 
         // 1. Validate explicit anchorRunId / anchorTurnId references
         let resolvedRun: StoredRun | undefined
@@ -380,53 +429,42 @@ export async function registerConversationForkRoute(
           }
         }
 
-        // 2. Locate anchorMessageId (if provided) and detect compacted/unfinished states
+        // 2. Locate anchorMessageId (if provided), falling back to archived pre-compaction history when needed
         let anchorMsgIndex = -1
         if (anchorMessageId) {
-          anchorMsgIndex = fullHistory.findIndex(m => m.id === anchorMessageId)
-          if (anchorMsgIndex < 0) {
-            for (let i = fullHistory.length - 1; i >= 0; i--) {
-              const msg = fullHistory[i]
-              if (msg.role === 'assistant' && !msg.toolCall && msg.metadata?.assistantSegmentId === anchorMessageId) {
-                anchorMsgIndex = i
-                break
-              }
+          const runForAssistant = runsByAssistantId.get(anchorMessageId)
+          if (runForAssistant) {
+            if (resolvedRun && resolvedRun.runId !== runForAssistant.runId) {
+              throw new ForkHttpError(400, 40001, 'anchorMessageId 与 anchorRunId/anchorTurnId 不匹配', { code: 'ANCHOR_CONFLICT' })
             }
-          }
-          if (anchorMsgIndex < 0) {
-            const runForAssistant = runsByAssistantId.get(anchorMessageId)
-            if (runForAssistant) {
-              if (resolvedRun && resolvedRun.runId !== runForAssistant.runId) {
-                throw new ForkHttpError(400, 40001, 'anchorMessageId 与 anchorRunId/anchorTurnId 不匹配', { code: 'ANCHOR_CONFLICT' })
-              }
-              if (anchorTurnId && runForAssistant.turnId !== anchorTurnId) {
-                throw new ForkHttpError(400, 40001, 'anchorMessageId 与 anchorTurnId 不匹配', { code: 'ANCHOR_CONFLICT' })
-              }
-              if (runForAssistant.status !== 'succeeded') {
-                throw new ForkHttpError(409, 40902, '目标回复尚未完成，无法从此节点分支', { code: 'ANCHOR_NOT_COMPLETED' })
-              }
-              for (let i = fullHistory.length - 1; i >= 0; i--) {
-                const msg = fullHistory[i]
-                if (msg.role === 'assistant' && msg.conversationId === runForAssistant.turnId && !msg.toolCall) {
-                  anchorMsgIndex = i
-                  if (!resolvedRun) resolvedRun = runForAssistant
-                  break
-                }
-              }
-              if (anchorMsgIndex < 0 && compacted) {
-                throw new ForkHttpError(409, 40901, '该回复已被上下文压缩折叠，无法从此节点分支', { code: 'ANCHOR_BEFORE_COMPACTION' })
-              }
+            if (anchorTurnId && runForAssistant.turnId !== anchorTurnId) {
+              throw new ForkHttpError(400, 40001, 'anchorMessageId 与 anchorTurnId 不匹配', { code: 'ANCHOR_CONFLICT' })
             }
-            if (anchorMsgIndex < 0) {
-              const archived = await history.getMessageById(anchorMessageId, tenantId, sourceSessionId)
-              if (archived && compacted) {
-                throw new ForkHttpError(409, 40901, '该回复已被上下文压缩折叠，无法从此节点分支', { code: 'ANCHOR_BEFORE_COMPACTION' })
-              }
-              throw new ForkHttpError(404, 40400, '未找到指定的 anchorMessageId', { code: 'ANCHOR_NOT_FOUND' })
+            if (runForAssistant.status !== 'succeeded') {
+              throw new ForkHttpError(409, 40902, '目标回复尚未完成，无法从此节点分支', { code: 'ANCHOR_NOT_COMPLETED' })
             }
           }
 
-          const anchorMsg = fullHistory[anchorMsgIndex]
+          anchorMsgIndex = findByMessageId(fullHistory, anchorMessageId, runForAssistant)
+          if (anchorMsgIndex < 0) {
+            const archiveHistory = await loadArchiveHistory()
+            const archiveIndex = findByMessageId(archiveHistory, anchorMessageId, runForAssistant)
+            if (archiveIndex >= 0) {
+              sourceHistory = archiveHistory
+              anchorMsgIndex = archiveIndex
+            }
+          }
+          if (anchorMsgIndex < 0) {
+            if (sourceCompacted && runForAssistant) {
+              throw new ForkHttpError(409, 40901, '该回复已被上下文压缩折叠，无法从此节点分支', { code: 'ANCHOR_BEFORE_COMPACTION' })
+            }
+            throw new ForkHttpError(404, 40400, '未找到指定的 anchorMessageId', { code: 'ANCHOR_NOT_FOUND' })
+          }
+          if (runForAssistant && !resolvedRun) {
+            resolvedRun = runForAssistant
+          }
+
+          const anchorMsg = sourceHistory[anchorMsgIndex]
           if (anchorMsg.role !== 'assistant') {
             throw new ForkHttpError(400, 40001, '只能从助手回复节点创建分支', { code: 'ANCHOR_NOT_ASSISTANT' })
           }
@@ -455,27 +493,24 @@ export async function registerConversationForkRoute(
         // 3. Resolve turnId and cutoff index when anchorMessageId was omitted
         const resolvedTurnId = resolvedRun?.turnId
           ?? anchorTurnId
-          ?? (anchorMsgIndex >= 0 ? fullHistory[anchorMsgIndex].conversationId : undefined)
+          ?? (anchorMsgIndex >= 0 ? sourceHistory[anchorMsgIndex].conversationId : undefined)
           ?? null
 
         if (anchorMsgIndex < 0) {
           if (resolvedRun && resolvedRun.status !== 'succeeded') {
             throw new ForkHttpError(409, 40902, '目标回复尚未完成，无法从此节点分支', { code: 'ANCHOR_NOT_COMPLETED' })
           }
-          if (resolvedRun) {
-            anchorMsgIndex = fullHistory.findIndex(m => m.role === 'assistant' && m.id === resolvedRun!.assistantMessageId)
-          }
-          if (anchorMsgIndex < 0 && resolvedTurnId) {
-            for (let i = fullHistory.length - 1; i >= 0; i--) {
-              const msg = fullHistory[i]
-              if (msg.role === 'assistant' && msg.conversationId === resolvedTurnId && !msg.toolCall) {
-                anchorMsgIndex = i
-                break
-              }
+          anchorMsgIndex = findByRunOrTurn(fullHistory, resolvedRun, resolvedTurnId)
+          if (anchorMsgIndex < 0) {
+            const archiveHistory = await loadArchiveHistory()
+            const archiveIndex = findByRunOrTurn(archiveHistory, resolvedRun, resolvedTurnId)
+            if (archiveIndex >= 0) {
+              sourceHistory = archiveHistory
+              anchorMsgIndex = archiveIndex
             }
           }
           if (anchorMsgIndex < 0) {
-            if (compacted && (resolvedRun || anchorTurnId)) {
+            if (sourceCompacted && (resolvedRun || anchorTurnId)) {
               throw new ForkHttpError(409, 40901, '该回复已被上下文压缩折叠，无法从此节点分支', { code: 'ANCHOR_BEFORE_COMPACTION' })
             }
             if (resolvedRun) {
@@ -485,7 +520,7 @@ export async function registerConversationForkRoute(
           }
         }
 
-        const anchorMsg = fullHistory[anchorMsgIndex]
+        const anchorMsg = sourceHistory[anchorMsgIndex]
         if (resolvedRun && resolvedRun.status !== 'succeeded') {
           throw new ForkHttpError(409, 40902, '目标回复尚未完成，无法从此节点分支', { code: 'ANCHOR_NOT_COMPLETED' })
         }
@@ -497,7 +532,8 @@ export async function registerConversationForkRoute(
         }
 
         // Include messages up through the resolved anchor message.
-        const prefixMessages = fullHistory.slice(0, anchorMsgIndex + 1)
+        const prefixMessages = sourceHistory.slice(0, anchorMsgIndex + 1)
+        const compacted = prefixMessages.some(isCompactSummaryMessage)
         if (hasUnclosedToolCalls(prefixMessages)) {
           throw new ForkHttpError(409, 40902, '锚点轮次存在未闭合的工具调用，无法创建分支', { code: 'ANCHOR_UNCLOSED_TOOL_CALL' })
         }
@@ -741,7 +777,6 @@ export async function registerConversationForkRoute(
               ...(run.stopReason !== undefined ? { stopReason: run.stopReason } : {}),
               ...(run.error ? { error: structuredClone(run.error) } : {}),
               ...(run.imageBatch ? { imageBatch: structuredClone(run.imageBatch) } : {}),
-              ...(run.outputMetrics ? { outputMetrics: { ...run.outputMetrics } } : {}),
               pending: [],
               request: structuredClone(run.request ?? {}),
             }

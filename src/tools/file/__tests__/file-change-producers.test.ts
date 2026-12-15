@@ -6,6 +6,7 @@ import { writeFileTool } from '../super-file-tool.js'
 import { createDirTool, deleteFileTool } from '../basic.js'
 import { handlerRegistry } from '../handlers/registry.js'
 import { moveToSystemTrash } from '../trash.js'
+import { MAX_CHANGE_CONTENT_BYTES } from '../change-recorder.js'
 import { hashFileContent } from '../../../shared/file-version.js'
 import type { AgentContext } from '../../../core/agent-context/index.js'
 import type { RecordChangeInput } from '../../../storage/changes/index.js'
@@ -105,7 +106,7 @@ describe('file mutation producers', () => {
   })
 
   it.each([
-    ['large.txt', Buffer.from('中文'.repeat(50_001))],
+    ['large.txt', Buffer.from('a'.repeat(MAX_CHANGE_CONTENT_BYTES + 1))],
     ['invalid.txt', Buffer.from([0xff, 0xfe, 0x61])],
     ['binary.txt', Buffer.from([0, 1, 2])],
   ])('retains complete before/after hashes for an unrecoverable snapshot: %s', async (name, before) => {
@@ -115,8 +116,17 @@ describe('file mutation producers', () => {
     expect(records[0]).toMatchObject({ oldContent: null, newContent: 'new', oldHash: hashFileContent(before), newHash: hashFileContent('new'), truncated: true })
   })
 
+  it('retains inline text snapshots for files up to the workspace text preview limit', async () => {
+    const before = 'line\n'.repeat(40_000) // ~200 KB
+    const after = `${before}added\n`
+    fs.writeFileSync(path.join(root, 'medium.ts'), before)
+    const result = await writeFileTool.execute({ path: 'medium.ts', data: after }, ctx)
+    expect(result.success).toBe(true)
+    expect(records[0]).toMatchObject({ oldContent: before, newContent: after, truncated: false })
+  })
+
   it('hashes large newly written bytes even though the text snapshot is omitted', async () => {
-    const data = '中文'.repeat(50_001)
+    const data = 'a'.repeat(MAX_CHANGE_CONTENT_BYTES + 1)
     const result = await writeFileTool.execute({ path: 'large.txt', data }, ctx)
     expect(result.change).toMatchObject({ isNew: true, oldHash: 'missing', newHash: hashFileContent(Buffer.from(data)), oldContent: null, newContent: null, truncated: true })
     expect(fs.readFileSync(path.join(root, 'large.txt'), 'utf8')).toBe(data)

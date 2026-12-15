@@ -79,6 +79,14 @@ export class SessionStore {
   /**
    * 清除会话绑定（删除会话历史时同步调用，允许重新选择 Agent）。
    */
+  async updateAgentBinding(sessionId: string, tenantId: string, agentId: string | null): Promise<void> {
+    await ensureSessionsSchema(this.db)
+    await this.db.execute({
+      sql: `UPDATE sessions SET agent_id = ? WHERE session_id = ? AND tenant_id = ?`,
+      args: [agentId ?? null, sessionId, tenantId],
+    })
+  }
+
   async clearBinding(sessionId: string, tenantId: string): Promise<void> {
     await ensureSessionsSchema(this.db)
     await clearSessionToolkits(tenantId, sessionId, this.db)

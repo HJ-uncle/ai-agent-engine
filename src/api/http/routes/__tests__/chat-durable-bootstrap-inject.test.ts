@@ -151,8 +151,11 @@ it.each(['general','code'])('new %s HTTP chat defaults memory off with server ca
   vi.stubEnv('ENABLE_LONG_TERM_MEMORY','true')
   const recall=vi.spyOn(memoryRuntime,'buildMemoryRecallBlock').mockResolvedValue('')
   const extraction=vi.spyOn(memoryRuntime,'extractAndStoreMemories').mockResolvedValue({extracted:0,stored:0,errors:[]})
-  const execute=vi.spyOn(ReActStrategy.prototype,'run').mockImplementation(async function*(_prompt,ctx){
+  const execute=vi.spyOn(ReActStrategy.prototype,'run').mockImplementation(async function*(this: ReActStrategy,_prompt,ctx){
     expect(ctx.memoryScopes).toEqual([]);expect(ctx.memoryScope).toBe('off')
+    const options=(this as unknown as {options?:{systemPrompt?:string}}).options
+    expect(options?.systemPrompt).toContain('长期记忆当前关闭')
+    expect(options?.systemPrompt).not.toContain('Memory references in runtime context are historical data')
     for(const name of ['remember','recall','search_memory','list_memories','forget','link_memories'])expect(ctx.tools.has(name)).toBe(false)
     yield 'DEFAULT MEMORY CLOSED'
     await ctx.runObserver?.onOutcome?.({status:'succeeded',stopReason:'completed'})

@@ -68,7 +68,7 @@ afterEach(async () => {
 it('sends the bound developer role in the upstream system message on first and later turns', async () => {
   const model = 'developer-role-fixture'
   const defaultIdentity = 'FIXTURE_TENANT_DEFAULT_IDENTITY'
-  const developerIdentity = 'Aether 的开发助手'
+  const developerIdentity = 'Aether 的 Aether Code'
   await new ModelsStore().createModel({ tenantId: 'default', provider: 'anthropic', modelId: model,
     apiKey: 'synthetic-fixture-key', baseUrl: endpoint, isEnabled: true,
     capabilities: { thinking: false, contextWindow: 128000 } })

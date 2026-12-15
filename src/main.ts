@@ -173,6 +173,23 @@ async function main() {
     })
     process.once('SIGINT', () => requestShutdown('SIGINT'))
     process.once('SIGTERM', () => requestShutdown('SIGTERM'))
+    // Windows has no POSIX SIGTERM: child.kill('SIGTERM') hard-terminates via
+    // TerminateProcess without running shutdown hooks. Desktop-owned instances
+    // listen on IPC and stdin EOF so restarts and unexpected desktop exits still
+    // drain command jobs, terminals and SQLite cleanly.
+    if (DESKTOP_OWNED) {
+      if (typeof process.send === 'function') {
+        process.on('message', (msg: unknown) => {
+          if (msg && typeof msg === 'object' && (msg as { type?: unknown }).type === 'aether:shutdown') {
+            requestShutdown('IPC_SHUTDOWN')
+          }
+        })
+      }
+      if (process.stdin && !process.stdin.destroyed) {
+        process.stdin.once('end', () => requestShutdown('STDIN_END'))
+        process.stdin.resume()
+      }
+    }
   } catch (err) {
     logger.error({ err }, 'Failed to start server')
     process.exit(1)

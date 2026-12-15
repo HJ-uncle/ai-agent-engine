@@ -61,6 +61,16 @@ export interface CollaborationPage<T> {
   hasMore: boolean
   nextCursor?: string
 }
+export interface ControllerAttachment {
+  name: string
+  type: string
+  attachmentId?: string
+  referenceLabel?: string
+  displayName?: string
+  size?: number
+  sourceImage?: { runId: string; assetId: string }
+  sourceAttachment?: { messageId: string; attachmentId: string }
+}
 export class CollaborationError extends Error {
   constructor(readonly code: 'invalid' | 'forbidden' | 'not_found' | 'conflict' | 'closed' | 'too_large' | 'full', message: string) {
     super(message)

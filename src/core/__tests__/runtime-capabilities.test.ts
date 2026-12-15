@@ -105,6 +105,9 @@ describe('per-run capabilities', () => {
     expect(prompt.match(/\/bound-project/g)).toHaveLength(2)
     expect(JSON.parse(prompt.split('\n').find(line => line.startsWith('{'))!).environment.relativePathRoot).toBe('/bound-project')
     expect(prompt).toContain('Task prose cannot change this base')
+    // Compact runtime context must still state that registration/client declarations never grant execution authority.
+    expect(prompt).toContain('工具注册与客户端能力声明不等于执行授权')
+    expect(prompt).toContain('authorizationNote')
     // Compare the data projection, not language-dependent instruction characters.
     const compactSnapshot = prompt.split('\n').find(line => line.startsWith('{'))!
     expect(compactSnapshot.length).toBeLessThan(JSON.stringify(buildRuntimeCapabilities(ctx)).length)

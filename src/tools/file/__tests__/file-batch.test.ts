@@ -132,8 +132,54 @@ describe('explicit read_file files batch', () => {
     const result = await readFileTool.execute({ files: [{ path: 'a' }, { path: 'b' }] }, limited)
     expect(result).toMatchObject({ success: false, error: 'FILE_BATCH_OUTPUT_BUDGET' })
     expect(result.output.length).toBeLessThanOrEqual(100)
-    expect(() => JSON.parse(result.output)).not.toThrow()
+    const body = JSON.parse(result.output)
+    expect(body.files).toHaveLength(2)
+    expect(body.files.every((row: any) => typeof row.path === 'string' && row.success === false && typeof row.error === 'string')).toBe(true)
     expect(ctx.tools.preflight).not.toHaveBeenCalled()
+  })
+
+  it('reports exact files[i] index and reason in each invalid row', async () => {
+    const good = seed('good.txt', 'G')
+    const result = await readFileTool.execute({ files: [{ path: good.path }, { path: '' }, { path: good.path, start_line: 0 }] }, ctx)
+    const body = JSON.parse(result.output)
+    expect(body.files[1].error).toBe('FILE_BATCH_INVALID_ARGUMENTS')
+    expect(body.files[1].output).toMatchObject({ code: 'FILE_BATCH_INVALID_ARGUMENTS' })
+    expect(body.files[1].output.message).toContain('files[1]')
+    expect(body.files[1].output.message).toContain('path')
+    expect(body.files[2].output.message).toContain('files[2]')
+    expect(body.files[2].output.message).toContain('start_line')
+    // preflight runs only for the valid sibling (batch preflight + per-item preflight), never for invalid items
+    expect(ctx.tools.preflight).toHaveBeenCalledTimes(2)
+    expect(ctx.tools.preflight).toHaveBeenCalledWith('read_file', expect.objectContaining({ path: good.path }), ctx)
+  })
+
+  it('fails the whole batch when every item is invalid, naming each files[i]', async () => {
+    const result = await readFileTool.execute({ files: [{ path: '' }, { path: 'a', mode: 'bogus' }] }, ctx)
+    expect(result).toMatchObject({ success: false, error: 'FILE_BATCH_INVALID_ARGUMENTS' })
+    expect(result.output).toContain('files[0]')
+    expect(result.output).toContain('files[1]')
+    expect(result.metadata).toMatchObject({ invalidItems: [{ index: 0 }, { index: 1 }] })
+    expect(ctx.tools.preflight).not.toHaveBeenCalled()
+  })
+
+  it('executes valid siblings while reporting an invalid item per row with batchStatus', async () => {
+    const good = seed('good.txt', 'GOOD_CONTENT')
+    const result = await readFileTool.execute({ files: [{ path: good.path }, { path: '' }, { path: good.path, start_line: 0 }] }, ctx)
+    const body = JSON.parse(result.output)
+    expect(body).toMatchObject({ batchStatus: 'partial_success', succeededCount: 1, failedCount: 2 })
+    expect(body.files[0].success).toBe(true)
+    expect(body.files[0].output.numberedContent).toContain('GOOD_CONTENT')
+    expect(body.files[1]).toMatchObject({ success: false, error: 'FILE_BATCH_INVALID_ARGUMENTS' })
+    expect(body.files[2]).toMatchObject({ success: false, error: 'FILE_BATCH_INVALID_ARGUMENTS' })
+    expect(result.success).toBe(false)
+  })
+
+  it('reports all_succeeded for a clean batch and all_failed when every item fails', async () => {
+    const a = seed('a.txt', 'one'), b = seed('b.txt', 'two')
+    const body = JSON.parse((await readFileTool.execute({ files: [{ path: a.path }, { path: b.path }] }, ctx)).output)
+    expect(body).toMatchObject({ batchStatus: 'all_succeeded', succeededCount: 2, failedCount: 0 })
+    const failed = JSON.parse((await readFileTool.execute({ files: [{ path: 'missing-a.txt' }, { path: 'missing-b.txt' }] }, ctx)).output)
+    expect(failed).toMatchObject({ batchStatus: 'all_failed', succeededCount: 0, failedCount: 2 })
   })
 })
 

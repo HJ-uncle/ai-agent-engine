@@ -30,42 +30,26 @@ const pending = { requestId: 'approve-1', toolCallId: 'approve-1', kind: 'permis
   toolName: 'execute_cmd', args: { command: 'node', args: ['--version'] }, question: 'Run command?' }
 
 describe('durable root run identity and pending claims', () => {
-  it('merges first output with a terminal estimated-token sample and accepts only exact retries', async () => {
-    const run = await store.create('tenant', 'output-metrics', 'model-A', [], {})
-    const first = (await store.recordOutputMetrics('tenant', 'output-metrics', run.runId, { firstOutputMs: 125.5, measuredAt: 1000 }))!
-    expect(first.outputMetrics).toEqual({ schemaVersion: 1, reporter: 'aether-renderer', firstOutputMs: 125.5, measuredAt: 1000 })
-    const retry = (await store.recordOutputMetrics('tenant', 'output-metrics', run.runId, { firstOutputMs: 125.5, measuredAt: 1100 }))!
-    expect(retry).toEqual(first)
+  it('removes retired output measurements without changing run history or continuation state', async () => {
+    const run = await store.create('tenant', 'session', 'model-A', ['workspace-A'], { message: '继续', model: 'model-A' })
     await store.update('tenant', run.runId, { status: 'succeeded' })
-    const settledVersion = (await store.get('tenant', run.runId))!.version
-    const complete = (await store.recordOutputMetrics('tenant', 'output-metrics', run.runId, {
-      firstOutputMs: 125.5, sampleTokens: 48, sampleDurationMs: 1250, measuredAt: 2000,
-    }))!
-    expect(complete).toMatchObject({ status: 'succeeded', version: settledVersion + 1, outputMetrics: {
-      schemaVersion: 1, reporter: 'aether-renderer', firstOutputMs: 125.5, sampleTokens: 48, sampleDurationMs: 1250, measuredAt: 2000,
-    } })
-    expect((await store.list('tenant', 'output-metrics'))[0].outputMetrics).toEqual(complete.outputMetrics)
-    expect(await store.recordOutputMetrics('tenant', 'output-metrics', run.runId, {
-      firstOutputMs: 125.5, sampleTokens: 48, sampleDurationMs: 1250, measuredAt: 2000,
-    })).toEqual(complete)
-    // A delayed first-output write cannot erase the terminal sample or change measuredAt/version.
-    expect(await store.recordOutputMetrics('tenant', 'output-metrics', run.runId, { firstOutputMs: 125.5, measuredAt: 9999 })).toEqual(complete)
-    await expect(store.recordOutputMetrics('tenant', 'output-metrics', run.runId, { firstOutputMs: 999, measuredAt: 10_000 }))
-      .rejects.toMatchObject({ code: 'OUTPUT_METRICS_CONFLICT' })
-    expect((await store.get('tenant', run.runId))!.outputMetrics).toEqual(complete.outputMetrics)
-  })
-
-  it('isolates output observations by session and run and forgets deleted runs', async () => {
-    const first = await store.create('tenant', 'output-isolation', 'model-A', [], {})
-    const other = await store.create('tenant', 'output-other', 'model-A', [], {})
-    await expect(store.recordOutputMetrics('tenant', 'output-other', first.runId, { firstOutputMs: 1, measuredAt: 2 })).resolves.toBeNull()
-    await expect(store.recordOutputMetrics('other', 'output-isolation', first.runId, { firstOutputMs: 1, measuredAt: 2 })).resolves.toBeNull()
-    await store.recordOutputMetrics('tenant', 'output-isolation', first.runId, { firstOutputMs: 20, measuredAt: 100 })
-    expect((await store.get('tenant', other.runId))!.outputMetrics).toBeUndefined()
-    await expect(store.recordOutputMetrics('tenant', 'output-isolation', first.runId, { sampleTokens: 4, measuredAt: 100 }))
-      .rejects.toMatchObject({ code: 'OUTPUT_METRICS_INVALID' })
-    await store.deleteTurns('tenant', 'output-isolation', [first.turnId])
-    expect(await store.recordOutputMetrics('tenant', 'output-isolation', first.runId, { firstOutputMs: 20, measuredAt: 100 })).toBeNull()
+    const stored = await store.get('tenant', run.runId)
+    expect(stored).toBeTruthy()
+    expect(run.attemptId).toBeTruthy()
+    const legacy = { ...stored!, outputMetrics: { firstOutputMs: 900, sampleTokens: 100 } }
+    await db.execute({ sql: 'UPDATE root_runs SET state=? WHERE run_id=?', args: [JSON.stringify(legacy), run.runId] })
+    await db.execute({ sql: 'INSERT INTO root_attempt_history VALUES(?,?,?,?)', args: ['tenant', run.runId, run.attemptId!, JSON.stringify(legacy)] })
+    // The retired-field cleanup runs once per freshly opened database, exactly like a real restart.
+    db.close()
+    db = createClient({ url: `file:${path.join(fixture, 'agent.db')}` })
+    store = new RootRunStore()
+    await store.initialize()
+    const restored = (await store.list('tenant', 'session'))[0]
+    expect(restored).toMatchObject({ runId: run.runId, attemptId: run.attemptId, status: 'succeeded', version: run.version + 1 })
+    expect(restored).not.toHaveProperty('outputMetrics')
+    expect(await db.execute("SELECT COUNT(*) AS count FROM root_runs WHERE json_type(state,'$.outputMetrics') IS NOT NULL")).toMatchObject({ rows: [{ count: 0 }] })
+    expect(await db.execute("SELECT COUNT(*) AS count FROM root_attempt_history WHERE json_type(state_json,'$.outputMetrics') IS NOT NULL")).toMatchObject({ rows: [{ count: 0 }] })
+    expect((await store.get('tenant', run.runId))?.request).toEqual(stored?.request)
   })
 
   it('rejects competing turns and assigns distinct stable IDs to repeated user text', async () => {

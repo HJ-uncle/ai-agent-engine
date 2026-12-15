@@ -38,6 +38,12 @@ interface ChildWorkspaceScope {
 }
 type Bindings = Map<string, string> & { epochs: Map<string, string> }
 export interface WorkspaceBindingSnapshot { root: string; epoch: string }
+export interface BoundWorkspacePathOptions {
+  /** Allow paths inside the session scratch directory (default: true). */
+  allowScratch?: boolean
+  /** Reject any symbolic link component along the path even when it points inside a bound root (default: false). */
+  forbidSymlinkComponents?: boolean
+}
 export interface WorkspaceBindingGuard { snapshot: Readonly<WorkspaceBindingSnapshot>; assertCurrent(): void }
 export interface WorkspaceBindingLease extends WorkspaceBindingGuard { resource:{file:string;generation:string;pid:number} }
 
@@ -335,37 +341,83 @@ export class WorkspaceManager {
     return this.resolveSafePathForSnapshot(child.parent, child.snapshot, userPath)
   }
 
+  private isSessionAttachmentPath(userPath: string): boolean {
+    if (!userPath || path.isAbsolute(userPath)) return false
+    const normalized = userPath.replace(/\\/g, '/').replace(/^(?:\.\/)+/, '')
+    if (normalized.split('/').some(segment => segment === '..')) return false
+    return normalized === '.ae/attachments' || normalized.startsWith('.ae/attachments/')
+  }
+
   /** Use an already captured binding for a read-only path lookup. This avoids
    * repeatedly synchronously parsing workspace-bindings.json for one request. */
   resolveSafePathForSnapshot(ctx: CtxLike, snapshot: Readonly<WorkspaceBindingSnapshot>, userPath: string): string {
+    return this.resolvePathForSnapshot(ctx, snapshot, userPath, { enforceBoundWorkspaces: false })
+  }
+
+  /** Resolve a path that must stay inside a bound workspace root regardless of
+   * securityMode (including standard / full-access). */
+  resolveBoundWorkspacePathForSnapshot(
+    ctx: CtxLike,
+    snapshot: Readonly<WorkspaceBindingSnapshot>,
+    userPath: string,
+    options: BoundWorkspacePathOptions = {},
+  ): string {
+    return this.resolvePathForSnapshot(ctx, snapshot, userPath, {
+      enforceBoundWorkspaces: true,
+      allowScratch: options.allowScratch,
+      forbidSymlinkComponents: options.forbidSymlinkComponents,
+    })
+  }
+
+  private resolvePathForSnapshot(
+    ctx: CtxLike,
+    snapshot: Readonly<WorkspaceBindingSnapshot>,
+    userPath: string,
+    options: { enforceBoundWorkspaces: boolean; allowScratch?: boolean; forbidSymlinkComponents?: boolean },
+  ): string {
     this.assertContext(ctx)
     if (typeof userPath !== 'string' || userPath.includes('\0') || hasEncodedPathTraversal(userPath)) throw new Error('Path is invalid')
     const scratch = this.getScratchDirectory(ctx)
     if (this.hasSymlinkComponent(this.root, scratch)) throw new Error('Workspace session root contains a symbolic link')
-    const resolved = path.resolve(snapshot.root, userPath)
+    let resolved = path.resolve(snapshot.root, userPath)
+    if (snapshot.root !== scratch && this.isSessionAttachmentPath(userPath)) {
+      const scratchResolved = path.resolve(scratch, userPath)
+      // Store session draft/chat attachments in the global per-session scratch workspace
+      // so user project directories stay clean; fall back to legacy project attachments on read.
+      resolved = fs.existsSync(scratchResolved) || !fs.existsSync(resolved) ? scratchResolved : resolved
+    }
     const child = this.childScope(ctx)
     if (child && (snapshot.root !== child.snapshot.root || snapshot.epoch !== child.snapshot.epoch)) throw new Error('Child workspace snapshot mismatch')
-    if (!child && getSecurityMode(ctx.tenantId, ctx.sessionId) !== 'safe') {
-      if (isPersonalAccountTenant(ctx.tenantId)) {
+    const securityCtx = child ? child.parent : ctx
+    if (!options.enforceBoundWorkspaces && getSecurityMode(securityCtx.tenantId, securityCtx.sessionId) !== 'safe') {
+      if (isPersonalAccountTenant(securityCtx.tenantId)) {
         const target=canonicalFilePathSync(resolved)
         // Ordinary in-workspace reads need no second pass over all bindings.
         if (!this.isContained(canonicalFilePathSync(snapshot.root),target) && !this.isContained(canonicalFilePathSync(scratch),target)) {
-          this.assertTenantDirectory(ctx.tenantId,target,this.readBindings())
+          this.assertTenantDirectory(securityCtx.tenantId,target,this.readBindings())
         }
       }
       return resolved
     }
     const actual = canonicalFilePathSync(resolved)
-    const allowed = child ? [...child.roots, scratch] : [snapshot.root, scratch]
+    const allowScratch = options.allowScratch !== false
+    const allowed = child
+      ? (allowScratch ? [...child.roots, scratch] : [...child.roots])
+      : (allowScratch ? [snapshot.root, scratch] : [snapshot.root])
     if (!child && !this.isAuthenticated(ctx.tenantId)) {
       if (ctx.projectRoot) allowed.push(path.resolve(ctx.projectRoot))
       allowed.push(...(ctx.workspacePaths ?? []).map(value => path.resolve(value)))
     }
-    const contained = [...new Set(allowed)].some(base => {
+    const matchedBase = [...new Set(allowed)].find(base => {
       const actualBase = canonicalFilePathSync(base)
       return this.hasAllowedPathSpelling(base, resolved, actualBase, actual) && this.isContained(actualBase, actual)
     })
-    if (!contained) throw new Error(`Path "${userPath}" is outside any bound workspace`)
+    if (!matchedBase) throw new Error(`Path "${userPath}" is outside any bound workspace`)
+    if (options.forbidSymlinkComponents) {
+      const actualBase = canonicalFilePathSync(matchedBase)
+      const checkBase = this.isContained(matchedBase, resolved) ? matchedBase : actualBase
+      if (this.hasSymlinkComponent(checkBase, resolved)) throw new Error(`Path "${userPath}" contains a symbolic link`)
+    }
     return resolved
   }
 
@@ -712,6 +764,10 @@ export class WorkspaceManager {
 
   resolveSafePath(ctx: CtxLike, userPath: string): string {
     return this.resolveSafePathForSnapshot(ctx, this.getBindingSnapshot(ctx), userPath)
+  }
+
+  resolveBoundWorkspacePath(ctx: CtxLike, userPath: string, options?: BoundWorkspacePathOptions): string {
+    return this.resolveBoundWorkspacePathForSnapshot(ctx, this.getBindingSnapshot(ctx), userPath, options)
   }
 
   private isContained(base: string, target: string): boolean {

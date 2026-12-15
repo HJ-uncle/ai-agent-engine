@@ -335,7 +335,7 @@ function searchPage(lines: string[], pattern: string, backend: string, offset: n
   return {
     success: true,
     output: (page.length ? `${heading}\n${page.join('\n')}` : heading) + (timedOut ? `\n⚠️ 搜索在 ${effectiveTimeoutMs ?? DEFAULT_GREP_TIMEOUT_MS}ms 后超时，仅返回已命中的部分结果；请缩小 path/filePattern 范围，查符号定义或调用关系时改用 codegraph。` : ''),
-    metadata: { count: page.length, offset, maxResults, hasMore, nextOffset, backend, ...(timedOut ? { timedOut: true } : {}) },
+    metadata: { count: page.length, offset, maxResults, hasMore, nextOffset, backend, ...(timedOut ? { timedOut: true, incomplete: true, truncatedByTimeout: true } : {}) },
   }
 }
 
@@ -359,7 +359,7 @@ export const grepTool: Tool = {
   },
   async execute(rawArgs: unknown, ctx: AgentContext): Promise<ToolResult> {
     const invalid = validateArguments(rawArgs)
-    if (invalid) return { success: false, output: `grep: ${invalid}`, metadata: { status: 'failed', error: 'INVALID_ARGUMENTS' } }
+    if (invalid) return { success: false, error: 'INVALID_ARGUMENTS', output: `grep: ${invalid}`, metadata: { status: 'failed', error: 'INVALID_ARGUMENTS' } }
     const { pattern, path: searchPath = '.', filePattern, caseSensitive = false, maxResults = 50, offset = 0, timeoutMs } =
       rawArgs as GrepArguments
     let backend: string | undefined
@@ -386,7 +386,19 @@ export const grepTool: Tool = {
       backend = 'nodejs fallback'
       const flags = caseSensitive ? '' : 'i'
       let regex: RegExp
-      try { regex = new RegExp(pattern, flags) } catch { regex = new RegExp(pattern.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'), flags) }
+      try {
+        regex = new RegExp(pattern, flags)
+      } catch (error) {
+        // Never silently degrade an invalid regex into a literal search: the caller
+        // would receive a successful-looking result for a different query.
+        const message = error instanceof Error ? error.message : String(error)
+        return {
+          success: false,
+          error: 'INVALID_REGEX',
+          output: `grep: 无效的正则表达式 ${JSON.stringify(pattern)}（${message}）。nodejs fallback 需要合法正则；若只需字面量匹配，请转义元字符。`,
+          metadata: { status: 'failed', error: 'INVALID_REGEX', offset, maxResults, backend },
+        }
+      }
       const deadline = effectiveTimeoutMs !== undefined ? Date.now() + effectiveTimeoutMs : undefined
       assertSearchAvailable(ctx.signal, deadline)
       const options = { maxLines: offset + maxResults + 1, filePattern, root: basePath, signal: ctx.signal, deadline }
@@ -396,7 +408,19 @@ export const grepTool: Tool = {
         : (() => { throw new Error('grep: path must be a file or directory') })()
       return searchPage(results, pattern, backend, offset, maxResults, timedOut, effectiveTimeoutMs)
     } catch (err) {
-      return { success: false, output: err instanceof Error ? err.message : 'Unknown error', metadata: { status: 'failed', error: 'SEARCH_FAILED', offset, maxResults, backend } }
+      return {
+        success: false,
+        error: 'SEARCH_FAILED',
+        output: err instanceof Error ? err.message : 'Unknown error',
+        metadata: {
+          status: 'failed',
+          error: 'SEARCH_FAILED',
+          offset,
+          maxResults,
+          backend,
+          ...(err instanceof SearchTimeoutError ? { incomplete: true, truncatedByTimeout: true } : {}),
+        },
+      }
     }
   },
 }

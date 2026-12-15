@@ -9,7 +9,8 @@ import { describeFileBytes, type FileWriteReceipt } from './write-receipt.js'
 
 /** Snapshot payloads are bounded; hashes always describe the complete file bytes. */
 const changeStore = new ChangeStore()
-export const MAX_CHANGE_CONTENT_BYTES = 100_000
+/** Align inline text change snapshots with the workspace text preview limit (4 MiB). */
+export const MAX_CHANGE_CONTENT_BYTES = 4 * 1024 * 1024
 const BINARY_EXTENSIONS = new Set([
   '.xlsx', '.xls', '.docx', '.doc', '.pptx', '.ppt', '.pdf',
   '.png', '.jpg', '.jpeg', '.gif', '.webp', '.ico', '.bmp',

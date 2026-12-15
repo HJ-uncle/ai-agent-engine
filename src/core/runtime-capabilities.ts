@@ -61,7 +61,9 @@ function buildCompactRuntimeSnapshot(ctx: AgentContext, tools: readonly Register
       node: { version: snapshot.environment.node.version, executable: snapshot.environment.node.executable },
       relativePathRoot: snapshot.environment.cwd, workspacePaths: snapshot.environment.workspacePaths, shell: snapshot.environment.shell },
     permissions: { securityMode: snapshot.permissions.securityMode, memoryScopes: snapshot.permissions.memoryScopes,
-      extensionExecution: snapshot.permissions.extensionExecution },
+      extensionExecution: snapshot.permissions.extensionExecution,
+      workspaceAccess: snapshot.permissions.securityMode === 'safe' ? 'bound-workspaces-only' : 'unrestricted-absolute-paths',
+      authorizationNote: '工具注册与客户端能力声明不等于执行授权；以运行时策略和真实回执为准。' },
     ...(client ? { client } : {}),
   }
   const semanticCompact = {
@@ -75,6 +77,9 @@ function runtimeCapabilitiesPrompt(ctx: AgentContext, tools: readonly Registered
   const { compact, memoryPolicy, semanticKey } = buildCompactRuntimeSnapshot(ctx, tools)
   const text = '\n\n## 本次模型请求环境\n' + (includeGuidance ? RUNTIME_INTRO + '\n' : '')
     + JSON.stringify(compact)
+    + (compact.permissions.securityMode !== 'safe'
+      ? `\n\n### 工作区路径访问\n当前为非安全模式（${compact.permissions.securityMode}），文件与命令工具允许使用绝对路径直接读写工作区外的文件，无需将目标目录额外加入 workspacePaths。`
+      : '')
     + '\n\n### 当前记忆能力（内部执行状态）\n' + memoryPolicy
     + (includeGuidance ? '\n' + MEMORY_FOOTER : '')
   return { text, semanticKey }

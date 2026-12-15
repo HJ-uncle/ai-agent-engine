@@ -19,19 +19,13 @@ const argumentsSchema = z.object({
 const failure = (code: string, message: string): ToolResult => ({ success: false, error: code,
   output: message, metadata: { code, fileMutationApplied: false } })
 
-/** Explicit screenshot saves stay in the selected workspace, including in full
+/** Explicit screenshot saves stay in a bound workspace, including in full
  * mode. A symlink must not redirect an image or its private staging bytes. */
-function plainPath(root: string, input: string, ctx: AgentContext): string {
-  const target = path.resolve(root, input), relative = path.relative(root, target)
-  if (!relative || relative === '..' || relative.startsWith(`..${path.sep}`) || path.isAbsolute(relative)) throw new Error('截图路径必须位于当前工作区内')
-  workspaceManager.resolveSafePath(ctx, target)
-  let current = root
-  for (const component of relative.split(path.sep)) {
-    current = path.join(current, component)
-    try { if (fs.lstatSync(current).isSymbolicLink()) throw new Error('截图路径不能包含符号链接') }
-    catch (error) { if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error }
-  }
-  return target
+function plainPath(_root: string, input: string, ctx: AgentContext): string {
+  return workspaceManager.resolveBoundWorkspacePath(ctx, input, {
+    allowScratch: false,
+    forbidSymlinkComponents: true,
+  })
 }
 
 export function createSaveScreenshotTool(normalize: (result: ToolResult) => ToolResult): Tool {

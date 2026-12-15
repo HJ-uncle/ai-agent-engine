@@ -137,6 +137,7 @@ export const cmdTool: Tool = {
     const launched = await commandJobs.start({ ...scope, ownerSessionId: ctx.sessionId,
       runId: ctx.rootRunId, ownerRunId: ctx.runId, turnId: ctx.turnId ?? ctx.parentConversationId ?? ctx.conversationId, toolCallId: ctx.currentToolCallId,
       command, args, cwd, background, timeoutMs: timeout, signal: ctx.signal,
+      workspacePaths: ctx.workspacePaths,
       observeChanges: job => createCommandChangeObserver(ctx, cwd, job),
       env: createCommandEnvironment(mode, cwd),
     })

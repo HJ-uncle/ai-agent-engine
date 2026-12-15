@@ -28,10 +28,12 @@ describe.each(['modern', 'legacy'] as const)('%s terminal with partial controlle
         const originTenant = setup === 'other-tenant' ? 'another-tenant' : tenantId
         const invocation = setup === 'other-invocation' ? 'another-invocation' : run.runId
         const body = 'Synthetic original controller instruction', subject = 'synthetic-user'
-        await db.execute({ sql: 'INSERT INTO collaboration_controller_origins VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)', args: [
+        await db.execute({ sql: `INSERT INTO collaboration_controller_origins
+          (tenant_id,root_run_id,root_attempt_id,message_id,subject_key,subject_kind,auth_method,root_session_id,generation,sender_id,sender_invocation_id,request_key,recipient_participant_id,recipient_invocation_id,payload_hash,payload_bytes,payload_body,attachments_json,accepted_at)
+          VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`, args: [
           originTenant, 'root-run', 'root-attempt', 'controller-message', subject, 'account', 'jwt', 'root', 'generation',
           'controller:' + subject, 'controllerinv:' + controllerDigest('synthetic-invocation'), 'request', 'child:' + run.childSessionId,
-          invocation, controllerDigest(body), Buffer.byteLength(body), body, 1,
+          invocation, controllerDigest(body), Buffer.byteLength(body), body, null, 1,
         ] })
       }
       let missingTable = 'collaboration_messages'

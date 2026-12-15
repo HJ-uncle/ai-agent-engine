@@ -69,6 +69,15 @@ describe('Cron durable claim and root admission',()=>{
     expect(await roots.get('default',manual.runId)).toMatchObject({status:'running',version:1})
     expect((await runs.listNotifications('default')).unreadCount).toBe(0)
   })
+  it('disables a once job atomically when claimed so it never triggers twice',async()=>{
+    const value=await job({configuration:{version:2,schedule:{kind:'once',runAt:scheduledAt,timeZone:'Asia/Shanghai'},target:{kind:'standalone'},notificationPolicy:'all_runs',toolProfile:'general'}})
+    const run=await runs.claimDue(value,scheduledAt,null,scheduledAt)
+    expect(run).toMatchObject({status:'claimed',scheduledAt})
+    const updated=await jobs.getById(value.id,'default')
+    expect(updated?.enabled).toBe(false)
+    expect(updated?.nextRunAt).toBeUndefined()
+    expect(await runs.claimDue(updated!,scheduledAt,null,scheduledAt+1000)).toBeNull()
+  })
   it('skips missed occurrences and advances next without replaying the task',async()=>{
     const value=await job();const run=await runs.claimDue(value,scheduledAt,scheduledAt+120000,scheduledAt+60001)
     expect(run).toMatchObject({status:'skipped',reason:'missed_occurrence'})

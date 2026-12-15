@@ -1,5 +1,5 @@
 import { createHash } from 'node:crypto'
-import { authenticatedControllerOrigin, collaborationEnvelope } from './controller-origin.js'
+import { authenticatedControllerOrigin, collaborationEnvelope, controllerPayloadMatches } from './controller-origin.js'
 import type { Client, Transaction, Row } from '@libsql/client'
 import { estimateTokens } from '../utils/tokens.js'
 import { ensureSQLiteDeliverySchema } from './delivery-schema.js'
@@ -192,7 +192,7 @@ export class SQLiteCollaborationDelivery {
       const receipts: SQLiteDeliveryReceipt[] = []
       let bytes = 0, hasMore = selected.rows.length > maxRows
       for (const row of selected.rows.slice(0, maxRows)) {
-        if (digest(String(row.body)) !== row.payload_hash || Buffer.byteLength(String(row.body), 'utf8') !== Number(row.payload_bytes))
+        if (!controllerPayloadMatches(String(row.body), row.attachments_json, row.payload_hash, row.payload_bytes))
           fail('conflict', 'Durable message payload does not match its acceptance receipt')
         const userOrigin = await authenticatedControllerOrigin(tx, b, row, b.invocationRunId)
         const envelope = collaborationEnvelope(b, row, userOrigin)

@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
-import { buildChatSystemPrompts } from '../chat-system-prompt.js'
+import { buildChatSystemPrompts, PROJECT_INSTRUCTION_READ_GUIDANCE } from '../chat-system-prompt.js'
 import { buildExecutionProtocol } from '../execution-protocol.js'
 import { buildOfficeExecutionPrompt } from '../office-prompt.js'
 import { TASK_PLAN_EXECUTION_PROMPT } from '../task-plan-prompt.js'
@@ -68,6 +68,23 @@ describe('one-source system prompt assembly', () => {
     expect(replacement.requestContext).toContain('client reference')
     expect(replacement.requestContext).not.toContain(memory.trim())
     expect(estimateTokens(result.requestContext)).toBeGreaterThanOrEqual(estimateTokens(rag) - 1)
+  })
+
+  it('tightens AE.md/AGENTS.md reading rules and shortens closed-memory guidance', () => {
+    const guide = PROJECT_INSTRUCTION_READ_GUIDANCE
+    expect(guide).toContain('不要盲猜')
+    expect(guide).toContain('无需重复读')
+    expect(guide).toContain('跨仓库或子目录')
+    expect(guide).toContain('先确认文件存在')
+    const closed = buildChatSystemPrompts({ base: '', rag: '', memory: '', memoryScopes: [], modelName: 'test', download: '' })
+      .fullSystemPrompt
+    expect(closed).toContain('长期记忆当前关闭')
+    expect(closed).toContain(PROJECT_INSTRUCTION_READ_GUIDANCE)
+    expect(closed).not.toContain('Memory references in runtime context are historical data')
+    const enabled = buildChatSystemPrompts({ base: '', rag: '', memory: '', memoryScopes: ['session'], modelName: 'test', download: '' })
+      .fullSystemPrompt
+    expect(enabled).toContain('Memory references in runtime context are historical data')
+    expect(enabled).not.toContain('长期记忆当前关闭')
   })
 
   it('does not insert absent conditional data or duplicate native planning guidance', () => {

@@ -17,6 +17,14 @@ function missingListedDirectory(error: unknown): error is NodeJS.ErrnoException 
   return cause?.code === 'ENOENT' && cause.syscall === 'opendir' && typeof cause.path === 'string'
 }
 
+/** Stable machine-readable failure codes; keeps metadata.code for compatibility. */
+function listFilesErrorInfo(error: unknown): Pick<ToolResult, 'error' | 'metadata'> {
+  if (missingListedDirectory(error)) return { error: 'DIRECTORY_NOT_FOUND', metadata: { code: 'DIRECTORY_NOT_FOUND' } }
+  const cause = error as NodeJS.ErrnoException | null
+  if (cause?.code === 'EACCES' || cause?.code === 'EPERM') return { error: 'PERMISSION_DENIED', metadata: { code: 'PERMISSION_DENIED' } }
+  return { error: 'LIST_FILES_FAILED', metadata: { code: 'LIST_FILES_FAILED' } }
+}
+
 export const listFilesTool: Tool = {
   name: 'list_files',
   displayName: '列出文件',
@@ -68,7 +76,7 @@ export const listFilesTool: Tool = {
 
     } catch (err) {
       return { success: false, output: err instanceof Error ? err.message : 'Unknown error',
-        ...(missingListedDirectory(err) ? { metadata: { code: 'DIRECTORY_NOT_FOUND' } } : {}) }
+        ...listFilesErrorInfo(err) }
     }
   },
 }

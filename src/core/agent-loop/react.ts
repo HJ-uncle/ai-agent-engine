@@ -124,6 +124,34 @@ export function truncateToolOutput(output: string, maxChars: number = getToolOut
     }
   }
   if (output.length <= maxChars) return output
+  // Preserve valid JSON and pagination/version control fields when truncating structured tool receipts.
+  if (output.trimStart().startsWith('{')) {
+    try {
+      const parsed = JSON.parse(output)
+      if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+        const record = parsed as Record<string, unknown>
+        const bodyKeys = ['numberedContent', 'content', 'output', 'stdout', 'stderr', 'text']
+          .filter(key => typeof record[key] === 'string' && (record[key] as string).length > 0)
+        if (bodyKeys.length > 0) {
+          const skeleton: Record<string, unknown> = { ...record, truncated: true }
+          for (const key of bodyKeys) skeleton[key] = ''
+          const baseLength = JSON.stringify(skeleton).length
+          const suffix = '... [truncated]'
+          const perFieldBudget = Math.floor((maxChars - baseLength) / bodyKeys.length) - suffix.length - 16
+          if (perFieldBudget > 32) {
+            for (const key of bodyKeys) {
+              const value = record[key] as string
+              skeleton[key] = value.length > perFieldBudget ? `${value.slice(0, perFieldBudget)}${suffix}` : value
+            }
+            const structured = JSON.stringify(skeleton)
+            if (structured.length <= maxChars) return structured
+          }
+        }
+      }
+    } catch {
+      // Not valid JSON; fall through to ordinary head/tail truncation.
+    }
+  }
   const marker = `\n\n... [truncated ${output.length - maxChars} chars] ...\n\n`
   if (maxChars <= marker.length) return output.slice(0, maxChars)
   const available = Math.max(0, maxChars - marker.length)

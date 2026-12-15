@@ -1,11 +1,11 @@
 import type { FastifyInstance, FastifyRequest } from 'fastify'
 import { getCollaborationRuntime } from '../../../core/collaboration/runtime.js'
-import { CollaborationError, type CollaborationRootScope } from '../../../core/collaboration/types.js'
+import { CollaborationError, type CollaborationRootScope, type ControllerAttachment } from '../../../core/collaboration/types.js'
 import { fail, success } from '../response.js'
 import { controllerSubjectFromRequest } from '../middleware.js'
 import { getExecutionOwners } from '../../../core/collaboration/execution-owner.js'
 import { CollaborationController } from '../../../core/collaboration/controller.js'
-import type { ControllerSubject } from '../../../core/collaboration/controller-origin.js'
+import { canonicalizeControllerAttachments, MAX_CONTROLLER_ATTACHMENTS_BYTES, type ControllerSubject } from '../../../core/collaboration/controller-origin.js'
 
 type ScopeQuery = { rootAttemptId: string; rootSessionId: string; cursor?: string; limit?: string }
 type RootParams = { rootRunId: string }
@@ -29,14 +29,25 @@ function failure(error: unknown): { status: number; code: number; message: strin
   const status = { invalid: 400, forbidden: 403, not_found: 404, conflict: 409, closed: 409, too_large: 413, full: 429 }[error.code]
   return { status, code: status * 100 + 1, message: error.message }
 }
-type ControllerBody = { recipientParticipantId: string; recipientInvocationRunId: string; message: string; requestKey: string }
+type ControllerBody = { recipientParticipantId: string; recipientInvocationRunId: string; message: string; requestKey: string; attachments?: ControllerAttachment[] }
 function body(value: unknown): ControllerBody {
   if (!value || typeof value !== 'object' || Array.isArray(value)) throw new CollaborationError('invalid', 'Invalid controller body')
-  const fields = ['recipientParticipantId', 'recipientInvocationRunId', 'message', 'requestKey']
+  const required = ['recipientParticipantId', 'recipientInvocationRunId', 'message', 'requestKey']
+  const allowed = new Set([...required, 'attachments'])
   const record = value as Record<string, unknown>
-  if (Object.keys(record).length !== fields.length || fields.some(key => typeof record[key] !== 'string')
-    || Object.keys(record).some(key => !fields.includes(key))) throw new CollaborationError('invalid', 'Controller body must contain only recipientParticipantId, recipientInvocationRunId, message and requestKey')
-  return record as ControllerBody
+  if (required.some(key => typeof record[key] !== 'string')
+    || Object.keys(record).some(key => !allowed.has(key)))
+    throw new CollaborationError('invalid', 'Controller body must contain only recipientParticipantId, recipientInvocationRunId, message, requestKey and optional attachments')
+  const attachments = canonicalizeControllerAttachments(record.attachments)
+  if (attachments && Buffer.byteLength(JSON.stringify(attachments), 'utf8') > MAX_CONTROLLER_ATTACHMENTS_BYTES)
+    throw new CollaborationError('too_large', 'Attachments exceed the 16 KiB limit')
+  return {
+    recipientParticipantId: record.recipientParticipantId as string,
+    recipientInvocationRunId: record.recipientInvocationRunId as string,
+    message: record.message as string,
+    requestKey: record.requestKey as string,
+    ...(attachments ? { attachments } : {}),
+  }
 }
 /** Capabilities describe the canonical owned execution path, not arbitrary persisted IDs. */
 export async function collaborationRoutes(app: FastifyInstance): Promise<void> {
@@ -49,7 +60,7 @@ export async function collaborationRoutes(app: FastifyInstance): Promise<void> {
     protocolVersion: 1, durableQueueReceipts: true, receiptPagination: true, backend: 'sqlite',
     mailboxConsumer: true, runtimeCommunication: true, asynchronousAgentTools: true,
     userControllerMutation: true, jsonlDelivery: true,
-    rootUserControllerMutation: true, rootControllerDelivery: 'next-model-iteration',
+    rootUserControllerMutation: true, rootUserControllerAttachments: true, rootControllerDelivery: 'next-model-iteration',
     finalInputFence: true, waitInterruptibleByInbox: true,
   })))
   app.get<{ Params: RootParams; Querystring: ScopeQuery }>('/collaboration/roots/:rootRunId/participants', async (request, reply) => {

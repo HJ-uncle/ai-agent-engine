@@ -15,8 +15,8 @@ export function boundedToolContext(ctx: AgentContext, limit: number): AgentConte
 
 export function getToolOutputMaxChars(): number {
   const configured = parseInt(process.env.TOOL_OUTPUT_MAX_CHARS ?? '', 10)
-  // A zero/negative/NaN cap cannot carry even an error receipt; match Code's fallback policy.
-  const base = Number.isFinite(configured) && configured > 0 ? configured : 4000
+  // A zero/negative/NaN cap cannot carry even an error receipt; keep general high enough to avoid fragmenting structured receipts.
+  const base = Number.isFinite(configured) && configured > 0 ? configured : 12000
   return applyOSMMultiplier('toolOutputMaxChars', base)
 }
 

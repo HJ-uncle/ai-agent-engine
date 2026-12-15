@@ -1,5 +1,5 @@
 import { createHash } from 'node:crypto'
-import { authenticatedControllerOrigin, collaborationEnvelope } from './controller-origin.js'
+import { authenticatedControllerOrigin, collaborationEnvelope, controllerPayloadMatches } from './controller-origin.js'
 import type { Client, Transaction, Row } from '@libsql/client'
 import type { Message } from '../agent-context/types.js'
 import { estimateTokens } from '../utils/tokens.js'
@@ -128,7 +128,7 @@ export class JSONLCollaborationDelivery {
       fail('invalid', 'Invalid JSONL delivery batch budget')
     return fence.origin.withLease(b, async () => {
       let snapshot = await this.inspect(fence)
-      const selected = (await this.store.db.execute({ sql: `SELECT m.seq,m.message_id,m.sender_participant_id,m.sender_invocation_run_id,m.recipient_participant_id,m.request_key,m.accepted_at,m.body,m.payload_hash,m.payload_bytes,
+      const selected = (await this.store.db.execute({ sql: `SELECT m.seq,m.message_id,m.sender_participant_id,m.sender_invocation_run_id,m.recipient_participant_id,m.request_key,m.accepted_at,m.body,m.attachments_json,m.payload_hash,m.payload_bytes,
         d.state AS delivery_state,d.history_message_id,d.recipient_invocation_run_id,d.file_identity,d.row_offset,d.row_bytes,d.row_hash,d.encoded_row,d.history_epoch
         FROM collaboration_messages m LEFT JOIN collaboration_jsonl_deliveries d ON d.tenant_id=m.tenant_id AND d.root_run_id=m.root_run_id
           AND d.root_attempt_id=m.root_attempt_id AND d.message_id=m.message_id
@@ -137,7 +137,7 @@ export class JSONLCollaborationDelivery {
       const receipts: SQLiteDeliveryReceipt[] = []
       let bytes = 0, hasMore = selected.length > maxRows
       for (const row of selected.slice(0, maxRows)) {
-        if (digest(String(row.body)) !== row.payload_hash || Buffer.byteLength(String(row.body)) !== Number(row.payload_bytes)) fail('conflict', 'JSONL durable message payload changed')
+        if (!controllerPayloadMatches(String(row.body), row.attachments_json, row.payload_hash, row.payload_bytes)) fail('conflict', 'JSONL durable message payload changed')
         const userOrigin = await authenticatedControllerOrigin(this.store.db, b, row, b.invocationRunId)
         const { historyMessageId, content, modelInputContent, metadata } = collaborationEnvelope(b, row, userOrigin)
         const createdAt = Number(row.accepted_at)

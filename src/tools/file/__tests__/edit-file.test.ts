@@ -58,7 +58,9 @@ describe('binary PowerPoint read guidance', () => {
     const tools = { has: (name: string) => available && name === 'office_inspect', execute: vi.fn() }
     const context = { ...ctx, tools } as unknown as AgentContext
     for (const mode of ['auto', 'summary', 'full', 'ocr']) {
-      const result = await readFileTool.execute({ path: file, mode, start_line: 24, end_line: 160 }, context)
+      // full rejects explicit ranges before reaching the format reader (FULL_READ_RANGE_CONFLICT).
+      const range = mode === 'full' ? {} : { start_line: 24, end_line: 160 }
+      const result = await readFileTool.execute({ path: file, mode, ...range }, context)
       expect(result).toMatchObject({ success: false, error: 'FORMAT_READER_REQUIRED', metadata: { expectedHash, fileMutationApplied: false } })
       const observation = JSON.parse(result.output)
         expect(observation).toMatchObject({ path: fs.realpathSync.native(file), expectedHash, code: 'FORMAT_READER_REQUIRED' })
@@ -369,5 +371,78 @@ describe('D6 exact text edits with full byte versions', () => {
     expect(result.success).toBe(false)
     expect(result.output).toMatch(/too large|at most/i)
     expect(read).not.toHaveBeenCalled()
+  })
+
+  it('falls back to line-ending-normalized unique matching on CRLF files and preserves CRLF in newText', async () => {
+    const original = 'first=1\r\nsecond=2\r\nthird=3\r\n'
+    const { file, expectedHash } = seed(original, 'crlf.txt')
+    const result = await editFileTool.execute({
+      path: file,
+      expectedHash,
+      edits: [{ oldText: 'first=1\nsecond=2', newText: 'first=10\nsecond=20' }],
+    }, ctx)
+    expect(result.success).toBe(true)
+    expect(fs.readFileSync(file)).toEqual(Buffer.from('first=10\r\nsecond=20\r\nthird=3\r\n'))
+  })
+
+  it('preserves each matched region line ending in mixed CRLF/LF files', async () => {
+    const original = 'a=1\r\nb=2\r\nc=3\nd=4\n'
+    const { file, expectedHash } = seed(original, 'mixed.txt')
+    const result = await editFileTool.execute({
+      path: file,
+      expectedHash,
+      edits: [
+        { oldText: 'a=1\nb=2', newText: 'a=10\nb=20' },
+        { oldText: 'c=3\r\nd=4', newText: 'c=30\r\nd=40' },
+      ],
+    }, ctx)
+    expect(result.success).toBe(true)
+    expect(fs.readFileSync(file)).toEqual(Buffer.from('a=10\r\nb=20\r\nc=30\nd=40\n'))
+  })
+
+  it('reports line-ending-only ambiguity clearly when normalized fallback matches multiple locations', async () => {
+    const original = 'dup=1\r\nend=0\r\nmid\r\ndup=1\r\nend=0\r\n'
+    const { file, expectedHash } = seed(original, 'dup-crlf.txt')
+    const result = await editFileTool.execute({
+      path: file,
+      expectedHash,
+      edits: [{ oldText: 'dup=1\nend=0', newText: 'dup=2\nend=9' }],
+    }, ctx)
+    expect(result).toMatchObject({
+      success: false,
+      error: 'EDIT_AMBIGUOUS_MATCH',
+      metadata: { code: 'EDIT_AMBIGUOUS_MATCH', fileMutationApplied: false, lineEndingMismatch: true },
+    })
+    expect(result.output).toContain('line endings (CRLF/LF)')
+    expect(fs.readFileSync(file)).toEqual(Buffer.from(original))
+  })
+
+  it('diagnoses EDIT_NO_MATCH with approximate lines from the first non-empty line', async () => {
+    const original = 'alpha\nbeta\ngamma = 1\ndelta\n'
+    const { file, expectedHash } = seed(original, 'diag.txt')
+    const result = await editFileTool.execute({
+      path: file, expectedHash,
+      edits: [{ oldText: 'gamma = 1\ndeltaX', newText: 'gamma = 3\ndeltaX' }],
+    }, ctx)
+    expect(result).toMatchObject({ success: false, error: 'EDIT_NO_MATCH', metadata: {
+      editIndex: 0, fileMutationApplied: false,
+      diagnostics: { candidateLines: [3], whitespaceOnlyDifference: false, lineEndingNormalizedMatch: false },
+    } })
+    expect(result.output).toContain('line(s) 3')
+    expect(fs.readFileSync(file, 'utf8')).toBe(original)
+  })
+
+  it('flags whitespace-only differences when EDIT_NO_MATCH is caused by indentation', async () => {
+    const original = 'function f() {\n  const value = 1\n}\n'
+    const { file, expectedHash } = seed(original, 'indent.txt')
+    const result = await editFileTool.execute({
+      path: file, expectedHash,
+      edits: [{ oldText: 'const  value = 1', newText: 'const value = 2' }],
+    }, ctx)
+    expect(result).toMatchObject({ success: false, error: 'EDIT_NO_MATCH', metadata: {
+      diagnostics: { candidateLines: [], whitespaceOnlyDifference: true },
+    } })
+    expect(result.output).toContain('whitespace/indentation')
+    expect(fs.readFileSync(file, 'utf8')).toBe(original)
   })
 })

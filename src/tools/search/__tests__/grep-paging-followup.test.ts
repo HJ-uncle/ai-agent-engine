@@ -144,8 +144,16 @@ it('the fallback deadline produces a failure rather than an exhausted page', asy
   vi.stubEnv('PATH', '')
   vi.spyOn(Date, 'now').mockReturnValueOnce(1000).mockReturnValue(1002)
   const result = await grepTool.execute({ pattern: 'marker', timeoutMs: 1 }, ctx)
-  expect(result).toMatchObject({ success: false, metadata: { status: 'failed', error: 'SEARCH_FAILED' } })
+  expect(result).toMatchObject({ success: false, error: 'SEARCH_FAILED', metadata: { status: 'failed', error: 'SEARCH_FAILED', incomplete: true, truncatedByTimeout: true } })
   expect(result.output).toBe('Search timed out')
+  expect(result.metadata).not.toHaveProperty('hasMore')
+})
+
+it('the fallback rejects an invalid regex explicitly instead of degrading to a literal search', async () => {
+  vi.stubEnv('PATH', '')
+  const result = await grepTool.execute({ pattern: '[', path: 'file.txt' }, ctx)
+  expect(result).toMatchObject({ success: false, error: 'INVALID_REGEX', metadata: { status: 'failed', error: 'INVALID_REGEX', backend: 'nodejs fallback' } })
+  expect(result.output).toContain('正则')
   expect(result.metadata).not.toHaveProperty('hasMore')
 })
 
@@ -186,7 +194,7 @@ it.each([
   { pattern: 'marker', offset: Number.MAX_SAFE_INTEGER - 1, maxResults: 1 },
 ])('rejects malformed arguments before filesystem search: %j', async args => {
   const result = await grepTool.execute(args, ctx)
-  expect(result).toMatchObject({ success: false, metadata: { status: 'failed', error: 'INVALID_ARGUMENTS' } })
+  expect(result).toMatchObject({ success: false, error: 'INVALID_ARGUMENTS', metadata: { status: 'failed', error: 'INVALID_ARGUMENTS' } })
   expect(result.output).toContain('grep:')
 })
 

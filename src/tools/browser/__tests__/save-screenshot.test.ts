@@ -167,4 +167,19 @@ describe('explicit save screenshot capability', () => {
     expect(execute).not.toHaveBeenCalled()
     expect(fs.existsSync(path.join(root, 'assets/product.png'))).toBe(false)
   })
+
+  it('allows saving a screenshot into a secondary bound workspace in multi-workspace sessions', async () => {
+    const secondRoot = fs.mkdtempSync(path.join(path.dirname(root), 'save-screenshot-second-'))
+    const multiCtx = { ...ctx, tenantId: 'default', workspacePaths: [root, secondRoot] }
+    workspaceManager.bind(multiCtx, root)
+    try {
+      const target = path.join(secondRoot, 'assets/second.png')
+      vi.spyOn(browserBridge, 'execute').mockResolvedValue(captured())
+      const result = await tool.execute(argumentsFor(target), multiCtx)
+      expect(result.success).toBe(true)
+      expect(fs.existsSync(target)).toBe(true)
+    } finally {
+      fs.rmSync(secondRoot, { recursive: true, force: true })
+    }
+  })
 })

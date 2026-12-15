@@ -54,7 +54,8 @@ describe('Code Agent execution prompt', () => {
   })
 
   it('requires an evidence-based, structured handoff', () => {
-    expect(CODE_AGENT_EXECUTION_PROMPT).toContain('结论 → 已完成/已修复 → 支持/使用方式 → 核心文件 → 验证结果 → 未完成与限制')
+    expect(CODE_AGENT_EXECUTION_PROMPT).toContain('以下交付模板仅用于实际实施或调查任务；普通问答、能力介绍直接答结论、依据与限制，不套交付模板')
+    expect(CODE_AGENT_EXECUTION_PROMPT).toContain('实施/调查任务的收尾正文遵循全局 30 行人话规范，包含四部分：结论 → 效果变化与验证步骤 → 验证结果')
     expect(CODE_AGENT_EXECUTION_PROMPT).toContain('已完成 / 部分完成 / 未完成')
     expect(CODE_AGENT_EXECUTION_PROMPT).toContain('只写实际执行过的检查、测试及通过数')
     expect(CODE_AGENT_EXECUTION_PROMPT).toContain('计划、建议和预测不计入已完成')
@@ -62,5 +63,12 @@ describe('Code Agent execution prompt', () => {
     expect(FINALIZATION_PROMPT).toContain('结论：明确写“已完成”“部分完成”或“未完成”')
     expect(FINALIZATION_PROMPT).toContain('没有执行就写“未执行”')
     expect(FINALIZATION_PROMPT).toContain('不要输出整段日志或隐藏思考')
+  })
+
+  it('separates plain Q&A from implementation delivery and reports degraded retrieval honestly', () => {
+    expect(CODE_AGENT_EXECUTION_PROMPT).toContain('普通问答、能力介绍直接答结论、依据与限制，不套交付模板')
+    expect(CODE_AGENT_EXECUTION_PROMPT).toContain('自动降级切换方案')
+    expect(CODE_AGENT_EXECUTION_PROMPT).toContain('降级影响结论完整性，须如实简短说明')
+    expect(CODE_AGENT_EXECUTION_PROMPT).not.toContain('静默处理')
   })
 })

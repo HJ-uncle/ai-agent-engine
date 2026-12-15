@@ -9,6 +9,7 @@ import * as database from '../../../storage/sqlite/db.js'
 import { up } from '../../../storage/sqlite/migrations/011_add_security_and_perf.js'
 import { clearSecurityMode, policyEngine, setSecurityMode } from '../../../security/policy-engine.js'
 import { auditLogStore } from '../../../security/audit-log.js'
+import { workspaceManager } from '../../../workspace/index.js'
 import { cmdTool, commandJobScope } from '../cmd-tool.js'
 import { commandOutputTool, cancelCommandTool } from '../job-tools.js'
 
@@ -329,5 +330,53 @@ describe('D7 command tools with real policy and processes', () => {
     expect(result.output).toContain('completed after the normal timeout window')
     expect(launchSpy.mock.calls.at(-1)?.[0].timeoutMs).toBeUndefined()
     launchSpy.mockRestore()
+  })
+
+  it('allows an absolute cwd outside the primary workspace in standard mode', async () => {
+    const externalDir = fs.mkdtempSync(path.join(fixtureRoot, 'aether-command-external-'))
+    try {
+      setSecurityMode(ctx.tenantId, ctx.sessionId, 'standard')
+      const approvedCtx = { ...ctx, approvedToolCallId: ctx.currentToolCallId }
+      const result = await cmdTool.execute({ command: process.execPath, args: ['-e', 'process.stdout.write(process.cwd())'], cwd: externalDir }, approvedCtx)
+      expect(result.success).toBe(true)
+      expect(fs.realpathSync(logOf(result).trim())).toBe(fs.realpathSync(externalDir))
+    } finally {
+      fs.rmSync(externalDir, { recursive: true, force: true, maxRetries: 3, retryDelay: 50 })
+    }
+  })
+
+  it('allows a cwd inside another bound workspace in safe mode', async () => {
+    const secondWorkspace = fs.mkdtempSync(path.join(fixtureRoot, 'aether-command-second-'))
+    const multiCtx = { ...ctx, tenantId: 'default', workspacePaths: [fixture, secondWorkspace], approvedToolCallId: ctx.currentToolCallId }
+    try {
+      setSecurityMode(multiCtx.tenantId, multiCtx.sessionId, 'safe')
+      workspaceManager.init(multiCtx)
+      const result = await cmdTool.execute({ command: process.execPath, args: ['-e', 'process.stdout.write(process.cwd())'], cwd: secondWorkspace }, multiCtx)
+      expect(result.success).toBe(true)
+      expect(fs.realpathSync(logOf(result).trim())).toBe(fs.realpathSync(secondWorkspace))
+    } finally {
+      clearSecurityMode(multiCtx.tenantId, multiCtx.sessionId)
+      fs.rmSync(secondWorkspace, { recursive: true, force: true, maxRetries: 3, retryDelay: 50 })
+    }
+  })
+
+  it('rejects a cwd outside all bound workspaces in safe mode', async () => {
+    const outsideDir = fs.mkdtempSync(path.join(fixtureRoot, 'aether-command-outside-'))
+    try {
+      setSecurityMode(ctx.tenantId, ctx.sessionId, 'safe')
+      workspaceManager.bind(ctx, fixture)
+      await expect(commandJobs.start({
+        ...commandJobScope(ctx),
+        ownerSessionId: ctx.sessionId,
+        command: process.execPath,
+        args: ['-e', 'process.stdout.write("nope")'],
+        cwd: outsideDir,
+        background: false,
+        env: process.env,
+        workspacePaths: [fixture],
+      })).rejects.toMatchObject({ statusCode: 403, code: 'COMMAND_WORKSPACE_PATH_INVALID' })
+    } finally {
+      fs.rmSync(outsideDir, { recursive: true, force: true, maxRetries: 3, retryDelay: 50 })
+    }
   })
 })

@@ -1,9 +1,17 @@
 import { describe, expect, it } from 'vitest'
-import { buildMemoryRequestContext, memoryRequestTokenBudget } from '../memory-request-context.js'
+import { buildMemoryPolicyGuidance, buildMemoryRequestContext, MEMORY_CLOSED_GUIDANCE, MEMORY_REFERENCE_GUIDANCE, memoryRequestTokenBudget } from '../memory-request-context.js'
 import { estimateTokens } from '../utils/tokens.js'
 import { estimateRequestInput } from '../agent-loop/finalization.js'
 
 describe('shared recalled and client memory budget', () => {
+  it('replaces the long memory reference policy with a concise closed status when scopes are empty', () => {
+    expect(buildMemoryPolicyGuidance([])).toBe(MEMORY_CLOSED_GUIDANCE)
+    expect(MEMORY_CLOSED_GUIDANCE).toContain('长期记忆当前关闭')
+    expect(MEMORY_CLOSED_GUIDANCE.length).toBeLessThan(MEMORY_REFERENCE_GUIDANCE.length)
+    expect(buildMemoryPolicyGuidance(undefined)).toBe(MEMORY_REFERENCE_GUIDANCE)
+    expect(buildMemoryPolicyGuidance(['session'])).toBe(MEMORY_REFERENCE_GUIDANCE)
+    expect(buildMemoryPolicyGuidance(['global'])).toBe(MEMORY_REFERENCE_GUIDANCE)
+  })
   it('keeps the ordinary budget bounded and reduces it for small model windows', () => {
     expect(memoryRequestTokenBudget()).toBe(2000)
     expect(memoryRequestTokenBudget(1_000_000)).toBe(2000)

@@ -38,7 +38,6 @@ import { createAgentContext, Message } from '../../../core/agent-context/index.j
 import { SQLiteConversationHistory } from '../../../storage/conversation/index.js'
 import { createConversationHistory } from '../../../storage/conversation/factory.js'
 import { createLLMAdapterWithDbConfig } from '../../../core/llm-adapter/index.js'
-import { OutputMetricsError, parseRootRunOutputMetricsInput } from '../../../core/turn-output.js'
 import { resolveModelConfig, createAdapterFromResolved } from '../../../core/llm-adapter/resolve-model.js'
 import { ModelCredentialError } from '../../../utils/encryption.js'
 import type { ApiFormat } from '../../../core/llm-adapter/protocol.js'
@@ -955,26 +954,32 @@ export async function chatRoutes(fastify: FastifyInstance, options: ChatRouteOpt
     const effectiveMemoryScopes = storedMemorySettings.effectiveScopes
     reqLogger.info({ effectiveMemoryScopes }, 'Conversation memory policy resolved')
 
-    // ── 会话 Agent 锁定校验 ────────────────────────────────────────────────────
-    // 会话一旦发送过第一条消息，就锁定绑定的 agentId，后续不允许切换。
+    // ── 会话 Agent 绑定与续聊切换 ───────────────────────────────────────────────
+    // 首次请求绑定 agentId；已开始的会话在续聊显式传入 agentId 时允许切换（空字符串表示切回默认 Aether Work），
+    // 未传 agentId 时沿用当前会话已绑定的身份。
     const sessionStore = new SessionStore()
     const binding = await sessionStore.getBinding(sessionId, tenantId)
 
-    let effectiveAgentId = agentId ?? null
+    const hasExplicitAgentId = agentId !== undefined
+    const requestedAgentId = hasExplicitAgentId ? (agentId.trim() || null) : null
+    let effectiveAgentId: string | null = requestedAgentId
     let effectiveAgentName: string | undefined
 
     if (binding === undefined) {
       // 首次请求：绑定当前 agentId（可为 null）及元数据
       await sessionStore.bindAgent(sessionId, tenantId, effectiveAgentId, requestedMetadata)
       reqLogger.info({ sessionId, agentId: effectiveAgentId }, 'Session agent binding created')
-    } else {
-      // 已有绑定记录：强制使用绑定的 agentId，忽略请求中的 agentId
+    } else if (hasExplicitAgentId) {
+      effectiveAgentId = requestedAgentId
       if (binding.agentId !== effectiveAgentId) {
-        reqLogger.warn(
-          { sessionId, requestedAgentId: effectiveAgentId, boundAgentId: binding.agentId },
-          'Agent switch rejected: session already bound to an agent. Using bound agentId.'
+        await sessionStore.updateAgentBinding(sessionId, tenantId, effectiveAgentId)
+        reqLogger.info(
+          { sessionId, previousAgentId: binding.agentId, agentId: effectiveAgentId },
+          'Session agent binding updated for next turn'
         )
       }
+    } else {
+      // 续聊未显式传 agentId：沿用已有绑定
       effectiveAgentId = binding.agentId
     }
 
@@ -1718,6 +1723,7 @@ export async function chatRoutes(fastify: FastifyInstance, options: ChatRouteOpt
       download: buildWorkspaceDownloadPrompt(sessionId, toolProfile === 'general' && registry.has('deliver_files') ? 'cards' : 'links'),
       mediaTools: mediaToolPrompt, attachments: attachmentPrompt,
       mode: toolProfile === 'code' ? CODE_AGENT_EXECUTION_PROMPT : '', office: officeExecutionPrompt,
+      memoryScopes: effectiveMemoryScopes,
     })
 
     // Skills are embedded in base, while RAG travels only in full. Count the same strings sent.
@@ -2605,43 +2611,6 @@ export async function chatRoutes(fastify: FastifyInstance, options: ChatRouteOpt
   fastify.get<{ Querystring: { sessionId: string } }>('/chat/runs', async (request, reply) => {
     if (!request.query.sessionId) return reply.code(400).send(fail(40001, 'sessionId is required'))
     return reply.send(success({ runs: await rootRunStore.list(getTenantId(request), request.query.sessionId) }))
-  })
-
-  fastify.put<{
-    Params: { runId: string }
-    Querystring: { sessionId: string }
-    Body: { metrics: unknown }
-  }>('/chat/runs/:runId/output-metrics', {
-    schema: {
-      params: {
-        type: 'object', required: ['runId'], additionalProperties: false,
-        properties: { runId: { type: 'string', minLength: 1, maxLength: 200 } },
-      },
-      querystring: {
-        type: 'object', required: ['sessionId'], additionalProperties: false,
-        properties: { sessionId: { type: 'string', minLength: 1, maxLength: 200 } },
-      },
-      body: {
-        type: 'object', required: ['metrics'], additionalProperties: false,
-        // The core parser owns metric validation so rejected measurements have a stable domain error code.
-        properties: { metrics: {} },
-      },
-    },
-  }, async (request, reply) => {
-    const tenantId = getTenantId(request)
-    try {
-      const metrics = parseRootRunOutputMetricsInput(request.body.metrics)
-      const run = await rootRunStore.recordOutputMetrics(tenantId, request.query.sessionId, request.params.runId, metrics)
-      if (!run) return reply.code(404).send(fail(40400, 'Run not found for this session'))
-      // HTTP and subsequent snapshots are authoritative; the original SSE is normally already closed.
-      return reply.send(success({ run }))
-    } catch (error) {
-      if (error instanceof OutputMetricsError) {
-        const conflict = error.code === 'OUTPUT_METRICS_CONFLICT'
-        return reply.code(conflict ? 409 : 400).send(fail(conflict ? 40900 : 40001, error.message, { code: error.code }))
-      }
-      throw error
-    }
   })
 
   // ── 查询会话流状态（刷新/切会话后探测是否有进行中的流）────────────────────

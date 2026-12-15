@@ -151,7 +151,7 @@ it('accepts one authenticated user receipt, never creates a participant or a mod
 it('advertises tested root and child steering with the durable final input fence', async () => {
   const response = await app.inject({ url: '/collaboration/capabilities', headers: headers() })
   expect(response.json().data).toMatchObject({ userControllerMutation: true, mailboxConsumer: true, asynchronousAgentTools: true,
-    rootUserControllerMutation: true, rootControllerDelivery: 'next-model-iteration', finalInputFence: true, waitInterruptibleByInbox: true })
+    rootUserControllerMutation: true, rootUserControllerAttachments: true, rootControllerDelivery: 'next-model-iteration', finalInputFence: true, waitInterruptibleByInbox: true })
 })
 it('wakes an existing inbox observation only after controller acceptance is durable', async () => {
   const aborter = new AbortController()
@@ -884,3 +884,95 @@ it.each(['send-first','terminal-first'] as const)('serializes concurrent termina
   expect(Number((await observer.execute("SELECT count(*) AS n FROM collaboration_messages WHERE state='queued'")).rows[0].n)).toBe(0)
   expect(await count('subagent_runs')).toBe(1)
 })
+
+it('accepts root controller attachments idempotently, rejects same-key attachment mutation with 409, and allows empty text with attachments', async () => {
+  const attachments = [
+    { name: 'docs/spec.md', type: 'text/markdown', attachmentId: 'att-1', displayName: 'spec.md', size: 128 },
+    { name: 'assets/ui.png', type: 'image/png', attachmentId: 'att-2', referenceLabel: '图1', size: 2048 },
+  ]
+  const payload = { ...message('att-idempotent'), message: '请结合附件处理', attachments }
+  const first = await post(payload)
+  expect(first.statusCode, first.body).toBe(200)
+  const receipt = first.json().data.receipt
+  const canonical = JSON.stringify({ message: payload.message, attachments })
+  expect(receipt.payloadHash).toBe(createHash('sha256').update(canonical).digest('hex'))
+  expect(receipt.payloadBytes).toBe(Buffer.byteLength(canonical, 'utf8'))
+
+  const replay = await post(payload)
+  expect(replay.statusCode, replay.body).toBe(200)
+  expect(replay.json().data.receipt).toEqual(receipt)
+
+  const mutated = await post({
+    ...payload,
+    attachments: [{ name: 'docs/other.md', type: 'text/markdown', attachmentId: 'att-3' }],
+  })
+  expect(mutated.statusCode, mutated.body).toBe(409)
+
+  const attachmentOnly = await post({
+    ...message('att-only'),
+    message: '',
+    attachments: [{ name: 'assets/only.png', type: 'image/png' }],
+  })
+  expect(attachmentOnly.statusCode, attachmentOnly.body).toBe(200)
+  expect(await count('collaboration_messages')).toBe(2)
+})
+
+it('validates controller attachment limits, workspace-relative paths, and restricts attachments to root recipients', async () => {
+  const tooMany = Array.from({ length: 17 }, (_, i) => ({ name: `f${i}.txt`, type: 'text/plain' }))
+  expect((await post({ ...message('att-too-many'), message: 'hi', attachments: tooMany })).statusCode).toBe(400)
+
+  const huge = Array.from({ length: 8 }, (_, i) => ({
+    name: `dir/${'a'.repeat(2000)}-${i}.txt`,
+    type: 'text/plain',
+    displayName: 'x'.repeat(300),
+  }))
+  expect((await post({ ...message('att-too-large'), message: 'hi', attachments: huge })).statusCode).toBe(413)
+
+  for (const badPath of ['../secret.txt', '/etc/passwd', 'C:\\Windows\\win.ini', 'a/../b.txt']) {
+    const res = await post({ ...message(`att-bad-${badPath}`), message: 'hi', attachments: [{ name: badPath, type: 'text/plain' }] })
+    expect(res.statusCode, badPath).toBe(400)
+  }
+
+  const sub = await child()
+  const toChild = await post({
+    ...childInput(sub, 'att-to-child', 'child msg'),
+    attachments: [{ name: 'docs/spec.md', type: 'text/markdown' }],
+  })
+  expect(toChild.statusCode, toChild.body).toBe(400)
+})
+
+it.each(['sqlite', 'jsonl'] as const)('injects controller attachments metadata and read_file prompt into %s history and rejects tampered attachments_json with 409', async backend => {
+  const attachments = [
+    { name: 'assets/shot.png', type: 'image/png', attachmentId: 'img-1', referenceLabel: '图1', displayName: 'shot.png', size: 1024 },
+    { name: 'docs/notes.md', type: 'text/markdown', attachmentId: 'doc-1', displayName: 'notes.md', size: 256 },
+  ]
+  const h = await history(backend)
+  const accepted = await post({ ...message(`att-deliver-${backend}`), message: '看下这两个附件', attachments })
+  expect(accepted.statusCode, accepted.body).toBe(200)
+
+  const batch = await h.consume()
+  expect(batch.receipts).toHaveLength(1)
+  const rows = await h.raw.getHistory(h.scope)
+  const delivered = rows.find(r => r.id === batch.receipts[0].historyMessageId)
+  expect(delivered).toBeDefined()
+  expect(delivered?.content).toBe('看下这两个附件')
+  expect(delivered?.modelInputContent).toContain('read_file')
+  expect(delivered?.modelInputContent).toContain('assets/shot.png')
+  expect(delivered?.modelInputContent).toContain('docs/notes.md')
+  expect(delivered?.metadata?.attachments).toEqual([
+    { name: 'assets/shot.png', type: 'image/png', attachmentId: 'img-1', referenceLabel: '图1', displayName: 'shot.png', size: 1024 },
+    { name: 'docs/notes.md', type: 'text/markdown', attachmentId: 'doc-1', displayName: 'notes.md', size: 256 },
+  ])
+
+  const second = await post({ ...message(`att-tamper-${backend}`), message: '篡改检测', attachments: [{ name: 'docs/a.md', type: 'text/markdown' }] })
+  expect(second.statusCode, second.body).toBe(200)
+  const secondId = second.json().data.receipt.messageId
+  await db.execute({
+    sql: 'UPDATE collaboration_messages SET attachments_json=? WHERE message_id=?',
+    args: [JSON.stringify([{ name: 'docs/b.md', type: 'text/markdown' }]), secondId],
+  })
+  await expect(h.consume()).rejects.toMatchObject({ code: 'conflict' })
+  const receiptCheck = await getReceipt(`att-tamper-${backend}`)
+  expect(receiptCheck.statusCode).toBe(409)
+})
+

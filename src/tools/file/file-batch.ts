@@ -30,11 +30,16 @@ export function fileBatchSchema(single: JSONSchema): JSONSchema {
     ] }
 }
 
-export function batchFailure(ctx: AgentContext, code: string, message: string): ToolResult {
+export function batchFailure(ctx: AgentContext, code: string, message: string, extra: Record<string, unknown> = {}): ToolResult {
   const limit = getToolOutputLimit(ctx.toolProfile, ctx)
-  const candidates = [JSON.stringify({ code, message, fileMutationApplied: false }), JSON.stringify({ code }), '{}', '0']
+  const candidates = [
+    JSON.stringify({ code, message, fileMutationApplied: false, ...extra }),
+    JSON.stringify({ code, message, fileMutationApplied: false }),
+    JSON.stringify({ code, message: message.slice(0, 160) }),
+    JSON.stringify({ code }), '{}', '0',
+  ]
   return { success: false, error: code, output: candidates.find(value => value.length <= limit) ?? '0',
-    metadata: { code, batch: true, fileMutationApplied: false } }
+    metadata: { code, batch: true, fileMutationApplied: false, ...extra } }
 }
 
 function batchItems(raw: unknown, ctx: AgentContext): { files: Record<string, unknown>[] } | ToolResult {
@@ -45,15 +50,50 @@ function batchItems(raw: unknown, ctx: AgentContext): { files: Record<string, un
   return { files: raw.files as Record<string, unknown>[] }
 }
 
-function invalidRead(item: Record<string, unknown>): boolean {
-  return typeof item.path !== 'string' || !item.path.trim() || Object.keys(item).some(key => !['path', 'mode', 'start_line', 'end_line', 'start_column'].includes(key))
-    || item.mode !== undefined && !['auto', 'full', 'summary', 'vision', 'ocr', 'exact'].includes(String(item.mode))
-    || ['start_line', 'end_line', 'start_column'].some(key => item[key] !== undefined && (!Number.isSafeInteger(item[key]) || Number(item[key]) < 1))
-    || item.start_line !== undefined && item.end_line !== undefined && Number(item.end_line) < Number(item.start_line)
+const READ_ARGUMENT_KEYS = ['path', 'mode', 'start_line', 'end_line', 'start_column']
+const READ_MODES = ['auto', 'full', 'summary', 'vision', 'ocr', 'exact']
+
+/** Return the exact field-level reason a read item is malformed, or undefined when valid. */
+function readItemProblem(item: Record<string, unknown>): string | undefined {
+  if (typeof item.path !== 'string' || !item.path.trim()) return 'path must be a nonempty string'
+  const extraKey = Object.keys(item).find(key => !READ_ARGUMENT_KEYS.includes(key))
+  if (extraKey !== undefined) return `unsupported argument "${extraKey}"`
+  if (item.mode !== undefined && !READ_MODES.includes(String(item.mode))) return `mode must be one of ${READ_MODES.join(', ')} (got ${JSON.stringify(item.mode)})`
+  for (const key of ['start_line', 'end_line', 'start_column']) {
+    const value = item[key]
+    if (value !== undefined && (typeof value !== 'number' || !Number.isSafeInteger(value) || value < 1)) {
+      return `${key} must be a positive integer (got ${JSON.stringify(value)})`
+    }
+  }
+  if (item.start_line !== undefined && item.end_line !== undefined && Number(item.end_line) < Number(item.start_line)) {
+    return `end_line (${item.end_line}) must not be before start_line (${item.start_line})`
+  }
+  return undefined
 }
 
+type ReadProblem = { index: number; problem: string }
+function readProblems(files: Record<string, unknown>[]): ReadProblem[] {
+  const problems: ReadProblem[] = []
+  files.forEach((item, index) => {
+    const problem = readItemProblem(item)
+    if (problem !== undefined) problems.push({ index, problem })
+  })
+  return problems
+}
+const formatReadProblems = (problems: ReadProblem[]) =>
+  problems.map(entry => `files[${entry.index}]: ${entry.problem}`).join('; ')
+const invalidReadMetadata = (problems: ReadProblem[]): Record<string, unknown> => ({
+  invalidItems: problems.map(entry => ({ index: entry.index, reason: entry.problem })),
+})
+
+type BatchStatus = 'all_succeeded' | 'partial_success' | 'all_failed'
+const batchStatusOf = (succeeded: number, total: number): BatchStatus =>
+  succeeded === total ? 'all_succeeded' : succeeded === 0 ? 'all_failed' : 'partial_success'
+
 type BatchRow = { path: string; success: boolean; output: unknown; error?: string; status?: string }
-const envelope = (files: BatchRow[]) => JSON.stringify({ batch: true, files })
+const rowPath = (item: Record<string, unknown>): string => typeof item.path === 'string' ? item.path : ''
+const envelope = (files: BatchRow[], status?: BatchStatus, counts?: { succeededCount: number; failedCount: number }) =>
+  JSON.stringify({ batch: true, ...(status ? { batchStatus: status, ...counts } : {}), files })
 function allocateReadBudgets(files: Record<string, unknown>[], ctx: AgentContext, available: number): number[] {
   // Only stat known paths: tiny files should not reserve the same output share
   // as large files. Estimates affect allocation only; actual paging enforces it.
@@ -79,7 +119,7 @@ function allocateReadBudgets(files: Record<string, unknown>[], ctx: AgentContext
 function readRow(item: Record<string, unknown>, result: ToolResult): BatchRow {
   let output: unknown = result.output
   try { output = JSON.parse(result.output) } catch { /* legacy format readers return text */ }
-  return { path: String(item.path), success: result.success, output,
+  return { path: rowPath(item), success: result.success, output,
     ...(!result.success ? { error: result.error ?? 'FILE_READ_FAILED' } : {}), ...(result.status ? { status: result.status } : {}) }
 }
 
@@ -89,12 +129,20 @@ export async function preflightFileReadBatch(raw: unknown, ctx: AgentContext): P
   if (!hasFileBatch(raw)) return undefined
   const parsed = batchItems(raw, ctx)
   if (!('files' in parsed)) return parsed
-  if (parsed.files.some(invalidRead)) return batchFailure(ctx, 'FILE_BATCH_INVALID_ARGUMENTS', 'Each read needs valid single-file arguments. No files were read.')
+  const problems = readProblems(parsed.files)
+  if (problems.length === parsed.files.length) {
+    return batchFailure(ctx, 'FILE_BATCH_INVALID_ARGUMENTS', `${formatReadProblems(problems)}. No files were read.`, {
+      ...invalidReadMetadata(problems), batchStatus: 'all_failed', succeededCount: 0, failedCount: problems.length,
+    })
+  }
+  const invalid = new Set(problems.map(entry => entry.index))
   for (const [index, item] of parsed.files.entries()) {
+    if (invalid.has(index)) continue
     const conflict = fullReadRangeFailure(item, ctx, index)
     if (conflict) return conflict
   }
-  for (const item of parsed.files) {
+  for (const [index, item] of parsed.files.entries()) {
+    if (invalid.has(index)) continue
     if (ctx.signal?.aborted) return batchFailure(ctx, 'FILE_BATCH_CANCELLED', 'Cancelled before reading any file.')
     const decision = await ctx.tools?.preflight?.('read_file', item, ctx)
     if (decision) return { ...decision, metadata: { ...decision.metadata, batch: true, fileMutationApplied: false } }
@@ -102,28 +150,64 @@ export async function preflightFileReadBatch(raw: unknown, ctx: AgentContext): P
   return undefined
 }
 
+/** If the full receipts do not fit, keep at least path/success/error for every item instead of returning an opaque token. */
+function readBatchBudgetFailure(ctx: AgentContext, rows: Array<{ path: string; success: boolean; error?: string }>, message: string): ToolResult {
+  const limit = getToolOutputLimit(ctx.toolProfile, ctx)
+  const succeededCount = rows.filter(row => row.success).length
+  const failedCount = rows.length - succeededCount
+  const batchStatus = batchStatusOf(succeededCount, rows.length)
+  const baseRows = rows.map(row => ({ path: row.path, success: row.success, ...(row.success ? {} : { error: row.error ?? 'FILE_BATCH_OUTPUT_BUDGET' }) }))
+  const shortCodes = ['FILE_BATCH_OUTPUT_BUDGET', 'OUTPUT_BUDGET', 'BUDGET', 'E']
+  const build = (includeStatus: boolean, shortCode: string | null) => JSON.stringify({
+    ...(includeStatus ? { batch: true, batchStatus, succeededCount, failedCount } : {}),
+    files: baseRows.map(row => shortCode !== null && !row.success ? { path: row.path, success: false, error: shortCode } : row),
+  })
+  const metadata = { code: 'FILE_BATCH_OUTPUT_BUDGET', batch: true, fileMutationApplied: false, batchStatus, succeededCount, failedCount }
+  for (const includeStatus of [true, false]) {
+    for (const shortCode of [null, ...shortCodes]) {
+      const candidate = build(includeStatus, shortCode)
+      if (candidate.length <= limit) return { success: false, error: 'FILE_BATCH_OUTPUT_BUDGET', output: candidate, metadata }
+    }
+  }
+  return { success: false, error: 'FILE_BATCH_OUTPUT_BUDGET', output: "{}", metadata }
+}
+
 export async function readFileBatch(raw: unknown, ctx: AgentContext, single: Tool): Promise<ToolResult> {
   const parsed = batchItems(raw, ctx)
   if (!('files' in parsed)) return parsed
   const { files } = parsed
-  if (files.some(invalidRead)) return batchFailure(ctx, 'FILE_BATCH_INVALID_ARGUMENTS', 'Each read needs a nonempty path, a supported mode, and positive integer ranges. No files were read.')
+  const problems = readProblems(files)
+  if (problems.length === files.length) {
+    return batchFailure(ctx, 'FILE_BATCH_INVALID_ARGUMENTS', `${formatReadProblems(problems)}. No files were read.`, {
+      ...invalidReadMetadata(problems), batchStatus: 'all_failed', succeededCount: 0, failedCount: files.length,
+    })
+  }
+  const invalid = new Set(problems.map(entry => entry.index))
   for (const [index, item] of files.entries()) {
+    if (invalid.has(index)) continue
     const conflict = fullReadRangeFailure(item, ctx, index)
     if (conflict) return conflict
   }
   const limit = getToolOutputLimit(ctx.toolProfile, ctx)
   // Account for each path and wrapper separately; parsed inner JSON is embedded
   // directly, avoiding unbounded double escaping of backslashes and source text.
-  const overhead = envelope(files.map(item => ({ path: String(item.path), success: false, output: null,
-    error: 'FILE_BATCH_REQUIRES_SINGLE_READ', status: 'cancelled' }))).length + files.length * 16
+  const overhead = envelope(files.map(item => ({ path: rowPath(item), success: false, output: null,
+    error: 'FILE_BATCH_REQUIRES_SINGLE_READ', status: 'cancelled' })), 'partial_success',
+    { succeededCount: files.length, failedCount: files.length }).length + files.length * 16
   const allowance = Math.floor((limit - overhead) / files.length)
-  if (allowance < 512) return batchFailure(ctx, 'FILE_BATCH_OUTPUT_BUDGET', 'The shared output budget cannot fit independent file receipts. Use fewer files or increase the output budget; no files were read.')
+  if (allowance < 512) {
+    return readBatchBudgetFailure(ctx, files.map(item => ({ path: rowPath(item), success: false, error: 'FILE_BATCH_OUTPUT_BUDGET' })),
+      'The shared output budget cannot fit independent file receipts. Use fewer files or increase the output budget; no files were read.')
+  }
   const blocked = await preflightFileReadBatch(raw, ctx)
   if (blocked) return blocked
   const budgets = allocateReadBudgets(files, ctx, limit - overhead)
+  const problemsByIndex = new Map(problems.map(entry => [entry.index, entry.problem]))
   const results = await Promise.all(files.map(async (item, index) => {
     const itemAllowance = budgets[index]
     const bounded = boundedToolContext(ctx, itemAllowance)
+    const problem = problemsByIndex.get(index)
+    if (problem !== undefined) return batchFailure(bounded, 'FILE_BATCH_INVALID_ARGUMENTS', `files[${index}]: ${problem}. This item was not read.`)
     readScopes.add(bounded)
     if (ctx.signal?.aborted) return batchFailure(bounded, 'FILE_BATCH_CANCELLED', 'Read cancelled before execution.')
     if (item.mode === 'vision' || item.mode === 'ocr' || Object.hasOwn(IMAGE_MIME_TYPES, path.extname(String(item.path)).toLowerCase())) {
@@ -142,14 +226,20 @@ export async function readFileBatch(raw: unknown, ctx: AgentContext, single: Too
     return result
   }))
   const rows = files.map((item, index) => readRow(item, results[index]))
-  const output = envelope(rows)
+  const succeededCount = results.filter(result => result.success).length
+  const failedCount = results.length - succeededCount
+  const batchStatus = batchStatusOf(succeededCount, results.length)
+  const output = envelope(rows, batchStatus, { succeededCount, failedCount })
   // No text slicing: every successful item's page/identity remains valid JSON.
-  if (output.length > limit) return batchFailure(ctx, 'FILE_BATCH_OUTPUT_BUDGET', 'File receipts exceed the shared output budget. Retry a smaller batch; no files were modified.')
+  if (output.length > limit) {
+    return readBatchBudgetFailure(ctx, rows.map(row => ({ path: row.path, success: row.success, error: row.error })),
+      'File receipts exceed the shared output budget. Retry a smaller batch; no files were modified.')
+  }
   const waiting = results.find(result => result.needsConfirmation || result.status === 'waiting')
   return { success: results.every(result => result.success), output,
     ...(waiting ? { needsConfirmation: true, status: 'waiting' as const, pendingAction: waiting.pendingAction } : {}),
-    metadata: { batch: true, fileMutationApplied: false,
-      files: results.map((result, index) => ({ path: files[index].path, success: result.success, ...result.metadata })) } }
+    metadata: { batch: true, batchStatus, succeededCount, failedCount, fileMutationApplied: false,
+      files: results.map((result, index) => ({ path: rowPath(files[index]), success: result.success, ...result.metadata })) } }
 }
 
 interface WriteTarget { args: Record<string, unknown>; path: string; sourcePath?: string; identity: string; sourceIdentity?: string }
@@ -209,8 +299,9 @@ function prepareWrites(raw: unknown, ctx: AgentContext): { targets: WriteTarget[
       workspaceManager.resolveSafePath(ctx, target)
       const sourcePath = normalized.args.copyFrom ? canonicalFilePathSync(workspaceManager.resolveSafePath(ctx, normalized.args.copyFrom.path)) : undefined
       if (sourcePath) workspaceManager.resolveSafePath(ctx, sourcePath)
+      const isSvgText = path.extname(target).toLowerCase() === '.svg'
       if (normalized.args.trailingNewline && normalized.args.trailingNewline !== 'preserve'
-        && (!(handlerRegistry.getHandler(target) instanceof TextHandler) || typeof normalized.args.data !== 'string'
+        && ((!(handlerRegistry.getHandler(target) instanceof TextHandler) && !isSvgText) || typeof normalized.args.data !== 'string'
           || decodeEditableText(target, Buffer.from(normalized.args.data, 'utf8')) !== normalized.args.data)) {
         return batchFailure(ctx, 'WRITE_INVALID_ARGUMENTS', 'trailingNewline formatting requires an ordinary UTF-8 text string. No files were written.')
       }

@@ -33,7 +33,7 @@ interface IndexedRootSummary {
 function formatRootSummary(item: IndexedRootSummary): string {
   const pathText = JSON.stringify(item.root)
   if (item.fileCount == null || item.nodeCount == null) {
-    return `- ${pathText}（已建索引，可直接查询）`
+    return `- ${pathText}（检测到索引，可调用查询；存在不证明最新或完整）`
   }
   const stateLabel = item.state ? `状态: ${item.state}${item.stale ? '/已过期' : ''}` : ''
   const counts = `${item.fileCount} 文件 / ${item.nodeCount} 符号${item.edgeCount != null ? ` / ${item.edgeCount} 关系` : ''}`
@@ -107,14 +107,14 @@ export async function prepareCodegraphRequestContext(ctx: AgentContext): Promise
       ? '单索引工作区可直接省略 path 参数；多工作区查询时传对应绝对 path。'
       : '存在多个已索引工作区，查询时请传入目标项目的绝对 path。'
     return `${BLOCK_HEADER}\n`
-      + '当前工作区代码图索引已就绪，可直接调用 codegraph 查询（无需先跑 status）：\n'
+      + '当前工作区代码图索引已就绪，可直接调用 codegraph 查询（无需先跑 status）；索引仅用于定位，关键结论须回源码核对，索引存在不证明最新或完整：\n'
       + summaries.map(formatRootSummary).join('\n')
       + `\n${pathHint}\n`
-      + '【必须优先使用 codegraph 的场景】\n'
+      + '【优先使用 codegraph 定位的场景】\n'
       + '- 查符号定义与调用链：定位函数/类/接口定义、查「谁调用了 X」「X 调用了谁」时，必须先用 codegraph search/callers/callees，不要用 grep 搜符号名。\n'
       + '- 跨文件重构与改接口：修改公共函数、类型、接口或 IPC 契约前，先跑 codegraph impact 或 callers 评估影响面。\n'
       + '- 架构梳理与大项目调研：先读适用且尚未提供的 AGENTS.md/入口说明，再用 codegraph files/search 定位模块与入口，不要用 list_files 递归或全仓 grep 逐层扫目录。\n'
-      + '【边界与降级】纯文本、报错文案、注释与配置检索仍用 grep；定位到目标后用 read_file 核对当前源码。若索引报 partial/failed/stale 或查询无结果，再回退 grep/read_file，不循环重试。不要仅为调研自动重建索引（index 仅在用户明确要求时调用）；普通聊天或与代码无关的任务无需调用。'
+      + '【边界与降级】纯文本、报错文案、注释与配置检索用 grep；定位结果不足以支撑结论时用 read_file 核对当前源码。若索引报 partial/failed/stale 或查询无结果，回退 grep/read_file，不循环重试。不要仅为调研自动重建索引（index 仅在用户明确要求时调用）；普通聊天或与代码无关的任务无需调用。'
   } catch { return '' }
 }
 
@@ -168,8 +168,8 @@ export function buildCodegraphPromptBlock(
 
   const scope =
     indexedRoots.length === 1
-      ? `当前工作区（${indexedRoots[0]}）已建好代码图索引`
-      : `以下工作区已建好代码图索引：\n${indexedRoots.map((p) => `  - ${p}`).join('\n')}`
+      ? `当前工作区（${indexedRoots[0]}）检测到代码图索引（仅用于定位，不证明最新或完整）`
+      : `以下工作区检测到代码图索引（仅用于定位，不证明最新或完整）：\n${indexedRoots.map((p) => `  - ${p}`).join('\n')}`
 
   const defaultScope = primaryRoot ? `\n不传 path 时默认查询：${primaryRoot}` : ''
 
@@ -180,8 +180,8 @@ ${BLOCK_HEADER}
 
 ${scope}。${defaultScope}
 
-**这是已落库的结构化符号/调用关系数据，比在文件里逐字搜索更快也更准。**
-遇到下列问题时，必须先查代码图，不要一上来就 grep / 通读文件：
+索引仅用于定位符号与调用关系，关键结论须回源码核对；它不证明最新或完整。
+遇到下列定位问题时，先查代码图定位，再 read_file 核对当前源码，不要一上来就 grep / 通读文件：
 
 | 你想知道 | 用哪个 action |
 | --- | --- |
@@ -196,8 +196,8 @@ ${scope}。${defaultScope}
 - 一次调用只传一个 \`action\`，符号名放 \`query\`；\`callers\`/\`callees\` 已返回节点 ID 时，
   后续可直接传 \`nodeId\` 跳过再次搜索。
 - **改代码前先 \`impact\`**：确认改动波及面，再决定要不要连带修改调用方。
-- 代码图是静态索引，可能落后于刚写入的文件；若结果与当前文件明显不符，
-  用 \`grep\`/\`smart_read\` 交叉验证，而不是直接相信索引。
+- 代码图是静态索引，可能落后于刚写入的文件；关键结论一律回源码核对，
+  若结果与当前文件明显不符，用 \`grep\`/\`smart_read\` 交叉验证，不直接相信索引。
 - 纯文本检索（找字符串常量、报错信息、注释）仍用 \`grep\`，代码图不擅长这类查询。
 - 索引缺失时才用 \`action=index\` 建，且**仅在用户明确要求时**调用。
 `

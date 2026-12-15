@@ -2,9 +2,9 @@ import { randomUUID } from 'node:crypto'
 import type { Row, Transaction } from '@libsql/client'
 import type { ExecutionOwner, ExecutionOwners } from './execution-owner.js'
 import { CollaborationError, type CollaborationBinding, type CollaborationParticipant, type CollaborationReceipt,
-  type CollaborationRootScope } from './types.js'
-import { assertControllerRoot, authenticatedControllerOrigin, controllerDigest, controllerInvocation, controllerSender,
-  type ControllerSubject } from './controller-origin.js'
+  type CollaborationRootScope, type ControllerAttachment } from './types.js'
+import { assertControllerRoot, authenticatedControllerOrigin, canonicalizeControllerAttachments, controllerInvocation, controllerPayload, controllerSender,
+  MAX_CONTROLLER_ATTACHMENTS_BYTES, type ControllerSubject } from './controller-origin.js'
 import { collaborationReceipt, projectCollaborationReceipts } from './receipt-projection.js'
 
 const scope = (b: CollaborationRootScope) => [b.tenantId, b.rootRunId, b.rootAttemptId]
@@ -109,11 +109,15 @@ export class CollaborationController {
       return receipt
     })
   }
-  async send(b: CollaborationRootScope, subject: ControllerSubject, input: { recipientParticipantId: string; recipientInvocationRunId: string; message: string; requestKey: string }): Promise<CollaborationReceipt> {
+  async send(b: CollaborationRootScope, subject: ControllerSubject, input: { recipientParticipantId: string; recipientInvocationRunId: string; message: string; requestKey: string; attachments?: ControllerAttachment[] }): Promise<CollaborationReceipt> {
     this.validate(b, subject); id(input.recipientParticipantId, 'recipientParticipantId'); id(input.recipientInvocationRunId, 'recipientInvocationRunId'); id(input.requestKey, 'requestKey')
-    if (typeof input.message !== 'string' || !input.message.trim()) fail('invalid', 'Message body must not be empty')
-    const bytes = Buffer.byteLength(input.message)
-    if (bytes > 32 * 1024) fail('too_large', 'Message exceeds the 32 KiB queue limit')
+    const attachments = canonicalizeControllerAttachments(input.attachments)
+    if (typeof input.message !== 'string' || (!input.message.trim() && !attachments?.length)) fail('invalid', 'Message body must not be empty')
+    const messageBytes = Buffer.byteLength(input.message, 'utf8')
+    if (messageBytes > 32 * 1024) fail('too_large', 'Message exceeds the 32 KiB queue limit')
+    const payload = controllerPayload(input.message, attachments)
+    if (payload.attachmentsJson && Buffer.byteLength(payload.attachmentsJson, 'utf8') > MAX_CONTROLLER_ATTACHMENTS_BYTES)
+      fail('too_large', 'Attachments exceed the 16 KiB limit')
     // Resolve only an existing owner; a controller never admits or restarts a child.
     const { owner, binding } = this.live(b, input.recipientParticipantId)
     await this.store.prepare()
@@ -129,6 +133,7 @@ export class CollaborationController {
       if (existing) {
         const origin = await authenticatedControllerOrigin(tx, b, existing)
         if (existing.recipient_participant_id !== input.recipientParticipantId || existing.body !== input.message
+          || (existing.attachments_json ?? null) !== payload.attachmentsJson || existing.payload_hash !== payload.hash
           || origin?.recipient_invocation_id !== input.recipientInvocationRunId) fail('conflict', 'Request key was already accepted differently')
         this.owners.assertControllerRecipient(owner, input.recipientParticipantId, input.recipientInvocationRunId)
         const receipt = (await projectCollaborationReceipts(tx, b, [existing]))[0]
@@ -136,6 +141,7 @@ export class CollaborationController {
       }
       const recipient = await this.recipient(tx, binding, owner, input.recipientParticipantId)
       if (recipient.invocationRunId !== input.recipientInvocationRunId) fail('conflict', 'Recipient invocation changed; refresh the selected child before sending')
+      if (attachments?.length && recipient.kind !== 'root') fail('invalid', 'Attachments are only supported for root user controller messages')
       await this.store.assertRecipientInputOpen(tx, b, recipient.participantId, recipient.invocationRunId)
       const count = (await tx.execute({ sql: `SELECT count(*) AS n FROM collaboration_messages m
         WHERE m.tenant_id=? AND m.root_run_id=? AND m.root_attempt_id=? AND m.recipient_participant_id=? AND m.state='queued'
@@ -143,14 +149,16 @@ export class CollaborationController {
         AND NOT EXISTS (SELECT 1 FROM collaboration_jsonl_deliveries d WHERE d.tenant_id=m.tenant_id AND d.root_run_id=m.root_run_id AND d.root_attempt_id=m.root_attempt_id AND d.message_id=m.message_id AND d.state IN ('integrated','suppressed'))`,
         args: [...scope(b), input.recipientParticipantId] })).rows[0]
       if (Number(count.n) >= 1024) fail('full', 'Recipient queue is full; no message was accepted')
-      const messageId = randomUUID(), now = Date.now(), hash = controllerDigest(input.message)
+      const messageId = randomUUID(), now = Date.now()
       const row = (await tx.execute({ sql: `INSERT INTO collaboration_messages
-        (tenant_id,root_run_id,root_attempt_id,message_id,sender_participant_id,sender_invocation_run_id,recipient_participant_id,request_key,payload_hash,payload_bytes,body,accepted_at,state)
-        VALUES(?,?,?,?,?,?,?,?,?,?,?,?,'queued') RETURNING *`, args: [...scope(b), messageId, controllerSender(subject), controllerInvocation(b, subject),
-          input.recipientParticipantId, input.requestKey, hash, bytes, input.message, now] })).rows[0]
-      await tx.execute({ sql: `INSERT INTO collaboration_controller_origins VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+        (tenant_id,root_run_id,root_attempt_id,message_id,sender_participant_id,sender_invocation_run_id,recipient_participant_id,request_key,payload_hash,payload_bytes,body,attachments_json,accepted_at,state)
+        VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,'queued') RETURNING *`, args: [...scope(b), messageId, controllerSender(subject), controllerInvocation(b, subject),
+          input.recipientParticipantId, input.requestKey, payload.hash, payload.bytes, input.message, payload.attachmentsJson, now] })).rows[0]
+      await tx.execute({ sql: `INSERT INTO collaboration_controller_origins
+        (tenant_id,root_run_id,root_attempt_id,message_id,subject_key,subject_kind,auth_method,root_session_id,generation,sender_id,sender_invocation_id,request_key,recipient_participant_id,recipient_invocation_id,payload_hash,payload_bytes,payload_body,attachments_json,accepted_at)
+        VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
         args: [...scope(b), messageId, subject.key, subject.kind, subject.method, b.rootSessionId, binding.generation,
-          controllerSender(subject), controllerInvocation(b, subject), input.requestKey, input.recipientParticipantId, recipient.invocationRunId, hash, bytes, input.message, now] })
+          controllerSender(subject), controllerInvocation(b, subject), input.requestKey, input.recipientParticipantId, recipient.invocationRunId, payload.hash, payload.bytes, input.message, payload.attachmentsJson, now] })
       this.owners.assertControllerRecipient(owner, input.recipientParticipantId, recipient.invocationRunId)
       await tx.commit()
       this.store.notifyInput(b, recipient.participantId)

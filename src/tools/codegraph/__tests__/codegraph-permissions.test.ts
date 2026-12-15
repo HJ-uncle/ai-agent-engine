@@ -76,8 +76,8 @@ describe('research codegraph authorization with the installed SDK', () => {
     } finally { writer.close() }
   }, 40_000)
 
-  it.each(['safe', 'full-access'] as const)('rejects absolute, traversal and junction escapes before SDK access in %s mode', async mode => {
-    setSecurityMode(ctx.tenantId, ctx.sessionId, mode)
+  it('rejects absolute, traversal and junction escapes before SDK access in safe mode', async () => {
+    setSecurityMode(ctx.tenantId, ctx.sessionId, 'safe')
     const sdk = await loadCodeGraph(), probe = vi.spyOn(sdk, 'isInitialized')
     fs.symlinkSync(outside, path.join(authorized, 'linked'), process.platform === 'win32' ? 'junction' : 'dir')
     for (const target of [outside, '../outside', 'linked']) {
@@ -138,5 +138,15 @@ describe('research codegraph authorization with the installed SDK', () => {
       finally { vi.mocked(fs.promises.open).mockRestore(); fs.writeFileSync(wal, original) }
       expect(probe).not.toHaveBeenCalled()
     } finally { source.close() }
+  })
+
+  it('allows readonly status queries on outside paths in standard mode while still rejecting index', async () => {
+    setSecurityMode(ctx.tenantId, ctx.sessionId, 'standard')
+    const statusResult = await codegraphTool.execute({ action: 'status', path: outside }, ctx)
+    expect(statusResult.success).toBe(true)
+    expect(statusResult.output).toContain('尚无 codegraph 索引')
+    const indexResult = await codegraphTool.execute({ action: 'index', path: outside }, ctx)
+    expect(indexResult.success).toBe(false)
+    expect(indexResult.output).toMatch(/outside any bound workspace|创建索引仅支持/)
   })
 })

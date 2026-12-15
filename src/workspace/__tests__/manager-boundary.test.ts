@@ -177,4 +177,36 @@ describe('WorkspaceManager boundary validation', () => {
       if (oldAllowed === undefined) delete process.env.AETHER_ALLOWED_WORKSPACE_ROOTS; else process.env.AETHER_ALLOWED_WORKSPACE_ROOTS = oldAllowed
     }
   })
+
+  it('resolveBoundWorkspacePath enforces bound workspaces across modes, multi-workspace, scratch and symlinks', () => {
+    const f = fixture()
+    const primary = path.join(f.allowed, 'primary')
+    const secondary = path.join(f.allowed, 'secondary')
+    const outside = f.outside
+    fs.mkdirSync(path.join(primary, 'real'), { recursive: true })
+    fs.mkdirSync(secondary, { recursive: true })
+    fs.mkdirSync(outside, { recursive: true })
+    const manager = new WorkspaceManager(f.privateRoot)
+    const ctx = { tenantId: 'default', sessionId: 'bound-path-session', cwd: primary, projectRoot: primary, workspacePaths: [primary, secondary] }
+    manager.bind(ctx, primary)
+    setSecurityMode(ctx.tenantId, ctx.sessionId, 'full-access')
+    try {
+      // Non-safe mode: resolveSafePath allows outside, but resolveBoundWorkspacePath rejects it
+      expect(manager.resolveSafePath(ctx, path.join(outside, 'ext.txt'))).toBe(path.join(outside, 'ext.txt'))
+      expect(() => manager.resolveBoundWorkspacePath(ctx, path.join(outside, 'ext.txt'))).toThrow(/outside any bound workspace/)
+      // Multi-workspace: secondary bound root is allowed
+      expect(manager.resolveBoundWorkspacePath(ctx, path.join(secondary, 'doc.png'))).toBe(path.join(secondary, 'doc.png'))
+      // Scratch option: allowed by default, rejected when allowScratch is false
+      const scratchFile = path.join(manager.getScratchDirectory(ctx), 'draft.txt')
+      expect(manager.resolveBoundWorkspacePath(ctx, scratchFile)).toBe(scratchFile)
+      expect(() => manager.resolveBoundWorkspacePath(ctx, scratchFile, { allowScratch: false })).toThrow(/outside any bound workspace/)
+      // Internal symlink: allowed by default, rejected when forbidSymlinkComponents is true
+      const linkDir = path.join(primary, 'linked')
+      fs.symlinkSync(path.join(primary, 'real'), linkDir, process.platform === 'win32' ? 'junction' : 'dir')
+      expect(manager.resolveBoundWorkspacePath(ctx, path.join(linkDir, 'a.txt'))).toBe(path.join(linkDir, 'a.txt'))
+      expect(() => manager.resolveBoundWorkspacePath(ctx, path.join(linkDir, 'a.txt'), { forbidSymlinkComponents: true })).toThrow(/symbolic link/)
+    } finally {
+      clearSecurityMode(ctx.tenantId, ctx.sessionId)
+    }
+  })
 })

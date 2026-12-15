@@ -358,14 +358,22 @@ describe('Work session toolkit admission', () => {
     expect(listed.data).toContainEqual(expect.objectContaining({ id: 'builtin:developer', readOnly: true }))
     const first = await chat('builtin-developer', { agentId: 'builtin:developer', toolkits: [] })
     expect(first.body).toContain('TOOLKIT_MODEL_RESULT')
-    expect(JSON.parse(modelInputs.at(-1)!).systemPrompt).toContain('你是 Aether 的开发助手')
+    expect(JSON.parse(modelInputs.at(-1)!).systemPrompt).toContain('你是 Aether 的 Aether Code')
     expect(offered.at(-1)).toContain('write_file')
     expect(offered.at(-1)).not.toContain('agent_create')
     const binding = await (await fetch(baseUrl + '/sessions/builtin-developer/binding')).json() as { data: { started: boolean; agentId: string; agent: { id: string } } }
-    expect(binding.data).toMatchObject({ started: true, agentId: 'builtin:developer', agent: { id: 'builtin:developer', name: '开发助手' } })
-    const continued = await chat('builtin-developer', { agentId: null, toolkits: [] })
+    expect(binding.data).toMatchObject({ started: true, agentId: 'builtin:developer', agent: { id: 'builtin:developer', name: 'Aether Code' } })
+    const continued = await chat('builtin-developer', { toolkits: [] })
     expect(continued.body).toContain('TOOLKIT_MODEL_RESULT')
-    expect(JSON.parse(modelInputs.at(-1)!).systemPrompt).toContain('你是 Aether 的开发助手')
+    expect(JSON.parse(modelInputs.at(-1)!).systemPrompt).toContain('你是 Aether 的 Aether Code')
+    const switchedToWork = await chat('builtin-developer', { agentId: '', toolkits: [] })
+    expect(switchedToWork.body).toContain('TOOLKIT_MODEL_RESULT')
+    expect(JSON.parse(modelInputs.at(-1)!).systemPrompt).not.toContain('你是 Aether 的 Aether Code')
+    const afterWorkBinding = await (await fetch(baseUrl + '/sessions/builtin-developer/binding')).json() as { data: { started: boolean; agentId: string | null } }
+    expect(afterWorkBinding.data).toMatchObject({ started: true, agentId: null })
+    const switchedBack = await chat('builtin-developer', { agentId: 'builtin:developer', toolkits: [] })
+    expect(switchedBack.body).toContain('TOOLKIT_MODEL_RESULT')
+    expect(JSON.parse(modelInputs.at(-1)!).systemPrompt).toContain('你是 Aether 的 Aether Code')
     const tools = await (await fetch(baseUrl + '/toolkits?sessionId=builtin-developer')).json() as { data: { toolkits: Array<{ available: boolean; reason?: string }> } }
     expect(tools.data.toolkits.every(toolkit => toolkit.reason !== '绑定的 Agent 已不可用，请重新选择')).toBe(true)
     const { CronService } = await import('../../../../scheduler/cron-service.js')
@@ -382,7 +390,7 @@ describe('Work session toolkit admission', () => {
     const inlineAgent = { name: 'Fixture inline Agent', systemPrompt: 'FIXTURE_INLINE_IDENTITY' }
     const { tenantConfigStore } = await import('../../../../storage/sqlite/tenant-config.js')
     await tenantConfigStore.set(identityTenant, 'default_identity', tenantIdentity)
-    const developerIdentity = 'Aether 的开发助手'
+    const developerIdentity = 'Aether 的 Aether Code'
     const ask = async (sessionId: string, fields: Record<string, unknown>) => {
       const modelCalls = modelInputs.length
       const response = await chat(sessionId, fields, 'general', identityTenant)

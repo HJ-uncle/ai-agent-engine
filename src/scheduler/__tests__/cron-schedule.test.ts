@@ -4,6 +4,16 @@ import {normalizeCronSchedule,normalizeCronConfiguration,nextOccurrence,previewC
 const at=(value:string)=>Date.parse(value)
 const iso=(value:number|null)=>value===null?null:new Date(value).toISOString()
 describe('Cron schedule normalization and UTC occurrence calculation',()=>{
+  it('normalizes and previews once schedule with a single future occurrence',()=>{
+    const runAt=at('2026-10-13T10:00:00Z')
+    const schedule=normalizeCronSchedule({kind:'once',runAt,timeZone:'Asia/Shanghai'})
+    expect(schedule).toEqual({kind:'once',runAt,timeZone:'Asia/Shanghai'})
+    const preview=previewCronSchedule(schedule,at('2026-10-13T09:00:00Z'),3)
+    expect(preview.nextRunAt).toBe(runAt)
+    expect(preview.occurrences).toEqual([runAt])
+    expect(preview.summary).toContain('仅一次')
+    expect(nextOccurrence(schedule,runAt)).toBeNull()
+  })
   it('keeps an anchored 90 minute interval instead of resetting on each tick',()=>{
     const schedule=normalizeCronSchedule({kind:'interval',everyMinutes:90,anchorAt:at('2026-10-13T09:00:35Z')})
     expect(schedule).toEqual({kind:'interval',everyMinutes:90,anchorAt:at('2026-10-13T09:00:00Z')})

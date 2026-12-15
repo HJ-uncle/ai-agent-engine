@@ -10,9 +10,115 @@ import { describeFileBytes, formatWriteReceipt } from './write-receipt.js'
 interface TextEdit { oldText: string; newText: string }
 interface EditFileArgs { path: string; expectedHash: string; edits: TextEdit[] }
 
+interface NormalizedTextIndex {
+  normalized: string
+  starts: number[]
+  ends: number[]
+}
+
+function normalizeLineEndings(text: string): string {
+  return text.replace(/\r\n?/g, '\n')
+}
+
+function buildNormalizedIndex(text: string): NormalizedTextIndex {
+  let normalized = ''
+  const starts: number[] = []
+  const ends: number[] = []
+  for (let i = 0; i < text.length;) {
+    if (text[i] === '\r' && text[i + 1] === '\n') {
+      normalized += '\n'
+      starts.push(i)
+      ends.push(i + 2)
+      i += 2
+    } else {
+      normalized += text[i] === '\r' ? '\n' : text[i]
+      starts.push(i)
+      ends.push(i + 1)
+      i += 1
+    }
+  }
+  return { normalized, starts, ends }
+}
+
+function detectPreferredLineEnding(text: string): '\r\n' | '\n' | null {
+  let crlf = 0
+  let lf = 0
+  for (let i = 0; i < text.length; i++) {
+    if (text[i] === '\r' && text[i + 1] === '\n') {
+      crlf++
+      i++
+    } else if (text[i] === '\n') {
+      lf++
+    }
+  }
+  if (crlf === 0 && lf === 0) return null
+  if (crlf > 0 && lf === 0) return '\r\n'
+  if (lf > 0 && crlf === 0) return '\n'
+  return crlf >= lf ? '\r\n' : '\n'
+}
+
+function applyLineEndingStyle(text: string, lineEnding: '\r\n' | '\n' | null): string {
+  if (!lineEnding || !/[\r\n]/.test(text)) return text
+  const normalized = normalizeLineEndings(text)
+  return lineEnding === '\r\n' ? normalized.replace(/\n/g, '\r\n') : normalized
+}
+
 function failure(code: string, message: string, metadata: Record<string, unknown> = {}): ToolResult {
   return { success: false, output: `${code}: ${message}`, error: code,
     metadata: { code, fileMutationApplied: false, ...metadata } }
+}
+
+interface NoMatchDiagnostics {
+  firstLine: string
+  candidateLines: number[]
+  whitespaceOnlyDifference: boolean
+  lineEndingNormalizedMatch: boolean
+}
+
+/** 1-based line number of a character offset in the original text. */
+function lineNumberAt(text: string, offset: number): number {
+  let line = 1
+  for (let i = 0; i < offset; i++) {
+    if (text[i] === '\n' || (text[i] === '\r' && text[i + 1] !== '\n')) line++
+  }
+  return line
+}
+
+function collectLineNumbers(haystack: string, needle: string, max = 5): number[] {
+  if (!needle) return []
+  const lines: number[] = []
+  for (let at = haystack.indexOf(needle); at >= 0 && lines.length < max; at = haystack.indexOf(needle, at + 1)) {
+    lines.push(lineNumberAt(haystack, at))
+  }
+  return lines
+}
+
+const collapseHorizontalWhitespace = (text: string) =>
+  normalizeLineEndings(text).replace(/[ \t]+/g, ' ').replace(/ *\n */g, '\n')
+
+/** Lightweight evidence so a model can correct a failed oldText in one retry instead of re-reading everything. */
+function diagnoseNoMatch(original: string, oldText: string): { diagnostics: NoMatchDiagnostics; summary: string } {
+  const firstLineRaw = oldText.split(/\r\n|\r|\n/).find(line => line.trim().length > 0) ?? ''
+  const firstLine = firstLineRaw.trim().slice(0, 120)
+  const exactLines = collectLineNumbers(original, firstLineRaw)
+  const trimmedLines = exactLines.length ? exactLines : collectLineNumbers(original, firstLine)
+  const whitespaceOnlyDifference = Boolean(firstLine) && collapseHorizontalWhitespace(original).includes(collapseHorizontalWhitespace(oldText))
+  const lineEndingNormalizedMatch = /[\r\n]/.test(oldText) && normalizeLineEndings(original).includes(normalizeLineEndings(oldText))
+  const diagnostics: NoMatchDiagnostics = {
+    firstLine,
+    candidateLines: (trimmedLines.length ? trimmedLines : exactLines).slice(0, 5),
+    whitespaceOnlyDifference,
+    lineEndingNormalizedMatch,
+  }
+  const hints: string[] = []
+  if (diagnostics.candidateLines.length) {
+    hints.push(`first non-empty line"${firstLine}" occurs at line(s) ${diagnostics.candidateLines.join(', ')}; check the surrounding lines included in oldText`)
+  } else if (firstLine) {
+    hints.push(`first non-empty line "${firstLine}" does not occur in the original file`)
+  }
+  if (whitespaceOnlyDifference) hints.push('content matches only after whitespace/indentation normalization; check spaces, tabs or blank lines')
+  else if (lineEndingNormalizedMatch) hints.push('content differs only in line endings (CRLF/LF)')
+  return { diagnostics, summary: hints.length ? ` (${hints.join('; ')})` : '' }
 }
 
 function validArgs(value: unknown): value is EditFileArgs {
@@ -67,12 +173,41 @@ export const editFileTool: Tool = {
         if (original === null) return failure('EDIT_NOT_TEXT', 'The file must be valid UTF-8 text, without binary content.')
 
         const matches: Array<{ start: number; end: number; newText: string; index: number }> = []
+        let normalizedIndex: NormalizedTextIndex | null = null
         for (const [index, edit] of args.edits.entries()) {
           const start = original.indexOf(edit.oldText)
-          if (start < 0) return failure('EDIT_NO_MATCH', `edits[${index}].oldText does not occur in the original file.`, { editIndex: index })
-          // Search from the next character, not the end, so overlapping duplicate matches are ambiguous too.
-          if (original.indexOf(edit.oldText, start + 1) >= 0) return failure('EDIT_AMBIGUOUS_MATCH', `edits[${index}].oldText occurs more than once; supply a larger unique context.`, { editIndex: index })
-          matches.push({ start, end: start + edit.oldText.length, newText: edit.newText, index })
+          if (start >= 0) {
+            // Search from the next character, not the end, so overlapping duplicate matches are ambiguous too.
+            if (original.indexOf(edit.oldText, start + 1) >= 0) return failure('EDIT_AMBIGUOUS_MATCH', `edits[${index}].oldText occurs more than once; supply a larger unique context.`, { editIndex: index })
+            matches.push({ start, end: start + edit.oldText.length, newText: edit.newText, index })
+            continue
+          }
+          // Fallback: normalize CRLF/LF when exact matching fails on multiline edits so
+          // models reading LF-normalized numbered display can still edit CRLF/mixed files safely.
+          if (/[\r\n]/.test(edit.oldText)) {
+            normalizedIndex ??= buildNormalizedIndex(original)
+            const normOldText = normalizeLineEndings(edit.oldText)
+            const normStart = normalizedIndex.normalized.indexOf(normOldText)
+            if (normStart >= 0) {
+              if (normalizedIndex.normalized.indexOf(normOldText, normStart + 1) >= 0) {
+                return failure(
+                  'EDIT_AMBIGUOUS_MATCH',
+                  `edits[${index}].oldText only matches when line endings (CRLF/LF) are normalized, and occurs more than once; supply a larger unique context or exact line endings.`,
+                  { editIndex: index, lineEndingMismatch: true },
+                )
+              }
+              const origStart = normalizedIndex.starts[normStart]
+              const origEnd = normalizedIndex.ends[normStart + normOldText.length - 1]
+              const matchedOriginal = original.slice(origStart, origEnd)
+              const adaptedNewText = applyLineEndingStyle(edit.newText, detectPreferredLineEnding(matchedOriginal))
+              matches.push({ start: origStart, end: origEnd, newText: adaptedNewText, index })
+              continue
+            }
+          }
+          const { diagnostics, summary } = diagnoseNoMatch(original, edit.oldText)
+          return failure('EDIT_NO_MATCH', `edits[${index}].oldText does not occur in the original file.${summary}`, {
+            editIndex: index, diagnostics,
+          })
         }
         matches.sort((a, b) => a.start - b.start)
         for (let index = 1; index < matches.length; index++) {

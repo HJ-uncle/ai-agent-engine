@@ -27,12 +27,13 @@ import { openReadonlyCodegraphSnapshot, requiresReadonlyCodegraph } from './code
  */
 
 /** Reads inherit the live parent's effective path policy; indexing stays bound. */
-function authorizedProject(rawPath: string | undefined, ctx: AgentContext, scope: ReturnType<typeof captureSubagentWorkspace>): string {
+function authorizedProject(rawPath: string | undefined, ctx: AgentContext, scope: ReturnType<typeof captureSubagentWorkspace>, action?: string): string {
   const inherits = workspaceManager.hasInheritedReadScope(ctx) && requiresReadonlyCodegraph()
-  const root = inherits
-    ? workspaceManager.resolveReadPathForSnapshot(ctx, scope.snapshot, rawPath ?? '.')
-    : workspaceManager.resolveSafePathForSnapshot(ctx, scope.snapshot, rawPath ?? '.')
-  if (!inherits && !scope.roots.some(allowed => workspaceContains(allowed, root))) throw new Error('Codegraph path is outside the authorized workspace')
+  const root = action === 'index'
+    ? workspaceManager.resolveBoundWorkspacePathForSnapshot(ctx, scope.snapshot, rawPath ?? '.')
+    : inherits
+      ? workspaceManager.resolveReadPathForSnapshot(ctx, scope.snapshot, rawPath ?? '.')
+      : workspaceManager.resolveSafePathForSnapshot(ctx, scope.snapshot, rawPath ?? '.')
   if (!workspaceContains(root, projectDataPath(root))) throw new Error('Codegraph index directory is outside the authorized project')
   for (const name of ['codegraph.db', 'codegraph.db-wal', 'codegraph.db-shm', 'codegraph.db-journal']) {
     if (!workspaceContains(root, projectDataPath(root, name))) throw new Error('Codegraph index file is outside the authorized project')
@@ -147,20 +148,20 @@ export const codegraphTool: Tool = {
     try {
       const workspace = captureSubagentWorkspace(ctx)
       const resolveTargetRoot = (cgModule?: { isInitialized: (root: string) => boolean }): string => {
-        const primary = authorizedProject(args.path, ctx, workspace)
+        const primary = authorizedProject(args.path, ctx, workspace, action)
         if (args.path || action === 'index' || !cgModule || cgModule.isInitialized(primary)) return primary
         const indexed = workspace.roots.flatMap(candidate => {
           try {
-            const resolved = authorizedProject(candidate, ctx, workspace)
+            const resolved = authorizedProject(candidate, ctx, workspace, action)
             return cgModule.isInitialized(resolved) ? [resolved] : []
           } catch { return [] }
         })
         return indexed.length === 1 ? indexed[0] : primary
       }
-      let root = authorizedProject(args.path, ctx, workspace)
+      let root = authorizedProject(args.path, ctx, workspace, action)
       const assertCurrent = () => {
         workspace.assertCurrent()
-        if (authorizedProject(args.path ?? root, ctx, workspace) !== root) throw new Error('Codegraph project changed during query')
+        if (authorizedProject(args.path ?? root, ctx, workspace, action) !== root) throw new Error('Codegraph project changed during query')
       }
       try {
       assertCurrent()

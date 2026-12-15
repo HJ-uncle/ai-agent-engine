@@ -124,12 +124,15 @@ export function loadProjectInstructions(options: ProjectInstructionOptions = {})
   const canonicalExists = fs.existsSync(canonicalProject)
   // `.ae/AE.md` is Aether's project-local canonical document. It is an
   // additional project layer, not a reason to discard root AGENTS.md or a
-  // nested override. When the canonical file exists (even if empty), legacy
-  // root-level AE.md is not revived; migration remains deterministic.
+  // nested override. When the canonical file has content, legacy root-level
+  // AE.md is not revived; when it exists but is empty, it carries no
+  // instructions and root AE.md remains a valid fallback.
   if (canonicalExists) {
     const canonical = selectInstruction(path.dirname(canonicalProject), ['AE.override.md', 'AE.md'])
     if (canonical) selected.push({ file: canonical.file, scope: 'project', directory: path.dirname(canonical.file), content: canonical.content })
-    const rootNames = names.filter(name => name !== 'AE.override.md' && name !== 'AE.md')
+    // An existing but empty `.ae/AE.md` carries no instructions; keep the
+    // canonical layer alive without hiding a root-level AE.md fallback.
+    const rootNames = canonical ? names.filter(name => name !== 'AE.override.md' && name !== 'AE.md') : names
     const rootSelection = selectInstruction(projectRoot, rootNames)
     if (rootSelection) selected.push({ ...rootSelection, scope: 'project', directory: projectRoot })
   } else {

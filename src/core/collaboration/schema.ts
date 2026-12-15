@@ -43,10 +43,14 @@ export function ensureCollaborationSchema(db: Client): Promise<void> {
         sender_participant_id TEXT NOT NULL, sender_invocation_run_id TEXT NOT NULL,
         recipient_participant_id TEXT NOT NULL, request_key TEXT NOT NULL,
         payload_hash TEXT NOT NULL, payload_bytes INTEGER NOT NULL, body TEXT NOT NULL,
+        attachments_json TEXT,
         accepted_at INTEGER NOT NULL, state TEXT NOT NULL CHECK(state IN ('queued','rejected','interrupted')),
         reason TEXT,
         UNIQUE(tenant_id,root_run_id,root_attempt_id,message_id),
         UNIQUE(tenant_id,root_run_id,root_attempt_id,sender_participant_id,sender_invocation_run_id,request_key))`)
+      const msgColumns = await db.execute('PRAGMA table_info(collaboration_messages)')
+      if (!msgColumns.rows.some(row => row.name === 'attachments_json'))
+        await db.execute('ALTER TABLE collaboration_messages ADD COLUMN attachments_json TEXT')
       await db.execute(`CREATE INDEX IF NOT EXISTS collaboration_messages_recipient
         ON collaboration_messages(tenant_id,root_run_id,root_attempt_id,recipient_participant_id,seq)`)
       await db.execute(`CREATE TABLE IF NOT EXISTS collaboration_metadata (

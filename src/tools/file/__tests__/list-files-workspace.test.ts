@@ -108,9 +108,24 @@ it('preserves permission errors on the private root and a missing descendant dur
   // Portable fault injection: chmod does not remove directory access on Windows or as root.
   const listing = vi.spyOn(await import('../bounded-listing.js'), 'listDirectoryEntries')
   try {
-    for (const [code, entry] of [['EACCES', scratch], ['ENOENT', path.join(scratch, 'vanished')]]) {
+    for (const [code, entry, expected] of [['EACCES', scratch, 'PERMISSION_DENIED'], ['ENOENT', path.join(scratch, 'vanished'), 'DIRECTORY_NOT_FOUND']] as const) {
       listing.mockRejectedValueOnce(Object.assign(new Error(`${code}: ${entry}`), { code, syscall: 'opendir', path: entry }))
-      expect(await tool.execute({ recursive: true }, ctx)).toMatchObject({ success: false, output: `${code}: ${entry}` })
+      expect(await tool.execute({ recursive: true }, ctx)).toMatchObject({ success: false, error: expected, output: `${code}: ${entry}`, metadata: { code: expected } })
     }
+    listing.mockRejectedValueOnce(Object.assign(new Error('EIO: synthetic'), { code: 'EIO' }))
+    expect(await tool.execute({ recursive: true }, ctx)).toMatchObject({ success: false, error: 'LIST_FILES_FAILED', metadata: { code: 'LIST_FILES_FAILED' } })
   } finally { listing.mockRestore() }
+})
+
+it('labels each workspace root when listing multiple roots by default', async () => {
+  const ctx = context('multi-root'), project = path.join(dir, 'multi-project'), scratch = manager.getScratchDirectory(ctx)
+  fs.mkdirSync(project); fs.writeFileSync(path.join(project, 'public.txt'), '')
+  fs.mkdirSync(scratch, { recursive: true }); fs.writeFileSync(path.join(scratch, 'private.txt'), '')
+  manager.bind(ctx, project)
+  const result = await tool.execute({}, ctx)
+  expect(result.success, result.output).toBe(true)
+  expect(result.output).toContain('public.txt')
+  expect(result.output).toContain('private.txt')
+  expect(result.output).toContain(project + ':')
+  expect(result.output).toContain(scratch + ':')
 })

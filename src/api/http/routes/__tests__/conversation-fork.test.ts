@@ -200,12 +200,6 @@ describe.each(['jsonl', 'sqlite'] as const)('POST /conversation/fork (%s backend
     const t1 = await seedCompletedTurn({ userText: 'turn 1 question', assistantText: 'turn 1 answer', withTool: true, createdAt: 1_700_000_000_000 })
     const t2 = await seedCompletedTurn({ userText: 'turn 2 question', assistantText: 'turn 2 answer', createdAt: 1_700_000_001_000 })
     const t3 = await seedCompletedTurn({ userText: 'turn 3 question', assistantText: 'turn 3 answer', createdAt: 1_700_000_002_000 })
-    const metrics = { schemaVersion: 1 as const, reporter: 'aether-renderer' as const, firstOutputMs: 120, sampleTokens: 36, sampleDurationMs: 900, measuredAt: 1_700_000_001_100 }
-    await rootRunStore.recordOutputMetrics(tenantId, sourceSessionId, t2.run.runId, {
-      firstOutputMs: metrics.firstOutputMs, sampleTokens: metrics.sampleTokens,
-      sampleDurationMs: metrics.sampleDurationMs, measuredAt: metrics.measuredAt,
-    })
-
     // Bind source metadata: agent binding, toolkits, security mode, workspace
     const sessionStore = new SessionStore()
     await sessionStore.bindAgent(sourceSessionId, tenantId, 'agent-alpha', { customTag: 'v1' })
@@ -274,7 +268,6 @@ describe.each(['jsonl', 'sqlite'] as const)('POST /conversation/fork (%s backend
     expect(forkedRuns[1].runId).toBe(body.data.anchor.mappedRunId)
     expect(forkedRuns[1].assistantMessageId).toBe(body.data.anchor.mappedAssistantMessageId)
     expect(forkedRuns[1].turnId).toBe(body.data.anchor.mappedTurnId)
-    expect(forkedRuns[1].outputMetrics).toEqual(metrics)
 
     // Verify copied metadata
     const targetBinding = await sessionStore.getBinding(targetSessionId, tenantId)
@@ -348,9 +341,9 @@ describe.each(['jsonl', 'sqlite'] as const)('POST /conversation/fork (%s backend
     expect((await app.inject({ method: 'POST', url: '/conversation/fork', payload: { sourceSessionId, targetSessionId: existingTarget, anchorMessageId: t1.run.assistantMessageId } })).statusCode).toBe(409)
   })
 
-  it('handles compaction boundaries: allows post-compaction anchor with summary and rejects pre-compaction anchor with 409', async () => {
+  it('handles compaction boundaries: allows both pre-compaction (from archive) and post-compaction (with summary) anchors', async () => {
     const t1 = await seedCompletedTurn({ userText: 'old turn 1', assistantText: 'old reply 1', createdAt: 1_700_000_000_000 })
-    await seedCompletedTurn({ userText: 'old turn 2', assistantText: 'old reply 2', createdAt: 1_700_000_001_000 })
+    const t2 = await seedCompletedTurn({ userText: 'old turn 2', assistantText: 'old reply 2', createdAt: 1_700_000_001_000 })
     const t3 = await seedCompletedTurn({ userText: 'recent turn 3', assistantText: 'recent reply 3', createdAt: 1_700_000_002_000 })
     await seedCompletedTurn({ userText: 'recent turn 4', assistantText: 'recent reply 4', createdAt: 1_700_000_003_000 })
 
@@ -360,17 +353,51 @@ describe.each(['jsonl', 'sqlite'] as const)('POST /conversation/fork (%s backend
       4, // keep last 4 messages (t3 + t4), summarize t1 + t2
     )
 
-    // Pre-compaction anchor must fail with 409 ANCHOR_BEFORE_COMPACTION
+    // Pre-compaction anchor: JSONL retains full append-only archive so it forks cleanly;
+    // SQLite physically purges summarized rows during compress() so it still rejects with 409.
+    const preTargetSessionId = `work-${randomUUID()}`
     const preRes = await app.inject({
       method: 'POST',
       url: '/conversation/fork',
       payload: {
         sourceSessionId,
+        targetSessionId: preTargetSessionId,
         anchorMessageId: t1.run.assistantMessageId,
       },
     })
-    expect(preRes.statusCode).toBe(409)
-    expect(preRes.json().data?.code).toBe('ANCHOR_BEFORE_COMPACTION')
+    if (backend === 'jsonl') {
+      expect(preRes.statusCode).toBe(201)
+      expect(preRes.json().data.compacted).toBe(false)
+      const preHistory = await history.getFullHistory({ tenantId, sessionId: preTargetSessionId })
+      expect(preHistory.map(m => ({ role: m.role, content: m.content }))).toEqual([
+        { role: 'user', content: 'old turn 1' },
+        { role: 'assistant', content: 'old reply 1' },
+      ])
+
+      // Pre-compaction anchor by anchorRunId only also succeeds from archive up to t2
+      const preRunTargetSessionId = `work-${randomUUID()}`
+      const preRunRes = await app.inject({
+        method: 'POST',
+        url: '/conversation/fork',
+        payload: {
+          sourceSessionId,
+          targetSessionId: preRunTargetSessionId,
+          anchorRunId: t2.run.runId,
+        },
+      })
+      expect(preRunRes.statusCode).toBe(201)
+      expect(preRunRes.json().data.compacted).toBe(false)
+      const preRunHistory = await history.getFullHistory({ tenantId, sessionId: preRunTargetSessionId })
+      expect(preRunHistory.map(m => ({ role: m.role, content: m.content }))).toEqual([
+        { role: 'user', content: 'old turn 1' },
+        { role: 'assistant', content: 'old reply 1' },
+        { role: 'user', content: 'old turn 2' },
+        { role: 'assistant', content: 'old reply 2' },
+      ])
+    } else {
+      expect(preRes.statusCode).toBe(409)
+      expect(preRes.json().data?.code).toBe('ANCHOR_BEFORE_COMPACTION')
+    }
 
     // Post-compaction anchor succeeds and preserves the summary system message
     const targetSessionId = `work-${randomUUID()}`

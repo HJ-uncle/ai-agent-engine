@@ -79,17 +79,19 @@ export const globTool: Tool = {
         const complete = incompleteReason === undefined
         return { success: true,
           output: `Glob count=${scanned} complete=${complete}${complete ? '' : ` (lower bound; reason=${incompleteReason}; narrow cwd or pattern for an exact count)`}`,
-          metadata: { countOnly: true, count: scanned, complete, ...(complete ? { totalCount: scanned } : { lowerBound: scanned, incompleteReason }) } }
+          metadata: { countOnly: true, count: scanned, complete, ...(complete ? { totalCount: scanned } : { lowerBound: scanned, incompleteReason, ...(incompleteReason === 'time' ? { truncatedByTimeout: true } : {}) }) } }
       }
       if (incompleteReason && !results.length) {
         return { success: false, output: 'glob: 扫描超时，未取得可继续的页面；请缩小 cwd 或 pattern。', metadata: { code: 'GLOB_SCAN_TIMEOUT', offset } }
       }
       const nextOffset = hasMore ? offset + results.length : null
-      const header = `Glob page offset=${offset} count=${results.length} limit=${limit} hasMore=${hasMore} nextOffset=${nextOffset}`
+      const timedOut = incompleteReason === 'time'
+      // Expose the timeout both in the header (model-visible) and metadata.
+      const header = `Glob page offset=${offset} count=${results.length} limit=${limit} hasMore=${hasMore} nextOffset=${nextOffset}${timedOut ? ' truncatedByTimeout=true' : ''}`
       return {
         success: true,
         output: `${header}\n${results.length ? results.join('\n') : offset ? 'Search page exhausted' : 'No files matched'}${incompleteReason ? '\n[Scan deadline reached; continue with nextOffset.]' : ''}`,
-        metadata: { count: results.length, offset, limit, hasMore, nextOffset, ...(incompleteReason ? { incompleteReason } : {}) },
+        metadata: { count: results.length, offset, limit, hasMore, nextOffset, ...(incompleteReason ? { incompleteReason } : {}), ...(timedOut ? { truncatedByTimeout: true } : {}) },
       }
     } catch (err) {
       return { success: false, output: err instanceof Error ? err.message : 'Unknown error' }

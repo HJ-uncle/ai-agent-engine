@@ -105,7 +105,8 @@ export class ImageHandler implements FileHandler {
     }
   }
 
-  async write(_filePath: string, _data: any, _ctx: AgentContext): Promise<void> {
+  async write(filePath: string, data: any, _ctx: AgentContext): Promise<void> {
+    if (path.extname(filePath).toLowerCase() === '.svg' && typeof data === 'string') { fs.writeFileSync(filePath, data, 'utf-8'); return }
     throw new Error('Writing images is not supported yet.')
   }
 }

@@ -68,9 +68,20 @@ describe('glob output budgets and lightweight counts', () => {
     fs.writeFileSync(path.join(root, 'one.ts'), '')
     vi.spyOn(performance, 'now').mockReturnValueOnce(1000).mockReturnValue(4001)
     const result = await globTool.execute({ pattern: '*.ts', countOnly: true }, ctx)
-    expect(result).toMatchObject({ success: true, metadata: { complete: false, lowerBound: 0, incompleteReason: 'time' } })
+    expect(result).toMatchObject({ success: true, metadata: { complete: false, lowerBound: 0, incompleteReason: 'time', truncatedByTimeout: true } })
     expect(result.metadata).not.toHaveProperty('totalCount')
     expect(result.output).toContain('lower bound')
+  })
+
+  it('marks a timeout-truncated listing page in both the header and metadata', async () => {
+    fs.writeFileSync(path.join(root, 'one.ts'), '')
+    fs.writeFileSync(path.join(root, 'two.ts'), '')
+    vi.spyOn(performance, 'now').mockReturnValueOnce(1000).mockReturnValueOnce(1000).mockReturnValue(4001)
+    const result = await globTool.execute({ pattern: '*.ts' }, ctx)
+    expect(result).toMatchObject({ success: true, metadata: { count: 1, hasMore: true, incompleteReason: 'time', truncatedByTimeout: true } })
+    const [header] = result.output.split('\n')
+    expect(header).toContain('truncatedByTimeout=true')
+    expect(header).toContain('hasMore=true')
   })
 
   it('returns an explicit budget failure rather than a successful non-progressing page', async () => {

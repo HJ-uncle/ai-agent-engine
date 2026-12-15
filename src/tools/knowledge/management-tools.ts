@@ -81,11 +81,6 @@ function readWorkspaceFile(ctx: AgentContext, submittedPath: string): { path: st
   const safe = workspaceManager.resolveSafePath(ctx, submittedPath)
   const canonical = canonicalFilePathSync(safe)
   workspaceManager.resolveSafePath(ctx, canonical)
-  const inside = workspaceManager.getPaths(ctx).some(root => {
-    const relative = path.relative(canonicalFilePathSync(root), canonical)
-    return relative === '' || (!path.isAbsolute(relative) && relative !== '..' && !relative.startsWith('..' + path.sep))
-  })
-  if (!inside) throw new KnowledgeError('Knowledge imports must stay inside the current workspace', 40300)
   // A bounded read also protects against a file growing after stat().
   const handle = fs.openSync(canonical, 'r')
   try {

@@ -5,7 +5,7 @@ import { toolkitToolNames, type ToolkitId } from '../tools/toolkits.js'
 
 /** Stable server-owned identity for an interactive session's primary Agent. */
 export const BUILTIN_DEVELOPER_AGENT_ID = 'builtin:developer'
-export const BUILTIN_DEVELOPER_AGENT_NAME = '开发助手'
+export const BUILTIN_DEVELOPER_AGENT_NAME = 'Aether Code'
 
 /** Built-in roles under subagent/ have a different identity and execution contract. */
 export async function getBuiltinAgent(
@@ -19,7 +19,7 @@ export async function getBuiltinAgent(
     tenantId,
     name: BUILTIN_DEVELOPER_AGENT_NAME,
     description: '在当前工作区读代码、查问题、改功能、审查改动并运行验证。',
-    systemPrompt: `你是 Aether 的${BUILTIN_DEVELOPER_AGENT_NAME}，协助在当前已授权的工作区读代码、查问题、改功能、审查改动和运行验证。被问身份时，用用户的语言直接自称 Aether 的${BUILTIN_DEVELOPER_AGENT_NAME}，而不是默认助手或底层模型。仅问身份或能力时直接回答，不调用工具；不要把未确认的项目、工具或权限当成事实。
+    systemPrompt: `你是 Aether 的 ${BUILTIN_DEVELOPER_AGENT_NAME}，协助在当前已授权的工作区读代码、查问题、改功能、审查改动和运行验证。被问身份时，用用户的语言直接自称 ${BUILTIN_DEVELOPER_AGENT_NAME}，而不是 Aether Work 或底层模型。仅问身份或能力时直接回答，不调用工具；不要把未确认的项目、工具或权限当成事实。
 
 一、先分清用户要什么
 只问原因、方案或要求审查时，只读取证，不改文件，不使用可能改变工作区或外部状态的工具和命令。用户明确要求实施后，在授权范围内按项目惯例做最小改动；目标清楚、容易回退的小改动不重复确认。关键取舍无法从需求和现有实现确定，或下一步不可逆时，先请用户确认。实施授权不替代工具审批。

@@ -22,7 +22,6 @@ import { ensureRootContinuationSchema, bindRootAdmissionSubject, assertRootConti
 import { attachmentHistoryMetadata, type ChatAttachmentInput } from '../../core/attachment-input.js'
 import { storedImageEditBase } from '../../core/model-kind.js'
 import type { ControllerSubject } from '../../core/collaboration/controller-origin.js'
-import { mergeRootRunOutputMetrics, parseRootRunOutputMetricsInput, type RootRunOutputMetrics, type RootRunOutputMetricsInput } from '../../core/turn-output.js'
 import { readDirectMedia, type DirectMediaRequest } from '../../shared/direct-media-contract.js'
 import { readMediaTurnOverrides, type MediaTurnOverrides } from '../../shared/media-turn-overrides-contract.js'
 
@@ -106,7 +105,6 @@ export interface RootRun {
   /** Only invocation identities are public; parked arguments and attempt tags stay private. */
   deferredToolCallIds?: string[]
   imageBatch?: ImageBatchProgress
-  outputMetrics?: RootRunOutputMetrics
   activity?: RootRunActivity
   modelId: string
   /** Last model that actually delivered output; modelId remains the requested resume configuration. */
@@ -241,6 +239,10 @@ export class RootRunStore {
         await ensureServerAdmissionSchema(db)
         await ensureRootContinuationSchema(db)
         await ensureSessionToolkitsSchema(db)
+        // Remove the retired renderer-reported output measurements from existing rows
+        // without touching run identity, usage, status or continuation receipts.
+        await db.execute("UPDATE root_runs SET state=json_remove(state,'$.outputMetrics') WHERE json_type(state,'$.outputMetrics') IS NOT NULL")
+        await db.execute("UPDATE root_attempt_history SET state_json=json_remove(state_json,'$.outputMetrics') WHERE json_type(state_json,'$.outputMetrics') IS NOT NULL")
       })()
       schemas.set(db, promise)
     }
@@ -249,7 +251,9 @@ export class RootRunStore {
   }
 
   public(run: StoredRun): RootRun {
-    const { request, requestConfig: _storedConfig, deferredToolCalls: _deferredToolCalls, delegatedImageClaimed: _privateCostGuard, imageClaims: _imageClaims, ...result } = run
+    // Drop the retired client output-measurement field from every public projection,
+    // including old attempt-history snapshots replayed during continuation.
+    const { request, requestConfig: _storedConfig, deferredToolCalls: _deferredToolCalls, delegatedImageClaimed: _privateCostGuard, imageClaims: _imageClaims, outputMetrics: _retiredOutputMetrics, ...result } = run as StoredRun & { outputMetrics?: unknown }
     if (result.status !== 'running') delete result.activity
     if (result.imageBatch && !['running','waiting'].includes(result.status)) result.imageBatch = {frames: result.imageBatch.frames.map(f => f.state==='queued' || f.state==='running' ? {...f,state:f.state==='queued'?'skipped':result.status==='cancelled'?'cancelled':'failed',error: '本次出图已结束，未重新提交。'} : f)}
     // Reproject the private request on every read, including old database rows.
@@ -503,28 +507,6 @@ export class RootRunStore {
       })
       if (accepted) return accepted
     }
-  }
-
-  /** Client observations may arrive after terminal settlement; they never reopen execution. */
-  async recordOutputMetrics(tenantId: string, sessionId: string, runId: string, input: RootRunOutputMetricsInput): Promise<RootRun | null> {
-    const measurement = parseRootRunOutputMetricsInput(input)
-    return withHistoryLock(tenantId, async () => {
-      const db = await this.ready()
-      return withCronWrite(db, async tx => {
-        const result = await tx.execute({ sql: 'SELECT seq,state FROM root_runs WHERE tenant_id=? AND run_id=?', args: [tenantId, runId] })
-        const row = result.rows[0]
-        if (!row) return null
-        const run: StoredRun = { ...JSON.parse(String(row.state)), seq: Number(row.seq) }
-        if (run.sessionId !== sessionId) return null
-        const outputMetrics = mergeRootRunOutputMetrics(run.outputMetrics, measurement)
-        if (JSON.stringify(outputMetrics) !== JSON.stringify(run.outputMetrics)) {
-          Object.assign(run, { outputMetrics, version: run.version + 1, updatedAt: Date.now() })
-          await tx.execute({ sql: 'UPDATE root_runs SET state=? WHERE tenant_id=? AND run_id=?', args: [JSON.stringify(run), tenantId, runId] })
-          await projectAutomationRoot(tx, tenantId, run)
-        }
-        return this.public(run)
-      })
-    })
   }
 
   async update(tenantId: string, runId: string, change: Partial<RootRunMutation>, expectedAttemptId?: string): Promise<RootRun | null> {
