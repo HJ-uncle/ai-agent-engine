@@ -73,7 +73,8 @@ export async function resolveModelConfig({tenantId, model, parent, overrides}: R
       throw new Error(`此${selectedKind === 'video' ? '视频' : '音频'}模型不能用于对话请求，请选择对话模型。`)
     }
   }
-  if ((gatewayRecord && gatewayRecord.apiFormat !== 'openai-responses' && modelKindOf(gatewayRecord) === 'image') || record?.extraHeaders) {
+  if ((gatewayRecord && gatewayRecord.apiFormat !== 'openai-responses' && modelKindOf(gatewayRecord) === 'image')
+    || (record && modelKindOf(record) === 'image' && record.extraHeaders)) {
     throw new Error('此 Images API 连接不能用于聊天请求，请选择对话模型。')
   }
   const credential = gatewayRecord ? await resolveModelGatewayCredential(gatewayStore.store, gatewayRecord) : undefined
@@ -88,6 +89,7 @@ export async function resolveModelConfig({tenantId, model, parent, overrides}: R
     apiKey: overrides?.apiKey ?? record?.apiKey,
     baseUrl: overrides?.baseUrl ?? record?.baseUrl,
     apiFormat: overrides?.apiFormat ?? record?.apiFormat,
+    extraHeaders: overrides?.extraHeaders ?? record?.extraHeaders,
   })
   const resolvedModel = resolved.model ?? requested ?? 'gpt-4o-mini'
   const provider = resolved.provider ?? 'openai'

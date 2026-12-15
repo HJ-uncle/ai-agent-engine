@@ -880,19 +880,24 @@ export class OpenAIAdapter implements LLMAdapter {
   private client: OpenAI
   /** 真实有效的 apiKey（不含占位符），用于调用前校验 */
   private readonly resolvedApiKey: string | undefined
+  /** 仅使用自定义请求头鉴权（不发送 Authorization: Bearer） */
+  private readonly headersOnlyAuth: boolean
   private readonly thoughtSignatureRoute: string | undefined
 
   constructor(readonly model: string = 'gpt-4o-mini', apiKey?: string, baseURL?: string, supportsVision?: boolean, defaultHeaders?: Record<string, string>) {
     const rawBaseURL = baseURL || process.env.OPENAI_BASE_URL
-    this.resolvedApiKey = apiKey || process.env.OPENAI_API_KEY || undefined
+    const hasCustomHeaders = Boolean(defaultHeaders && Object.keys(defaultHeaders).length > 0)
+    const hasTokenAuth = Boolean(defaultHeaders && Object.keys(defaultHeaders).some(k => k.toLowerCase() === 'x-access-token'))
+    this.headersOnlyAuth = !apiKey && hasCustomHeaders
+    this.resolvedApiKey = this.headersOnlyAuth ? undefined : (apiKey || process.env.OPENAI_API_KEY || undefined)
     this.thoughtSignatureRoute = thoughtSignatureRoute(this.provider, model, rawBaseURL)
 
-    const hasTokenAuth = defaultHeaders && 'X-Access-Token' in defaultHeaders
+    const stripDefaultAuth = hasTokenAuth || this.headersOnlyAuth
     this.client = new GatewayOpenAI({
       apiKey: this.resolvedApiKey ?? OPENAI_KEY_PLACEHOLDER,
       maxRetries: 0,
       baseURL: normalizeBaseURL(rawBaseURL),
-      ...(hasTokenAuth ? {
+      ...(stripDefaultAuth ? {
         fetch: (async (url: any, init?: any) => {
           const headers = new Headers(init?.headers)
           headers.delete('Authorization')
@@ -911,7 +916,7 @@ export class OpenAIAdapter implements LLMAdapter {
 
   /** 在调用 LLM API 之前检查 apiKey 是否已配置，未配置则抛出可读错误 */
   private assertApiKey(): void {
-    if (!this.resolvedApiKey) {
+    if (!this.resolvedApiKey && !this.headersOnlyAuth) {
       throw new Error(
         '当前模型没有可用的 API Key。请在模型设置中检查该模型的 API Key，或联系管理员在 system_config 中设置 OPENAI_API_KEY。OpenAI 兼容模型也使用此设置。'
       )

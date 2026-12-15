@@ -310,6 +310,17 @@ function sanitizeGatewayErrorDetail(value: unknown, apiKey: string | undefined, 
   return collapsed.length > maxLength ? `${collapsed.slice(0, maxLength - 3)}...` : collapsed
 }
 
+const RETRYABLE_RESPONSES_GATEWAY_CODES = new Set([
+  'upstream_stream_error',
+  'server_error',
+  'internal_error',
+  'overloaded_error',
+  'rate_limit_exceeded',
+  'service_unavailable',
+  'bad_gateway',
+  'gateway_timeout',
+])
+
 function buildResponsesGatewayError(errorLike: unknown, fallback: string, apiKey?: string): Error {
   const record = errorLike && typeof errorLike === 'object' ? errorLike as { code?: unknown; message?: unknown; type?: unknown } : undefined
   const code = sanitizeGatewayErrorDetail(record?.code ?? record?.type, apiKey, 80)
@@ -321,7 +332,15 @@ function buildResponsesGatewayError(errorLike: unknown, fallback: string, apiKey
       : code
         ? `Responses gateway failed (${code}).`
         : fallback
-  return Object.assign(new Error(text), code ? { providerErrorCode: code } : {})
+  const retryable = Boolean(
+    (code && RETRYABLE_RESPONSES_GATEWAY_CODES.has(code.toLowerCase()))
+    || (message && /upstream[_ ]stream[_ ]error|error decoding response body/i.test(message)),
+  )
+  return Object.assign(
+    new Error(text),
+    code ? { providerErrorCode: code } : {},
+    retryable ? { retryable: true } : {},
+  )
 }
 
 function parseResponsesJson<T>(text: string, errorMessage: string): T {

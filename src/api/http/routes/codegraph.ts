@@ -98,4 +98,39 @@ export async function codegraphRoutes(fastify: FastifyInstance) {
     }
     return reply.code(200).send(success({ started: true, root, rebuild: force === true }))
   })
+
+  // 只读按需符号定义搜索：仅查询已有索引，未建索引时直接返回 indexed=false，不触发建索引。
+  fastify.get<{ Querystring: { sessionId?: string; path?: string; query?: string; limit?: string } }>('/codegraph/search', async (request, reply) => {
+    const tenantId = (request as any).authContext?.tenantId
+    const { path: rawPath, sessionId, query: rawQuery, limit: rawLimit } = request.query
+    const query = rawQuery?.trim() ?? ''
+    if (!query) return reply.code(200).send(success({ indexed: false, items: [] }))
+    const t = resolveTarget(rawPath, sessionId, tenantId)
+    if (t.error) return reply.code(200).send(fail(40000, t.error))
+    const root = t.root!
+    const limit = Math.max(1, Math.min(30, Number(rawLimit) || 12))
+    try {
+      const mod = await loadCodeGraph()
+      if (!mod || !mod.isInitialized(root)) {
+        return reply.code(200).send(success({ indexed: false, items: [] }))
+      }
+      const cg = mod.openSync(root)
+      try {
+        const results = cg.searchNodes(query, { limit })
+        const items = results.map(item => ({
+          name: item.node.name,
+          kind: item.node.kind,
+          filePath: item.node.filePath,
+          startLine: item.node.startLine ?? 1,
+          endLine: item.node.endLine ?? item.node.startLine ?? 1,
+          signature: item.node.signature ?? null
+        }))
+        return reply.code(200).send(success({ indexed: true, root, items }))
+      } finally {
+        cg.close()
+      }
+    } catch {
+      return reply.code(200).send(success({ indexed: false, items: [] }))
+    }
+  })
 }

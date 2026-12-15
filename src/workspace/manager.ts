@@ -2,7 +2,7 @@ import { isManagedChildTenant, isPersonalAccountTenant } from '../auth/account-s
 import path from 'node:path'
 import fs from 'node:fs'
 import { randomUUID, createHash } from 'node:crypto'
-import { acquireResourceLease, acquireResourceLeaseAsync } from './binding-lease.js'
+import { acquireResourceLease, acquireResourceLeaseAsync, recoverOrphanInProcessLease, sweepOrphanInProcessLeases, type ResourceLease } from './binding-lease.js'
 import { recoverGitBindingLease } from './binding-git-recovery.js'
 import type { AgentContext } from '../core/agent-context/index.js'
 import { getSecurityMode } from '../security/policy-engine.js'
@@ -58,6 +58,20 @@ export class WorkspaceManager {
       this.root,
       ...(process.env.AETHER_ALLOWED_WORKSPACE_ROOTS ?? '').split(path.delimiter).filter(Boolean).map(value => path.resolve(value))
     ])]
+    // Archive verified orphan in-process locks left by an earlier abnormal exit
+    // so the next engine boot is never blocked by stale session/state locks.
+    sweepOrphanInProcessLeases(this.bindingsFile())
+  }
+
+  private acquireInProcessLease(file: string, resource: string, context?: { tenantId: string; sessionId: string }): ResourceLease {
+    try {
+      return acquireResourceLease(file, resource, context, { leaseKind: 'in-process' })
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === 'WORKSPACE_LEASE_BUSY' && recoverOrphanInProcessLease(file, context)) {
+        return acquireResourceLease(file, resource, context, { leaseKind: 'in-process' })
+      }
+      throw error
+    }
   }
 
   /**
@@ -534,9 +548,9 @@ export class WorkspaceManager {
     const oldKey = this.bindingKey(oldContext)
     const nextKey = this.bindingKey(nextContext)
     if (oldKey === nextKey) return this.getBindingSnapshot(oldContext)
-    const session = acquireResourceLease(this.sessionLeaseFile(oldContext), 'workspace session', { tenantId: oldContext.tenantId!, sessionId: oldContext.sessionId! })
+    const session = this.acquireInProcessLease(this.sessionLeaseFile(oldContext), 'workspace session', { tenantId: oldContext.tenantId!, sessionId: oldContext.sessionId! })
     try {
-      const state = acquireResourceLease(`${this.bindingsFile()}.write.lock`, 'workspace binding state')
+      const state = this.acquireInProcessLease(`${this.bindingsFile()}.write.lock`, 'workspace binding state')
       try {
         const bindings = this.readBindings()
         const bound = bindings.get(oldKey)
@@ -562,9 +576,9 @@ export class WorkspaceManager {
   /** Forget a session selection without deleting the selected user project. */
   clearBinding(ctx: Pick<CtxLike, 'tenantId' | 'sessionId'>): void {
     this.assertContext(ctx)
-    const session = acquireResourceLease(this.sessionLeaseFile(ctx), 'workspace session', { tenantId: ctx.tenantId!, sessionId: ctx.sessionId! })
+    const session = this.acquireInProcessLease(this.sessionLeaseFile(ctx), 'workspace session', { tenantId: ctx.tenantId!, sessionId: ctx.sessionId! })
     try {
-      const state = acquireResourceLease(`${this.bindingsFile()}.write.lock`, 'workspace binding state')
+      const state = this.acquireInProcessLease(`${this.bindingsFile()}.write.lock`, 'workspace binding state')
       try {
         const bindings = this.readBindings()
         const key = this.bindingKey(ctx)
@@ -605,9 +619,9 @@ export class WorkspaceManager {
 
   bindSnapshot(ctx: CtxLike, workspaceRoot: string): Readonly<WorkspaceBindingSnapshot> {
     this.assertContext(ctx)
-    const session = acquireResourceLease(this.sessionLeaseFile(ctx), 'workspace session', { tenantId: ctx.tenantId!, sessionId: ctx.sessionId! })
+    const session = this.acquireInProcessLease(this.sessionLeaseFile(ctx), 'workspace session', { tenantId: ctx.tenantId!, sessionId: ctx.sessionId! })
     try {
-      const state = acquireResourceLease(`${this.bindingsFile()}.write.lock`, 'workspace binding state')
+      const state = this.acquireInProcessLease(`${this.bindingsFile()}.write.lock`, 'workspace binding state')
       try {
         const bindings = this.readBindings()
         const allowDesktopSelection = process.env.AETHER_DESKTOP_OWNED === '1' && !this.isAuthenticated(ctx.tenantId)
@@ -650,10 +664,11 @@ export class WorkspaceManager {
       this.sessionLeaseFile(ctx),
       'workspace session',
       { tenantId: ctx.tenantId!, sessionId: ctx.sessionId! },
-      waitMs
+      waitMs,
+      { leaseKind: 'in-process' }
     )
     try {
-      const state = await acquireResourceLeaseAsync(`${this.bindingsFile()}.write.lock`, 'workspace binding state', undefined, waitMs)
+      const state = await acquireResourceLeaseAsync(`${this.bindingsFile()}.write.lock`, 'workspace binding state', undefined, waitMs, { leaseKind: 'in-process' })
       try {
         const bindings = this.readBindings()
         const allowDesktopSelection = process.env.AETHER_DESKTOP_OWNED === '1' && !this.isAuthenticated(ctx.tenantId)
@@ -668,6 +683,28 @@ export class WorkspaceManager {
         bindings.epochs.set(this.bindingKey(ctx), epoch)
         this.persistBindings(bindings)
         return Object.freeze({ root: canonical, epoch })
+      } finally { state.release() }
+    } finally { session.release() }
+  }
+
+  async unbindSnapshotAsync(ctx: CtxLike, waitMs = 30_000): Promise<Readonly<WorkspaceBindingSnapshot>> {
+    this.assertContext(ctx)
+    const session = await acquireResourceLeaseAsync(
+      this.sessionLeaseFile(ctx),
+      'workspace session',
+      { tenantId: ctx.tenantId!, sessionId: ctx.sessionId! },
+      waitMs,
+      { leaseKind: 'in-process' }
+    )
+    try {
+      const state = await acquireResourceLeaseAsync(`${this.bindingsFile()}.write.lock`, 'workspace binding state', undefined, waitMs, { leaseKind: 'in-process' })
+      try {
+        const bindings = this.readBindings()
+        const key = this.bindingKey(ctx)
+        if (bindings.delete(key) || bindings.epochs.delete(key)) {
+          this.persistBindings(bindings)
+        }
+        return this.getBindingSnapshot(ctx)
       } finally { state.release() }
     } finally { session.release() }
   }

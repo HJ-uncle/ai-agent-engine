@@ -101,6 +101,7 @@ export async function collaborationRoutes(app: FastifyInstance): Promise<void> {
       return reply.send(success({ outcome: 'accepted', receipt }))
     } catch (error) {
       if (error instanceof CollaborationError) { const e = failure(error); return reply.code(e.status).send(fail(e.code, e.message)) }
+      request.log.error({ err: error, rootRunId: request.params.rootRunId, requestKey: acceptedBody?.requestKey }, 'Collaboration controller send failed')
       if (!acceptedBody) throw error
       const query = new URLSearchParams({ rootAttemptId: request.query.rootAttemptId, rootSessionId: request.query.rootSessionId })
       const queryPath = `/collaboration/roots/${encodeURIComponent(request.params.rootRunId)}/controller-receipts/${encodeURIComponent(acceptedBody.requestKey)}?${query}`

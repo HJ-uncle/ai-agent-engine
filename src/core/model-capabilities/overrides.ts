@@ -21,7 +21,6 @@ export const CHAT_EXTRA_PARAMS_FORBIDDEN_KEYS = new Set([
   'prototype',
   'api_key',
   'apikey',
-  'authorization',
   'x-api-key',
   'xi-api-key',
   'model',

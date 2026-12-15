@@ -15,7 +15,7 @@ import { ensureSessionToolkitsSchema, getSessionToolkits, persistSessionToolkits
 import { clearSecurityMode, getExplicitSecurityMode, setSecurityMode } from '../../../../security/policy-engine.js'
 import { finalResults } from '../../../../storage/results/index.js'
 import { sessionMediaAssets } from '../../../../storage/media-assets/index.js'
-import { workspaceManager } from '../../../../workspace/index.js'
+import { WorkspaceManager, workspaceManager } from '../../../../workspace/index.js'
 import type { FinalResult } from '../../../../core/final-result.js'
 
 const mocks = vi.hoisted(() => ({
@@ -84,6 +84,9 @@ describe.each(['jsonl', 'sqlite'] as const)('POST /conversation/fork (%s backend
     vi.stubEnv('AETHER_DESKTOP_OWNED', '1')
     vi.stubEnv('AUTH_ENABLED', 'false')
     vi.stubEnv('HISTORY_BACKEND', backend)
+    // Keep session scratch (and therefore attachment copies) inside this fixture so every case is isolated and cleaned up.
+    const isolatedScratch = new WorkspaceManager(path.join(fixture, 'scratch-workspaces'))
+    vi.spyOn(workspaceManager, 'getScratchDirectory').mockImplementation(context => isolatedScratch.getScratchDirectory(context))
     db = new LocalSqliteProcessClient({ url: `file:${path.join(fixture, 'agent.db').replace(/\\/g, '/')}` })
     vi.spyOn(database, 'getDb').mockImplementation(() => db)
     await ensureConversationsTable(db)
@@ -121,6 +124,34 @@ describe.each(['jsonl', 'sqlite'] as const)('POST /conversation/fork (%s backend
     await history.append(msg, { tenantId, sessionId: sid })
   }
 
+  function scratchFile(sessionId: string, relativePath: string) {
+    return path.join(workspaceManager.getScratchDirectory({ tenantId, sessionId }), relativePath)
+  }
+
+  function writeScratchFile(sessionId: string, relativePath: string, bytes: Buffer | string) {
+    const file = scratchFile(sessionId, relativePath)
+    fs.mkdirSync(path.dirname(file), { recursive: true })
+    fs.writeFileSync(file, bytes)
+    return file
+  }
+
+  function downloadLink(sessionId: string, relativePath: string) {
+    const query = new URLSearchParams({ sessionId, path: relativePath }).toString()
+    return `/api/v1/workspace/file/download?${query}`
+  }
+
+  function markdownLinks(content: string) {
+    return new Map([...content.matchAll(/\[([^\]]+)\]\(([^)]+)\)/g)].map(match => [match[1], match[2]]))
+  }
+
+  function expectDownloadLink(href: string | undefined, expectedSessionId: string, expectedPath: string) {
+    expect(href).toBeDefined()
+    const url = new URL(href!, 'http://fixture.invalid')
+    expect(url.pathname).toBe('/api/v1/workspace/file/download')
+    expect(url.searchParams.get('sessionId')).toBe(expectedSessionId)
+    expect(url.searchParams.get('path')).toBe(expectedPath)
+  }
+
   async function seedCompletedTurn(opts: {
     sessionId?: string
     userText: string
@@ -128,6 +159,7 @@ describe.each(['jsonl', 'sqlite'] as const)('POST /conversation/fork (%s backend
     withTool?: boolean
     modelId?: string
     createdAt?: number
+    userAttachments?: Array<{ name: string; type?: string }>
   }) {
     const sid = opts.sessionId ?? sourceSessionId
     const baseTime = opts.createdAt ?? Date.now()
@@ -144,7 +176,11 @@ describe.each(['jsonl', 'sqlite'] as const)('POST /conversation/fork (%s backend
       tokens: 10,
       createdAt: baseTime,
       conversationId: run.turnId,
-      metadata: { rootRunId: run.runId, turnId: run.turnId },
+      metadata: {
+        rootRunId: run.runId,
+        turnId: run.turnId,
+        ...(opts.userAttachments ? { attachments: opts.userAttachments } : {}),
+      },
     }, sid)
 
     let toolCallId: string | undefined
@@ -606,5 +642,229 @@ describe.each(['jsonl', 'sqlite'] as const)('POST /conversation/fork (%s backend
     const itemC2 = items2.find(item => item.sessionId === branchC)
     expect(itemA2?.forkCount).toBeUndefined()
     expect(itemC2?.forkOrigin).toMatchObject({ sourceSessionId: branchB, sourceTitle: '原始根会话 (分支)', sourceExists: false })
+  })
+
+  it('copies referenced .ae/attachments files into branch scratch and rewrites inherited download links', async () => {
+    const textPath = '.ae/attachments/plan.txt'
+    const binaryPath = '.ae/attachments/nested/diagram.png'
+    const textBytes = Buffer.from('forked attachment bytes\n', 'utf8')
+    const binaryBytes = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x00, 0x7f, 0x80, 0xff])
+    writeScratchFile(sourceSessionId, textPath, textBytes)
+    writeScratchFile(sourceSessionId, binaryPath, binaryBytes)
+
+    const originalUserText = `请查看 [文字附件](${downloadLink(sourceSessionId, textPath)})`
+    const originalAssistantText = `已生成说明 [结构图](${downloadLink(sourceSessionId, binaryPath)})`
+    const t1 = await seedCompletedTurn({
+      userText: originalUserText,
+      assistantText: originalAssistantText,
+      userAttachments: [
+        { name: textPath, type: 'text/plain' },
+        { name: binaryPath, type: 'image/png' },
+      ],
+      createdAt: 1_700_000_000_000,
+    })
+
+    const targetSessionId = `work-${randomUUID()}`
+    const res = await app.inject({
+      method: 'POST',
+      url: '/conversation/fork',
+      payload: { sourceSessionId, targetSessionId, anchorMessageId: t1.run.assistantMessageId },
+    })
+    expect(res.statusCode).toBe(201)
+
+    const copiedText = scratchFile(targetSessionId, textPath)
+    const copiedBinary = scratchFile(targetSessionId, binaryPath)
+    expect(fs.existsSync(copiedText)).toBe(true)
+    expect(fs.existsSync(copiedBinary)).toBe(true)
+    expect(fs.readFileSync(copiedText).equals(textBytes)).toBe(true)
+    expect(fs.readFileSync(copiedBinary).equals(binaryBytes)).toBe(true)
+    expect(fs.readFileSync(scratchFile(sourceSessionId, textPath)).equals(textBytes)).toBe(true)
+    expect(fs.readFileSync(scratchFile(sourceSessionId, binaryPath)).equals(binaryBytes)).toBe(true)
+
+    const sourceHistory = await history.getFullHistory({ tenantId, sessionId: sourceSessionId })
+    expect(sourceHistory.map(m => m.content)).toEqual([originalUserText, originalAssistantText])
+
+    const forkedHistory = await history.getFullHistory({ tenantId, sessionId: targetSessionId })
+    const forkedUser = forkedHistory.find(m => m.role === 'user')!
+    const forkedAssistant = forkedHistory.find(m => m.role === 'assistant')!
+    expect(forkedUser.metadata?.attachments).toEqual([
+      { name: textPath, type: 'text/plain' },
+      { name: binaryPath, type: 'image/png' },
+    ])
+    expectDownloadLink(markdownLinks(String(forkedUser.content)).get('文字附件'), targetSessionId, textPath)
+    expectDownloadLink(markdownLinks(String(forkedAssistant.content)).get('结构图'), targetSessionId, binaryPath)
+  })
+
+  it('does not copy or rewrite unreferenced source attachments', async () => {
+    const referencedPath = '.ae/attachments/referenced.txt'
+    const orphanPath = '.ae/attachments/orphan.txt'
+    const orphanBytes = Buffer.from('orphan attachment bytes', 'utf8')
+    writeScratchFile(sourceSessionId, referencedPath, Buffer.from('referenced bytes', 'utf8'))
+    writeScratchFile(sourceSessionId, orphanPath, orphanBytes)
+
+    const orphanLink = downloadLink(sourceSessionId, orphanPath)
+    const originalUserText = `已引用 [引用附件](${downloadLink(sourceSessionId, referencedPath)}) 未引用 [未引用附件](${orphanLink})`
+    const originalAssistantText = `未引用直链 [孤立附件](${orphanLink})`
+    const t1 = await seedCompletedTurn({
+      userText: originalUserText,
+      assistantText: originalAssistantText,
+      userAttachments: [{ name: referencedPath, type: 'text/plain' }],
+      createdAt: 1_700_000_000_000,
+    })
+
+    const targetSessionId = `work-${randomUUID()}`
+    const res = await app.inject({
+      method: 'POST',
+      url: '/conversation/fork',
+      payload: { sourceSessionId, targetSessionId, anchorMessageId: t1.run.assistantMessageId },
+    })
+    expect(res.statusCode).toBe(201)
+
+    expect(fs.existsSync(scratchFile(targetSessionId, referencedPath))).toBe(true)
+    expect(fs.existsSync(scratchFile(targetSessionId, orphanPath))).toBe(false)
+    expect(fs.existsSync(scratchFile(sourceSessionId, orphanPath))).toBe(true)
+    expect(fs.readFileSync(scratchFile(sourceSessionId, orphanPath)).equals(orphanBytes)).toBe(true)
+
+    const forkedHistory = await history.getFullHistory({ tenantId, sessionId: targetSessionId })
+    const userLinks = markdownLinks(String(forkedHistory.find(m => m.role === 'user')!.content))
+    expectDownloadLink(userLinks.get('引用附件'), targetSessionId, referencedPath)
+    expect(userLinks.get('未引用附件')).toBe(orphanLink)
+    const assistantLinks = markdownLinks(String(forkedHistory.find(m => m.role === 'assistant')!.content))
+    expect(assistantLinks.get('孤立附件')).toBe(orphanLink)
+
+    const sourceHistory = await history.getFullHistory({ tenantId, sessionId: sourceSessionId })
+    expect(sourceHistory.map(m => m.content)).toEqual([originalUserText, originalAssistantText])
+  })
+
+  it('does not copy attachments referenced only after the fork point', async () => {
+    const beforePath = '.ae/attachments/before.txt'
+    const afterPath = '.ae/attachments/after.txt'
+    const beforeBytes = Buffer.from('before branch bytes', 'utf8')
+    const afterBytes = Buffer.from('after branch bytes', 'utf8')
+    writeScratchFile(sourceSessionId, beforePath, beforeBytes)
+    writeScratchFile(sourceSessionId, afterPath, afterBytes)
+
+    const t1 = await seedCompletedTurn({
+      userText: `分支前 [分支前附件](${downloadLink(sourceSessionId, beforePath)})`,
+      assistantText: 'first answer',
+      userAttachments: [{ name: beforePath, type: 'text/plain' }],
+      createdAt: 1_700_000_000_000,
+    })
+    const t2 = await seedCompletedTurn({
+      userText: `分支后 [分支后附件](${downloadLink(sourceSessionId, afterPath)})`,
+      assistantText: 'second answer',
+      userAttachments: [{ name: afterPath, type: 'text/plain' }],
+      createdAt: 1_700_000_001_000,
+    })
+
+    const targetSessionId = `work-${randomUUID()}`
+    const res = await app.inject({
+      method: 'POST',
+      url: '/conversation/fork',
+      payload: { sourceSessionId, targetSessionId, anchorMessageId: t1.run.assistantMessageId },
+    })
+    expect(res.statusCode).toBe(201)
+    expect(res.json().data.copiedMessages).toBe(2)
+
+    expect(fs.readFileSync(scratchFile(targetSessionId, beforePath)).equals(beforeBytes)).toBe(true)
+    expect(fs.existsSync(scratchFile(targetSessionId, afterPath))).toBe(false)
+    expect(fs.existsSync(scratchFile(sourceSessionId, afterPath))).toBe(true)
+    expect(fs.readFileSync(scratchFile(sourceSessionId, afterPath)).equals(afterBytes)).toBe(true)
+
+    const forkedHistory = await history.getFullHistory({ tenantId, sessionId: targetSessionId })
+    expect(forkedHistory).toHaveLength(2)
+    expect(String(forkedHistory[0].content)).not.toContain('分支后')
+    expectDownloadLink(markdownLinks(String(forkedHistory[0].content)).get('分支前附件'), targetSessionId, beforePath)
+
+    const sourceHistory = await history.getFullHistory({ tenantId, sessionId: sourceSessionId })
+    expect(sourceHistory).toHaveLength(4)
+    expect(sourceHistory.find(m => m.id === t2.run.userMessageId)?.content).toBe(
+      `分支后 [分支后附件](${downloadLink(sourceSessionId, afterPath)})`,
+    )
+  })
+
+  it('leaves third-party and foreign-session download links unchanged', async () => {
+    const inheritedPath = '.ae/attachments/shared.txt'
+    const inheritedBytes = Buffer.from('shared inherited bytes', 'utf8')
+    writeScratchFile(sourceSessionId, inheritedPath, inheritedBytes)
+
+    const foreignSessionId = `foreign-${randomUUID()}`
+    const sourceLink = downloadLink(sourceSessionId, inheritedPath)
+    const foreignLink = downloadLink(foreignSessionId, inheritedPath)
+    const externalLink = `https://third-party.example/files/report?sessionId=${sourceSessionId}&path=${encodeURIComponent(inheritedPath)}`
+    const plainExternalLink = 'https://docs.example.org/guide?tab=fork#links'
+    const originalUserText = [
+      `[继承附件](${sourceLink})`,
+      `[第三方下载](${externalLink})`,
+      `[其他会话附件](${foreignLink})`,
+      `[外部文档](${plainExternalLink})`,
+    ].join(' ')
+    const t1 = await seedCompletedTurn({
+      userText: originalUserText,
+      assistantText: 'links preserved',
+      userAttachments: [{ name: inheritedPath, type: 'text/plain' }],
+      createdAt: 1_700_000_000_000,
+    })
+
+    const targetSessionId = `work-${randomUUID()}`
+    const res = await app.inject({
+      method: 'POST',
+      url: '/conversation/fork',
+      payload: { sourceSessionId, targetSessionId, anchorMessageId: t1.run.assistantMessageId },
+    })
+    expect(res.statusCode).toBe(201)
+
+    expect(fs.readFileSync(scratchFile(targetSessionId, inheritedPath)).equals(inheritedBytes)).toBe(true)
+    const forkedHistory = await history.getFullHistory({ tenantId, sessionId: targetSessionId })
+    const links = markdownLinks(String(forkedHistory.find(m => m.role === 'user')!.content))
+    expectDownloadLink(links.get('继承附件'), targetSessionId, inheritedPath)
+    expect(links.get('第三方下载')).toBe(externalLink)
+    expect(links.get('其他会话附件')).toBe(foreignLink)
+    expect(links.get('外部文档')).toBe(plainExternalLink)
+
+    const sourceHistory = await history.getFullHistory({ tenantId, sessionId: sourceSessionId })
+    expect(sourceHistory.find(m => m.id === t1.run.userMessageId)?.content).toBe(originalUserText)
+  })
+
+  it('aborts without overwriting a pre-existing target attachment and rolls back earlier copies', async () => {
+    const firstPath = '.ae/attachments/first.txt'
+    const conflictPath = '.ae/attachments/conflict.txt'
+    const firstBytes = Buffer.from('first source bytes', 'utf8')
+    const conflictBytes = Buffer.from('source bytes that must not win', 'utf8')
+    const preExistingBytes = Buffer.from('pre-existing branch bytes', 'utf8')
+    writeScratchFile(sourceSessionId, firstPath, firstBytes)
+    writeScratchFile(sourceSessionId, conflictPath, conflictBytes)
+
+    const t1 = await seedCompletedTurn({
+      userText: `两个附件 [第一个](${downloadLink(sourceSessionId, firstPath)}) [第二个](${downloadLink(sourceSessionId, conflictPath)})`,
+      assistantText: 'done',
+      userAttachments: [
+        { name: firstPath, type: 'text/plain' },
+        { name: conflictPath, type: 'text/plain' },
+      ],
+      createdAt: 1_700_000_000_000,
+    })
+
+    const targetSessionId = `work-${randomUUID()}`
+    const preExistingTarget = writeScratchFile(targetSessionId, conflictPath, preExistingBytes)
+
+    const res = await app.inject({
+      method: 'POST',
+      url: '/conversation/fork',
+      payload: { sourceSessionId, targetSessionId, anchorMessageId: t1.run.assistantMessageId },
+    })
+    expect(res.statusCode).toBe(500)
+
+    expect(fs.existsSync(preExistingTarget)).toBe(true)
+    expect(fs.readFileSync(preExistingTarget).equals(preExistingBytes)).toBe(true)
+    expect(fs.existsSync(scratchFile(targetSessionId, firstPath))).toBe(false)
+    expect(fs.existsSync(scratchFile(sourceSessionId, firstPath))).toBe(true)
+    expect(fs.readFileSync(scratchFile(sourceSessionId, firstPath)).equals(firstBytes)).toBe(true)
+    expect(fs.existsSync(scratchFile(sourceSessionId, conflictPath))).toBe(true)
+    expect(fs.readFileSync(scratchFile(sourceSessionId, conflictPath)).equals(conflictBytes)).toBe(true)
+
+    expect(await history.getFullHistory({ tenantId, sessionId: targetSessionId })).toHaveLength(0)
+    expect(await rootRunStore.list(tenantId, targetSessionId)).toHaveLength(0)
+    expect(await forkLineageStore.getOrigin(tenantId, targetSessionId)).toBeNull()
   })
 })

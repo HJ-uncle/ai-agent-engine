@@ -19,11 +19,16 @@ export function encryptImageHeaders(baseUrl: string, headers: Record<string, str
   return Object.keys(headers).length ? encrypt(JSON.stringify({ endpoint: normalizeImageHeaderEndpoint(baseUrl), headers })) : null
 }
 
+const allowsStoredHeaders = (model: ModelMetadata): boolean => {
+  const kind = modelKindOf(model)
+  return kind === 'chat' || (kind === 'image' && !model.imageHostModel)
+}
+
 export function storedImageHeaders(model: ModelMetadata, encrypted: unknown): Record<string, string> | undefined {
   if (!encrypted) return undefined
   try {
     const body = JSON.parse(decrypt(String(encrypted))) as { endpoint?: unknown; headers?: unknown }
-    if (body.endpoint !== normalizeImageHeaderEndpoint(model.baseUrl) || modelKindOf(model) !== 'image' || model.imageHostModel) {
+    if (body.endpoint !== normalizeImageHeaderEndpoint(model.baseUrl) || !allowsStoredHeaders(model)) {
       throw new ModelCredentialDecryptionError()
     }
     return readImageHeaderPatch(body.headers, false)
@@ -36,7 +41,7 @@ export function updateEncryptedImageHeaders(current: ModelMetadata, target: Mode
   patch: Pick<ModelUpdate, 'apiKey' | 'extraHeaders'>): string | null | undefined {
   if (patch.extraHeaders === undefined && patch.apiKey !== null && (!encryptedHeaders || (
     normalizeImageHeaderEndpoint(current.baseUrl) === normalizeImageHeaderEndpoint(target.baseUrl) &&
-    modelKindOf(target) === 'image' && !target.imageHostModel))) return undefined
+    allowsStoredHeaders(target)))) return undefined
   const apiKey = patch.apiKey === null ? '' : patch.apiKey || storedModelKey(encryptedKey)
   const next = resolveImageHeaders(target, apiKey, patch.extraHeaders, {
     target: current, headers: storedImageHeaders(current, encryptedHeaders), reusesKey: !patch.apiKey && Boolean(apiKey),

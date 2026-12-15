@@ -1,5 +1,6 @@
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { OpenAIResponsesAdapter, messagesToResponses, responseToLLM } from '../openai-responses.js'
+import { FallbackAdapter, RetryingAdapter, isRetryable } from '../retry.js'
 import type { Response } from 'openai/resources/responses/responses'
 import type { LLMAdapterOptions, LLMStreamChunk } from '../types.js'
 
@@ -383,5 +384,85 @@ describe('OpenAI Responses wire fidelity', () => {
     })
     expect(sentBodies[1]).toMatchObject({ model: 'gpt-5.4', service_tier: 'flex' })
     expect(sentBodies[1]).not.toHaveProperty('temperature')
+  })
+
+  it('marks upstream_stream_error / error decoding response body as retryable and retries only before delivering output', async () => {
+    const streamErrorFrame: Frame = {
+      type: 'error',
+      error: {
+        code: 'upstream_stream_error',
+        message: 'upstream stream error: error decoding response body',
+      },
+    }
+
+    // 1. Raw error carries retryable: true and is recognized by isRetryable
+    let caught: unknown
+    try {
+      await consume([streamErrorFrame])
+    } catch (err) {
+      caught = err
+    }
+    expect(caught).toMatchObject({
+      providerErrorCode: 'upstream_stream_error',
+      retryable: true,
+    })
+    expect(isRetryable(caught)).toBe(true)
+
+    // 2. RetryingAdapter retries when failure occurs before any chunk is emitted
+    const retryBeforeOutputFetch = vi.fn()
+      .mockResolvedValueOnce(wire([streamErrorFrame]))
+      .mockResolvedValueOnce(wire([{ type: 'response.output_text.delta', delta: '重试成功' }, completed()]))
+    vi.stubGlobal('fetch', retryBeforeOutputFetch)
+    const retrying = new RetryingAdapter(
+      new OpenAIResponsesAdapter('fixture-model', 'fixture-key', 'https://fixture.invalid/tenant/v1'),
+      { maxRetries: 1, baseDelayMs: 1, maxDelayMs: 1 },
+    )
+    const recovered: LLMStreamChunk[] = []
+    for await (const chunk of retrying.stream([{ role: 'user', content: '测试' }], { model: 'fixture-model' })) {
+      recovered.push(chunk)
+    }
+    expect(retryBeforeOutputFetch).toHaveBeenCalledTimes(2)
+    expect(recovered.map(chunk => chunk.content ?? '').join('')).toBe('重试成功')
+
+    // 3. RetryingAdapter does NOT retry after partial text has already been emitted
+    const retryAfterOutputFetch = vi.fn()
+      .mockResolvedValueOnce(wire([{ type: 'response.output_text.delta', delta: '已输出部分' }, streamErrorFrame]))
+    vi.stubGlobal('fetch', retryAfterOutputFetch)
+    const partialChunks: LLMStreamChunk[] = []
+    await expect(async () => {
+      for await (const chunk of retrying.stream([{ role: 'user', content: '测试' }], { model: 'fixture-model' })) {
+        partialChunks.push(chunk)
+      }
+    }).rejects.toThrow('upstream stream error: error decoding response body')
+    expect(retryAfterOutputFetch).toHaveBeenCalledTimes(1)
+    expect(partialChunks.map(chunk => chunk.content ?? '').join('')).toBe('已输出部分')
+
+    // 4. FallbackAdapter switches before output, and does NOT switch after output
+    const fallbackBeforeOutputFetch = vi.fn()
+      .mockResolvedValueOnce(wire([streamErrorFrame]))
+      .mockResolvedValueOnce(wire([{ type: 'response.output_text.delta', delta: '备用模型回复' }, completed()]))
+    vi.stubGlobal('fetch', fallbackBeforeOutputFetch)
+    const fallback = new FallbackAdapter({
+      primary: new OpenAIResponsesAdapter('primary-model', 'fixture-key', 'https://fixture.invalid/tenant/v1'),
+      fallbacks: [new OpenAIResponsesAdapter('fallback-model', 'fixture-key', 'https://fixture.invalid/tenant/v1')],
+    })
+    const fallbackChunks: LLMStreamChunk[] = []
+    for await (const chunk of fallback.stream([{ role: 'user', content: '测试' }], { model: 'primary-model' })) {
+      fallbackChunks.push(chunk)
+    }
+    expect(fallbackBeforeOutputFetch).toHaveBeenCalledTimes(2)
+    expect(fallbackChunks.map(chunk => chunk.content ?? '').join('')).toBe('备用模型回复')
+
+    const fallbackAfterOutputFetch = vi.fn()
+      .mockResolvedValueOnce(wire([{ type: 'response.output_text.delta', delta: '主模型已输出' }, streamErrorFrame]))
+    vi.stubGlobal('fetch', fallbackAfterOutputFetch)
+    const deliveredBeforeFail: LLMStreamChunk[] = []
+    await expect(async () => {
+      for await (const chunk of fallback.stream([{ role: 'user', content: '测试' }], { model: 'primary-model' })) {
+        deliveredBeforeFail.push(chunk)
+      }
+    }).rejects.toThrow('upstream stream error: error decoding response body')
+    expect(fallbackAfterOutputFetch).toHaveBeenCalledTimes(1)
+    expect(deliveredBeforeFail.map(chunk => chunk.content ?? '').join('')).toBe('主模型已输出')
   })
 })

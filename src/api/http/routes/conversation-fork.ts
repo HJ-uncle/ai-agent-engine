@@ -17,6 +17,7 @@ import { ensureSessionToolkitsSchema, getSessionToolkits, persistSessionToolkits
 import { getDb } from '../../../storage/sqlite/db.js'
 import { workspaceManager } from '../../../workspace/index.js'
 import { fail, success } from '../response.js'
+import { copyForkAttachments, rebindForkAttachmentLinks, rollbackForkAttachments } from './conversation-fork-attachments.js'
 
 type HistoryMessage = Message & { conversationId?: string; dbId?: number }
 
@@ -626,6 +627,9 @@ export async function registerConversationForkRoute(
         let lineageWritten = false
 
         const sessionStore = new SessionStore()
+        const sourceWorkspace = { tenantId, sessionId: sourceSessionId }
+        const targetWorkspace = { tenantId, sessionId: targetSessionId }
+        const writtenAttachments: string[] = []
 
         try {
           const remappedManifests: Array<{ runId: string; turnId: string; attemptId: string; finalResult: FinalResult }> = []
@@ -783,6 +787,20 @@ export async function registerConversationForkRoute(
             return nextRun
           })
 
+          const copiedAttachments = await copyForkAttachments(remappedMessages, sourceWorkspace, targetWorkspace, writtenAttachments)
+          const rebindLinks = (text: string) => rebindForkAttachmentLinks(text, sourceSessionId, targetSessionId, copiedAttachments)
+          if (copiedAttachments.size) {
+            for (const msg of remappedMessages) {
+              if (isCompactSummaryMessage(msg)) continue
+              if (typeof msg.content === 'string') msg.content = rebindLinks(msg.content)
+              else if (Array.isArray(msg.content)) {
+                for (const part of msg.content) {
+                  if ((part?.type === 'text' || part?.type === 'input_text') && typeof part.text === 'string') part.text = rebindLinks(part.text)
+                }
+              }
+            }
+          }
+
           // 5. Persist target history atomically
           if (history.writeForkedSession) {
             await history.writeForkedSession({ tenantId, sessionId: targetSessionId }, remappedMessages)
@@ -906,6 +924,7 @@ export async function registerConversationForkRoute(
           return { result, replayed: false }
         } catch (error) {
           // Best-effort rollback of any partial target state
+          await rollbackForkAttachments(targetWorkspace, writtenAttachments)
           if (lineageWritten) await forkLineageStore.deleteForSession(tenantId, targetSessionId).catch(() => {})
           if (resultsWritten) await finalResults.deleteForSession(tenantId, targetSessionId).catch(() => {})
           if (mediaWritten) await sessionMediaAssets.deleteForSession(tenantId, targetSessionId).catch(() => {})

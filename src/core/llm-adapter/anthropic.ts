@@ -458,20 +458,24 @@ export class AnthropicAdapter implements LLMAdapter {
   private client: Anthropic
 
   constructor(readonly model: string = 'claude-3-5-sonnet-20241022', apiKey?: string, baseURL?: string, defaultHeaders?: Record<string, string>, private readonly supportsVision = true) {
-    const hasTokenAuth = defaultHeaders && 'X-Access-Token' in defaultHeaders
+    const hasCustomHeaders = Boolean(defaultHeaders && Object.keys(defaultHeaders).length > 0)
+    const hasTokenAuth = Boolean(defaultHeaders && Object.keys(defaultHeaders).some(k => k.toLowerCase() === 'x-access-token'))
+    const headersOnlyAuth = !apiKey && hasCustomHeaders
+    const stripDefaultAuth = hasTokenAuth || headersOnlyAuth
     this.client = new Anthropic({
-      apiKey: apiKey || process.env.ANTHROPIC_API_KEY,
+      apiKey: headersOnlyAuth ? 'headers-only-placeholder' : (apiKey || process.env.ANTHROPIC_API_KEY),
       maxRetries: 0,
       baseURL: baseURL || process.env.ANTHROPIC_BASE_URL,
-      // X-Access-Token 鉴权：通过自定义 fetch 移除 SDK 自动生成的 X-API-Key 头，
-      // 并手动注入全部自定义头，避免上游报 "duplicated valid auth method"。
-      ...(defaultHeaders && !hasTokenAuth ? { defaultHeaders } : {}),
+      // X-Access-Token 或仅自定义请求头鉴权：通过自定义 fetch 移除 SDK 自动生成的
+      // X-API-Key / Authorization 头，并手动注入全部自定义头，避免上游报鉴权冲突。
+      ...(defaultHeaders && !stripDefaultAuth ? { defaultHeaders } : {}),
       // SDK 0.20 declares node-fetch response extras; its stream parser uses
       // only the standard fetch surface provided by this native transport.
       fetch: (async (url: RequestInfo | URL, init?: RequestInit) => {
         const headers = new Headers(init?.headers)
-        if (hasTokenAuth) {
+        if (stripDefaultAuth) {
           headers.delete('X-API-Key')
+          headers.delete('Authorization')
           for (const [key, value] of Object.entries(defaultHeaders!)) headers.set(key, value)
         }
         const response = await globalThis.fetch(url as RequestInfo | URL, { ...init, headers })

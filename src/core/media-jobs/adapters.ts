@@ -28,6 +28,13 @@ const TRUSTED_FAL_MEDIA_HOSTS = [
   '.fal-cdn.net',
 ]
 
+function mergeRequestHeaders(base: Record<string, string>, extra?: Record<string, string>): Record<string, string> {
+  // 用 Headers 按大小写不敏感合并，确保小写的自定义 authorization 等头覆盖默认 Authorization。
+  const headers = new Headers(base)
+  for (const [name, value] of Object.entries(extra ?? {})) headers.set(name, value)
+  return Object.fromEntries(headers)
+}
+
 function decodeMappedIpv4Hex(tail: string): string | null {
   const parts = tail.split(':')
   if (parts.length !== 2) return null
@@ -247,12 +254,11 @@ export async function submitFalVideoJob(options: {
   try {
     res = await fetch(endpointUrl, {
       method: 'POST',
-      headers: {
-        ...(extraHeaders ?? {}),
+      headers: mergeRequestHeaders({
         ...(apiKey.trim() ? { Authorization: `Key ${apiKey}` } : {}),
         'Content-Type': 'application/json',
         Accept: 'application/json',
-      },
+      }, extraHeaders),
       body: JSON.stringify(payload),
       redirect: 'error',
       signal: withRequestTimeout(signal, 60_000),
@@ -352,11 +358,10 @@ export async function pollFalVideoStatus(options: {
   const url = await assertTrustedProviderUrl(upstream.statusUrl, snapshot.baseUrl, true, 'api')
   const res = await fetch(url, {
     method: 'GET',
-    headers: {
-      ...(extraHeaders ?? {}),
+    headers: mergeRequestHeaders({
       ...(apiKey.trim() ? { Authorization: `Key ${apiKey}` } : {}),
       Accept: 'application/json',
-    },
+    }, extraHeaders),
     redirect: 'error',
     signal: withRequestTimeout(signal, 30_000),
   })
@@ -403,11 +408,10 @@ export async function requestFalVideoCancel(options: {
   const url = await assertTrustedProviderUrl(upstream.cancelUrl, snapshot.baseUrl, true, 'api')
   const res = await fetch(url, {
     method: 'PUT',
-    headers: {
-      ...(extraHeaders ?? {}),
+    headers: mergeRequestHeaders({
       ...(apiKey.trim() ? { Authorization: `Key ${apiKey}` } : {}),
       Accept: 'application/json',
-    },
+    }, extraHeaders),
     redirect: 'error',
     signal: withRequestTimeout(signal, 30_000),
   })
@@ -443,11 +447,10 @@ export async function fetchAndArchiveFalVideoResult(options: {
     const responseUrl = await assertTrustedProviderUrl(upstream.responseUrl!, snapshot.baseUrl, true, 'api')
     const res = await fetch(responseUrl, {
       method: 'GET',
-      headers: {
-        ...(extraHeaders ?? {}),
+      headers: mergeRequestHeaders({
         ...(apiKey.trim() ? { Authorization: `Key ${apiKey}` } : {}),
         Accept: 'application/json',
-      },
+      }, extraHeaders),
       redirect: 'error',
       signal: withRequestTimeout(signal, 30_000),
     })
@@ -657,12 +660,11 @@ export async function runElevenLabsSpeechJob(options: {
 
   const res = await fetch(url, {
     method: 'POST',
-    headers: {
-      ...(extraHeaders ?? {}),
+    headers: mergeRequestHeaders({
       ...(apiKey.trim() ? { 'xi-api-key': apiKey } : {}),
       'Content-Type': 'application/json',
       Accept: acceptHeader,
-    },
+    }, extraHeaders),
     body: JSON.stringify(body),
     redirect: 'error',
     signal: withRequestTimeout(signal, 120_000),
@@ -790,10 +792,9 @@ export async function runOpenAIAudioTranscriptionJob(options: {
   const url = `${cleanBaseUrl(snapshot.baseUrl)}/audio/transcriptions`
   const res = await fetch(url, {
     method: 'POST',
-    headers: {
-      ...(extraHeaders ?? {}),
+    headers: mergeRequestHeaders({
       ...(apiKey.trim() ? { Authorization: `Bearer ${apiKey}` } : {}),
-    },
+    }, extraHeaders),
     body: form,
     redirect: 'error',
     signal: withRequestTimeout(signal, 120_000),

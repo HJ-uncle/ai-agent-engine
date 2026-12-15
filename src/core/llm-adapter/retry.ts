@@ -3,6 +3,7 @@ import type { Message } from '../agent-context/index.js'
 
 import { abortableDelay, isAbortError, throwIfAborted } from '../utils/abort.js'
 import { estimateRequestInput } from '../agent-loop/finalization.js'
+import { enrichEmptyBodyHttpError } from './empty-http-error.js'
 import { APIConnectionError as AnthropicConnectionError } from '@anthropic-ai/sdk'
 import { APIConnectionError as OpenAIConnectionError } from 'openai'
 
@@ -14,7 +15,7 @@ export function isRetryable(error: unknown): boolean {
   if (error instanceof AnthropicConnectionError || error instanceof OpenAIConnectionError) return true
   const status = value.status ?? value.statusCode ?? value.httpStatus
   if (status !== undefined) return status === 408 || status === 429 || status >= 500 && status <= 599
-  return value.retryable === true || /^(ECONNRESET|ECONNREFUSED|ETIMEDOUT|EPIPE)$/.test(value.code ?? '') || /timeout|network|fetch failed|socket hang up|terminated|rate limit|overload/i.test(value.message ?? '')
+  return value.retryable === true || /^(ECONNRESET|ECONNREFUSED|ETIMEDOUT|EPIPE)$/.test(value.code ?? '') || /timeout|network|fetch failed|socket hang up|terminated|rate limit|overload|upstream[_ ]stream[_ ]error|error decoding response body/i.test(value.message ?? '')
 }
 
 function getDelay(attempt: number, options: RetryOptions): number {
@@ -59,7 +60,16 @@ export class RetryingAdapter implements LLMAdapter {
   get model(): string { return this.inner.model }
 
   async complete(messages: Message[], options?: LLMAdapterOptions): Promise<LLMResponse> {
-    return withRetry(() => this.inner.complete(messages, options), this.retryOptions, options?.signal)
+    try {
+      return await withRetry(() => this.inner.complete(messages, options), this.retryOptions, options?.signal)
+    } catch (error) {
+      throw enrichEmptyBodyHttpError(error, {
+        provider: this.provider,
+        model: options?.model ?? this.model,
+        messages,
+        options,
+      })
+    }
   }
 
   async *stream(messages: Message[], options?: LLMAdapterOptions): AsyncIterable<LLMStreamChunk> {
@@ -74,7 +84,14 @@ export class RetryingAdapter implements LLMAdapter {
         }
         return
       } catch (error) {
-        if (emitted || options?.signal?.aborted || attempt === this.retryOptions.maxRetries || !isRetryable(error)) throw error
+        if (emitted || options?.signal?.aborted || attempt === this.retryOptions.maxRetries || !isRetryable(error)) {
+          throw enrichEmptyBodyHttpError(error, {
+            provider: this.provider,
+            model: options?.model ?? this.model,
+            messages,
+            options,
+          })
+        }
         await abortableDelay(getDelay(attempt, this.retryOptions), options?.signal)
       }
     }
