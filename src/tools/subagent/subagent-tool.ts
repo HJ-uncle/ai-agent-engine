@@ -252,7 +252,7 @@ export const subagentStartTool: Tool = {
   ...subagentTool, name: 'subagent_start', displayName: '启动子代理',
   description: '异步启动子代理，接纳后返回runId/childSessionId（不代表完成）。直接记录并复用这些ID进行后续等待/取消/补充，无需调用subagent_directory轮询。优先用plan_update登记wakeWhen依赖（taskKey与task:键绑定）由系统唤醒，或用subagent_wait(runIds/all:true)批量收集；subagent_cancel按ID或all:true取消；subagent_followup按childSessionId或runId补充。子代理禁止递归启动。',
   parameters: { ...subagentTool.parameters, properties: { ...subagentTool.parameters.properties,
-    taskKey: { type: 'string', pattern: '^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$', description: '本轮唯一任务键；对应plan_update.wakeWhen.allSucceeded中的task:<key>。重试不能换任务或挪绑到新run。' },
+    taskKey: { type: 'string', pattern: '^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$', description: '本轮唯一任务键；对应plan_update.wakeWhen.allSucceeded中的task:<key>。重试不能换任务或挪绑到新run。继续已有任务时省略 taskKey，用新 runId 更新 wakeWhen。' },
   } },
   execute: (args, ctx) => executeSubagent(args, ctx, { asynchronous: true }),
 }
@@ -399,7 +399,13 @@ export async function executeSubagent(rawArgs: unknown, ctx: AgentContext, optio
       const canonical = (value: unknown): unknown => Array.isArray(value) ? value.map(canonical)
         : value && typeof value === 'object' ? Object.fromEntries(Object.entries(value).sort(([a], [b]) => a.localeCompare(b)).map(([key, item]) => [key, canonical(item)])) : value
       const fingerprint = createHash('sha256').update(JSON.stringify(canonical(args))).digest('hex')
-      const claim = await claimTaskKey(ctx, taskKey, ctx.currentToolCallId!, fingerprint)
+      let claim: { runId?: string }
+      try {
+        claim = await claimTaskKey(ctx, taskKey, ctx.currentToolCallId!, fingerprint)
+      } catch (error) {
+        if (!(error instanceof Error) || error.message !== 'DEPENDENCY_TASK_KEY_ALREADY_RESERVED') throw error
+        throw new Error(`${error.message}：任务键已保留，请先核对原执行状态。继续已结束的任务请使用最新 resumeRunId，省略 taskKey，并用返回的新 runId 更新 wakeWhen。`, { cause: error })
+      }
       if (claim.runId) {
         const previous = await runner.store.getRunHeader(ctx.tenantId, claim.runId)
         if (!previous) throw new Error('DEPENDENCY_TASK_RECEIPT_MISSING')

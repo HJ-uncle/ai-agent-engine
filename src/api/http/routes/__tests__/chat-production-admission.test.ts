@@ -5,6 +5,7 @@ import Fastify, { type FastifyInstance } from 'fastify'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import type { AgentContext, Message } from '../../../../core/agent-context/types.js'
 import * as database from '../../../../storage/sqlite/db.js'
+import { ModelsStore } from '../../../../storage/sqlite/models.js'
 import { LocalSqliteProcessClient } from '../../../../storage/sqlite/local-process-client.js'
 import { rootRunStore } from '../../../../storage/root-runs/index.js'
 import { CronStore } from '../../../../storage/cron/index.js'
@@ -37,6 +38,7 @@ beforeEach(async () => {
   await database.closeDb()
   fs.mkdirSync('.e2e-tmp', { recursive: true }); directory = fs.mkdtempSync(path.resolve('.e2e-tmp/chat-production-admission-'))
   for (const [key, value] of Object.entries({ DATA_DIR: path.join(directory, 'fixture.db'), WORKSPACE_ROOT: directory,
+    AETHER_ASSOCIATED_DB: path.join(directory, 'fixture.db'), AETHER_HISTORY_DATA_DIR: path.join(directory, 'fixture.db'), AETHER_SQLITE_SCHEMA: 'full',
     MEMORY_DB_PATH: path.join(directory, 'memory.db'), AETHER_GLOBAL_DIR: path.join(directory, 'global'), SKILLS_ROOT: path.join(directory, 'skills'),
     ENABLE_LONG_TERM_MEMORY: 'false', OSM_MODE: 'off', LOG_LEVEL: 'silent', QA_LOG_ENABLED: 'false', AUTH_ENABLED: 'false', AETHER_DESKTOP_OWNED: '1' })) vi.stubEnv(key, value)
   fs.writeFileSync(path.join(directory, 'fixture.txt'), 'Exact child disk evidence')
@@ -102,6 +104,51 @@ afterEach(async () => {
 })
 
 describe.each(['jsonl', 'sqlite'])('%s actual production creator admission', backend => {
+  it('switches a cancelled task once after retryable model rejection', async () => {
+    vi.stubEnv('HISTORY_BACKEND', backend)
+    vi.mocked(modelResolver.resolveModelConfig).mockRestore()
+    const actor = controllerSubject({ kind: 'account', tenantId: tenant, userId: 'continuation-user' }, 'jwt')
+    vi.spyOn(requestAuthentication, 'controllerSubjectFromRequest').mockReturnValue(actor)
+    const store = new ModelsStore()
+    const config = { tenantId: tenant, provider: 'openai-compatible', modelId: 'alternative', apiKey: 'fixture-only',
+      baseUrl: 'https://example.invalid/v1', apiFormat: 'openai' as const, displayName: 'Alternative', isEnabled: true, version: '1', capabilities: { toolCalling: true } }
+    const model = await store.createModel(config)
+    await store.createModel({ ...config, modelId: 'disabled', isEnabled: false })
+    await store.createModel({ ...config, modelId: 'no-tools', capabilities: { toolCalling: false } })
+    const sessionId = 'switch-model'
+    const before = await rootRunStore.create(tenant, sessionId, 'old', [directory], { message: 'Continue this task', modelRef: 'stale',
+      modelProvider: 'stale', modelBaseUrl: 'https://stale.invalid', capabilities: { toolCalling: false }, toolProfile: 'code', memoryScope: 'off' }, undefined, undefined, undefined, actor)
+    await rootRunStore.update(tenant, before.runId, { status: 'cancelled', actualModelId: 'old' })
+    await app.register(chatRoutes, { liveChildRecovery: true, newStreamPublication: true, durableChildRecovery: true })
+    const context = await rootRunStore.userAdmissionContext(tenant, sessionId)
+    const send = (model: string) => {
+      const selector = { protocolVersion: 1 as const, namespace: context.namespace, owner: 'work' as const, predecessor: context.predecessor!, turnId: before.turnId, model }
+      const continuation = { ...selector, requestKey: 'switch-once', bodyDigest: rootContinuationDigest({ sessionId }, transport, selector) }
+      return app.inject({ method: 'POST', url: '/chat', headers, payload: { sessionId, continuation } })
+    }
+    for (const id of ['missing', 'disabled', 'no-tools']) {
+      const rejected = await send(id)
+      expect(rejected.statusCode, rejected.body).toBe(422)
+      expect(rejected.json()).toMatchObject({ code: 42201, message: expect.stringContaining('模型') })
+    }
+    expect(await rootRunStore.latest(tenant, sessionId)).toMatchObject({ status: 'cancelled', version: context.predecessor!.version, actualModelId: 'old' })
+    vi.mocked(modelResolver.createAdapterFromResolved).mockImplementation(config => ({ provider: 'fixture', model: config.model,
+      countTokens: () => 0, complete: async () => { throw new Error('UNEXPECTED_COMPLETION') },
+      async *stream(messages) { calls.push(messages); yield { done: true, content: 'Switched.' } },
+    }))
+    const reference = backend === 'sqlite' ? model.id : model.modelId
+    const result = await send(reference)
+    expect(result.statusCode, result.body).toBe(200); expect(result.body).toContain('Switched.')
+    expect(modelResolver.createAdapterFromResolved).toHaveBeenCalledWith(expect.objectContaining({ model: model.modelId, connectionId: model.id, baseUrl: config.baseUrl }))
+    const after = await rootRunStore.get(tenant, before.runId)
+    expect(after).toMatchObject({ modelId: reference, turnId: before.turnId, request: { model: reference }, continuationReceipt: { model: reference } })
+    expect(after?.actualModelId).not.toBe('old')
+    for (const key of ['modelRef', 'modelProvider', 'modelBaseUrl', 'capabilities']) expect(after?.request).not.toHaveProperty(key)
+    expect((await send(reference)).statusCode).toBe(200)
+    expect((await send('missing')).statusCode).toBe(409)
+    expect(calls).toHaveLength(1)
+  })
+
   it('continues an admitted unstarted task without requiring a nonexistent old stream bootstrap', async () => {
     vi.stubEnv('HISTORY_BACKEND', backend)
     const actor = controllerSubject({ kind: 'account', tenantId: tenant, userId: 'continuation-user' }, 'jwt')

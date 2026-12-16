@@ -371,7 +371,7 @@ export class CollaborationStore {
   }
   private decode(key: Buffer, raw: string | undefined, scope: string): Cursor | undefined {
     if (raw === undefined) return undefined
-    if (typeof raw !== 'string' || raw.length > 4096 || !/^[\w-]+\.[\w-]+$/.test(raw)) fail('invalid', 'Invalid collaboration cursor')
+    if (typeof raw !== 'string' || raw.length > 4096 || !/^[\w-]+\.[\w-]+$/.test(raw)) fail('invalid', 'Invalid collaboration cursor: omit cursor for the first page ({}), otherwise use nextCursor unchanged.')
     const [encoded, signature] = raw.split('.')
     const expected = this.sign(key, encoded), actual = Buffer.from(signature, 'base64url')
     if (actual.length !== expected.length || !timingSafeEqual(actual, expected)) fail('invalid', 'Cursor signature does not match')

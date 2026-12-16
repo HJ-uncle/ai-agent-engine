@@ -19,7 +19,9 @@ function text(value: unknown, name: string): string {
 function page(args: Record<string, unknown>): { cursor?: string; limit?: number } {
   if (args.cursor !== undefined && typeof args.cursor !== 'string') throw new Error('Invalid cursor')
   if (args.limit !== undefined && (!Number.isSafeInteger(args.limit) || Number(args.limit) < 1 || Number(args.limit) > 64)) throw new Error('Page limit must be 1..64')
-  return { cursor: args.cursor as string | undefined, limit: args.limit as number | undefined }
+  // Models sometimes fill optional first-page fields. Never reset a real continuation token.
+  const cursor = args.cursor === '' || args.cursor === '0' ? undefined : args.cursor
+  return { cursor, limit: args.limit as number | undefined }
 }
 function timeout(value: unknown): number | undefined {
   if (value !== undefined && (!Number.isSafeInteger(value) || Number(value) < 0 || Number(value) > 60_000)) throw new Error('Wait timeout must be 0..60000 ms')
@@ -43,7 +45,7 @@ function guarded(execute: (args: unknown, ctx: AgentContext) => Promise<ToolResu
     catch (error) { return { success: false, output: error instanceof Error ? error.message : String(error), metadata: { code: 'SUBAGENT_CONTROL_FAILED' } } }
   }
 }
-const pageParameters = { type: 'object', properties: { cursor: { type: 'string' }, limit: { type: 'integer', minimum: 1, maximum: 64 } }, additionalProperties: false }
+const pageParameters = { type: 'object', properties: { cursor: { type: 'string', description: 'Omit for the first page; otherwise pass this tool’s nextCursor unchanged for the same root and participant.' }, limit: { type: 'integer', minimum: 1, maximum: 64 } }, additionalProperties: false }
 const batchWaitParameters = { type: 'object', properties: {
   runId: { type: 'string', description: 'Single target; mutually exclusive with runIds and all.' },
   runIds: { type: 'array', items: { type: 'string' }, minItems: 1, maxItems: 8, uniqueItems: true, description: 'Wait for all targets together; prefer this for multiple tasks.' },

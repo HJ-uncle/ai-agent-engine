@@ -447,8 +447,10 @@ describe.each(['jsonl', 'sqlite'])('%s actual async model tools', backend => {
           expect(child.tools.has('subagent_request_input')).toBe(true)
           if (childCalls === 1) {
             entered.release(); await finish.promise
-            yield { done: true, finishReason: 'tool_calls', toolCalls: [{ id: 'child-participants', index: 0, name: 'subagent_participants', args: '{}' }] }
+            yield { done: true, finishReason: 'tool_calls', toolCalls: [{ id: 'child-participants', index: 0, name: 'subagent_participants', args: '{"cursor":"","limit":5}' }] }
           } else if (childCalls === 2) {
+            const peers = messages.find(message => message.role === 'tool' && message.toolCallId === 'child-participants')
+            expect(JSON.parse(String(peers?.content)).entries).toHaveLength(2)
             expect(messages.some(message => String(message.content).includes('Actual parent to child message'))).toBe(true)
             yield { done: true, finishReason: 'tool_calls', toolCalls: [{ id: 'child-reply', index: 0, name: 'subagent_send', args: JSON.stringify({ recipientParticipantId: 'root:' + root.rootRunId, message: 'Actual child to parent reply' }) }] }
           } else {

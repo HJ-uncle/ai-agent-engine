@@ -420,7 +420,7 @@ export class RootRunStore {
 
   /** Explicit user continuation is a new audited attempt of the same logical turn. */
   async continue(tenantId: string, input: PreparedRootContinuation, actor: ControllerSubject | undefined,
-    signal?: AbortSignal, onPrepared?: (runId: string, attemptId: string) => void) {
+    signal?: AbortSignal, onPrepared?: (runId: string, attemptId: string) => void, gatewayModelId?: string) {
     const db = await this.ready()
     const known = await this.findContinuation(tenantId, input.sessionId, input, actor)
     if (known) return { ...known, duplicate: true }
@@ -435,7 +435,7 @@ export class RootRunStore {
           return await withCronWrite(db, async tx => {
             const prior = await lookupRootContinuation(tx, tenantId, input.sessionId, input, actor, run => this.public(run))
             if (prior) return { ...prior, duplicate: true }
-            prepared = await prepareContinuationAttempt(tx, tenantId, input, actor, run => this.public(run))
+            prepared = await prepareContinuationAttempt(tx, tenantId, input, actor, run => this.public(run), gatewayModelId)
             signal?.throwIfAborted()
             onPrepared?.(prepared.run.runId, prepared.run.attemptId)
             await tx.execute({ sql: 'UPDATE root_runs SET state=? WHERE tenant_id=? AND run_id=?', args: [JSON.stringify(prepared.run), tenantId, prepared.run.runId] })

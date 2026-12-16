@@ -151,11 +151,19 @@ describe.each(['jsonl', 'sqlite'])('%s tracked async runner', selected => {
     const first = await held('pages-one'), { registry } = await createToolRegistry({ toolProfile: 'code', allowedTools: ['subagent_participants', 'subagent_inbox', 'subagent_send'], allowedMcpServers: [] })
     const participants = JSON.parse((await registry.execute('subagent_participants', { limit: 1 }, parent)).output)
     expect(participants.entries).toHaveLength(1); expect(participants.hasMore).toBe(true)
+    for (const cursor of ['', '0']) {
+      const page = await registry.execute('subagent_participants', { cursor, limit: 1 }, parent)
+      expect(page.success).toBe(true)
+      expect(JSON.parse(page.output).entries).toEqual(participants.entries)
+    }
+    const invalid = await registry.execute('subagent_participants', { cursor: '1' }, parent)
+    expect(invalid.success).toBe(false)
+    expect(invalid.output).toContain('nextCursor')
     const second = await held('pages-two')
     const rest = JSON.parse((await registry.execute('subagent_participants', { cursor: participants.nextCursor }, parent)).output)
     expect(rest.entries.map((entry: { invocationRunId: string }) => entry.invocationRunId)).toEqual([first.start.runId]); expect(rest.revision).toBe(participants.revision)
     for (const key of ['inbox-one', 'inbox-two']) expect((await registry.execute('subagent_send', { recipientParticipantId: 'root:' + root.runId, message: 'Secret body ' + key, requestKey: key }, parent)).success).toBe(true)
-    const inbox = JSON.parse((await registry.execute('subagent_inbox', { limit: 1 }, parent)).output)
+    const inbox = JSON.parse((await registry.execute('subagent_inbox', { cursor: '', limit: 1 }, parent)).output)
     expect(inbox.entries).toHaveLength(1); expect(inbox.hasMore).toBe(true); expect(JSON.stringify(inbox)).not.toContain('Secret body')
     const childContext = { ...parent, sessionId: first.start.childSessionId, rootSessionId: root.sessionId, runId: first.start.runId, executionOwner: first.execution.executionOwner }
     expect((await registry.execute('subagent_inbox', { cursor: inbox.nextCursor }, childContext)).success).toBe(false)

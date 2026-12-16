@@ -29,7 +29,7 @@ import * as subagentRunners from '../../subagent/runner.js'
 import { SubagentStore } from '../../subagent/store.js'
 import { SubagentPool } from '../../subagent/pool.js'
 import { projectOwnedSubagent } from '../../subagent/projection.js'
-import { evaluateDependencyHooks, readHookSnapshot } from '../../subagent/dependency-hooks.js'
+import { bindTaskKey, claimTaskKey, evaluateDependencyHooks, readHookSnapshot } from '../../subagent/dependency-hooks.js'
 import { planTool } from '../../../tools/todo/todo-tool.js'
 import { ToolRegistry } from '../../tool-registry/registry.js'
 import { subagentStartTool } from '../../../tools/subagent/subagent-tool.js'
@@ -505,7 +505,7 @@ describe.each(['jsonl', 'sqlite'] as const)('%s dependency hook execution bounda
     expect(ctx.runObserver?.onOutcome).toHaveBeenLastCalledWith(expect.objectContaining({ status: 'succeeded', finalOutput: prefix + suffix }))
   })
 
-  it('runs actual plan/start/taskKey tools in one batch and sleeps after awaitDependencies without an extra parent request', async () => {
+  function bindWorkspace() {
     const manager = new WorkspaceManager(path.join(directory, 'workspace'))
     manager.bind(scope, directory)
     vi.spyOn(workspaceManager, 'getPaths').mockImplementation(target => manager.getPaths(target))
@@ -513,6 +513,24 @@ describe.each(['jsonl', 'sqlite'] as const)('%s dependency hook execution bounda
     vi.spyOn(workspaceManager, 'getBindingSnapshot').mockImplementation(target => manager.getBindingSnapshot(target))
     vi.spyOn(workspaceManager, 'bindingReadGuard').mockImplementation((target, expected) => manager.bindingReadGuard(target, expected))
     vi.spyOn(workspaceManager, 'inheritChildWorkspace').mockImplementation((...args) => manager.inheritChildWorkspace(...args))
+  }
+
+  it('guides resume after failure without moving the original taskKey', async () => {
+    bindWorkspace()
+    await claimTaskKey(ctx, 'build', 'dispatch-0')
+    const child = await held(0, 'failed')
+    await bindTaskKey(ctx, 'build', child.start.runId)
+    expect((await child.complete()).status).toBe('failed')
+    await expect(subagentStartTool.execute({ resumeRunId: child.start.runId, taskKey: 'build' },
+      { ...ctx, currentMessageId: 'resume', currentToolCallId: 'resume-build' }))
+      .rejects.toThrow(/DEPENDENCY_TASK_KEY_ALREADY_RESERVED.*resumeRunId.*省略 taskKey.*wakeWhen/)
+    expect(await claimTaskKey(ctx, 'build', 'dispatch-0')).toEqual({ runId: child.start.runId })
+    await expect(claimTaskKey(ctx, 'build', 'other')).rejects.toThrow('ALREADY_RESERVED')
+    expect(Number((await db.execute('SELECT count(*) AS n FROM subagent_runs')).rows[0].n)).toBe(1)
+  })
+
+  it('runs actual plan/start/taskKey tools in one batch and sleeps after awaitDependencies without an extra parent request', async () => {
+    bindWorkspace()
     const childStarted = [gate(), gate(), gate()], childFinish = [gate(), gate(), gate()]
     const childCalls = [0, 0, 0], keys = ['a', 'b', 'c']
     vi.spyOn(modelResolver, 'resolveModelConfig').mockImplementation(async ({ model }) => ({ model: model!, provider: 'fixture',

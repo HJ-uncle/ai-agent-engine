@@ -3,7 +3,8 @@ import { FallbackAdapter, RetryingAdapter, isRetryable } from '../retry.js'
 import type { LLMAdapter, LLMStreamChunk } from '../types.js'
 
 const detail = 'azureai_error_chunk code:capacity_exceeded, message:Model capacity is unavailable.'
-const failure = () => Object.assign(new Error(detail), { status: 503 })
+const noCapacity = 'azureai_error_chunk code:no_capacity, message:Busy.'
+const failure = (message = detail) => Object.assign(new Error(message), { status: 503 })
 const request = [{ role: 'user' as const, content: 'test' }]
 const adapter = (stream: LLMAdapter['stream']): LLMAdapter => ({
   provider: 'fixture', model: 'primary', stream, complete: vi.fn(), countTokens: () => 1,
@@ -16,13 +17,16 @@ describe('model capacity recovery', () => {
   beforeEach(() => { vi.useFakeTimers() })
   afterEach(() => { vi.useRealTimers() })
 
-  it('retries the identical request after 2/5/10 seconds, clearing progress before output', async () => {
+  it.each([
+    [detail, 'capacity_exceeded'],
+    [noCapacity, 'no_capacity'],
+  ])('retries the identical request after 2/5/10 seconds, clearing progress before output: %s', async (message, code) => {
     const times: number[] = []
     const start = Date.now()
     const stream = vi.fn(async function* () {
       times.push(Date.now() - start)
-      if (times.length === 1) throw new Error(detail)
-      if (times.length === 2) throw Object.assign(new Error('busy'), { providerErrorCode: 'capacity_exceeded' })
+      if (times.length === 1) throw new Error(message)
+      if (times.length === 2) throw Object.assign(new Error('busy'), { providerErrorCode: code })
       if (times.length === 3) throw new Error('Model capacity is unavailable.')
       yield { done: true, content: 'once' }
     })
@@ -57,11 +61,14 @@ describe('model capacity recovery', () => {
   })
 
   it.each([{ content: 'text' }, { reasoningContent: 'thinking' }, { toolCalls: [{ args: '{' }] }, { promptTokens: 1 }])('never replays delivered chunks: %o', async partial => {
-    const stream = vi.fn(async function* () { yield { done: false, ...partial }; throw failure() })
+    const stream = vi.fn(async function* () { yield { done: false, ...partial }; throw failure(noCapacity) })
     const chunks: LLMStreamChunk[] = []
-    await expect(run(new RetryingAdapter(adapter(stream)), chunks)).rejects.toThrow(detail)
+    const fallback = adapter(vi.fn())
+    const client = new FallbackAdapter({ primary: new RetryingAdapter(adapter(stream)), fallbacks: [fallback] })
+    await expect(run(client, chunks)).rejects.toThrow(noCapacity)
+    expect(fallback.stream).not.toHaveBeenCalled()
     expect(stream).toHaveBeenCalledTimes(1)
-    expect(chunks).toEqual([{ done: false, ...partial }])
+    expect(chunks).toEqual([{ done: false, model: 'primary', ...partial }])
   })
 
   it('shares one request budget with ordinary transport retries', async () => {
@@ -78,8 +85,8 @@ describe('model capacity recovery', () => {
     expect(chunks.map(chunk => chunk.capacityRetry)).toEqual([2, 3])
   })
 
-  it('cancels the active backoff immediately', async () => {
-    const stream = vi.fn(async function* (): AsyncGenerator<LLMStreamChunk> { throw failure() })
+  it.each([detail, noCapacity])('cancels the active backoff immediately: %s', async message => {
+    const stream = vi.fn(async function* (): AsyncGenerator<LLMStreamChunk> { throw failure(message) })
     const controller = new AbortController()
     const chunks: LLMStreamChunk[] = []
     const pending = run(new RetryingAdapter(adapter(stream)), chunks, controller.signal)

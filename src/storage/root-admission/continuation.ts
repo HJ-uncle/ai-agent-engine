@@ -18,6 +18,7 @@ export interface RootContinuationSelector {
   protocolVersion: 1; namespace: EngineDatabaseNamespace; requestKey: string; bodyDigest: string
   owner: 'work' | 'code'; predecessor: AdmissionPredecessor; turnId: string
   childRunId?: string
+  model?: string
 }
 export interface PreparedRootContinuation extends RootContinuationSelector { sessionId: string }
 export interface RootContinuationReceipt extends RootContinuationSelector {
@@ -42,7 +43,9 @@ export function prepareRootContinuation(body: Record<string, unknown>, transport
   fields(body, ['sessionId', 'continuation'])
   const value = body.continuation
   if (!identity(body.sessionId) || !object(value)) admissionError('INVALID_CONTINUATION', 400)
-  fields(value, ['protocolVersion', 'namespace', 'requestKey', 'bodyDigest', 'owner', 'predecessor', 'turnId', ...(Object.hasOwn(value, 'childRunId') ? ['childRunId'] : [])])
+  fields(value, ['protocolVersion', 'namespace', 'requestKey', 'bodyDigest', 'owner', 'predecessor', 'turnId', ...(Object.hasOwn(value, 'childRunId') ? ['childRunId'] : []),
+    ...(Object.hasOwn(value, 'model') ? ['model'] : [])])
+  if (Object.hasOwn(value, 'model') && (!identity(value.model) || value.model.trim() !== value.model)) admissionError('继续任务的模型引用无效，请重新选择模型。', 400)
   if (value.protocolVersion !== 1 || !identity(value.requestKey) || !identity(value.turnId)
     || !['work', 'code'].includes(String(value.owner)) || typeof value.bodyDigest !== 'string' || !/^[a-f0-9]{64}$/.test(value.bodyDigest)
     || !object(value.predecessor) || Object.hasOwn(value, 'childRunId') && !identity(value.childRunId)) admissionError('INVALID_CONTINUATION', 400)
@@ -51,6 +54,7 @@ export function prepareRootContinuation(body: Record<string, unknown>, transport
   if (!identity(prior.runId) || !identity(prior.attemptId) || !Number.isSafeInteger(prior.version) || Number(prior.version) < 1) admissionError('INVALID_CONTINUATION', 400)
   const selector = { protocolVersion: 1 as const, namespace: validateNamespace(value.namespace), owner: value.owner as 'work' | 'code',
     predecessor: { runId: prior.runId, attemptId: prior.attemptId, version: Number(prior.version) }, turnId: value.turnId,
+    ...(typeof value.model === 'string' ? { model: value.model } : {}),
     ...(typeof value.childRunId === 'string' ? { childRunId: value.childRunId } : {}) }
   const bodyDigest = rootContinuationDigest({ sessionId: body.sessionId }, transport, selector)
   if (bodyDigest !== value.bodyDigest) admissionError('CONTINUATION_BODY_DIGEST_MISMATCH')
@@ -125,6 +129,12 @@ export async function lookupRootContinuation(q: Query, tenantId: string, session
     return { receipt, run, attemptId: receipt.attemptId }
   } catch { admissionError('CONTINUATION_RECEIPT_UNAVAILABLE', 503) }
 }
+/** Never carry provider routing or capability overrides across a connection change. */
+export function switchedModelRequest(previous: Record<string, unknown>, model: string, gatewayModelId?: string) {
+  const request = { ...previous }
+  for (const key of ['modelRef', 'modelBaseUrl', 'modelProvider', 'capabilities']) delete request[key]
+  return { ...request, model: gatewayModelId ?? model, ...(gatewayModelId ? { modelRef: model } : {}) }
+}
 /** Call inside the same transaction that changes the current attempt. */
 export async function validateContinuationTarget(tx: Query, tenantId: string, input: PreparedRootContinuation,
   actor: ControllerSubject | undefined) {
@@ -150,12 +160,17 @@ export async function validateContinuationTarget(tx: Query, tenantId: string, in
   return { previous, seed }
 }
 export async function prepareContinuationAttempt(tx: Transaction, tenantId: string, input: PreparedRootContinuation,
-  actor: ControllerSubject | undefined, project: (run: StoredRoot) => RootRun): Promise<{ run: StoredRoot; receipt: RootContinuationReceipt }> {
+  actor: ControllerSubject | undefined, project: (run: StoredRoot) => RootRun, gatewayModelId?: string): Promise<{ run: StoredRoot; receipt: RootContinuationReceipt }> {
   const { previous, seed } = await validateContinuationTarget(tx, tenantId, input, actor)
   // Only bounded public state is copied; transcripts and private requests stay in their original stores.
   await tx.execute({ sql: 'INSERT INTO root_attempt_history VALUES(?,?,?,?)', args: [tenantId, previous.runId, previous.attemptId, JSON.stringify(project(previous))] })
   const now = Date.now(), run: StoredRoot = { ...previous, attemptId: randomUUID(), assistantMessageId: randomUUID(),
     version: previous.version + 1, status: 'running', updatedAt: now }
+  if (input.model) {
+    run.modelId = input.model
+    run.request = switchedModelRequest(previous.request, input.model, gatewayModelId)
+    delete run.actualModelId
+  }
   delete run.startedAt; delete run.finishedAt; delete run.error; delete run.stopReason; delete run.activity; delete run.compaction
   const { sessionId: _sessionId, ...selector } = input
   const receipt: RootContinuationReceipt = { ...selector, sessionId: input.sessionId, rootRunId: run.runId, userMessageId: run.userMessageId,

@@ -33,8 +33,8 @@ function isCapacityError(error: unknown): boolean {
   if (!error || typeof error !== 'object' || isAbortError(error)) return false
   const value = error as { retryable?: boolean; code?: unknown; providerErrorCode?: unknown; message?: unknown; error?: { code?: unknown; message?: unknown } }
   if (value.retryable === false) return false
-  return [value.code, value.providerErrorCode, value.error?.code].some(code => typeof code === 'string' && /^capacity_exceeded$/i.test(code))
-    || [value.message, value.error?.message].some(text => typeof text === 'string' && /\b(?:capacity_exceeded|model capacity is unavailable)\b/i.test(text))
+  return [value.code, value.providerErrorCode, value.error?.code].some(code => typeof code === 'string' && /^(?:capacity_exceeded|no_capacity)$/i.test(code))
+    || [value.message, value.error?.message].some(text => typeof text === 'string' && /\b(?:capacity_exceeded|no_capacity|model capacity is unavailable)\b/i.test(text))
 }
 
 // One attempt counter for both policies: a gateway reporting a different failure
@@ -209,7 +209,8 @@ export class FallbackAdapter implements LLMAdapter {
         for await (const chunk of adapter.stream(messages, selected)) {
           // A yielded chunk is already visible to the consumer, including thinking,
           // tool arguments, usage and terminal state. Never replay after that boundary.
-          delivered = true
+          // Backoff progress frames precede any model output and must not lock fallback.
+          if (chunk.capacityRetry === undefined) delivered = true
           const contextWindow = chunk.contextWindow ?? selected.contextWindow
           yield { ...chunk, model: chunk.model ?? adapter.model, ...(contextWindow ? { contextWindow } : {}) }
         }

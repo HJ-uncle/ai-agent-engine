@@ -76,7 +76,7 @@ import { publicSessionHistoryMessages } from '../history-projection.js'
 import { getExecutionOwners, serviceForOwner, type ExecutionOwner } from '../../../core/collaboration/execution-owner.js'
 import { installProductionCollaborationBoundary } from '../../../core/collaboration/production-boundary.js'
 import { prepareUserAdmission, type UserAdmissionSelector } from '../../../storage/root-admission/index.js'
-import { prepareRootContinuation, type RootContinuationSelector } from '../../../storage/root-admission/continuation.js'
+import { prepareRootContinuation, switchedModelRequest, type RootContinuationSelector } from '../../../storage/root-admission/continuation.js'
 import { admissionProjectingHistory, projectTerminalAdmissionUsers, readAdmissionSeed } from '../../../storage/root-admission/projection.js'
 import { registerUserAdmissionRoutes } from './chat-admission.js'
 import { registerChildRecoveryPages, checkedChildEnvelope, childProjectionReferences, sendChildRecoveryFailure } from './live-child-recovery.js'
@@ -852,8 +852,9 @@ export async function chatRoutes(fastify: FastifyInstance, options: ChatRouteOpt
           if (!children || children.some(child => child.parentConversationId === resumeRecord!.turnId)) return sendChildRecoveryFailure(reply, error)
         }
       }
-      request.body = { ...resumeRecord.request, message: '', sessionId: resumeRecord.sessionId,
-        model: resumeRecord.modelId, workspacePaths: resumeRecord.workspacePaths, continuation } as ChatBody
+      const stored = continuation.model ? switchedModelRequest(resumeRecord.request, continuation.model) : resumeRecord.request
+      request.body = { ...stored, message: '', sessionId: resumeRecord.sessionId,
+        model: continuation.model ?? resumeRecord.modelId, workspacePaths: resumeRecord.workspacePaths, continuation } as ChatBody
     }
     if (resumeRecord?.request.directMedia !== undefined) {
       try { directMedia = readDirectMedia(resumeRecord.request.directMedia) }
@@ -1367,9 +1368,13 @@ export async function chatRoutes(fastify: FastifyInstance, options: ChatRouteOpt
 
     const plainTextQuery = knowledgeSearchQuery(extractPlainText(message))
 
-    const currentModelName = effectiveModel ?? process.env.LLM_PRIMARY_MODEL ?? process.env.LLM_MODEL ?? '当前配置 of AI'
+    const rejectContinuationModel = (message = '所选模型不可用，请检查模型配置或重新选择后继续。') =>
+      reply.code(422).send(fail(42201, message))
     const gatewayStore = new ModelGatewayStore()
-    const gatewayModel = requestedModelRef ? await gatewayStore.getModelById(requestedModelRef, tenantId) : null
+    const gatewayRef = continuation?.model ?? requestedModelRef
+    const gatewayModel = gatewayRef ? await gatewayStore.getModelById(gatewayRef, tenantId) : null
+    if (continuation?.model && gatewayModel && !gatewayModel.isEnabled) return rejectContinuationModel()
+    const currentModelName = gatewayModel?.modelId ?? effectiveModel ?? process.env.LLM_PRIMARY_MODEL ?? process.env.LLM_MODEL ?? '当前配置 of AI'
     if (requestedModelRef && (gatewayModel && !gatewayModel.isEnabled || !gatewayModel && !directMedia)) return reply.code(409).send(fail(40900, '所选网关模型已不可用，请重新选择模型。'))
     // Check thinking mode support
     let finalThinkingConfig: Record<string, unknown> | null = null
@@ -1389,6 +1394,7 @@ export async function chatRoutes(fastify: FastifyInstance, options: ChatRouteOpt
       else modelInfo = directMedia ? await modelsStore.getModelById(currentModelName, tenantId) ?? undefined
         : await findModelForUse(modelsStore, tenantId, currentModelName)
     } catch (error) {
+      if (continuation?.model) return rejectContinuationModel()
       if (error instanceof ModelCredentialError) {
         reqLogger.warn({ code: error.code }, 'Selected model credential is unavailable')
         return reply.code(503).send(fail(50301, error.message, { reason: error.code }))
@@ -1397,6 +1403,10 @@ export async function chatRoutes(fastify: FastifyInstance, options: ChatRouteOpt
     }
     const selectedRecord = gatewayModel ?? modelInfo
     const selectedKind = selectedRecord ? modelKindOf(selectedRecord) : undefined
+    if (continuation?.model) {
+      if (!selectedRecord?.isEnabled) return rejectContinuationModel()
+      if (selectedKind !== 'chat') return rejectContinuationModel('所选模型不能用于对话，请选择对话模型后继续。')
+    }
     if (directMedia && (!selectedRecord || !selectedRecord.isEnabled || selectedRecord.id !== directMedia.connectionId ||
       selectedKind !== (directMedia.slot === 'video' ? 'video' : 'audio'))) {
       return reply.code(409).send(fail(40900, '所选媒体连接已变化或不可用，请重新选择，未发送生成请求。'))
@@ -1498,7 +1508,7 @@ export async function chatRoutes(fastify: FastifyInstance, options: ChatRouteOpt
 
     // ── 模型 provider 自动路由（仅决定走哪个 LLM Adapter） ──────────────────
     const effectiveBaseUrl = modelBaseUrl || process.env.OPENAI_BASE_URL || ''
-    const thinkingFamily = resolveThinkingFamily(resolvedModel ?? currentModelName, modelProvider, effectiveBaseUrl)
+    const thinkingFamily = resolveThinkingFamily(gatewayModel?.modelId ?? resolvedModel ?? currentModelName, modelProvider, effectiveBaseUrl)
     const isQwenModel = thinkingFamily === 'qwen'
     const isDeepSeekModel = thinkingFamily === 'deepseek'
 
@@ -1529,6 +1539,7 @@ export async function chatRoutes(fastify: FastifyInstance, options: ChatRouteOpt
     })
     reqLogger.info({ model: currentModelName, caps: modelCaps }, '解析模型能力')
 
+    if (continuation?.model && modelCaps.toolCalling === false) return rejectContinuationModel('所选模型不支持工具调用，请选择支持工具调用的对话模型后继续。')
     // 把模型名 + 能力注入 ctx，让下游工具（smart-read 等）按能力分支
     ctx.modelName = currentModelName
     ctx.modelCaps = modelCaps
@@ -1666,6 +1677,22 @@ export async function chatRoutes(fastify: FastifyInstance, options: ChatRouteOpt
       reqLogger.warn({ model: currentModelName }, 'Thinking mode 已请求但能力注册表声明该模型不支持 thinking')
     }
 
+    const resolveChatModel = () => resolveModelConfig({ tenantId, model: resolvedModel, overrides: {
+      apiKey: modelApiKey, baseUrl: modelBaseUrl, provider: modelProvider, apiFormat: modelApiFormat,
+      capabilities: modelCaps, extraHeaders: gatewayModel ? undefined : requestedExtraHeaders,
+      thinkingEnabled, reasoningEffort: effectiveReasoningEffort, thinkingConfig: finalThinkingConfig, responseThinkingField: finalResponseThinkingField,
+    } })
+    // Bind the verified connection before consuming a continuation key. Never re-resolve it after admission.
+    let switchedModel: Awaited<ReturnType<typeof resolveChatModel>> | undefined
+    let switchedAdapter: ReturnType<typeof createAdapterFromResolved> | undefined
+    if (continuation?.model) {
+      try {
+        switchedModel = await resolveChatModel()
+        if (switchedModel.connectionId !== selectedRecord?.id || switchedModel.model !== selectedRecord?.modelId) return rejectContinuationModel()
+        switchedAdapter = createAdapterFromResolved(switchedModel)
+      } catch { return rejectContinuationModel() }
+    }
+
     // 并行执行 RAG 和 记忆检索
     const enableMemory = !imageModel && effectiveMemoryScopes.length > 0
     const [ragChunks, memoryRecallBlock] = await Promise.all([
@@ -1781,7 +1808,7 @@ export async function chatRoutes(fastify: FastifyInstance, options: ChatRouteOpt
         // A future resume must use this turn's server-resolved kind, not a flag from the client or a changed catalog.
         const admittedRequest = { ...request.body, metadata: requestedMetadata, mediaTurnOverrides, modelKind: imageModel ? 'image' : undefined, workspacePaths: admittedWorkspacePaths, toolProfile, toolkits: selectedToolkits, ...(imageEditBase ? { imageEditBase } : {}) }
         if (continuation) {
-          const accepted = await rootRunStore.continue(tenantId, continuation, continuationSubject, abortController.signal, registerRootPreparation)
+          const accepted = await rootRunStore.continue(tenantId, continuation, continuationSubject, abortController.signal, registerRootPreparation, gatewayModel?.modelId)
           rootRun = accepted.run
           if (accepted.duplicate) return 'receipt' as const
           ctx.executionContinuation = { kind: 'root', previousAttemptId: accepted.receipt.previousAttemptId, attemptId: accepted.receipt.attemptId }
@@ -2113,12 +2140,8 @@ export async function chatRoutes(fastify: FastifyInstance, options: ChatRouteOpt
           }
         }
 
-        ctx.resolvedModel = await resolveModelConfig({ tenantId, model: resolvedModel, overrides: {
-          apiKey: modelApiKey, baseUrl: modelBaseUrl, provider: modelProvider, apiFormat: modelApiFormat,
-          capabilities: modelCaps, extraHeaders: gatewayModel ? undefined : requestedExtraHeaders,
-          thinkingEnabled, reasoningEffort: effectiveReasoningEffort, thinkingConfig: finalThinkingConfig, responseThinkingField: finalResponseThinkingField,
-        } })
-        const llm = createAdapterFromResolved(ctx.resolvedModel)
+        ctx.resolvedModel = switchedModel ?? await resolveChatModel()
+        const llm = switchedAdapter ?? createAdapterFromResolved(ctx.resolvedModel)
         let teamContext = ''
         try { teamContext = await buildSubagentTeamContext(ctx) }
         catch (error) { reqLogger.warn({ err: error }, 'Existing child directory could not be included; explicit discovery remains available') }
