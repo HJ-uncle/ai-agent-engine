@@ -389,6 +389,8 @@ describe('compact builtin model definitions', () => {
     "pre-compaction",
     "nextOffset",
     "messageId+contentOffset",
+    "16,000 chars",
+    "messageIds (1-16)",
     "toolArguments:true",
     "original argument JSON",
     "hash",

@@ -4,7 +4,7 @@ import path from 'node:path'
 import { afterEach, beforeEach, describe, expect, it } from 'vitest'
 import type { ExternalSkill } from '../../../skills/external-loader.js'
 import type { AgentContext } from '../../../core/agent-context/index.js'
-import { readSkillResource } from '../skill-resource.js'
+import { listAvailableSkillReferences, readSkillResource } from '../skill-resource.js'
 import { createSkillTools } from '../index.js'
 
 let root: string, skill: ExternalSkill
@@ -57,5 +57,30 @@ describe('selected skill reference reads without workspace expansion', () => {
     expect(readSkillResource([skill], skill.name, 'references/invalid.md').success).toBe(false)
     expect(readSkillResource([{ ...skill, skillMdPath: '', inlineContent: '# Inline' }], skill.name, 'references/documents.md').success).toBe(false)
     expect(readSkillResource([{ ...skill, inlineContent: '# Overridden' }], skill.name, 'references/documents.md').success).toBe(false)
+  })
+
+  it('lists available references/*.md files on missing or invalid resource errors', () => {
+    const missing = readSkillResource([skill], skill.name, 'references/nonexistent.md')
+    expect(missing).toMatchObject({ success: false, error: 'SKILL_RESOURCE_UNAVAILABLE' })
+    expect(missing.output).toContain('references/documents.md')
+    expect(missing.output).toContain('To read the main SKILL.md')
+
+    const invalid = readSkillResource([skill], skill.name, 'invalid-path')
+    expect(invalid).toMatchObject({ success: false, error: 'SKILL_RESOURCE_UNAVAILABLE' })
+    expect(invalid.output).toContain('references/documents.md')
+    expect(listAvailableSkillReferences(skill)).toContain('references/documents.md')
+  })
+
+  it('treats empty, whitespace, null, and SKILL.md resource values in get_skill as main SKILL.md', async () => {
+    const tools = createSkillTools([skill])
+    const getSkill = tools.find(t => t.name === 'get_skill')
+    expect(getSkill).toBeDefined()
+    expect((getSkill!.parameters.properties?.resource as { minLength?: number } | undefined)?.minLength).toBeUndefined()
+
+    for (const resource of [undefined, null, '', '   ', 'SKILL.md', './skill.md']) {
+      const res = await getSkill!.execute({ name: skill.name, resource }, {} as never)
+      expect(res.success).toBe(true)
+      expect(res.output).toContain('# Main instruction')
+    }
   })
 })

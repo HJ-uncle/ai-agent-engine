@@ -166,3 +166,21 @@ it.each([{ offset: -1, limit: 10 }, { offset: 0, limit: 0 }, { offset: 0, limit:
   setup()
   await expect(new JSONLConversationHistory().getArchive(scope, page)).rejects.toThrow('Invalid archive page')
 })
+
+it('batch-searches multiple messageIds on a cold archive in one streaming scan without whole-file reads', async () => {
+  const file = setup()
+  fs.writeFileSync(file, Array.from({ length: 2000 }, (_, index) => JSON.stringify(row(index))).join('\n') + '\n')
+  const originalRead = fs.promises.readFile
+  const reads = vi.spyOn(fs.promises, 'readFile').mockImplementation(((candidate: unknown, ...args: unknown[]) => {
+    if (String(candidate) === file) throw new Error('Cold archive batch search must not read the whole file')
+    return (originalRead as any)(candidate, ...args)
+  }) as any)
+  const history = new JSONLConversationHistory()
+  const activeProjection = vi.spyOn(history as any, 'loadSession').mockRejectedValue(new Error('Cold archive batch search must not load active projection'))
+  const result = await history.searchArchive(scope, { messageIds: ['message-1500', 'message-7', 'message-missing', 'message-999'], limit: 4 })
+  expect(result.messages.map(m => m.id)).toEqual(['message-7', 'message-999', 'message-1500'])
+  expect(result.totalMatches).toBe(3)
+  expect(result.nextOffset).toBeNull()
+  expect(activeProjection).not.toHaveBeenCalled()
+  expect(reads).not.toHaveBeenCalled()
+})

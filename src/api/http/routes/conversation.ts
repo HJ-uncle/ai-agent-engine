@@ -332,9 +332,10 @@ export async function conversationRoutes(fastify: FastifyInstance) {
     const tenantId = getTenantId(request)
     const controller = new AbortController()
     const response = reply.raw
-    // 断连立即取消扫描：请求对象在流式响应期间关闭即表示客户端已离开。
+    // 断连立即取消扫描：必须监听 response.close（而非 request.raw.close，
+    // Node.js 16+ 在 POST body 读完后会立刻触发 IncomingMessage 的 close 事件，
+    // 会导致真实 HTTP 流式扫描在刚发完 start 帧时就被误中断）。
     const onClose = () => { if (!response.writableEnded) controller.abort() }
-    request.raw.once('close', onClose)
     response.once('close', onClose)
     reply.hijack()
     response.writeHead(200, {
@@ -378,7 +379,6 @@ export async function conversationRoutes(fastify: FastifyInstance) {
         send({ type: 'error', data: { code: 50000, message: error instanceof Error ? error.message : String(error) } })
       }
     } finally {
-      request.raw.removeListener('close', onClose)
       response.removeListener('close', onClose)
       if (!response.destroyed) response.end()
     }

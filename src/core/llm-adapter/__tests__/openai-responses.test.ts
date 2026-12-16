@@ -465,4 +465,109 @@ describe('OpenAI Responses wire fidelity', () => {
     expect(fallbackAfterOutputFetch).toHaveBeenCalledTimes(1)
     expect(deliveredBeforeFail.map(chunk => chunk.content ?? '').join('')).toBe('主模型已输出')
   })
+
+  it('captures and replays plaintext reasoning_text items without encrypted_content', async () => {
+    const firstTurnFrames = [
+      { type: 'response.reasoning_text.delta', delta: '先检查目标目录。' },
+      {
+        type: 'response.output_item.done',
+        item: {
+          type: 'reasoning',
+          id: 'rs_deepseek_1',
+          summary: [],
+          content: [{ type: 'reasoning_text', text: '先检查目标目录。' }],
+        },
+      },
+      {
+        type: 'response.output_item.done',
+        item: {
+          type: 'function_call',
+          call_id: 'call_ds_1',
+          name: 'list_files',
+          arguments: '{"path":"extensions"}',
+        },
+      },
+      completed([
+        {
+          type: 'reasoning',
+          id: 'rs_deepseek_1',
+          summary: [],
+          content: [{ type: 'reasoning_text', text: '先检查目标目录。' }],
+        },
+        {
+          type: 'function_call',
+          call_id: 'call_ds_1',
+          name: 'list_files',
+          arguments: '{"path":"extensions"}',
+        },
+      ]),
+    ]
+
+    let capturedSecondBody: Record<string, unknown> | undefined
+    const fetchMock = vi.fn()
+      .mockResolvedValueOnce(wire(firstTurnFrames))
+      .mockImplementationOnce(async (_url: string, init?: RequestInit) => {
+        capturedSecondBody = JSON.parse(String(init?.body ?? '{}'))
+        return wire([{ type: 'response.output_text.delta', delta: '分析完成' }, completed()])
+      })
+    vi.stubGlobal('fetch', fetchMock)
+
+    const adapter = new OpenAIResponsesAdapter('deepseek-flash', 'fixture-key', 'https://fixture.invalid/tenant/v1')
+    const firstChunks: LLMStreamChunk[] = []
+    for await (const chunk of adapter.stream([{ role: 'user', content: '调研项目' }], { model: 'deepseek-flash' })) {
+      firstChunks.push(chunk)
+    }
+
+    expect(firstChunks.map(c => c.reasoningContent ?? '').join('')).toBe('先检查目标目录。')
+    const doneChunk = firstChunks.find(c => c.done)
+    expect(doneChunk?.providerReasoning).toEqual({
+      protocol: 'openai-responses',
+      route: 'https://fixture.invalid/tenant/v1|deepseek-flash',
+      items: [
+        {
+          type: 'reasoning',
+          id: 'rs_deepseek_1',
+          summary: [],
+          content: [{ type: 'reasoning_text', text: '先检查目标目录。' }],
+        },
+      ],
+    })
+
+    const secondChunks: LLMStreamChunk[] = []
+    for await (const chunk of adapter.stream([
+      { role: 'user', content: '调研项目' },
+      {
+        role: 'assistant',
+        content: '',
+        providerReasoning: doneChunk?.providerReasoning,
+        toolCall: { id: 'call_ds_1', name: 'list_files', args: { path: 'extensions' } },
+      },
+      { role: 'tool', toolCallId: 'call_ds_1', content: '["wuzu.antigravity"]' },
+    ], { model: 'deepseek-flash' })) {
+      secondChunks.push(chunk)
+    }
+
+    expect(secondChunks.map(c => c.content ?? '').join('')).toBe('分析完成')
+    const inputItems = Array.isArray(capturedSecondBody?.input) ? capturedSecondBody.input as Array<Record<string, unknown>> : []
+    expect(inputItems).toContainEqual({
+      type: 'reasoning',
+      id: 'rs_deepseek_1',
+      summary: [],
+      content: [{ type: 'reasoning_text', text: '先检查目标目录。' }],
+    })
+  })
+
+  it('surfaces gateway JSON detail error messages instead of collapsing to 400 (no body)', async () => {
+    vi.stubGlobal('fetch', vi.fn().mockResolvedValue(new Response(
+      JSON.stringify({ detail: "The 'reasoning_text' in the thinking mode must be passed back to the API." }),
+      { status: 400, headers: { 'content-type': 'application/json' } },
+    )))
+
+    const adapter = new OpenAIResponsesAdapter('deepseek-flash', 'fixture-key', 'https://fixture.invalid/tenant/v1')
+    await expect(async () => {
+      for await (const _chunk of adapter.stream([{ role: 'user', content: 'hi' }], { model: 'deepseek-flash' })) {
+        // consume
+      }
+    }).rejects.toThrow("The 'reasoning_text' in the thinking mode must be passed back to the API.")
+  })
 })

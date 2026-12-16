@@ -67,16 +67,19 @@ export function createSkillTools(skills: ExternalSkill[], osm: SkillToolOsmConte
           description: '想要查看的技能名称（须与 list_skills 中列出的名称一致）',
         },
         resource: {
-          type: 'string', minLength: 1, maxLength: 1024,
-          description: '可选：所选技能中按需读取的 references/*.md 相对路径；不传时返回原 SKILL.md 正文。',
+          type: 'string', maxLength: 1024,
+          description: '可选：所选技能中按需读取的 references/*.md 相对路径；不传、传空字符串或传 SKILL.md 时返回原 SKILL.md 正文。',
         },
       },
       required: ['name'],
     },
     async execute(input, _ctx) {
-      const { name, resource } = input as { name: string; resource?: string }
-      if (typeof name !== 'string' || (resource !== undefined && typeof resource !== 'string')) return { success: false, output: 'A skill name and optional Markdown resource path are required.' }
-      if (resource !== undefined) return readSkillResource(skills, name, resource)
+      const { name, resource } = input as { name: string; resource?: string | null }
+      if (typeof name !== 'string' || (resource !== undefined && resource !== null && typeof resource !== 'string')) return { success: false, output: 'A skill name and optional Markdown resource path are required.' }
+      const trimmedResource = typeof resource === 'string' ? resource.trim() : ''
+      if (trimmedResource !== '' && !/^(?:\.[\\/])?skill\.md$/i.test(trimmedResource)) {
+        return readSkillResource(skills, name, trimmedResource)
+      }
       const content = getSkillContent(skills, name)
       if (!content) {
         // 区分"被 OSM 模式隐藏"与"真的不存在"，避免误导 Agent

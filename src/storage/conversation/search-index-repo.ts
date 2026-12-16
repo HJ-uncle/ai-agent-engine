@@ -28,15 +28,21 @@ export interface ConversationSearchWatermark {
 
 export interface IndexQueryRow extends IndexedMessage {
   sessionId: string
+  /** Positive relevance score derived from FTS5 -bm25() when available. */
+  bm25Score?: number
 }
 
 export interface QueryScope {
   sessionIds?: string[]
   roles?: MessageRole[]
+  sinceMs?: number
+  untilMs?: number
+  includeBm25?: boolean
   limit?: number
 }
 
 const FTS_COLUMNS = 'message_id, session_id, turn_id, run_id, role, created_at, content'
+const FTS_COLUMNS_WITH_BM25 = `${FTS_COLUMNS}, bm25(conversation_messages_fts) AS bm25_score`
 const MAX_QUERY_ROWS = 100000
 const INSERT_CHUNK = 200
 
@@ -51,6 +57,9 @@ function numberOrUndefined(value: unknown): number | undefined {
 }
 
 function rowToIndexQueryRow(row: Record<string, unknown>): IndexQueryRow {
+  const rawBm25 = numberOrUndefined(row.bm25_score)
+  // SQLite FTS5 bm25() returns lower (typically negative) values for better matches.
+  const bm25Score = rawBm25 !== undefined ? -rawBm25 : undefined
   return {
     sessionId: String(row.session_id),
     messageId: String(row.message_id),
@@ -59,7 +68,30 @@ function rowToIndexQueryRow(row: Record<string, unknown>): IndexQueryRow {
     ...(textOrUndefined(row.turn_id) ? { turnId: textOrUndefined(row.turn_id) } : {}),
     ...(textOrUndefined(row.run_id) ? { runId: textOrUndefined(row.run_id) } : {}),
     ...(numberOrUndefined(row.created_at) !== undefined ? { createdAt: numberOrUndefined(row.created_at) } : {}),
+    ...(bm25Score !== undefined ? { bm25Score } : {}),
   }
+}
+
+function appendScopeClauses(clauses: string[], args: Array<string | number>, options: QueryScope): boolean {
+  if (options.sessionIds) {
+    if (!options.sessionIds.length) return false
+    clauses.push(`session_id IN (${options.sessionIds.map(() => '?').join(', ')})`)
+    args.push(...options.sessionIds)
+  }
+  if (options.roles) {
+    if (!options.roles.length) return false
+    clauses.push(`role IN (${options.roles.map(() => '?').join(', ')})`)
+    args.push(...options.roles)
+  }
+  if (options.sinceMs !== undefined) {
+    clauses.push('created_at IS NOT NULL AND created_at >= ?')
+    args.push(options.sinceMs)
+  }
+  if (options.untilMs !== undefined) {
+    clauses.push('created_at IS NOT NULL AND created_at <= ?')
+    args.push(options.untilMs)
+  }
+  return true
 }
 
 /**
@@ -116,18 +148,12 @@ export async function queryFts(
   const phrase = `"${query.replace(/"/g, '""')}"`
   const clauses = ['conversation_messages_fts MATCH ?', 'tenant_id = ?']
   const args: Array<string | number> = [phrase, tenantId]
-  if (options.sessionIds) {
-    if (!options.sessionIds.length) return []
-    clauses.push(`session_id IN (${options.sessionIds.map(() => '?').join(', ')})`)
-    args.push(...options.sessionIds)
-  }
-  if (options.roles) {
-    clauses.push(`role IN (${options.roles.map(() => '?').join(', ')})`)
-    args.push(...options.roles)
-  }
+  if (!appendScopeClauses(clauses, args, options)) return []
   const limit = Math.min(Math.max(1, options.limit ?? MAX_QUERY_ROWS), MAX_QUERY_ROWS)
+  const columns = options.includeBm25 ? FTS_COLUMNS_WITH_BM25 : FTS_COLUMNS
+  const orderBy = options.includeBm25 ? 'bm25_score ASC, rowid ASC' : 'rowid'
   const result = await db.execute({
-    sql: `SELECT ${FTS_COLUMNS} FROM conversation_messages_fts WHERE ${clauses.join(' AND ')} ORDER BY rowid LIMIT ?`,
+    sql: `SELECT ${columns} FROM conversation_messages_fts WHERE ${clauses.join(' AND ')} ORDER BY ${orderBy} LIMIT ?`,
     args: [...args, limit],
   })
   return result.rows.map(row => rowToIndexQueryRow(row as Record<string, unknown>))
@@ -145,15 +171,27 @@ export async function queryShortTerm(
 ): Promise<IndexQueryRow[]> {
   const clauses = ['tenant_id = ?', 'instr(lower(content), lower(?)) > 0']
   const args: Array<string | number> = [tenantId, query]
-  if (options.sessionIds) {
-    if (!options.sessionIds.length) return []
-    clauses.push(`session_id IN (${options.sessionIds.map(() => '?').join(', ')})`)
-    args.push(...options.sessionIds)
-  }
-  if (options.roles) {
-    clauses.push(`role IN (${options.roles.map(() => '?').join(', ')})`)
-    args.push(...options.roles)
-  }
+  if (!appendScopeClauses(clauses, args, options)) return []
+  const limit = Math.min(Math.max(1, options.limit ?? MAX_QUERY_ROWS), MAX_QUERY_ROWS)
+  const result = await db.execute({
+    sql: `SELECT ${FTS_COLUMNS} FROM conversation_messages_fts WHERE ${clauses.join(' AND ')} ORDER BY rowid LIMIT ?`,
+    args: [...args, limit],
+  })
+  return result.rows.map(row => rowToIndexQueryRow(row as Record<string, unknown>))
+}
+
+/**
+ * Scan indexed message bodies directly when a regex query has no sound 3+ char
+ * literal anchor for FTS5 prefiltering. Still avoids re-reading JSONL archives.
+ */
+export async function queryIndexedRows(
+  db: Client,
+  tenantId: string,
+  options: QueryScope = {},
+): Promise<IndexQueryRow[]> {
+  const clauses = ['tenant_id = ?']
+  const args: Array<string | number> = [tenantId]
+  if (!appendScopeClauses(clauses, args, options)) return []
   const limit = Math.min(Math.max(1, options.limit ?? MAX_QUERY_ROWS), MAX_QUERY_ROWS)
   const result = await db.execute({
     sql: `SELECT ${FTS_COLUMNS} FROM conversation_messages_fts WHERE ${clauses.join(' AND ')} ORDER BY rowid LIMIT ?`,

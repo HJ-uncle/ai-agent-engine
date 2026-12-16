@@ -70,7 +70,7 @@ MCP、用户工具、同名扩展、输出 schema、执行函数、preflight、�
 | subagent_request_input | 子代理交主代理并暂停；主代理转问、获答续同 child；不是权限/范围授权；能独立做则不打断。 |
 | web_fetch | 网页获取、默认 Markdown，原网络策略不变。 |
 | http_request | 原五种 HTTP 方法；headers/body/followRedirects/responseType；basic/bearer/apikey 的开放 auth 对象结构仍有示例；0/省略无截止；网络/认证策略原样。 |
-| search_history | 只查当前会话完整归档、含压缩前/附件实际模型输入；query 字面匹配；nextOffset 与 messageId/contentOffset；imageIndex 从 0 取真实保留像素；不输出 base64；原消息/轮次身份；当前更正优先。 |
+| search_history | 只查当前会话完整归档、含压缩前/附件实际模型输入；query 字面匹配用 offset/nextOffset 翻列表；messageId/contentOffset 按输出预算分页读原文（单页最高 16,000 字）；messageIds（1-16）单次共享预算批量读多条首屏；toolArguments:true 精确恢复原参数 JSON 与校验 hash；imageIndex 从 0 取真实保留像素；不输出 base64；原消息/轮次身份；当前更正优先。 |
 | code_diagnose | 全部 TS/ESLint 后缀；ESLint 项目安装配置；未保存内容优先；adapter 可用性；unsupported 不等于错误或通过；不覆盖 HTML/CSS/内联脚本/视觉交互。 |
 | codegraph | 已有索引优先处理结构关系，纯文本用 grep；callers/callees 区别；search/query/nodeId 条件；默认 path/limit/depth；index 仅明确要求且异步当前工作区，status 查进度；只读子代理没有 index。 |
 | browser_tabs | 会话标签权限；空列表不等于用户无网页；已有页需共享并重列，同 URL 不等于同 ID；needs_user/needs_reveal；连接/AI 开关；关闭重列；观察不抢前台、输入须可见。 |

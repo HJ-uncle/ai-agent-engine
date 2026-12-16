@@ -3,8 +3,9 @@ import os from 'node:os'
 import path from 'node:path'
 import { afterEach, beforeEach, expect, it, vi } from 'vitest'
 import type { AgentContext } from '../../../core/agent-context/types.js'
+import { boundedToolContext, getToolOutputLimit } from '../../../core/agent-loop/tool-output-limit.js'
 import { JSONLConversationHistory } from '../../../storage/conversation/jsonl-history.js'
-import { searchHistoryTool } from '../search-history-tool.js'
+import { MAX_HISTORY_CONTENT_CHARS, searchHistoryTool } from '../search-history-tool.js'
 import * as database from '../../../storage/sqlite/db.js'
 import { TOOL_FILE_EVIDENCE_KEY } from '../../../core/utils/tool-evidence.js'
 
@@ -97,18 +98,106 @@ it('paginates all matches and retrieves long original text in bounded output pag
     ids.push(...data.messages.map((message: any) => message.messageId)); offset = data.nextOffset
   }
   expect(ids).toEqual(Array.from({ length: 27 }, (_, i) => `match-${i}`))
-  const text = 'long original '.repeat(500) + 'TAIL_EXACT_VALUE=42'
+  const text = 'long original '.repeat(2500) + 'TAIL_EXACT_VALUE=42'
   await history.append({ id: 'long', role: 'user', content: text }, scope)
-  let contentOffset: number | null = 0, reconstructed = ''
+  let contentOffset: number | null = 0, reconstructed = '', pages = 0
   while (contentOffset !== null) {
-    const data = JSON.parse((await searchHistoryTool.execute({ messageId: 'long', contentOffset }, context())).output)
-    expect(data.messages[0].content.length).toBeLessThanOrEqual(2000)
-    reconstructed += data.messages[0].content; contentOffset = data.messages[0].nextContentOffset
+    const result = await searchHistoryTool.execute({ messageId: 'long', contentOffset }, context())
+    expect(result.output.length).toBeLessThanOrEqual(getToolOutputLimit(undefined, context()))
+    const data = JSON.parse(result.output)
+    expect(data.messages[0].content.length).toBeLessThanOrEqual(MAX_HISTORY_CONTENT_CHARS)
+    reconstructed += data.messages[0].content; contentOffset = data.messages[0].nextContentOffset; pages++
   }
+  expect(pages).toBeGreaterThan(1)
   expect(reconstructed).toBe(text)
 })
 
-it.each([{ query: 'policy', sessionId: 'private' }, { query: 'policy', tenantId: 'private' }, { query: 'policy', limit: 0 }, { query: 'policy', offset: -1 }, { query: 'policy', offset: '0' }, {}, null])('rejects scope injection and invalid input %# before reading storage', async args => {
+it('serves up to 16,000 chars per page when budget permits and fits strictly inside bounded output budgets', async () => {
+  const payload = 'abcdefghij'.repeat(2000) // 20,000 chars
+  await history.append({ id: 'big-tool', role: 'tool', toolName: 'execute_cmd', toolCallId: 'cmd-1', content: payload }, scope)
+  const codeCtx = { ...context(), toolProfile: 'code' as const }
+  const codePage = await searchHistoryTool.execute({ messageId: 'big-tool' }, codeCtx)
+  expect(codePage.success).toBe(true)
+  expect(codePage.output.length).toBeLessThanOrEqual(getToolOutputLimit('code', codeCtx))
+  const codeData = JSON.parse(codePage.output)
+  expect(codeData.messages[0]).toMatchObject({ messageId: 'big-tool', toolName: 'execute_cmd', toolCallId: 'cmd-1', contentOffset: 0, contentChars: 20_000, nextContentOffset: 16_000 })
+  expect(codeData.messages[0].content.length).toBe(MAX_HISTORY_CONTENT_CHARS)
+
+  // Under a tight general budget (e.g. OSM=off or explicit 4,000 cap), serialized JSON stays valid and <= limit.
+  const tightCtx = boundedToolContext(context(), 4_000)
+  let offset: number | null = 0, rebuilt = '', pageCount = 0
+  while (offset !== null) {
+    const res = await searchHistoryTool.execute({ messageId: 'big-tool', contentOffset: offset }, tightCtx)
+    expect(res.success).toBe(true)
+    expect(res.output.length).toBeLessThanOrEqual(4_000)
+    const parsed = JSON.parse(res.output)
+    rebuilt += parsed.messages[0].content
+    offset = parsed.messages[0].nextContentOffset
+    pageCount++
+    expect(pageCount).toBeLessThan(20)
+  }
+  expect(rebuilt).toBe(payload)
+})
+
+it('batch-reads multiple messageIds in request order, isolates missing/foreign IDs, and distributes shared budget', async () => {
+  await history.append({ id: 'short-1', role: 'tool', toolName: 'execute_cmd', toolCallId: 'c1', content: 'SHORT_OK_1' }, scope)
+  await history.append({ id: 'long-2', role: 'tool', toolName: 'subagent_wait', toolCallId: 'c2', content: 'L'.repeat(6_000) }, scope)
+  await history.append({ id: 'long-3', role: 'assistant', content: 'A'.repeat(6_000) }, scope)
+  await history.append({ id: 'deleted-id', role: 'user', content: 'REMOVED_SECRET' }, scope)
+  await history.deleteMessage('deleted-id', scope.tenantId)
+  await history.append({ id: 'foreign-id', role: 'user', content: 'OTHER_SESSION_SECRET' }, { ...scope, sessionId: 'other-session' })
+
+  const read = vi.spyOn(history, 'searchArchive')
+  const codeCtx = { ...context(), toolProfile: 'code' as const }
+  const batch = await searchHistoryTool.execute({
+    messageIds: ['long-3', 'short-1', 'long-3', 'deleted-id', 'foreign-id', 'nonexistent', 'long-2'],
+  }, codeCtx)
+  expect(batch.success).toBe(true)
+  expect(read).toHaveBeenCalledTimes(1)
+  expect(batch.output).not.toContain('REMOVED_SECRET')
+  expect(batch.output).not.toContain('OTHER_SESSION_SECRET')
+  const parsed = JSON.parse(batch.output)
+  expect(parsed.messages.map((m: any) => m.messageId)).toEqual(['long-3', 'short-1', 'long-2'])
+  expect(parsed.messages[1]).toMatchObject({ messageId: 'short-1', toolName: 'execute_cmd', toolCallId: 'c1', content: 'SHORT_OK_1', nextContentOffset: null })
+  expect(parsed.messages[2]).toMatchObject({ messageId: 'long-2', toolName: 'subagent_wait', toolCallId: 'c2', contentChars: 6_000, nextContentOffset: null })
+  expect(parsed.missingMessageIds).toEqual(['deleted-id', 'foreign-id', 'nonexistent'])
+  expect(parsed.totalMatches).toBe(3)
+  expect(parsed.nextOffset).toBeNull()
+
+  // Tight budget: short-1 gets its full 10 chars and unused quota flows to long-2 & long-3; every item retains metadata.
+  const tightCtx = boundedToolContext(context(), 3_000)
+  const tight = await searchHistoryTool.execute({ messageIds: ['short-1', 'long-2', 'long-3'] }, tightCtx)
+  expect(tight.success).toBe(true)
+  expect(tight.output.length).toBeLessThanOrEqual(3_000)
+  const tightData = JSON.parse(tight.output)
+  expect(tightData.messages).toHaveLength(3)
+  expect(tightData.messages[0]).toMatchObject({ messageId: 'short-1', content: 'SHORT_OK_1', nextContentOffset: null })
+  expect(tightData.messages[1].content.length).toBeGreaterThan(500)
+  expect(tightData.messages[1].nextContentOffset).toBe(tightData.messages[1].content.length)
+  expect(tightData.messages[2].content.length).toBeGreaterThan(500)
+  expect(tightData.messages[2].nextContentOffset).toBe(tightData.messages[2].content.length)
+})
+
+it.each([
+  { query: 'policy', sessionId: 'private' },
+  { query: 'policy', tenantId: 'private' },
+  { query: 'policy', limit: 0 },
+  { query: 'policy', offset: -1 },
+  { query: 'policy', offset: '0' },
+  { messageIds: [] },
+  { messageIds: Array.from({ length: 17 }, (_, i) => `id-${i}`) },
+  { messageIds: ['a', ''] },
+  { messageIds: ['a'], query: 'x' },
+  { messageIds: ['a'], messageId: 'b' },
+  { messageIds: ['a'], contentOffset: 10 },
+  { messageIds: ['a'], offset: 0 },
+  { messageIds: ['a'], limit: 2 },
+  { messageIds: ['a'], imageIndex: 0 },
+  { messageIds: ['a'], toolArguments: true },
+  { messageIds: ['a'], sessionId: 'other' },
+  {},
+  null,
+])('rejects scope injection and invalid input %# before reading storage', async args => {
   const read = vi.spyOn(history, 'searchArchive')
   const result = await searchHistoryTool.execute(args, context())
   expect(result.success).toBe(false)

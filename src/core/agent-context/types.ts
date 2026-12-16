@@ -35,11 +35,17 @@ export interface ResponsesReasoningSummaryPart {
   text: string
 }
 
+export interface ResponsesReasoningContentPart {
+  type: 'reasoning_text'
+  text: string
+}
+
 export interface ResponsesReasoningItem {
   type: 'reasoning'
   id?: string
   summary: ResponsesReasoningSummaryPart[]
-  encrypted_content: string
+  content?: ResponsesReasoningContentPart[]
+  encrypted_content?: string
 }
 
 /** Provider-scoped opaque reasoning replay items; intentionally absent from public history/UI. */
@@ -290,6 +296,7 @@ export interface CompactionArchiveEvidence {
 export interface HistorySearchOptions {
   query?: string
   messageId?: string
+  messageIds?: readonly string[]
   role?: MessageRole
   offset?: number
   limit?: number

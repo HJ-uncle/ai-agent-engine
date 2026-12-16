@@ -93,6 +93,33 @@ describe.each(['sqlite', 'jsonl'] as const)('%s provider input snapshot', backen
     expect(JSON.stringify(loaded.metadata)).not.toContain('__aetherProviderReasoning')
     expect(JSON.stringify(loaded.metadata)).not.toContain('OPAQUE_PERSISTED_TOKEN')
   })
+
+  it('persists plaintext reasoning_text providerReasoning without encrypted_content', async () => {
+    const history = create()
+    const providerReasoning = {
+      protocol: 'openai-responses' as const,
+      route: 'https://gateway.invalid/v1|deepseek-flash',
+      items: [
+        {
+          type: 'reasoning' as const,
+          id: 'rs_plain_1',
+          summary: [],
+          content: [{ type: 'reasoning_text' as const, text: '先检查目标目录。' }],
+        },
+      ],
+    }
+    await history.append({
+      id: 'assistant-plain-reasoning',
+      role: 'assistant',
+      content: '',
+      providerReasoning,
+      toolCall: { id: 'call_p1', name: 'list_files', args: {} },
+    }, scope)
+
+    const reopened = create()
+    const loaded = (await reopened.getFullHistory(scope)).find(message => message.id === 'assistant-plain-reasoning')!
+    expect(loaded.providerReasoning).toEqual(providerReasoning)
+  })
 })
 
 it('recovers actual attachment facts from the real JSONL archive after an omitting summary and restart', async () => {

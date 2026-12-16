@@ -97,9 +97,20 @@ export interface ResponsesReplayOptions {
 
 function normalizeReplayReasoningItem(item: unknown): ResponsesReasoningItem | null {
   if (!item || typeof item !== 'object' || Array.isArray(item)) return null
-  const record = item as { type?: unknown; id?: unknown; summary?: unknown; encrypted_content?: unknown }
+  const record = item as { type?: unknown; id?: unknown; summary?: unknown; content?: unknown; encrypted_content?: unknown }
   if (record.type !== 'reasoning') return null
-  if (typeof record.encrypted_content !== 'string' || !record.encrypted_content) return null
+  const encryptedContent = typeof record.encrypted_content === 'string' && record.encrypted_content
+    ? record.encrypted_content
+    : undefined
+  const content: NonNullable<ResponsesReasoningItem['content']> = []
+  if (Array.isArray(record.content)) {
+    for (const part of record.content) {
+      if (part && typeof part === 'object' && (part as { type?: unknown }).type === 'reasoning_text' && typeof (part as { text?: unknown }).text === 'string' && (part as { text: string }).text.length > 0) {
+        content.push({ type: 'reasoning_text', text: (part as { text: string }).text })
+      }
+    }
+  }
+  if (!encryptedContent && content.length === 0) return null
   const summary: ResponsesReasoningItem['summary'] = []
   if (Array.isArray(record.summary)) {
     for (const part of record.summary) {
@@ -113,7 +124,8 @@ function normalizeReplayReasoningItem(item: unknown): ResponsesReasoningItem | n
     type: 'reasoning',
     ...(id ? { id } : {}),
     summary,
-    encrypted_content: record.encrypted_content,
+    ...(content.length ? { content } : {}),
+    ...(encryptedContent ? { encrypted_content: encryptedContent } : {}),
   }
 }
 
@@ -321,10 +333,46 @@ const RETRYABLE_RESPONSES_GATEWAY_CODES = new Set([
   'gateway_timeout',
 ])
 
+function extractGatewayErrorDetailText(value: unknown): string | undefined {
+  if (typeof value === 'string') return value.trim() || undefined
+  if (Array.isArray(value)) {
+    const parts = value
+      .map(item => extractGatewayErrorDetailText(item))
+      .filter((item): item is string => Boolean(item))
+    return parts.length ? parts.join('; ') : undefined
+  }
+  if (value && typeof value === 'object') {
+    const record = value as { message?: unknown; msg?: unknown; detail?: unknown }
+    return extractGatewayErrorDetailText(record.message ?? record.msg ?? record.detail)
+  }
+  return undefined
+}
+
+// OpenAI SDK's makeStatusError only inspects top-level `error`; third-party
+// gateways (e.g. FastAPI/proxy layers) often return `{"detail": "..."}` on 4xx,
+// causing the SDK to collapse the message into `400 status code (no body)`.
+function normalizeGatewayErrorBody(body: string): string {
+  const trimmed = body.trim()
+  if (!trimmed.startsWith('{')) return body
+  try {
+    const parsed = JSON.parse(trimmed) as Record<string, unknown>
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return body
+    if (parsed.error !== undefined) return body
+    const detailText = extractGatewayErrorDetailText(parsed.detail ?? parsed.message)
+    if (!detailText) return body
+    return JSON.stringify({
+      ...parsed,
+      error: { message: detailText },
+    })
+  } catch {
+    return body
+  }
+}
+
 function buildResponsesGatewayError(errorLike: unknown, fallback: string, apiKey?: string): Error {
-  const record = errorLike && typeof errorLike === 'object' ? errorLike as { code?: unknown; message?: unknown; type?: unknown } : undefined
+  const record = errorLike && typeof errorLike === 'object' ? errorLike as { code?: unknown; message?: unknown; type?: unknown; detail?: unknown } : undefined
   const code = sanitizeGatewayErrorDetail(record?.code ?? record?.type, apiKey, 80)
-  const message = sanitizeGatewayErrorDetail(record?.message, apiKey)
+  const message = sanitizeGatewayErrorDetail(record?.message ?? extractGatewayErrorDetailText(record?.detail), apiKey)
   const text = code && message
     ? `Responses gateway failed (${code}): ${message}`
     : message
@@ -558,7 +606,8 @@ export class OpenAIResponsesAdapter implements LLMAdapter {
       response.headers.forEach((value, name) => headers.set(name, redactGatewayApiKey(value, this.apiKey)))
       headers.delete('content-length')
       const body = response.body ? await response.text().catch(error => error instanceof Error ? error.message : 'Unable to read gateway error') : null
-      return new Response(body === null ? null : redactGatewayApiKey(body, this.apiKey), {
+      const normalizedBody = body === null ? null : normalizeGatewayErrorBody(redactGatewayApiKey(body, this.apiKey))
+      return new Response(normalizedBody, {
         status: response.status, statusText: redactGatewayApiKey(response.statusText, this.apiKey), headers,
       })
     })
@@ -772,16 +821,19 @@ export class OpenAIResponsesAdapter implements LLMAdapter {
             if (reasoningItem) doneReasoningItems.push(reasoningItem)
             continue
           }
-          if (event.type === 'response.reasoning_summary_text.delta') {
-            if (event.delta) {
+          const eventType = (event as { type?: string }).type
+          if (eventType === 'response.reasoning_summary_text.delta' || eventType === 'response.reasoning_text.delta') {
+            const delta = (event as { delta?: unknown }).delta
+            if (typeof delta === 'string' && delta) {
               streamedReasoning = true
               emitted = true
-              yield { reasoningContent: event.delta, done: false }
+              yield { reasoningContent: delta, done: false }
             }
             continue
           }
-          if (event.type === 'response.reasoning_summary_text.done') {
-            if (typeof event.text === 'string' && event.text) reasoningDoneText += event.text
+          if (eventType === 'response.reasoning_summary_text.done' || eventType === 'response.reasoning_text.done') {
+            const text = (event as { text?: unknown }).text
+            if (typeof text === 'string' && text) reasoningDoneText += text
             continue
           }
           if (event.type === 'response.output_item.added' && event.item.type === 'function_call') {

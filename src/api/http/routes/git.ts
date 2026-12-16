@@ -10,7 +10,7 @@ import path from 'node:path'
 import { withRepositoryLease, prepareCloneDestinationLock, repositoryFailureMetadata } from '../../../workspace/repository-lease.js'
 import { workspaceManager } from '../../../workspace/index.js'
 import { success, fail } from '../response.js'
-import { readDiff, selectedPatch, mergeState, blame, userName, listAuthors } from './git-contracts.js'
+import { readDiff, selectedPatch, mergeState, blame, userName, listAuthors, conflictAuthors } from './git-contracts.js'
 import { expectedBinding, withGitBinding, gitLeaseStatus, recoverGitLease } from './git-binding.js'
 import { resolveGitPath, resolveGitCloneSource, gitArguments, gitEnvironment, type GitWorkspace } from './git-workspace.js'
 import { parseGitRemotes } from './git-remotes.js'
@@ -19,7 +19,7 @@ import { fillStatusStats, type StatusStatFile } from './git-status-stats.js'
 
 
 const tenant = (req: FastifyRequest) => (req as any).authContext?.tenantId ?? 'default'
-interface Query { sessionId?: string; cwd?: string; path?: string; staged?: string; base?: string; includeContent?: string; limit?: string; skip?: string; hash?: string; index?: string; search?: string; author?: string; refs?: string; expectedRoot?: string; bindingEpoch?: string }
+interface Query { sessionId?: string; cwd?: string; path?: string; staged?: string; base?: string; includeContent?: string; limit?: string; skip?: string; hash?: string; index?: string; search?: string; author?: string; refs?: string; ref?: string; expectedRoot?: string; bindingEpoch?: string }
 interface ActionBody {
   sessionId?: string; cwd?: string; op?: string; path?: string; paths?: string[]; message?: string;
   branch?: string; oldName?: string; newName?: string; ref?: string; remote?: string; name?: string;
@@ -94,8 +94,19 @@ function gitName(value: unknown, label: string, max = 512): string {
   return out
 }
 
+const MERGE_CONFLICT_PATTERN = /CONFLICT\s*\(|Automatic merge failed|fix conflicts and then commit|Merge conflict in/i
+
+function isMergeConflictText(message: string): boolean {
+  return MERGE_CONFLICT_PATTERN.test(message)
+}
+
 function gitErrorText(error: unknown): string {
-  const detail = error as { stderr?: unknown; message?: unknown }
+  const detail = error as { stderr?: unknown; stdout?: unknown; message?: unknown }
+  const stderr = typeof detail?.stderr === 'string' ? detail.stderr.trim() : ''
+  const stdout = typeof detail?.stdout === 'string' ? detail.stdout.trim() : ''
+  if (stdout && (isMergeConflictText(stdout) || /error: could not apply/i.test(stdout))) {
+    return stderr ? `${stderr}\n${stdout}` : stdout
+  }
   return String(detail?.stderr || detail?.message || error)
 }
 
@@ -165,9 +176,16 @@ async function pullWithStrategy(cwd: GitWorkspace, args: string[], remember?: bo
     return { success: true }
   } catch (error) {
     const message = gitErrorText(error)
-    const divergent = /divergent branches|need to specify how to reconcile|Not possible to fast-forward/i.test(message)
-      && !/CONFLICT|Automatic merge failed|fix conflicts|error: could not apply/i.test(message)
-    return { success: false, error: message, ...repositoryFailureMetadata(error), ...(divergent ? { errorCode: 'divergent' } : {}) }
+    const conflict = isMergeConflictText(message)
+    const divergent = !conflict
+      && /divergent branches|need to specify how to reconcile|Not possible to fast-forward/i.test(message)
+      && !/error: could not apply/i.test(message)
+    return {
+      success: false,
+      error: message,
+      ...repositoryFailureMetadata(error),
+      ...(conflict ? { errorCode: 'merge-conflict' } : divergent ? { errorCode: 'divergent' } : {}),
+    }
   }
 }
 
@@ -294,7 +312,15 @@ async function runAction(cwd: GitWorkspace, body: ActionBody): Promise<Record<st
     case 'delete-branch': return result(['branch', body.force ? '-D' : '-d', branch()])
     case 'rename-branch': return result(['branch', '-m', gitName(body.oldName, 'oldName'), gitName(body.newName, 'newName')])
     case 'publish-branch': return result(['push', '-u', 'origin', (await run(cwd, ['branch', '--show-current'])).trim()])
-    case 'merge': return result(['merge', ref()])
+    case 'merge': return run(cwd, ['merge', ref()]).then(() => ({ success: true })).catch((error: unknown) => {
+      const message = gitErrorText(error)
+      return {
+        success: false,
+        error: message,
+        ...repositoryFailureMetadata(error),
+        ...(isMergeConflictText(message) ? { errorCode: 'merge-conflict' } : {}),
+      }
+    })
     case 'merge-abort': return result(['merge', '--abort'])
     case 'rebase': return result(['rebase', ref()])
     case 'rebase-abort': return result(['rebase', '--abort'])
@@ -331,9 +357,10 @@ function parseStatus(raw: string) {
     const filePath = token.slice(3)
     if (!filePath) continue
     const oldPath = /[RC]/.test(code) ? tokens[++index] : undefined
-    const stagedChange = code[0] === '?' ? null : change(code[0])
-    const unstagedChange = change(code[1])
-    files.push({ path: filePath, ...(['DD', 'AU', 'UD', 'UA', 'DU', 'AA', 'UU'].includes(code) ? { conflict: true } : {}), ...(oldPath ? { oldPath } : {}), changeType: unstagedChange ?? stagedChange ?? 'modified', staged: stagedChange !== null, stagedChange, unstagedChange, binary: false, additions: 0, deletions: 0 })
+    const conflict = ['DD', 'AU', 'UD', 'UA', 'DU', 'AA', 'UU'].includes(code)
+    const stagedChange = conflict || code[0] === '?' ? null : change(code[0])
+    const unstagedChange = conflict ? (change(code[1]) ?? change(code[0]) ?? 'modified') : change(code[1])
+    files.push({ path: filePath, ...(conflict ? { conflict: true } : {}), ...(oldPath ? { oldPath } : {}), changeType: unstagedChange ?? stagedChange ?? 'modified', staged: stagedChange !== null, stagedChange, unstagedChange, binary: false, additions: 0, deletions: 0 })
   }
   return files
 }
@@ -446,6 +473,7 @@ export async function gitRoutes(fastify: FastifyInstance) {
         case 'blame': return success(await blame(run, cwd, relative(request.query.path, 'path')))
         case 'user-name': return success(await userName(run, cwd))
         case 'list-authors': return success(await listAuthors(run, cwd))
+        case 'conflict-authors': return success(await conflictAuthors(run, cwd, relative(request.query.path, 'path'), request.query.ref ? text(request.query.ref, 'ref', 256) : undefined))
         case 'list-branches': {
           const infos = await listBranchInfos(run, cwd)
           return success({ success: true, branches: infos.map(({ name }) => name), infos, current: (await run(cwd, ['branch', '--show-current'])).trim() })

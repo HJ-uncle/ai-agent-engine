@@ -762,6 +762,49 @@ function messagesToOpenAI(
   return result
 }
 
+function isEmptyOpenAIContent(content: unknown): boolean {
+  if (content == null) return true
+  if (typeof content === 'string') return content.trim().length === 0
+  if (Array.isArray(content)) return content.length === 0
+  return false
+}
+
+/**
+ * Vertex AI (Gemini) requires every message to contain at least one non-empty `parts` entry.
+ * Drop empty assistant/system messages that carry no `tool_calls`, and fill empty user/tool
+ * messages with a minimal placeholder so an interrupted turn can never poison subsequent requests.
+ */
+export function sanitizeGeminiMessages(
+  messages: OpenAI.Chat.ChatCompletionMessageParam[],
+): OpenAI.Chat.ChatCompletionMessageParam[] {
+  const sanitized: OpenAI.Chat.ChatCompletionMessageParam[] = []
+  for (const msg of messages) {
+    if (msg.role === 'assistant') {
+      const hasToolCalls = Array.isArray((msg as any).tool_calls) && (msg as any).tool_calls.length > 0
+      if (!hasToolCalls && isEmptyOpenAIContent(msg.content)) continue
+      sanitized.push(msg)
+    } else if (msg.role === 'system') {
+      if (isEmptyOpenAIContent(msg.content)) continue
+      sanitized.push(msg)
+    } else if (msg.role === 'user') {
+      if (isEmptyOpenAIContent(msg.content)) {
+        sanitized.push({ ...msg, content: '(empty)' })
+      } else {
+        sanitized.push(msg)
+      }
+    } else if (msg.role === 'tool') {
+      if (isEmptyOpenAIContent(msg.content)) {
+        sanitized.push({ ...msg, content: '(empty)' })
+      } else {
+        sanitized.push(msg)
+      }
+    } else {
+      sanitized.push(msg)
+    }
+  }
+  return sanitized
+}
+
 function isGeminiModel(model: string): boolean {
   return /gemini/i.test(model)
 }
@@ -987,7 +1030,8 @@ export class OpenAIAdapter implements LLMAdapter {
     this.assertApiKey()
     options = applyThinkingPreference(options, this.provider, options?.model ?? this.model, this.client.baseURL)
     const preserveThoughtSignatures = Boolean(this.thoughtSignatureRoute && thoughtSignatureRoute(this.provider, options?.model ?? this.model, this.client.baseURL) === this.thoughtSignatureRoute)
-    const oaiMessages = messagesToOpenAI(requestContextMessages(messages, options?.requestContext), this.supportsVision, isThinkingMode(options), preserveThoughtSignatures)
+    const rawMessages = messagesToOpenAI(requestContextMessages(messages, options?.requestContext), this.supportsVision, isThinkingMode(options), preserveThoughtSignatures)
+    const oaiMessages = isGeminiModel(options?.model ?? this.model) ? sanitizeGeminiMessages(rawMessages) : rawMessages
     if (options?.systemPrompt) {
       oaiMessages.unshift({ role: 'system', content: options.systemPrompt })
     }
@@ -1096,7 +1140,8 @@ export class OpenAIAdapter implements LLMAdapter {
     this.assertApiKey()
     options = applyThinkingPreference(options, this.provider, options?.model ?? this.model, this.client.baseURL)
     const preserveThoughtSignatures = Boolean(this.thoughtSignatureRoute && thoughtSignatureRoute(this.provider, options?.model ?? this.model, this.client.baseURL) === this.thoughtSignatureRoute)
-    const oaiMessages = messagesToOpenAI(requestContextMessages(messages, options?.requestContext), this.supportsVision, isThinkingMode(options), preserveThoughtSignatures)
+    const rawMessages = messagesToOpenAI(requestContextMessages(messages, options?.requestContext), this.supportsVision, isThinkingMode(options), preserveThoughtSignatures)
+    const oaiMessages = isGeminiModel(options?.model ?? this.model) ? sanitizeGeminiMessages(rawMessages) : rawMessages
     if (options?.systemPrompt) {
       oaiMessages.unshift({ role: 'system', content: options.systemPrompt })
     }

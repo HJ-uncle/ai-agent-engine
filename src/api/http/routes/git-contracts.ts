@@ -38,11 +38,28 @@ export function parsePatch(raw: string): ParsedPatch {
 }
 function missingObject(error: unknown): boolean {
   const value = error as { stderr?: string }
-  return /does not exist in|exists on disk, but not in|path .* does not exist|not a valid object name|invalid object name 'HEAD'|unknown revision|bad revision 'HEAD'/i.test(value.stderr ?? '')
+  return /does not exist in|exists on disk, but not in|path .* does not exist|not a valid object name|invalid object name 'HEAD'|unknown revision|bad revision 'HEAD'|is in the index, but not at stage [123]/i.test(value.stderr ?? '')
+}
+function isUnmergedStageZeroError(error: unknown): boolean {
+  const value = error as { stderr?: string }
+  return /is in the index, but not at stage 0/i.test(value.stderr ?? '')
 }
 async function version(run: GitRun, workspace: GitWorkspace, spec: string): Promise<{ exists: boolean; content: string }> {
   try { return { exists: true, content: await run(workspace, ['show', spec]) } }
   catch (error) { if (missingObject(error)) return { exists: false, content: '' }; throw error }
+}
+async function readWorktreeFile(absolute: string): Promise<{ exists: boolean; content: string }> {
+  try { return { exists: true, content: await fs.readFile(absolute, 'utf8') } }
+  catch (error) { if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error; return { exists: false, content: '' } }
+}
+async function indexVersionOrFallback(
+  run: GitRun,
+  workspace: GitWorkspace,
+  file: string,
+  fallback: () => Promise<{ exists: boolean; content: string }>,
+): Promise<{ exists: boolean; content: string }> {
+  try { return await version(run, workspace, `:0:${file}`) }
+  catch (error) { if (isUnmergedStageZeroError(error)) return fallback(); throw error }
 }
 async function rootFile(workspace: GitWorkspace, file: string): Promise<{ repo: GitWorkspace; file: string; absolute: string }> {
   if (!workspace.repository) throw new Error('The current workspace is not a Git repository')
@@ -63,14 +80,16 @@ export async function readDiff(run: GitRun, workspace: GitWorkspace, file: strin
   const scoped = await rootFile(workspace, file)
   const patch = await diffPatch(run, workspace, file, staged, base)
   const old = includeContent
-    ? await version(run, scoped.repo, `${staged || base === 'head' ? 'HEAD' : ':0'}:${scoped.file}`)
+    ? staged || base === 'head'
+      ? await version(run, scoped.repo, `HEAD:${scoped.file}`)
+      : await indexVersionOrFallback(run, scoped.repo, scoped.file, async () => {
+        const head = await version(run, scoped.repo, `HEAD:${scoped.file}`)
+        return head.exists ? head : version(run, scoped.repo, `:2:${scoped.file}`)
+      })
     : { exists: true, content: '' }
-  let next: { exists: boolean; content: string }
-  if (staged) next = await version(run, scoped.repo, `:0:${scoped.file}`)
-  else {
-    try { next = { exists: true, content: await fs.readFile(scoped.absolute, 'utf8') } }
-    catch (error) { if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error; next = { exists: false, content: '' } }
-  }
+  const next = staged
+    ? await indexVersionOrFallback(run, scoped.repo, scoped.file, () => readWorktreeFile(scoped.absolute))
+    : await readWorktreeFile(scoped.absolute)
   const binary = patch.raw.includes('Binary files ') || old.content.includes('\0') || next.content.includes('\0')
   const newContentHash = next.exists && !binary ? `sha256:${createHash('sha256').update(next.content, 'utf8').digest('hex')}` : undefined
   return {
@@ -143,4 +162,42 @@ export async function listAuthors(run: GitRun, workspace: GitWorkspace) {
   const counts = new Map<string, number>()
   for (const line of raw.split('\n')) { const name = line.trim(); if (name) counts.set(name, (counts.get(name) ?? 0) + 1) }
   return { success: true, authors: [...counts].sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0])).map(([name]) => name) }
+}
+interface ConflictSideAuthor { author: string; shortHash?: string; subject?: string; ref?: string }
+function sanitizeConflictRef(raw?: string): string | undefined {
+  const token = raw?.trim().split(/\s+/)[0] ?? ''
+  if (!token || token.length > 256 || token.startsWith('-') || /[\u0000-\u001f\u007f:~^?*[\\]/.test(token) || token.includes('..') || token.includes('@{')) return undefined
+  return token
+}
+async function readRefFileAuthor(run: GitRun, repo: GitWorkspace, ref: string, relFile: string): Promise<ConflictSideAuthor | undefined> {
+  const parse = (raw: string): ConflictSideAuthor | undefined => {
+    const line = raw.split(/\r?\n/).find(Boolean)
+    if (!line) return undefined
+    const [author, shortHash, subject] = line.split('\x1f')
+    const trimmed = author?.trim()
+    if (!trimmed) return undefined
+    return { author: trimmed, shortHash: shortHash?.trim() || undefined, subject: subject?.trim() || undefined, ref }
+  }
+  try {
+    const byFile = parse(await run(repo, ['log', '-1', '--format=%an%x1f%h%x1f%s', ref, '--', relFile]))
+    if (byFile) return byFile
+  } catch { /* ref may not exist or lack file path */ }
+  try {
+    return parse(await run(repo, ['log', '-1', '--format=%an%x1f%h%x1f%s', ref]))
+  } catch {
+    return undefined
+  }
+}
+export async function conflictAuthors(run: GitRun, workspace: GitWorkspace, file: string, incomingRef?: string) {
+  const scoped = await rootFile(workspace, file)
+  const current = await readRefFileAuthor(run, scoped.repo, 'HEAD', scoped.file)
+  const candidates = ['MERGE_HEAD', 'CHERRY_PICK_HEAD', 'REBASE_HEAD']
+  const sanitized = sanitizeConflictRef(incomingRef)
+  if (sanitized && !candidates.includes(sanitized) && sanitized !== 'HEAD') candidates.push(sanitized)
+  let incoming: ConflictSideAuthor | undefined
+  for (const ref of candidates) {
+    incoming = await readRefFileAuthor(run, scoped.repo, ref, scoped.file)
+    if (incoming) break
+  }
+  return { success: true, ...(current ? { current } : {}), ...(incoming ? { incoming } : {}) }
 }

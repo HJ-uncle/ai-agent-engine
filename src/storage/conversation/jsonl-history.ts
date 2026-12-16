@@ -1440,13 +1440,14 @@ export class JSONLConversationHistory implements ConversationHistory {
       }
       const isTruncated = truncateFilter(truncations)
       const query = options.query?.toLocaleLowerCase() ?? ''
+      const idSet = options.messageIds !== undefined ? new Set(options.messageIds) : undefined
       const offset = options.offset ?? 0, limit = options.limit ?? 10
       const messages: Message[] = []
       let totalMatches = 0
       for await (const { row, ordinal } of rows()) {
         if (!row.payload || !['user', 'assistant', 'tool', 'system', ...(includeUsageReceipts ? ['usage'] : [])].includes(row.type)) continue
         if (ordinal <= clearAfter || isTruncated(row.dbSeq, ordinal) || deleted.has(row.uuid) || row.conversationId && deletedTurns.has(row.conversationId)) continue
-        if (options.messageId && row.uuid !== options.messageId || options.role && row.type !== options.role) continue
+        if (options.messageId && row.uuid !== options.messageId || idSet && !idSet.has(row.uuid) || options.role && row.type !== options.role) continue
         const message = this.rowToMessage(row), update = updates.get(row.uuid)
         if (update) applyUpdate(message, update, true)
         const text = typeof message.content === 'string' ? message.content : JSON.stringify(message.content)

@@ -30,6 +30,7 @@ import { publicHistoryMessage } from '../../api/http/history-projection.js'
 import { consumeEmptyOutputRecovery } from '../../storage/conversation/empty-output-recovery.js'
 import { resolveCapabilities } from '../model-capabilities/index.js'
 import { ToolProgressTracker, toolFailureLimit } from './tool-progress.js'
+import { ConsecutiveFailureGuard, DEFAULT_MAX_DURATION_MS, DEFAULT_MAX_ITERATIONS, ReadonlyLoopGuard } from './loop-guard.js'
 import { projectReadonlyHistory, readonlyHistoryNotice, type ReadonlyHistoryProjection } from './readonly-history.js'
 import {
   collectRejectedImageAnchors,
@@ -234,6 +235,8 @@ export interface ReActOptions {
   /** Validated custom chat parameters forwarded to the provider adapter. */
   extraParams?: Record<string, unknown>
   maxIterations?: number
+  /** Single-turn wall-clock duration cap in milliseconds; defaults to DEFAULT_MAX_DURATION_MS. */
+  maxDurationMs?: number
   maxAskUserCount?: number
   systemPrompt?: string
   /** Transient caller reference data, sent after durable history and never persisted. */
@@ -770,7 +773,15 @@ export class ReActStrategy implements LoopStrategy {
     const hasExplicitIterations = typeof this.options.maxIterations === 'number'
     const maxIterations = hasExplicitIterations
       ? (this.options.maxIterations as number)
-      : Number.POSITIVE_INFINITY
+      : DEFAULT_MAX_ITERATIONS
+    const maxDurationMs = typeof this.options.maxDurationMs === 'number'
+      ? this.options.maxDurationMs
+      : DEFAULT_MAX_DURATION_MS
+    const turnStartedAt = Date.now()
+    const readonlyLoopGuard = new ReadonlyLoopGuard()
+    const consecutiveFailureGuard = new ConsecutiveFailureGuard()
+    let pendingReadonlyLoopWarning: string | undefined
+    let pendingFailureLoopWarning: string | undefined
 
     // User questions are interactions, not a work budget.
     const maxAskUserCount = this.options.maxAskUserCount ?? Number.POSITIVE_INFINITY
@@ -970,6 +981,15 @@ export class ReActStrategy implements LoopStrategy {
         await ctx.runObserver?.onOutcome?.({ status: 'cancelled', stopReason: 'cancelled', partialOutput: emittedOutput || undefined })
         return
       }
+      if (Number.isFinite(maxDurationMs) && maxDurationMs > 0 && Date.now() - turnStartedAt >= maxDurationMs) {
+        const minutes = Math.max(1, Math.round(maxDurationMs / 60000))
+        const message = `已达到单轮最大执行时长（${minutes} 分钟），已自动停止以避免长时间空转。请基于已有进展继续。`
+        ctx.logger.warn({ iteration, elapsedMs: Date.now() - turnStartedAt, maxDurationMs }, 'Agent loop exceeded max turn duration')
+        await ctx.runObserver?.onOutcome?.({ status: 'failed', stopReason: 'timeout', partialOutput: emittedOutput || undefined,
+          error: { retryable: false, code: 'TURN_DURATION_EXCEEDED', message } })
+        yield `\n\n[${message}]`
+        return
+      }
 
       const queuedDelegations = this.options.takeDelegatedTools?.() ?? []
       if (queuedDelegations.length) {
@@ -991,8 +1011,12 @@ export class ReActStrategy implements LoopStrategy {
       // A restarted or compacted restricted Agent may have no todo_list. Its
       // session's durable plan is control state, so restore it before each
       // request instead of relying on old model text or a parent's plan.
-      const injectedPlanPrompt = planEnabled && !this.options.systemPrompt?.includes(TASK_PLAN_EXECUTION_PROMPT)
-        ? TASK_PLAN_EXECUTION_PROMPT : ''
+      const loopWarnings = [pendingReadonlyLoopWarning, pendingFailureLoopWarning].filter(Boolean)
+      const loopWarningPrompt = loopWarnings.length ? `\n\n${loopWarnings.join('\n\n')}` : ''
+      pendingReadonlyLoopWarning = undefined
+      pendingFailureLoopWarning = undefined
+      const injectedPlanPrompt = (planEnabled && !this.options.systemPrompt?.includes(TASK_PLAN_EXECUTION_PROMPT)
+        ? TASK_PLAN_EXECUTION_PROMPT : '') + loopWarningPrompt
       let planContext = ''
       if (planEnabled && typeof todoStore.getPlan === 'function') {
         try {
@@ -2307,6 +2331,31 @@ export class ReActStrategy implements LoopStrategy {
           await ctx.runObserver?.onOutcome?.({ status: 'failed', stopReason: 'repeated_failure',
             error: { retryable: false, code: 'REPEATED_FAILURE', message: 'Tool failure or repetition limit exceeded' } })
           yield '\n\n[Loop detected or tools failed repeatedly. Stopping to prevent token waste.]'
+          return
+        }
+        const failureGuardStatus = consecutiveFailureGuard.recordBatch(calls, batch.results)
+        if (failureGuardStatus.action === 'warn') {
+          ctx.logger.warn({ iteration, toolName: failureGuardStatus.toolName, streak: failureGuardStatus.streak }, 'Consecutive tool failure warning injected')
+          pendingFailureLoopWarning = failureGuardStatus.prompt
+        } else if (failureGuardStatus.action === 'break') {
+          ctx.logger.warn({ iteration, toolName: failureGuardStatus.toolName, streak: failureGuardStatus.streak }, 'Consecutive tool failure circuit breaker triggered')
+          await ctx.runObserver?.onOutcome?.({ status: 'failed', stopReason: 'repeated_failure', partialOutput: emittedOutput || undefined,
+            error: { retryable: false, code: 'REPEATED_TOOL_FAILURE', message: failureGuardStatus.message } })
+          yield `\n\n[${failureGuardStatus.message}]`
+          return
+        }
+        const guardStatus = readonlyLoopGuard.recordIteration(calls.map(call => ({
+          name: call.name,
+          args: typeof call.args === 'string' ? (() => { try { return JSON.parse(call.args) } catch { return undefined } })() : (call.args as Record<string, unknown> | undefined),
+        })))
+        if (guardStatus.action === 'warn') {
+          ctx.logger.warn({ iteration, streak: guardStatus.streak, repeatedTargets: guardStatus.repeatedTargets }, 'Readonly loop warning injected')
+          pendingReadonlyLoopWarning = guardStatus.prompt
+        } else if (guardStatus.action === 'break') {
+          ctx.logger.warn({ iteration, streak: guardStatus.streak, repeatedTargets: guardStatus.repeatedTargets }, 'Readonly loop circuit breaker triggered')
+          await ctx.runObserver?.onOutcome?.({ status: 'failed', stopReason: 'repeated_failure', partialOutput: emittedOutput || undefined,
+            error: { retryable: false, code: 'REPEATED_READONLY_LOOP', message: guardStatus.message } })
+          yield `\n\n[${guardStatus.message}]`
           return
         }
         // A fully persisted executable exchange clears the request-local hint.

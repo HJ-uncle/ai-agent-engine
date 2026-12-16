@@ -224,7 +224,7 @@ it('marks completeness as sqlite_compacted and partial_read', async () => {
   vi.spyOn(history, 'getArchive').mockRejectedValueOnce(new Error('archive unavailable')).mockImplementation(originalArchive)
   const events: ConversationSearchEvent[] = []
   const input: ConversationSearchInput = {
-    query: 'needle', sessionIds: [sessionId], roles: ['user', 'assistant'], includeArchive: true,
+    query: 'needle', matchMode: 'literal', caseMode: 'insensitive', sessionIds: [sessionId], roles: ['user', 'assistant'], includeArchive: true,
     maxSnippetsPerSession: 8, limit: 50, timeoutMs: 15000, start: null,
   }
   const done = await searchConversationSessions(history, tenantA, input, event => { events.push(event) }, new AbortController().signal)
@@ -241,7 +241,7 @@ it('reads sqlite backend with correct backend label', async () => {
   await history.append({ id: 'sq-2', role: 'assistant', content: 'SQLITE needle answer' }, scope)
   const events: ConversationSearchEvent[] = []
   const input: ConversationSearchInput = {
-    query: 'needle', sessionIds: [sessionId], roles: ['user', 'assistant'], includeArchive: true,
+    query: 'needle', matchMode: 'literal', caseMode: 'insensitive', sessionIds: [sessionId], roles: ['user', 'assistant'], includeArchive: true,
     maxSnippetsPerSession: 8, limit: 50, timeoutMs: 15000, start: null,
   }
   const done = await searchConversationSessions(history, tenantA, input, event => { events.push(event) }, new AbortController().signal)
@@ -258,7 +258,7 @@ it('aborts immediately when the signal is aborted mid-scan and stops emitting', 
   const history = new JSONLConversationHistory()
   const controller = new AbortController()
   const input: ConversationSearchInput = {
-    query: 'needle', sessionIds: sessions, roles: ['user', 'assistant'], includeArchive: true,
+    query: 'needle', matchMode: 'literal', caseMode: 'insensitive', sessionIds: sessions, roles: ['user', 'assistant'], includeArchive: true,
     maxSnippetsPerSession: 8, limit: 50, timeoutMs: 15000, start: null,
   }
   const events: string[] = []
@@ -275,6 +275,32 @@ it('aborts immediately when the signal is aborted mid-scan and stops emitting', 
   const already = new AbortController(); already.abort()
   expect(await searchConversationSessions(history, tenantA, input, event => { abortedEvents.push(event.type) }, already.signal)).toBeNull()
   expect(abortedEvents).toEqual([])
+})
+
+it('completes a real HTTP POST SSE stream end-to-end without prematurely aborting on request close', async () => {
+  tenantId = tenantA
+  const sessionId = `real-http-${++serial}`
+  writeSession(tenantA, sessionId, () => [row('rh-1', 'user', 1000, 'real http stream needle')])
+  const http = await server()
+  const address = await http.listen({ port: 0, host: '127.0.0.1' })
+  try {
+    const response = await fetch(address + '/conversation/search/stream', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ query: 'needle', sessionIds: [sessionId] }),
+    })
+    expect(response.status).toBe(200)
+    expect(response.headers.get('content-type')).toContain('text/event-stream')
+    const frames = parseFrames(await response.text())
+    expect(frames.map(f => f.event)).toEqual(['start', 'progress', 'hit', 'done'])
+    const hit = frames.find(f => f.event === 'hit')!.data as { sessionId: string; totalMatches: number }
+    expect(hit).toMatchObject({ sessionId, totalMatches: 1 })
+    const done = frames.find(f => f.event === 'done')!.data as { scannedSessions: number; matchedSessions: number }
+    expect(done).toMatchObject({ scannedSessions: 1, matchedSessions: 1 })
+  } finally {
+    await http.close()
+    app = undefined
+  }
 })
 
 it('cancels the scan when the HTTP client disconnects', async () => {
@@ -300,4 +326,189 @@ it('cancels the scan when the HTTP client disconnects', async () => {
   await expect(reader.closed.catch(() => undefined)).resolves.toBeUndefined()
   await http.close()
   app = undefined
+})
+
+it('supports caseMode (sensitive / smart / insensitive) and regex matching with cursor scope isolation', async () => {
+  tenantId = tenantA
+  const sessionId = `mode-${++serial}`
+  writeSession(tenantA, sessionId, () => [
+    row('m-1', 'user', 1, 'hello alpha token and error_404'),
+    row('m-2', 'assistant', 2, 'Hello Alpha token and ERROR_500'),
+    row('m-3', 'user', 3, 'pure digits 2026-12-16'),
+  ])
+
+  const http = await server()
+
+  // Invalid matchMode / caseMode / regex are rejected with 400.
+  expect((await http.inject({ method: 'POST', url: '/conversation/search/stream', payload: { query: 'alpha', matchMode: 'glob' } })).statusCode).toBe(400)
+  expect((await http.inject({ method: 'POST', url: '/conversation/search/stream', payload: { query: 'alpha', caseMode: 'upper' } })).statusCode).toBe(400)
+  expect((await http.inject({ method: 'POST', url: '/conversation/search/stream', payload: { query: '(unclosed', matchMode: 'regex' } })).statusCode).toBe(400)
+
+  // Smart Case: lowercase stays case-insensitive (hits both m-1 and m-2).
+  const smartLower = parseFrames((await http.inject({
+    method: 'POST',
+    url: '/conversation/search/stream',
+    payload: { query: 'alpha', caseMode: 'smart', sessionIds: [sessionId] },
+  })).body)
+  const smartLowerHit = smartLower.find(frame => frame.event === 'hit')!.data as { snippets: Array<{ messageId: string }> }
+  expect(smartLowerHit.snippets.map(s => s.messageId)).toEqual(['m-1', 'm-2'])
+
+  // Smart Case: uppercase triggers case-sensitive (hits only m-2).
+  const smartUpper = parseFrames((await http.inject({
+    method: 'POST',
+    url: '/conversation/search/stream',
+    payload: { query: 'Alpha', caseMode: 'smart', sessionIds: [sessionId] },
+  })).body)
+  const smartUpperHit = smartUpper.find(frame => frame.event === 'hit')!.data as { snippets: Array<{ messageId: string }> }
+  expect(smartUpperHit.snippets.map(s => s.messageId)).toEqual(['m-2'])
+
+  // Explicit sensitive with lowercase hits only m-1.
+  const sensitiveLower = parseFrames((await http.inject({
+    method: 'POST',
+    url: '/conversation/search/stream',
+    payload: { query: 'alpha', caseMode: 'sensitive', sessionIds: [sessionId] },
+  })).body)
+  const sensitiveLowerHit = sensitiveLower.find(frame => frame.event === 'hit')!.data as { snippets: Array<{ messageId: string }> }
+  expect(sensitiveLowerHit.snippets.map(s => s.messageId)).toEqual(['m-1'])
+
+  // Regex + Smart Case ignores escaped metacharacters like \D / \S so lowercase regex remains case-insensitive.
+  const regexSmart = parseFrames((await http.inject({
+    method: 'POST',
+    url: '/conversation/search/stream',
+    payload: { query: 'error_\\d+\\S*', matchMode: 'regex', caseMode: 'smart', sessionIds: [sessionId] },
+  })).body)
+  const regexSmartHit = regexSmart.find(frame => frame.event === 'hit')!.data as { snippets: Array<{ messageId: string; text: string; matchRanges: Array<[number, number]> }> }
+  expect(regexSmartHit.snippets.map(s => s.messageId)).toEqual(['m-1', 'm-2'])
+  expect(regexSmartHit.snippets[0].text.slice(...regexSmartHit.snippets[0].matchRanges[0])).toBe('error_404')
+  expect(regexSmartHit.snippets[1].text.slice(...regexSmartHit.snippets[1].matchRanges[0])).toBe('ERROR_500')
+
+  // Regex without literal anchor and zero-width pattern still terminates cleanly.
+  const anchorless = parseFrames((await http.inject({
+    method: 'POST',
+    url: '/conversation/search/stream',
+    payload: { query: '^\\d{4}|\\d{4}-\\d{2}-\\d{2}', matchMode: 'regex', caseMode: 'smart', sessionIds: [sessionId] },
+  })).body)
+  const anchorlessHit = anchorless.find(frame => frame.event === 'hit')!.data as { snippets: Array<{ messageId: string }> }
+  expect(anchorlessHit.snippets.map(s => s.messageId)).toEqual(['m-3'])
+
+  const zeroWidth = parseFrames((await http.inject({
+    method: 'POST',
+    url: '/conversation/search/stream',
+    payload: { query: '^|(?=alpha)', matchMode: 'regex', caseMode: 'insensitive', sessionIds: [sessionId] },
+  })).body)
+  expect(zeroWidth.find(frame => frame.event === 'done')).toBeTruthy()
+  expect(zeroWidth.find(frame => frame.event === 'hit')).toBeUndefined()
+
+  // Cursor created under one mode must be rejected when matchMode or caseMode changes.
+  const page1 = parseFrames((await http.inject({
+    method: 'POST',
+    url: '/conversation/search/stream',
+    payload: { query: 'alpha', caseMode: 'smart', sessionIds: [sessionId], limit: 1 },
+  })).body)
+  const cursor = (page1.find(frame => frame.event === 'done')!.data as { nextCursor: string | null }).nextCursor
+  expect(cursor).toBeTruthy()
+  const mismatchedCursor = await http.inject({
+    method: 'POST',
+    url: '/conversation/search/stream',
+    payload: { query: 'alpha', caseMode: 'sensitive', sessionIds: [sessionId], limit: 1, cursor },
+  })
+  expect(mismatchedCursor.statusCode).toBe(400)
+})
+
+it('filters by time range and roles, sorts by recent / matches / relevance, and isolates cursors across filter/sort changes', async () => {
+  tenantId = tenantA
+  const sOldMany = `sort-old-many-${++serial}`
+  const sMidDense = `sort-mid-dense-${++serial}`
+  const sNewFew = `sort-new-few-${++serial}`
+
+  // sOldMany: 3 matches, oldest timestamps (1000..1002)
+  writeSession(tenantA, sOldMany, () => [
+    row('om-1', 'user', 1000, 'some long context around token value one'),
+    row('om-2', 'assistant', 1001, 'some long context around token value two'),
+    row('om-3', 'user', 1002, 'some long context around token value three'),
+  ])
+  // sMidDense: 1 match, mid timestamp (2000), dense repeated hits at start of snippet
+  writeSession(tenantA, sMidDense, () => [
+    row('md-1', 'assistant', 2000, 'token token token token'),
+  ])
+  // sNewFew: 1 match, newest timestamp (3000), sparse match
+  writeSession(tenantA, sNewFew, () => [
+    row('nf-1', 'user', 3000, 'leading padding text before a single token occurrence at the end'),
+  ])
+
+  const http = await server()
+  const scope = [sOldMany, sMidDense, sNewFew]
+
+  // Parameter validation for sinceMs, untilMs and sort.
+  expect((await http.inject({ method: 'POST', url: '/conversation/search/stream', payload: { query: 'token', sinceMs: -1 } })).statusCode).toBe(400)
+  expect((await http.inject({ method: 'POST', url: '/conversation/search/stream', payload: { query: 'token', sinceMs: 3000, untilMs: 2000 } })).statusCode).toBe(400)
+  expect((await http.inject({ method: 'POST', url: '/conversation/search/stream', payload: { query: 'token', sort: 'oldest' } })).statusCode).toBe(400)
+
+  // Time range filter: [1500, 2500] matches only sMidDense.
+  const ranged = parseFrames((await http.inject({
+    method: 'POST',
+    url: '/conversation/search/stream',
+    payload: { query: 'token', sessionIds: scope, sinceMs: 1500, untilMs: 2500 },
+  })).body).filter(frame => frame.event === 'hit').map(frame => frame.data as { sessionId: string })
+  expect(ranged.map(h => h.sessionId)).toEqual([sMidDense])
+
+  // Role filter: assistant-only excludes sNewFew and omits user rows in sOldMany.
+  const assistantOnly = parseFrames((await http.inject({
+    method: 'POST',
+    url: '/conversation/search/stream',
+    payload: { query: 'token', sessionIds: scope, roles: ['assistant'] },
+  })).body).filter(frame => frame.event === 'hit').map(frame => frame.data as { sessionId: string; snippets: Array<{ messageId: string }> })
+  expect(assistantOnly.map(h => h.sessionId)).toEqual([sMidDense, sOldMany])
+  expect(assistantOnly.find(h => h.sessionId === sOldMany)!.snippets.map(s => s.messageId)).toEqual(['om-2'])
+
+  // sort: recent -> sNewFew (3000), sMidDense (2000), sOldMany (1002)
+  const byRecent = parseFrames((await http.inject({
+    method: 'POST',
+    url: '/conversation/search/stream',
+    payload: { query: 'token', sessionIds: scope, sort: 'recent' },
+  })).body).filter(frame => frame.event === 'hit').map(frame => frame.data as { sessionId: string; latestMatchedAt?: number })
+  expect(byRecent.map(h => h.sessionId)).toEqual([sNewFew, sMidDense, sOldMany])
+  expect(byRecent[0].latestMatchedAt).toBe(3000)
+
+  // sort: matches -> sOldMany (3 matches) first, then newest tie-break sNewFew -> sMidDense
+  const byMatches = parseFrames((await http.inject({
+    method: 'POST',
+    url: '/conversation/search/stream',
+    payload: { query: 'token', sessionIds: scope, sort: 'matches' },
+  })).body).filter(frame => frame.event === 'hit').map(frame => frame.data as { sessionId: string; totalMatches: number })
+  expect(byMatches.map(h => h.sessionId)).toEqual([sOldMany, sNewFew, sMidDense])
+  expect(byMatches[0].totalMatches).toBe(3)
+
+  // sort: relevance -> sMidDense (4 dense hits at pos 0) ranks first
+  const byRelevance = parseFrames((await http.inject({
+    method: 'POST',
+    url: '/conversation/search/stream',
+    payload: { query: 'token', sessionIds: scope, sort: 'relevance' },
+  })).body).filter(frame => frame.event === 'hit').map(frame => frame.data as { sessionId: string; relevanceScore?: number })
+  expect(byRelevance[0].sessionId).toBe(sMidDense)
+  expect(typeof byRelevance[0].relevanceScore).toBe('number')
+
+  // Cursor created under one sort/time/role scope must be rejected if any of those fields change.
+  const paged = parseFrames((await http.inject({
+    method: 'POST',
+    url: '/conversation/search/stream',
+    payload: { query: 'token', sessionIds: scope, sort: 'matches', limit: 1 },
+  })).body)
+  const nextCursor = (paged.find(frame => frame.event === 'done')!.data as { nextCursor: string | null }).nextCursor
+  expect(nextCursor).toBeTruthy()
+  expect((await http.inject({
+    method: 'POST',
+    url: '/conversation/search/stream',
+    payload: { query: 'token', sessionIds: scope, sort: 'recent', limit: 1, cursor: nextCursor },
+  })).statusCode).toBe(400)
+  expect((await http.inject({
+    method: 'POST',
+    url: '/conversation/search/stream',
+    payload: { query: 'token', sessionIds: scope, sort: 'matches', sinceMs: 1000, limit: 1, cursor: nextCursor },
+  })).statusCode).toBe(400)
+  expect((await http.inject({
+    method: 'POST',
+    url: '/conversation/search/stream',
+    payload: { query: 'token', sessionIds: scope, sort: 'matches', roles: ['user'], limit: 1, cursor: nextCursor },
+  })).statusCode).toBe(400)
 })

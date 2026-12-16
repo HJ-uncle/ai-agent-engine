@@ -16,7 +16,20 @@ export function normalizeProviderReasoning(value: unknown): ProviderReasoningRep
     if (!raw || typeof raw !== 'object' || Array.isArray(raw)) continue
     const item = raw as Record<string, unknown>
     if (item.type !== 'reasoning') continue
-    if (typeof item.encrypted_content !== 'string' || !item.encrypted_content) continue
+    const encryptedContent = typeof item.encrypted_content === 'string' && item.encrypted_content
+      ? item.encrypted_content
+      : undefined
+    const content: NonNullable<ResponsesReasoningItem['content']> = []
+    if (Array.isArray(item.content)) {
+      for (const part of item.content) {
+        if (!part || typeof part !== 'object' || Array.isArray(part)) continue
+        const p = part as Record<string, unknown>
+        if (p.type === 'reasoning_text' && typeof p.text === 'string' && p.text.length > 0) {
+          content.push({ type: 'reasoning_text', text: p.text })
+        }
+      }
+    }
+    if (!encryptedContent && content.length === 0) continue
     const summary: ResponsesReasoningItem['summary'] = []
     if (Array.isArray(item.summary)) {
       for (const part of item.summary) {
@@ -32,7 +45,8 @@ export function normalizeProviderReasoning(value: unknown): ProviderReasoningRep
       type: 'reasoning',
       ...(id ? { id } : {}),
       summary,
-      encrypted_content: item.encrypted_content,
+      ...(content.length ? { content } : {}),
+      ...(encryptedContent ? { encrypted_content: encryptedContent } : {}),
     })
   }
   if (!items.length) return undefined

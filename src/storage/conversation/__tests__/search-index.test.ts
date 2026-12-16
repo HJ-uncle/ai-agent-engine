@@ -79,6 +79,8 @@ async function append(history: JSONLConversationHistory, sessionId: string, mess
 function input(query: string, overrides: Partial<ConversationSearchInput> = {}): ConversationSearchInput {
   return {
     query,
+    matchMode: 'literal',
+    caseMode: 'insensitive',
     roles: ['user', 'assistant'],
     includeArchive: true,
     maxSnippetsPerSession: 8,
@@ -425,5 +427,75 @@ describe('route protocol compatibility', () => {
       event => { events.push(event) }, new AbortController().signal)
     expect(done?.matchedSessions).toBe(1)
     expect(events.map(event => event.type)).toEqual(['start', 'progress', 'hit', 'done'])
+  })
+
+  it('hybrid FTS bucket A handles Smart Case, case-sensitive, anchored regex and anchorless regex consistently', async () => {
+    const sessionId = 'hybrid-modes'
+    const history = await freshSession(sessionId)
+    await append(history, sessionId, { id: 'hm-1', role: 'user', content: 'prefix error_404 lowercase AlphaBeta' })
+    await append(history, sessionId, { id: 'hm-2', role: 'assistant', content: 'prefix ERROR_503 uppercase alphabeta' })
+    await append(history, sessionId, { id: 'hm-3', role: 'user', content: 'code 9876-5432 without anchor' })
+    await syncSessionIndex(db, history, tenantId, sessionId)
+
+    // Case-sensitive via FTS prefilter + exact recheck.
+    const sensitive = await runHybrid(history, input('AlphaBeta', { caseMode: 'sensitive', sessionIds: [sessionId] }))
+    expect(sensitive.hits[0].snippets.map(s => s.messageId)).toEqual(['hm-1'])
+
+    // Smart Case with lowercase stays case-insensitive across both indexed rows.
+    const smartLower = await runHybrid(history, input('alphabeta', { caseMode: 'smart', sessionIds: [sessionId] }))
+    expect(smartLower.hits[0].snippets.map(s => s.messageId)).toEqual(['hm-1', 'hm-2'])
+
+    // Anchored regex (`error_\d+`) uses FTS prefilter (`error_`) and matches case-insensitively under smart mode.
+    const anchored = await runHybrid(history, input('error_\\d+', { matchMode: 'regex', caseMode: 'smart', sessionIds: [sessionId] }))
+    expect(anchored.hits[0].snippets.map(s => s.messageId)).toEqual(['hm-1', 'hm-2'])
+
+    // Anchorless regex (`\d{4}-\d{4}`) falls back to scanning indexed rows without re-reading JSONL.
+    const anchorless = await runHybrid(history, input('\\d{4}-\\d{4}', { matchMode: 'regex', caseMode: 'smart', sessionIds: [sessionId] }))
+    expect(anchorless.hits[0].snippets.map(s => s.messageId)).toEqual(['hm-3'])
+  })
+
+  it('hybrid search filters by time range and roles, and sorts consistently across FTS bucket A and live bucket B', async () => {
+    const sIndexedOld = 'hybrid-sort-old'
+    const sIndexedMid = 'hybrid-sort-mid'
+    const sLiveNew = 'hybrid-sort-live-new'
+    const history = await freshSession(sIndexedOld)
+    trackedSession(sIndexedMid)
+    trackedSession(sLiveNew)
+
+    // Bucket A (indexed): old session with 3 matches (ts 1000..1002)
+    await append(history, sIndexedOld, { id: 'ho-1', role: 'user', createdAt: 1000, content: 'background notes mentioning signal once' })
+    await append(history, sIndexedOld, { id: 'ho-2', role: 'assistant', createdAt: 1001, content: 'background notes mentioning signal twice' })
+    await append(history, sIndexedOld, { id: 'ho-3', role: 'user', createdAt: 1002, content: 'background notes mentioning signal thrice' })
+    // Bucket A (indexed): mid session with concentrated FTS BM25 relevance (ts 2000)
+    await append(history, sIndexedMid, { id: 'hm-dense', role: 'assistant', createdAt: 2000, content: 'signal signal signal signal' })
+    await syncSessionIndex(db, history, tenantId, sIndexedOld)
+    await syncSessionIndex(db, history, tenantId, sIndexedMid)
+
+    // Bucket B (unindexed live session): newest match (ts 3000)
+    await append(history, sLiveNew, { id: 'hl-1', role: 'user', createdAt: 3000, content: 'long unrelated prefix text before a trailing signal mention' })
+
+    const scope = [sIndexedOld, sIndexedMid, sLiveNew]
+
+    // Time range filters both SQLite FTS rows and live bucket B messages.
+    const ranged = await runHybrid(history, input('signal', { sessionIds: scope, sinceMs: 1500, untilMs: 2500 }))
+    expect(ranged.hits.map(h => h.sessionId)).toEqual([sIndexedMid])
+
+    // Role filter narrows both buckets.
+    const userOnly = await runHybrid(history, input('signal', { sessionIds: scope, roles: ['user'], sort: 'recent' }))
+    expect(userOnly.hits.map(h => h.sessionId)).toEqual([sLiveNew, sIndexedOld])
+    expect(userOnly.hits[1].snippets.map(s => s.messageId)).toEqual(['ho-1', 'ho-3'])
+
+    // sort: recent merges bucket B (3000) ahead of bucket A (2000, 1002).
+    const recent = await runHybrid(history, input('signal', { sessionIds: scope, sort: 'recent' }))
+    expect(recent.hits.map(h => h.sessionId)).toEqual([sLiveNew, sIndexedMid, sIndexedOld])
+
+    // sort: matches ranks sIndexedOld (3 hits) first.
+    const matches = await runHybrid(history, input('signal', { sessionIds: scope, sort: 'matches' }))
+    expect(matches.hits.map(h => h.sessionId)).toEqual([sIndexedOld, sLiveNew, sIndexedMid])
+
+    // sort: relevance uses FTS5 BM25 on bucket A and emits relevanceScore.
+    const relevance = await runHybrid(history, input('signal', { sessionIds: [sIndexedOld, sIndexedMid], sort: 'relevance' }))
+    expect(relevance.hits[0].sessionId).toBe(sIndexedMid)
+    expect(typeof relevance.hits[0].relevanceScore).toBe('number')
   })
 })
