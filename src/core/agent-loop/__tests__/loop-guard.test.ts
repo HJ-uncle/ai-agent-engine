@@ -1,24 +1,35 @@
 import { describe, expect, it } from 'vitest'
-import { ConsecutiveFailureGuard, DEFAULT_MAX_DURATION_MS, DEFAULT_MAX_ITERATIONS, ReadonlyLoopGuard } from '../loop-guard.js'
+import { ConsecutiveFailureGuard, DEFAULT_MAX_DURATION_MS, DEFAULT_MAX_ITERATIONS, ReadonlyLoopGuard, TurnBudgetReminder } from '../loop-guard.js'
 import type { ToolResult } from '../../agent-context/types.js'
 import { sanitizeGeminiMessages } from '../../llm-adapter/openai.js'
 
 describe('ReadonlyLoopGuard & turn budget defaults', () => {
   it('provides sensible default turn limits', () => {
-    expect(DEFAULT_MAX_ITERATIONS).toBe(80)
+    expect(DEFAULT_MAX_ITERATIONS).toBe(120)
     expect(DEFAULT_MAX_DURATION_MS).toBe(30 * 60 * 1000)
   })
 
   it('warns and then breaks when repeatedly reading the same files without progress', () => {
     const guard = new ReadonlyLoopGuard({ warningThreshold: 4, breakThreshold: 6 })
-    for (let i = 0; i < 3; i++) {
+    // First read establishes baseline; next 3 identical reads reach stagnantStreak = 3.
+    for (let i = 0; i < 4; i++) {
       expect(guard.recordIteration([{ name: 'read_file', args: { path: 'src/Composer.tsx' } }]).action).toBe('ok')
     }
-    const warn = guard.recordIteration([{ name: 'read_file', args: { files: [{ path: 'src/Composer.tsx' }, { path: 'src/runtime.ts' }] } }])
+    const warn = guard.recordIteration([{ name: 'read_file', args: { path: 'src/Composer.tsx' } }])
     expect(warn.action).toBe('warn')
     expect(guard.recordIteration([{ name: 'read_file', args: { path: 'src/Composer.tsx' } }]).action).toBe('ok')
     const broken = guard.recordIteration([{ name: 'read_file', args: { path: 'src/Composer.tsx' } }])
     expect(broken.action).toBe('break')
+  })
+
+  it('does not false-positive when deep readonly exploration revisits a file alongside new targets', () => {
+    const guard = new ReadonlyLoopGuard({ warningThreshold: 4, breakThreshold: 6 })
+    for (let i = 0; i < 20; i++) {
+      const status = guard.recordIteration([
+        { name: 'read_file', args: { files: [{ path: 'src/shared.ts' }, { path: `src/module-${i}.ts` }] } },
+      ])
+      expect(status.action).toBe('ok')
+    }
   })
 
   it('resets streak when a mutating or execution tool runs', () => {
@@ -43,8 +54,9 @@ describe('ReadonlyLoopGuard & turn budget defaults', () => {
     const guard = new ReadonlyLoopGuard({ warningThreshold: 3, breakThreshold: 5 })
     expect(guard.recordIteration([{ name: 'get_skill', args: { name: 'ui-ux-pro-max', resource: '' } }]).action).toBe('ok')
     expect(guard.recordIteration([{ name: 'get_skill', args: { name: 'ui-ux-pro-max', resource: '' } }]).action).toBe('ok')
+    expect(guard.recordIteration([{ name: 'get_skill', args: { name: 'ui-ux-pro-max', resource: '' } }]).action).toBe('ok')
     expect(guard.recordIteration([{ name: 'get_skill', args: { name: 'ui-ux-pro-max', resource: '' } }]).action).toBe('warn')
-    expect(guard.recordIteration([{ name: 'list_skills', args: {} }]).action).toBe('ok')
+    expect(guard.recordIteration([{ name: 'get_skill', args: { name: 'ui-ux-pro-max', resource: '' } }]).action).toBe('ok')
     expect(guard.recordIteration([{ name: 'get_skill', args: { name: 'ui-ux-pro-max', resource: '' } }]).action).toBe('break')
   })
 
@@ -78,6 +90,7 @@ describe('ReadonlyLoopGuard & turn budget defaults', () => {
     const guard = new ReadonlyLoopGuard({ warningThreshold: 3, breakThreshold: 5 })
     const call = [{ name: 'read_file', args: { path: 'src/Composer.tsx', start_line: 1, end_line: 100 } }]
     const same = [makeResult('succeeded', 'unchanged-body')]
+    expect(guard.recordIteration(call, same).action).toBe('ok')
     expect(guard.recordIteration(call, same).action).toBe('ok')
     expect(guard.recordIteration(call, same).action).toBe('ok')
     expect(guard.recordIteration(call, same).action).toBe('warn')
@@ -168,5 +181,23 @@ describe('sanitizeGeminiMessages', () => {
     expect((cleaned[1] as any).tool_calls).toHaveLength(1)
     expect(cleaned[2]).toEqual({ role: 'tool', tool_call_id: 'c1', content: '(empty)' })
     expect(cleaned[3]).toEqual({ role: 'user', content: '(empty)' })
+  })
+})
+
+describe('TurnBudgetReminder', () => {
+  it('emits one-shot reminders at 50% and 80% without repeating', () => {
+    const reminder = new TurnBudgetReminder()
+    expect(reminder.check({ iteration: 2, maxIterations: 10, elapsedMs: 1000, maxDurationMs: 600_000 })).toBeUndefined()
+    const half = reminder.check({ iteration: 5, maxIterations: 10, elapsedMs: 1000, maxDurationMs: 600_000 })
+    expect(half).toContain('50% used')
+    expect(reminder.check({ iteration: 6, maxIterations: 10, elapsedMs: 1000, maxDurationMs: 600_000 })).toBeUndefined()
+    const high = reminder.check({ iteration: 8, maxIterations: 10, elapsedMs: 1000, maxDurationMs: 600_000 })
+    expect(high).toContain('80% used')
+    expect(reminder.check({ iteration: 9, maxIterations: 10, elapsedMs: 1000, maxDurationMs: 600_000 })).toBeUndefined()
+  })
+
+  it('does not trigger when both step and duration limits are unbounded', () => {
+    const reminder = new TurnBudgetReminder()
+    expect(reminder.check({ iteration: 500, maxIterations: Number.POSITIVE_INFINITY, elapsedMs: 999_999, maxDurationMs: Number.POSITIVE_INFINITY })).toBeUndefined()
   })
 })

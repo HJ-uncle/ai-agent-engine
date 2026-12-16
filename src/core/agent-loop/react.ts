@@ -31,7 +31,7 @@ import { publicHistoryMessage } from '../../api/http/history-projection.js'
 import { consumeEmptyOutputRecovery } from '../../storage/conversation/empty-output-recovery.js'
 import { resolveCapabilities } from '../model-capabilities/index.js'
 import { ToolProgressTracker, toolFailureLimit } from './tool-progress.js'
-import { ConsecutiveFailureGuard, DEFAULT_MAX_DURATION_MS, DEFAULT_MAX_ITERATIONS, ReadonlyLoopGuard } from './loop-guard.js'
+import { ConsecutiveFailureGuard, DEFAULT_MAX_DURATION_MS, DEFAULT_MAX_ITERATIONS, ReadonlyLoopGuard, TurnBudgetReminder } from './loop-guard.js'
 import { projectReadonlyHistory, readonlyHistoryNotice, type ReadonlyHistoryProjection } from './readonly-history.js'
 import {
   collectRejectedImageAnchors,
@@ -53,7 +53,8 @@ import { buildRuntimeCapabilitiesContext, buildRuntimeCapabilitiesContextState, 
 import { prepareCodegraphRequestContext } from '../codegraph-prompt.js'
 import { attachTurnRuntimeContext, requestContextMessage } from '../llm-adapter/request-context.js'
 import { buildExecutionProtocol, buildDelegationRequestContext } from '../execution-protocol.js'
-import { isRetryable } from '../llm-adapter/retry.js'
+import { isContextOverflowError, isRetryable } from '../llm-adapter/retry.js'
+import { abortableDelay } from '../utils/abort.js'
 import { enrichEmptyBodyHttpError } from '../llm-adapter/empty-http-error.js'
 import { finalResults, TOOL_RESULT_IMAGE_ASSETS } from '../../storage/results/index.js'
 import { rootRunStore } from '../../storage/root-runs/index.js'
@@ -70,6 +71,11 @@ const REASONING_OUTPUT_RECOVERY_PROMPT = 'The previous model response reached it
 const TOOL_OUTPUT_RECOVERY_PROMPT = 'The previous model response reached its single-response output limit while generating tool calls. None of the tool calls in that response executed, including any complete sibling calls; their interrupted receipts are retained in history. Continue the original user task by generating new complete calls with smaller self-contained arguments. Do not continue or repair the unfinished JSON fragment, repeat already completed work, or assume an interrupted call succeeded. Where the task permits, reference existing authorized workspace files rather than copying large payloads into arguments, and preserve all required information. This guidance does not change the task, tool permissions, workspace boundaries, or budgets.'
 
 const EMPTY_OUTPUT_RECOVERY_PROMPT = 'The previous model response ended normally without a public answer or any tool call. Continue the same user task from the retained history and completed tool evidence. Provide the next necessary complete tool call or a concise public answer. Do not repeat completed work or replay tools that already executed. Task scope, permissions, model configuration and budgets remain unchanged.'
+
+const STREAM_CONTINUATION_PROMPT = 'The previous model response stream was interrupted by a transient network error. Your partial text before the interruption has already been saved and shown to the user. Continue directly from the exact point where the response stopped without repeating already emitted text, or proceed with the next tool call if the explanation was complete.'
+
+const MAX_CONTEXT_RECOVERY_ATTEMPTS = 2
+const MAX_STREAM_INTERRUPT_RECOVERY_ATTEMPTS = 2
 
 const EXECUTION_CONTINUATION_PROMPT = 'The user explicitly resumed this same task after its previous execution ended. Continue from the retained conversation, partial output, task plan and confirmed tool results; do not restart the task or repeat text already emitted. This is execution control, not a new user request. Tools with confirmed successful receipts already ran: reuse their results. A tool with an interrupted or missing receipt may have performed some work; verify its actual file, command or external operation state before deciding whether to retry. Never execute an unfinished tool-argument fragment. Discover and reuse existing child sessions and completed results instead of recreating the team; resume only the children needed for the remaining work, and respect individually stopped children. Pending questions, approval decisions, workspace restrictions and current permissions remain in force. Finish and deliver the remaining work under the original requirements and any later user supplements.'
 
@@ -238,6 +244,10 @@ export interface ReActOptions {
   maxIterations?: number
   /** Single-turn wall-clock duration cap in milliseconds; defaults to DEFAULT_MAX_DURATION_MS. */
   maxDurationMs?: number
+  /** Maximum automatic continuation windows after max_steps/duration soft-landing (default 0 = disabled). */
+  autoContinueWindows?: number
+  /** Global wall-clock cap across all continuation windows in milliseconds. */
+  maxTotalDurationMs?: number
   maxAskUserCount?: number
   systemPrompt?: string
   /** Transient caller reference data, sent after durable history and never persisted. */
@@ -776,9 +786,8 @@ export class ReActStrategy implements LoopStrategy {
     //   1. this.options.maxIterations 显式传入 → 原样使用（NaN = 调用方声明"不限"）
     //      （内部调用方已经推导过了，例如有界工作流/测试；不应再被
     //       superpower 倍率干预，否则会把子代理步数悄悄放大 4×）
-    //   2. 未显式传入 → 不限步数。MAX_ITERATIONS 不再作为产品默认上限。
-    //   3. env 未配置 → 不限步数（原先写死 50，经 balanced 倍率 2 得到 100，
-    //      会在长任务中途硬截断；真正收口交给 token 预算，不设人为天花板）
+    //   2. 未显式传入 → 使用 DEFAULT_MAX_ITERATIONS（120），配合默认开启的
+    //      finalizeOnLimit 在触达上限前软收尾，避免长任务直接硬截断。
     const hasExplicitIterations = typeof this.options.maxIterations === 'number'
     const maxIterations = hasExplicitIterations
       ? (this.options.maxIterations as number)
@@ -786,11 +795,33 @@ export class ReActStrategy implements LoopStrategy {
     const maxDurationMs = typeof this.options.maxDurationMs === 'number'
       ? this.options.maxDurationMs
       : DEFAULT_MAX_DURATION_MS
-    const turnStartedAt = Date.now()
+    let turnStartedAt = Date.now()
+    const runStartedAt = turnStartedAt
+    const maxAutoContinueWindows = Math.max(0, Math.floor(this.options.autoContinueWindows ?? 0))
+    const maxTotalDurationMs = this.options.maxTotalDurationMs
+    let windowNumber = 0
+    let pendingWindowHandoffNotice: string | undefined
+    interface PendingPreCompactTask {
+      windowGeneration: number
+      lastMessageId: string | undefined
+      controller: AbortController
+      cleanupAbort?: () => void
+      promise: Promise<string | undefined>
+    }
+    let pendingPreCompact: PendingPreCompactTask | undefined
+    const cancelPendingPreCompact = () => {
+      if (!pendingPreCompact) return
+      pendingPreCompact.cleanupAbort?.()
+      pendingPreCompact.controller.abort()
+      pendingPreCompact = undefined
+    }
     const readonlyLoopGuard = new ReadonlyLoopGuard()
     const consecutiveFailureGuard = new ConsecutiveFailureGuard()
+    let budgetReminder = new TurnBudgetReminder()
     let pendingReadonlyLoopWarning: string | undefined
     let pendingReadonlyLoopBreakMessage: string | undefined
+    let pendingDurationBreakMessage: string | undefined
+    let pendingFailureBreakMessage: string | undefined
     let pendingFailureLoopWarning: string | undefined
 
     // User questions are interactions, not a work budget.
@@ -975,6 +1006,9 @@ export class ReActStrategy implements LoopStrategy {
     let historyBudgetRefreshes = 0
     let contextWindowRecoveryAttempts = 0
     let pendingContextWindowExceeded: { requestInputTokenEstimate: number; contextWindow: number } | undefined
+    let lastObservedPromptTokens: number | undefined
+    let streamInterruptRecoveryAttempts = 0
+    let pendingStreamContinuationNotice: string | undefined
     interface FoldedTurnBaseline {
       userMessageId: string
       contentDigest: string
@@ -999,11 +1033,18 @@ export class ReActStrategy implements LoopStrategy {
         const minutes = Math.max(1, Math.round(maxDurationMs / 60000))
         const message = `已达到单轮最大执行时长（${minutes} 分钟），已自动停止以避免长时间空转。请基于已有进展继续。`
         ctx.logger.warn({ iteration, elapsedMs: Date.now() - turnStartedAt, maxDurationMs }, 'Agent loop exceeded max turn duration')
-        await ctx.runObserver?.onOutcome?.({ status: 'failed', stopReason: 'timeout', partialOutput: emittedOutput || undefined,
-          error: { retryable: false, code: 'TURN_DURATION_EXCEEDED', message } })
-        yield `\n\n[${message}]`
-        return
+        if (!pendingDurationBreakMessage && iteration < maxIterations - 1) {
+          pendingDurationBreakMessage = message
+        } else {
+          await ctx.runObserver?.onOutcome?.({ status: 'failed', stopReason: 'timeout', partialOutput: emittedOutput || undefined,
+            error: { retryable: false, code: 'TURN_DURATION_EXCEEDED', message } })
+          yield `\n\n[${message}]`
+          return
+        }
       }
+      const iterationBudgetReminder = (!pendingDurationBreakMessage && !pendingFailureBreakMessage && !pendingReadonlyLoopBreakMessage)
+        ? budgetReminder.check({ iteration, maxIterations, elapsedMs: Date.now() - turnStartedAt, maxDurationMs })
+        : undefined
 
       const queuedDelegations = this.options.takeDelegatedTools?.() ?? []
       if (queuedDelegations.length) {
@@ -1116,6 +1157,9 @@ export class ReActStrategy implements LoopStrategy {
           outputToolRecovery ? TOOL_OUTPUT_RECOVERY_PROMPT : undefined,
           outputReasoningRecovery ? REASONING_OUTPUT_RECOVERY_PROMPT : undefined,
           pendingEmptyOutputRecovery ? EMPTY_OUTPUT_RECOVERY_PROMPT : undefined,
+          pendingStreamContinuationNotice,
+          pendingWindowHandoffNotice,
+          iterationBudgetReminder,
           outputToolRecovery && toolOutputRecoveryRepeats > 1
             ? 'The last incomplete tool arguments repeated without completing. Reduce the next argument payload further or use authorized file references while preserving the task requirements. Generate a new complete call; never append to the interrupted fragment.' : undefined,
         ]
@@ -1229,13 +1273,19 @@ export class ReActStrategy implements LoopStrategy {
       // 压缩、请求准入和用量显示必须使用同一个有效窗口。
       const compressThreshold = Math.floor(effectiveBudget * compressRatio)
       const writeProjectionThreshold = Math.floor(effectiveBudget * Math.min(0.75, compressRatio))
-      let rawTokens = estimateRequestInput(messages, baseSystemPrompt, effectiveTools, requestContext) + outputReservation
+      const estimatedRawTokens = estimateRequestInput(messages, baseSystemPrompt, effectiveTools, requestContext) + outputReservation
+      let rawTokens = lastObservedPromptTokens !== undefined
+        ? Math.max(estimatedRawTokens, lastObservedPromptTokens + outputReservation)
+        : estimatedRawTokens
       if (!writeProjectionActive && Number.isFinite(effectiveBudget) && rawTokens > writeProjectionThreshold) {
         // Defer completed-write argument projection until context pressure rises,
         // avoiding mid-history rewrites and search_history schema churn on normal turns.
         writeProjectionActive = true
         messages = await readCurrentModelHistory()
-        rawTokens = estimateRequestInput(messages, baseSystemPrompt, effectiveTools, requestContext) + outputReservation
+        const projectedRawTokens = estimateRequestInput(messages, baseSystemPrompt, effectiveTools, requestContext) + outputReservation
+        rawTokens = lastObservedPromptTokens !== undefined
+          ? Math.max(projectedRawTokens, lastObservedPromptTokens + outputReservation)
+          : projectedRawTokens
       }
       const forcedContextRecovery = pendingContextWindowExceeded
       pendingContextWindowExceeded = undefined
@@ -1261,6 +1311,7 @@ export class ReActStrategy implements LoopStrategy {
           }
           if (totalCleared > 0) {
             forcedCompactionReduced = true
+            lastObservedPromptTokens = undefined
             ctx.logger.info({ cleared: totalCleared, freedTokens: totalFreedTokens, rawTokens, target: microCompactTarget }, 'Micro-compact done')
           }
         } catch (err: any) {
@@ -1311,6 +1362,27 @@ export class ReActStrategy implements LoopStrategy {
           // reduction still leaves an inadmissible request.
           const keepRecentTokens = Math.floor(Math.min(effectiveBudget * 0.2,
             Math.max(0, compressThreshold - fixedInputTokens - outputReservation - 8192)) / 2 ** compressionPass)
+          let precomputedSummary: string | undefined
+          if (pendingPreCompact) {
+            const task = pendingPreCompact
+            const prefixValid = task.windowGeneration === windowNumber
+              && (!task.lastMessageId || messages.some(m => m.id === task.lastMessageId))
+            if (prefixValid) {
+              pendingPreCompact = undefined
+              try {
+                const candidate = await task.promise
+                if (typeof candidate === 'string' && candidate.trim()) {
+                  precomputedSummary = candidate.trim()
+                }
+              } catch {
+                // Fall back to synchronous summarizeFn below.
+              } finally {
+                task.cleanupAbort?.()
+              }
+            } else {
+              cancelPendingPreCompact()
+            }
+          }
           const stats = await maintainHistory(() => ctx.history.compress!(
             ctx,
             async (source, evidence) => {
@@ -1321,7 +1393,7 @@ export class ReActStrategy implements LoopStrategy {
               const visibleSource = await childReview.projectForCompaction(ctx, source)
               return summarize(visibleSource.filter(message => !isReasoningRecoverySegment(message)), evidence)
             },
-            { keepRecentTokens, force: true },
+            { keepRecentTokens, force: true, ...(precomputedSummary ? { precomputedSummary } : {}) },
           ))
           // The history commit has completed; observer errors must never turn
           // durable reduction into a failed reduction or discard its result.
@@ -1331,6 +1403,7 @@ export class ReActStrategy implements LoopStrategy {
             await notifyCompaction(compaction)
           }
           const compressedMessages = await readCurrentModelHistory()
+          lastObservedPromptTokens = undefined
           const compressedRequestTokens = estimateRequestInput(compressedMessages, baseSystemPrompt, effectiveTools, requestContext) + outputReservation
           ctx.logger.info({ preTokens: stats.preTokens, postTokens: stats.postTokens,
             preRequestTokens: rawTokens, postRequestTokens: compressedRequestTokens, compressionPass }, 'Compression done')
@@ -1379,6 +1452,18 @@ export class ReActStrategy implements LoopStrategy {
       const conservativeHistoryTokens = Math.ceil(historyTokens * 1.1)
 
       if (!unboundedCode && typeof ctx.tokenBudget === 'number' && conservativeHistoryTokens >= ctx.tokenBudget) {
+        if (!forcedContextRecovery && contextWindowRecoveryAttempts < MAX_CONTEXT_RECOVERY_ATTEMPTS
+          && (typeof ctx.history.microCompactToolResults === 'function' || typeof ctx.history.compress === 'function')) {
+          contextWindowRecoveryAttempts++
+          pendingContextWindowExceeded = {
+            requestInputTokenEstimate: conservativeHistoryTokens,
+            contextWindow: ctx.tokenBudget,
+          }
+          ctx.logger.warn({ historyTokens, conservativeHistoryTokens, tokenBudget: ctx.tokenBudget, contextWindowRecoveryAttempts },
+            'Local token budget exceeded; forcing history compaction and retrying')
+          iteration--
+          continue
+        }
         ctx.logger.warn({ historyTokens, conservativeHistoryTokens, tokenBudget: ctx.tokenBudget }, 'Token budget exhausted')
         await ctx.runObserver?.onOutcome?.({ status: 'failed', stopReason: 'context_limit', partialOutput: emittedOutput || undefined,
           error: { retryable: false, code: 'CONTEXT_LIMIT', message: 'Context window exceeded' } })
@@ -1386,7 +1471,7 @@ export class ReActStrategy implements LoopStrategy {
         return
       }
 
-      let finalizationReason: 'budget' | 'max_steps' | 'readonly_loop' | undefined
+      let finalizationReason: 'budget' | 'max_steps' | 'readonly_loop' | 'duration' | 'repeated_failure' | undefined
       let systemPrompt = baseSystemPrompt
       let requestInputTokenEstimate = estimateRequestInput(messages, systemPrompt, effectiveTools, requestContext)
       // One more exploration request must leave enough for a summary, including likely tool-result growth.
@@ -1394,17 +1479,27 @@ export class ReActStrategy implements LoopStrategy {
       ctx.finalizationReserveTokens = unboundedCode ? 0 : summaryReserve + 8192
       if (pendingReadonlyLoopBreakMessage) {
         finalizationReason = 'readonly_loop'
+      } else if (pendingFailureBreakMessage) {
+        finalizationReason = 'repeated_failure'
+      } else if (pendingDurationBreakMessage) {
+        finalizationReason = 'duration'
       } else if (!unboundedCode && ctx.requestBudget && !ctx.requestBudget.canAfford(requestInputTokenEstimate + outputReservation + summaryReserve)) {
         finalizationReason = 'budget'
-      } else if (this.options.finalizeOnLimit && iteration > 0 && iteration === maxIterations - 1) {
+      } else if ((this.options.finalizeOnLimit ?? true) && iteration > 0 && iteration === maxIterations - 1) {
         finalizationReason = 'max_steps'
       }
       const finalizationNotice = finalizationReason === 'readonly_loop'
         ? pendingReadonlyLoopBreakMessage!
-        : finalizationReason === 'budget'
-          ? '已接近本次任务的引擎本地累计用量上限，停止探索并交回已有证据；尚未完成全部核实。'
-          : '已达到本次子任务的探索步数上限，停止探索并交回已有证据；尚未完成全部核实。'
+        : finalizationReason === 'repeated_failure'
+          ? pendingFailureBreakMessage!
+          : finalizationReason === 'duration'
+            ? pendingDurationBreakMessage!
+            : finalizationReason === 'budget'
+              ? '已接近本次任务的引擎本地累计用量上限，停止探索并交回已有证据；尚未完成全部核实。'
+              : '已达到本次任务的执行步数上限，停止探索并交回已有证据；尚未完成全部核实。'
       pendingReadonlyLoopBreakMessage = undefined
+      pendingFailureBreakMessage = undefined
+      pendingDurationBreakMessage = undefined
       if (finalizationReason) messages = restoreCompletedWriteHistory(messages).map(message => projectModelMessage(message, false))
       const recordedEvidence = finalizationReason ? partialEvidence(messages) : ''
       if (finalizationReason) {
@@ -1484,6 +1579,8 @@ export class ReActStrategy implements LoopStrategy {
         contextWindowRecoveryAttempts = 0
         toolProgress.markWorkflowReviewDispatched()
         pendingEmptyOutputRecovery = false
+        pendingStreamContinuationNotice = undefined
+        pendingWindowHandoffNotice = undefined
         childReview.recordRequest(messages)
         if (foldedTurnBaseline && !foldedTurnBaselineLocked) {
           foldedTurnBaselineLocked = true
@@ -1813,6 +1910,10 @@ export class ReActStrategy implements LoopStrategy {
           ctx.visual?.finish(messages, 'success')
         }
         streamCompleted = true
+        streamInterruptRecoveryAttempts = 0
+        if (promptUsageReported && Number.isFinite(response.promptTokens) && response.promptTokens > 0) {
+          lastObservedPromptTokens = response.promptTokens
+        }
       } catch (err: any) {
         if (err instanceof RequestHistoryChangedError && !providerAttemptStarted && streamChunkCount === 0
           && !ctx.signal?.aborted && historyBudgetRefreshes < 8) {
@@ -1825,8 +1926,8 @@ export class ReActStrategy implements LoopStrategy {
           iteration--
           continue
         }
-        if (err?.code === 'CONTEXT_WINDOW_EXCEEDED' && streamChunkCount === 0 && !ctx.signal?.aborted
-          && contextWindowRecoveryAttempts < 2
+        if ((err?.code === 'CONTEXT_WINDOW_EXCEEDED' || isContextOverflowError(err)) && streamChunkCount === 0 && !ctx.signal?.aborted
+          && contextWindowRecoveryAttempts < MAX_CONTEXT_RECOVERY_ATTEMPTS
           && (typeof ctx.history.microCompactToolResults === 'function' || typeof ctx.history.compress === 'function')) {
           contextWindowRecoveryAttempts++
           pendingContextWindowExceeded = {
@@ -1839,6 +1940,21 @@ export class ReActStrategy implements LoopStrategy {
             'Context window exceeded before completion; forcing history compaction and retrying')
           iteration--
           continue
+        }
+        const hasPartialOrAnnouncedToolCall = toolCallsMap.size > 0 || (response.toolCalls?.length ?? 0) > 0
+        if (!ctx.signal?.aborted && err?.name !== 'AbortError' && streamChunkCount > 0 && !hasPartialOrAnnouncedToolCall
+          && isRetryable(err) && !isContextOverflowError(err)
+          && streamInterruptRecoveryAttempts < MAX_STREAM_INTERRUPT_RECOVERY_ATTEMPTS) {
+          await persistInterruptedPartial()
+          if (!partialPersistenceFailed) {
+            streamInterruptRecoveryAttempts++
+            ctx.logger.warn({ iteration, streamInterruptRecoveryAttempts, err: err instanceof Error ? err.message : String(err) },
+              'Transient mid-stream interruption detected; persisting partial text and continuing')
+            await abortableDelay(1500 * streamInterruptRecoveryAttempts, ctx.signal)
+            pendingStreamContinuationNotice = STREAM_CONTINUATION_PROMPT
+            iteration--
+            continue
+          }
         }
         failureReason = err.name === 'AbortError' || ctx.signal?.aborted ? 'cancelled'
           : err?.code === 'TOKEN_BUDGET_EXCEEDED' ? 'budget' : 'provider_error'
@@ -1976,10 +2092,16 @@ export class ReActStrategy implements LoopStrategy {
     // A provider may ignore the empty tool list. Never execute new work during the reserved summary.
     if (finalizationReason && response.toolCalls.length > 0) {
       const evidence = emittedOutput || recordedEvidence || partialEvidence(messages)
-      const stopReason = finalizationReason === 'readonly_loop' ? 'repeated_failure' : finalizationReason
+      const stopReason = finalizationReason === 'readonly_loop' || finalizationReason === 'repeated_failure'
+        ? 'repeated_failure'
+        : finalizationReason === 'duration' ? 'timeout' : finalizationReason
       const errorCode = finalizationReason === 'readonly_loop'
         ? 'REPEATED_READONLY_LOOP'
-        : finalizationReason === 'budget' ? 'TOKEN_BUDGET_EXCEEDED' : 'MAX_STEPS'
+        : finalizationReason === 'repeated_failure'
+          ? 'REPEATED_TOOL_FAILURE'
+          : finalizationReason === 'duration'
+            ? 'TURN_DURATION_EXCEEDED'
+            : finalizationReason === 'budget' ? 'TOKEN_BUDGET_EXCEEDED' : 'MAX_STEPS'
       await persistPartial('failed', stopReason)
       await ctx.runObserver?.onOutcome?.({ status: 'failed', stopReason, partialOutput: evidence,
         error: { code: errorCode, message: finalizationNotice, retryable: false } })
@@ -2271,6 +2393,46 @@ export class ReActStrategy implements LoopStrategy {
       }
       // Register the complete batch before any invocation can start.
       if (response.toolCalls && response.toolCalls.length > 0) {
+        const preCompactObservedTokens = lastObservedPromptTokens !== undefined
+          ? Math.max(rawTokens, lastObservedPromptTokens + outputReservation)
+          : rawTokens
+        if (
+          !pendingPreCompact
+          && !finalizationReason
+          && !ctx.signal?.aborted
+          && typeof ctx.history.compress === 'function'
+          && Number.isFinite(effectiveBudget)
+          && preCompactObservedTokens > Math.floor(effectiveBudget * 0.68)
+          && messages.length > 6
+        ) {
+          const olderSnapshot = messages.slice(0, -4).filter(message => !isReasoningRecoverySegment(message))
+          if (olderSnapshot.length > 0) {
+            const controller = new AbortController()
+            const onParentAbort = () => controller.abort()
+            ctx.signal?.addEventListener('abort', onParentAbort, { once: true })
+            const cleanupAbort = () => ctx.signal?.removeEventListener('abort', onParentAbort)
+            const { buildCompactSummarizeFn } = await import('./compact-prompt.js')
+            const preSummarize = buildCompactSummarizeFn(this.llm, {
+              signal: controller.signal,
+              onRequestAttempt: ctx.onRequestAttempt,
+              contextWindow: effectiveBudget,
+              maxOutputTokens: unboundedCode ? undefined : Math.min(4096, maxOutputTokens ?? 4096),
+              archiveAvailable: ctx.history.retainsArchive === true,
+            })
+            const taskGeneration = windowNumber
+            const promise = preSummarize(olderSnapshot)
+              .then(text => (controller.signal.aborted || taskGeneration !== windowNumber ? undefined : text))
+              .catch(() => undefined)
+              .finally(() => cleanupAbort())
+            pendingPreCompact = {
+              windowGeneration: taskGeneration,
+              lastMessageId: olderSnapshot.at(-1)?.id,
+              controller,
+              cleanupAbort,
+              promise,
+            }
+          }
+        }
         if (deferDependencyText && response.content) {
           emittedOutput += response.content; yield response.content
           await ctx.runObserver?.onOutput?.(emittedOutput)
@@ -2368,8 +2530,13 @@ export class ReActStrategy implements LoopStrategy {
         // keep its text/usage and paired receipts, then consume the new input.
         if (batch.yieldedForUserInput) continue
         if (globalConsecutiveFailures >= toolFailureLimit()) {
+          const message = 'Tool failure or repetition limit exceeded'
+          if (iteration < maxIterations - 1) {
+            pendingFailureBreakMessage = message
+            continue
+          }
           await ctx.runObserver?.onOutcome?.({ status: 'failed', stopReason: 'repeated_failure',
-            error: { retryable: false, code: 'REPEATED_FAILURE', message: 'Tool failure or repetition limit exceeded' } })
+            error: { retryable: false, code: 'REPEATED_FAILURE', message } })
           yield '\n\n[Loop detected or tools failed repeatedly. Stopping to prevent token waste.]'
           return
         }
@@ -2379,6 +2546,10 @@ export class ReActStrategy implements LoopStrategy {
           pendingFailureLoopWarning = failureGuardStatus.prompt
         } else if (failureGuardStatus.action === 'break') {
           ctx.logger.warn({ iteration, toolName: failureGuardStatus.toolName, streak: failureGuardStatus.streak }, 'Consecutive tool failure circuit breaker triggered')
+          if (iteration < maxIterations - 1) {
+            pendingFailureBreakMessage = failureGuardStatus.message
+            continue
+          }
           await ctx.runObserver?.onOutcome?.({ status: 'failed', stopReason: 'repeated_failure', partialOutput: emittedOutput || undefined,
             error: { retryable: false, code: 'REPEATED_TOOL_FAILURE', message: failureGuardStatus.message } })
           yield `\n\n[${failureGuardStatus.message}]`
@@ -2504,7 +2675,54 @@ export class ReActStrategy implements LoopStrategy {
         }
       }
 
+      // ── 自动跨窗口续跑（仅限 max_steps / duration 软着陆，故障类软着陆绝不自动续跑）──
+      const canAutoContinueWindow = (finalizationReason === 'max_steps' || finalizationReason === 'duration')
+        && !ctx.signal?.aborted
+        && windowNumber < maxAutoContinueWindows
+        && !(typeof maxTotalDurationMs === 'number' && Number.isFinite(maxTotalDurationMs) && maxTotalDurationMs > 0 && Date.now() - runStartedAt >= maxTotalDurationMs)
+      if (canAutoContinueWindow) {
+        cancelPendingPreCompact()
+        windowNumber++
+        const handoffContent = ((deferDependencyText ? deferredTextPrefix : '') + (response.content || '')).trim()
+        await appendRunHistory({
+          id: uuidv4(),
+          role: 'assistant',
+          content: handoffContent || finalizationNotice,
+          reasoningContent: response.reasoningContent,
+          ...(response.providerReasoning ? { providerReasoning: response.providerReasoning } : {}),
+          createdAt: Date.now(),
+          tokens: completionTokens,
+          usage: currentUsage as unknown as Record<string, number>,
+          modelId: response.model,
+          ...(conversationId ? { conversationId } : {}),
+          metadata: {
+            rootRunId: ctx.rootRunId,
+            turnId: ctx.turnId,
+            windowHandoff: windowNumber,
+            stopReason: finalizationReason,
+            usageEstimated,
+            contextUsageEstimated: !promptUsageReported,
+            contextUsageProvisional: promptUsageReported && !receivedTerminalChunk,
+            requestInputTokenEstimate,
+          },
+        } as Message, ctx)
+        ctx.logger.info({ windowNumber, maxAutoContinueWindows, reason: finalizationReason }, 'Auto-continuing into next execution window after soft-landing')
+        iteration = -1
+        turnStartedAt = Date.now()
+        budgetReminder = new TurnBudgetReminder()
+        lastObservedPromptTokens = undefined
+        pendingDurationBreakMessage = undefined
+        pendingFailureBreakMessage = undefined
+        pendingReadonlyLoopBreakMessage = undefined
+        finalTextPrefix = ''
+        deferredTextPrefix = ''
+        pendingWindowHandoffNotice = `已自动进入第 ${windowNumber + 1} 个执行窗口（共允许 ${maxAutoContinueWindows + 1} 个窗口）。请直接基于上一窗口的交接摘要继续执行未完成项，不要重复已完成的工作或已通过的验证。`
+        yield `\x00__usage__${JSON.stringify({ ...cumulativeUsage, ...contextSnapshot() })}`
+        continue
+      }
+
       // ── 最终回答 ──
+      cancelPendingPreCompact()
       // Dependency drafts become public only after the final-result gate accepts
       // them. Ordinary responses have already streamed above.
       const finalDeferredPrefix = deferDependencyText ? deferredTextPrefix : ''
@@ -2547,12 +2765,18 @@ export class ReActStrategy implements LoopStrategy {
       await ctx.runObserver?.onOutcome?.(ctx.signal?.aborted ? { status: 'cancelled', stopReason: 'cancelled' }
         : finalizationReason ? {
           status: 'failed',
-          stopReason: finalizationReason === 'readonly_loop' ? 'repeated_failure' : finalizationReason,
+          stopReason: finalizationReason === 'readonly_loop' || finalizationReason === 'repeated_failure'
+            ? 'repeated_failure'
+            : finalizationReason === 'duration' ? 'timeout' : finalizationReason,
           partialOutput: emittedOutput,
           error: {
             code: finalizationReason === 'readonly_loop'
               ? 'REPEATED_READONLY_LOOP'
-              : finalizationReason === 'budget' ? 'TOKEN_BUDGET_EXCEEDED' : 'MAX_STEPS',
+              : finalizationReason === 'repeated_failure'
+                ? 'REPEATED_TOOL_FAILURE'
+                : finalizationReason === 'duration'
+                  ? 'TURN_DURATION_EXCEEDED'
+                  : finalizationReason === 'budget' ? 'TOKEN_BUDGET_EXCEEDED' : 'MAX_STEPS',
             message: finalizationNotice,
             retryable: false,
           },

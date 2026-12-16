@@ -11,7 +11,7 @@ import type { ToolResult } from '../agent-context/types.js'
 import { isTaskPlanControl } from '../task-plan/control.js'
 import { isTransientToolFailure } from './tool-progress.js'
 
-export const DEFAULT_MAX_ITERATIONS = 80
+export const DEFAULT_MAX_ITERATIONS = 120
 export const DEFAULT_MAX_DURATION_MS = 30 * 60 * 1000 // 30 minutes
 export const DEFAULT_CONSECUTIVE_FAILURE_WARNING_THRESHOLD = 4
 export const DEFAULT_CONSECUTIVE_FAILURE_BREAK_THRESHOLD = 8
@@ -138,7 +138,7 @@ export class ReadonlyLoopGuard {
   private readonly breakThreshold: number
   private readonly targetCounts = new Map<string, number>()
   private readonly targetFingerprints = new Map<string, string>()
-  private readonlyStreak = 0
+  private stagnantStreak = 0
   private warned = false
 
   constructor(options: ReadonlyLoopGuardOptions = {}) {
@@ -155,7 +155,7 @@ export class ReadonlyLoopGuard {
       return { action: 'ok' }
     }
 
-    this.readonlyStreak += 1
+    let madeProgress = false
     const repeatedTargets: string[] = []
     const seenInIteration = new Set<string>()
     for (let index = 0; index < calls.length; index++) {
@@ -164,42 +164,52 @@ export class ReadonlyLoopGuard {
       for (const target of extractReadonlyTargets(call)) {
         if (seenInIteration.has(target)) continue
         seenInIteration.add(target)
+        const prevCount = this.targetCounts.get(target)
         const prevFp = this.targetFingerprints.get(target)
-        // If the same target returned different evidence (e.g. file changed on
-        // disk), treat it as fresh observation rather than a stagnant repeat.
+        // A brand-new target or changed evidence (e.g. file changed on disk)
+        // indicates real exploration progress rather than a stagnant repeat loop.
+        if (prevCount === undefined) {
+          madeProgress = true
+          if (fp !== undefined) this.targetFingerprints.set(target, fp)
+          this.targetCounts.set(target, 1)
+          continue
+        }
         if (fp !== undefined && prevFp !== undefined && fp !== prevFp) {
+          madeProgress = true
           this.targetFingerprints.set(target, fp)
           this.targetCounts.set(target, 1)
           continue
         }
         if (fp !== undefined) this.targetFingerprints.set(target, fp)
-        const nextCount = (this.targetCounts.get(target) ?? 0) + 1
+        const nextCount = prevCount + 1
         this.targetCounts.set(target, nextCount)
-        if (nextCount >= 3) {
-          repeatedTargets.push(target)
-        }
+        repeatedTargets.push(target)
       }
     }
 
-    if (repeatedTargets.length === 0) {
+    if (madeProgress || repeatedTargets.length === 0) {
+      this.stagnantStreak = 0
+      this.warned = false
       return { action: 'ok' }
     }
 
-    if (this.readonlyStreak >= this.breakThreshold) {
+    this.stagnantStreak += 1
+
+    if (this.stagnantStreak >= this.breakThreshold) {
       return {
         action: 'break',
         repeatedTargets,
-        streak: this.readonlyStreak,
-        message: `检测到连续 ${this.readonlyStreak} 轮重复执行只读文件/搜索调用且无实质推进，已触发防死循环保护并自动停止本轮执行。请基于已有信息继续，或缩小问题范围后重试。`,
+        streak: this.stagnantStreak,
+        message: `检测到连续 ${this.stagnantStreak} 轮重复执行相同只读文件/搜索调用且无新进展，已触发防死循环保护并自动停止本轮执行。请基于已有信息继续，或缩小问题范围后重试。`,
       }
     }
 
-    if (this.readonlyStreak >= this.warningThreshold && !this.warned) {
+    if (this.stagnantStreak >= this.warningThreshold && !this.warned) {
       this.warned = true
       return {
         action: 'warn',
         repeatedTargets,
-        streak: this.readonlyStreak,
+        streak: this.stagnantStreak,
         prompt: READONLY_LOOP_WARNING_PROMPT,
       }
     }
@@ -208,7 +218,7 @@ export class ReadonlyLoopGuard {
   }
 
   reset(): void {
-    this.readonlyStreak = 0
+    this.stagnantStreak = 0
     this.targetCounts.clear()
     this.targetFingerprints.clear()
     this.warned = false
@@ -317,5 +327,64 @@ export class ConsecutiveFailureGuard {
     this.warnedTools.clear()
     this.globalStreak = 0
     this.globalWarned = false
+  }
+}
+
+export interface TurnBudgetSnapshot {
+  iteration: number
+  maxIterations: number
+  elapsedMs: number
+  maxDurationMs: number
+}
+
+/**
+ * Emits one-shot tiered reminders (e.g. at 50% and 80% of step or duration
+ * budget) so the model can converge and wrap up cleanly before hitting limits.
+ */
+export class TurnBudgetReminder {
+  private readonly thresholds: readonly number[]
+  private readonly fired = new Set<number>()
+
+  constructor(thresholds: readonly number[] = [0.5, 0.8]) {
+    this.thresholds = [...thresholds].sort((a, b) => a - b)
+  }
+
+  check(snapshot: TurnBudgetSnapshot): string | undefined {
+    const iterRatio = Number.isFinite(snapshot.maxIterations) && snapshot.maxIterations > 0
+      ? snapshot.iteration / snapshot.maxIterations
+      : 0
+    const timeRatio = Number.isFinite(snapshot.maxDurationMs) && snapshot.maxDurationMs > 0
+      ? snapshot.elapsedMs / snapshot.maxDurationMs
+      : 0
+    const ratio = Math.max(iterRatio, timeRatio)
+    if (ratio <= 0) return undefined
+
+    let highestCrossed: number | undefined
+    for (const threshold of this.thresholds) {
+      if (ratio >= threshold && !this.fired.has(threshold)) {
+        highestCrossed = threshold
+      }
+    }
+    if (highestCrossed === undefined) return undefined
+
+    // Mark all thresholds up to the crossed one so a sudden jump does not spam older notices.
+    for (const threshold of this.thresholds) {
+      if (threshold <= highestCrossed) this.fired.add(threshold)
+    }
+
+    const parts: string[] = []
+    if (Number.isFinite(snapshot.maxIterations) && snapshot.maxIterations > 0) {
+      const remainingSteps = Math.max(0, snapshot.maxIterations - snapshot.iteration)
+      parts.push(`remaining steps: ${remainingSteps}/${snapshot.maxIterations}`)
+    }
+    if (Number.isFinite(snapshot.maxDurationMs) && snapshot.maxDurationMs > 0) {
+      const remainingMin = Math.max(0, Math.ceil((snapshot.maxDurationMs - snapshot.elapsedMs) / 60000))
+      parts.push(`remaining time: ~${remainingMin} min`)
+    }
+    const pct = Math.round(highestCrossed * 100)
+    const guidance = highestCrossed >= 0.8
+      ? 'Start wrapping up now: finish essential verification and deliver a concise summary of completed work and any remaining items.'
+      : 'Stay focused on the primary goal and avoid unnecessary exploratory detours.'
+    return `Budget reminder (${pct}% used; ${parts.join(', ')}): ${guidance}`
   }
 }

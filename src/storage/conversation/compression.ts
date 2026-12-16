@@ -5,6 +5,8 @@ export interface CompressionOptions {
   keepRecentTokens?: number
   /** An over-threshold request must make progress even when fixed prompts dominate. */
   force?: boolean
+  /** Optional precomputed summary produced by async background pre-compaction. */
+  precomputedSummary?: string
 }
 
 /** Keep complete tool exchanges, with the same model-input accounting as admission. */

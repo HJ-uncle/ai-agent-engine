@@ -862,7 +862,10 @@ export class SQLiteConversationHistory implements ConversationHistory {
     })
     const { tokensBefore, recentMessages } = prepared
     if (!prepared.olderMessages.length) return { preTokens: tokensBefore, postTokens: tokensBefore }
-    const summaryContent = await awaitCompressionSummary(() => summarizeFn(maintenanceSummaryEvidence(prepared.olderMessages, maintenance)), ctx.signal)
+    const precomputed = typeof keepRecent === 'object' && typeof keepRecent?.precomputedSummary === 'string' && keepRecent.precomputedSummary.trim()
+      ? keepRecent.precomputedSummary.trim()
+      : undefined
+    const summaryContent = precomputed ?? await awaitCompressionSummary(() => summarizeFn(maintenanceSummaryEvidence(prepared.olderMessages, maintenance)), ctx.signal)
     const summaryTokens = estimateTokens(summaryContent)
     return withHistoryLock(ctx.tenantId, async () => {
     assertCompressionContext(ctx)
@@ -978,6 +981,10 @@ export class SQLiteConversationHistory implements ConversationHistory {
     const cutoffId = keepRecent === 0 ? Number.POSITIVE_INFINITY : rows.length > keepRecent
       ? Number(rows[rows.length - keepRecent]['id'])
       : Number.NEGATIVE_INFINITY
+    const criticalCutoffId = keepRecent === 0 ? Number.POSITIVE_INFINITY : rows.length > keepRecent + 4
+      ? Number(rows[rows.length - (keepRecent + 4)]['id'])
+      : Number.NEGATIVE_INFINITY
+    const criticalTools = new Set(['edit_file', 'write_file', 'delete_file', 'execute_cmd'])
 
     const tx = await db.transaction('write')
     let cleared = 0
@@ -994,7 +1001,10 @@ export class SQLiteConversationHistory implements ConversationHistory {
         if (row['role'] !== 'tool') continue
         const content = row['content'] as string | null
         if (!content || content === placeholder) continue
-        if (id >= cutoffId && (maxChars === undefined || toolResultTextLength(content) <= maxChars)) continue
+        const withinCap = maxChars === undefined || toolResultTextLength(content) <= maxChars
+        if (id >= cutoffId && withinCap) continue
+        const toolName = typeof row['tool_name'] === 'string' ? row['tool_name'] : undefined
+        if (keepRecent > 0 && id >= criticalCutoffId && withinCap && toolName && criticalTools.has(toolName)) continue
         const oldTokens = Number(row['tokens'] ?? 0) || estimateTokens(content)
         let metadata: Record<string, unknown>
         try {

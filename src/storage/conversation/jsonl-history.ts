@@ -1619,6 +1619,8 @@ export class JSONLConversationHistory implements ConversationHistory {
     const state = await this.loadSession(ctx)
     const all = state.messages
     const cutoff = all.length - keepRecent
+    const criticalCutoff = keepRecent > 0 ? all.length - (keepRecent + 4) : all.length
+    const criticalTools = new Set(['edit_file', 'write_file', 'delete_file', 'execute_cmd'])
     let cleared = 0
     let freedTokens = 0
     const updates: JsonlRow[] = []
@@ -1627,7 +1629,10 @@ export class JSONLConversationHistory implements ConversationHistory {
       if (msg.role !== 'tool' || !msg.id) continue
       const content = typeof msg.content === 'string' ? msg.content : JSON.stringify(msg.content)
       if (!content || content === placeholder) continue
-      if (i >= cutoff && (maxChars === undefined || toolResultTextLength(content) <= maxChars)) continue
+      const withinCap = maxChars === undefined || toolResultTextLength(content) <= maxChars
+      if (i >= cutoff && withinCap) continue
+      const toolName = msg.toolCall?.name ?? (typeof msg.metadata?.toolName === 'string' ? msg.metadata.toolName : undefined)
+      if (keepRecent > 0 && i >= criticalCutoff && withinCap && toolName && criticalTools.has(toolName)) continue
       const oldTokens = msg.tokens ?? estimateTokens(msg.content)
       const metadata = { ...msg.metadata, [CLEARED_TOOL_EVIDENCE_KEY]: clearedToolEvidence(msg) }
       const placeholderTokens = estimateModelMessageTokens({ ...msg, content: placeholder, metadata })
@@ -1803,7 +1808,10 @@ export class JSONLConversationHistory implements ConversationHistory {
     if (!prepared.older.length) return { preTokens: prepared.preTokens, postTokens: prepared.preTokens }
     const ledger = this.existingProjectionDb()
     const maintenance = ledger ? currentHistoryMaintenance(ledger, ctx, 'jsonl') : undefined
-    const summary = await awaitCompressionSummary(() => summarizeFn(maintenanceSummaryEvidence(prepared.older, maintenance), { systemMessages: prepared.systemMessages }), ctx.signal)
+    const precomputed = typeof keepRecentOrOpts === 'object' && typeof keepRecentOrOpts?.precomputedSummary === 'string' && keepRecentOrOpts.precomputedSummary.trim()
+      ? keepRecentOrOpts.precomputedSummary.trim()
+      : undefined
+    const summary = precomputed ?? await awaitCompressionSummary(() => summarizeFn(maintenanceSummaryEvidence(prepared.older, maintenance), { systemMessages: prepared.systemMessages }), ctx.signal)
     return withHistoryLock(ctx.tenantId, async () => {
       assertCompressionContext(ctx)
       const postTokens = estimateModelHistoryTokens([{ role: 'system', content: `【历史上下文摘要】${summary}` }, ...prepared.recent])

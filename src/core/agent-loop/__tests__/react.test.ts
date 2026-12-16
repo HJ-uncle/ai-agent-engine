@@ -275,7 +275,7 @@ describe('ReActStrategy', () => {
       } as unknown as AgentContext['tools'],
     })
 
-    const strategy = new ReActStrategy(llm, { maxIterations: 3 })
+    const strategy = new ReActStrategy(llm, { maxIterations: 3, finalizeOnLimit: false })
     const results = await collectYields(strategy.run('Loop forever', ctx))
 
     expect(results).toHaveLength(1)
@@ -315,9 +315,9 @@ describe('ReActStrategy', () => {
       const results = await collectYields(strategy.run('Loop', ctx))
 
       // 若 Superpower 放大了显式 cap，llm.complete 会被调用 12 次（3×4）；
-      // 现在必须维持 3 次。
+      // 现在必须维持 3 次，且默认在最后一步进入软收尾。
       expect(llm.stream).toHaveBeenCalledTimes(3)
-      expect(results[0]).toContain('[Max iterations (3) exceeded')
+      expect(results.join('')).toContain('执行步数上限')
     } finally {
       if (prev === undefined) delete process.env.SUPERPOWER_MODE
       else process.env.SUPERPOWER_MODE = prev
@@ -672,7 +672,7 @@ describe('ReAct bounded finalization with opt-in cumulative budgets', () => {
     const output = await collectYields(new ReActStrategy(llm, { maxIterations: 2, finalizeOnLimit: true }).run('Inspect project', ctx))
     expect(ctx.tools.execute).toHaveBeenCalledTimes(1)
     expect(llm.stream).toHaveBeenLastCalledWith(expect.any(Array), expect.objectContaining({ tools: [], maxTokens: 4096 }))
-    expect(output.join('')).toContain('探索步数上限')
+    expect(output.join('')).toContain('执行步数上限')
     expect(output.join('')).toContain('probe.ts contains')
     expect(outcome).toHaveBeenLastCalledWith(expect.objectContaining({ status: 'failed', stopReason: 'max_steps', partialOutput: expect.stringContaining('probe.ts') }))
   })
@@ -714,5 +714,428 @@ describe('ReAct bounded finalization with opt-in cumulative budgets', () => {
     expect(output.join('')).toContain('realEntry')
     expect(output.join('')).toContain('entry.ts')
     expect(output.join('')).not.toContain('LLM call failed')
+  })
+})
+
+describe('ReAct in-loop compaction and transient mid-stream recovery', () => {
+  it('compacts history and retries when upstream returns HTTP 400 context_length_exceeded', async () => {
+    let calls = 0
+    const llm: LLMAdapter = {
+      provider: 'openai',
+      model: 'gpt-test',
+      complete: vi.fn(),
+      stream: vi.fn().mockImplementation(async function* () {
+        calls++
+        if (calls === 1) {
+          throw Object.assign(new Error("This model's maximum context length is 128000 tokens."), {
+            status: 400,
+            code: 'context_length_exceeded',
+          })
+        }
+        yield { content: 'Recovered after compaction.', done: true, usage: { promptTokens: 10, completionTokens: 5 } }
+      }),
+    }
+    const ctx = makeCtx()
+    ctx.history.microCompactToolResults = vi.fn().mockResolvedValue({ cleared: 2, freedTokens: 5000 })
+    const output = await collectYields(new ReActStrategy(llm, { maxIterations: 3 }).run('Summarize', ctx))
+    expect(ctx.history.microCompactToolResults).toHaveBeenCalledTimes(1)
+    expect(calls).toBe(2)
+    expect(output.join('')).toContain('Recovered after compaction.')
+  })
+
+  it('compacts before failing when local tokenBudget is exceeded', async () => {
+    const llm = makeLLMAdapter([
+      { content: 'Recovered under local token budget.', promptTokens: 10, completionTokens: 5, finishReason: 'stop' },
+    ])
+    const ctx = makeCtx({ tokenBudget: 20_000 })
+    let compacted = false
+    const origGetHistory = ctx.history.getHistory.bind(ctx.history)
+    ctx.history.getHistory = vi.fn().mockImplementation(async (c) => {
+      const msgs = await origGetHistory(c)
+      return compacted ? msgs.map(m => ({ ...m, content: 'short', tokens: 5 })) : msgs
+    })
+    await ctx.history.append({ role: 'user', content: 'x'.repeat(120_000), createdAt: 1 }, ctx)
+    ctx.history.microCompactToolResults = vi.fn().mockImplementation(async () => {
+      compacted = true
+      return { cleared: 1, freedTokens: 30_000 }
+    })
+    const output = await collectYields(new ReActStrategy(llm, { maxIterations: 3 }).run('Continue', ctx))
+    expect(ctx.history.microCompactToolResults).toHaveBeenCalled()
+    expect(output.join('')).toContain('Recovered under local token budget.')
+  })
+
+  it('persists partial text and transparently continues on transient mid-stream ECONNRESET', async () => {
+    let calls = 0
+    let secondCallOptions: any
+    const llm: LLMAdapter = {
+      provider: 'openai',
+      model: 'gpt-test',
+      complete: vi.fn(),
+      stream: vi.fn().mockImplementation(async function* (_messages: any[], options: any) {
+        calls++
+        if (calls === 1) {
+          yield { content: 'Part one before drop. ', done: false }
+          throw Object.assign(new Error('socket hang up'), { code: 'ECONNRESET' })
+        }
+        secondCallOptions = options
+        yield { content: 'Part two after recovery.', done: true, usage: { promptTokens: 15, completionTokens: 6 } }
+      }),
+    }
+    const outcome = vi.fn()
+    const ctx = makeCtx({ runObserver: { onOutcome: outcome } })
+    const output = await collectYields(new ReActStrategy(llm, { maxIterations: 2 }).run('Write answer', ctx))
+    expect(calls).toBe(2)
+    expect(output.join('')).toContain('Part one before drop. ')
+    expect(output.join('')).toContain('Part two after recovery.')
+    expect(String(secondCallOptions?.requestContext ?? '')).toContain('interrupted by a transient network error')
+    expect(outcome).toHaveBeenLastCalledWith(expect.objectContaining({ status: 'succeeded', stopReason: 'completed' }))
+  })
+
+  it('does not auto-continue mid-stream when a partial tool call was already emitted', async () => {
+    let calls = 0
+    const llm: LLMAdapter = {
+      provider: 'openai',
+      model: 'gpt-test',
+      complete: vi.fn(),
+      stream: vi.fn().mockImplementation(async function* () {
+        calls++
+        yield { toolCalls: [{ id: 'tc-partial', name: 'write_file', args: '{"path":"a.txt"', index: 0 }], done: false }
+        throw Object.assign(new Error('socket hang up'), { code: 'ECONNRESET' })
+      }),
+    }
+    const outcome = vi.fn()
+    const ctx = makeCtx({ runObserver: { onOutcome: outcome } })
+    await collectYields(new ReActStrategy(llm, { maxIterations: 3 }).run('Write file', ctx))
+    expect(calls).toBe(1)
+    expect(ctx.tools.execute).not.toHaveBeenCalled()
+    expect(outcome).toHaveBeenLastCalledWith(expect.objectContaining({ status: 'failed', stopReason: 'provider_error' }))
+  })
+
+  it('stops with PROVIDER_ERROR after exceeding 2 consecutive mid-stream recovery attempts', async () => {
+    let calls = 0
+    const llm: LLMAdapter = {
+      provider: 'openai',
+      model: 'gpt-test',
+      complete: vi.fn(),
+      stream: vi.fn().mockImplementation(async function* () {
+        calls++
+        yield { content: `Chunk ${calls}. `, done: false }
+        throw Object.assign(new Error('terminated: other side closed'), { code: 'UND_ERR_SOCKET' })
+      }),
+    }
+    const outcome = vi.fn()
+    const ctx = makeCtx({ runObserver: { onOutcome: outcome } })
+    await collectYields(new ReActStrategy(llm, { maxIterations: 3 }).run('Stream repeatedly failing', ctx))
+    expect(calls).toBe(3)
+    expect(outcome).toHaveBeenLastCalledWith(expect.objectContaining({
+      status: 'failed',
+      stopReason: 'provider_error',
+      error: expect.objectContaining({ code: 'PROVIDER_ERROR' }),
+    }))
+  }, 15000)
+})
+
+describe('ReAct tiered budget reminders and duration/failure soft-landing', () => {
+  it('injects one-shot tiered budget reminders into requestContext at 50% and 80%', async () => {
+    const seenContexts: string[] = []
+    let step = 0
+    const llm: LLMAdapter = {
+      provider: 'openai',
+      model: 'gpt-test',
+      complete: vi.fn(),
+      stream: vi.fn().mockImplementation(async function* (_messages: any[], options: any) {
+        seenContexts.push(String(options?.requestContext ?? ''))
+        step++
+        if (step <= 9) {
+          yield {
+            toolCalls: [{ id: `tc-${step}`, name: 'read_file', args: JSON.stringify({ path: `f-${step}.ts` }), index: 0 }],
+            done: true,
+            usage: { promptTokens: 10, completionTokens: 5 },
+          }
+          return
+        }
+        yield { content: 'All done.', done: true, usage: { promptTokens: 10, completionTokens: 5 } }
+      }),
+    }
+    const ctx = makeCtx()
+    ctx.tools.execute = vi.fn().mockResolvedValue({ status: 'succeeded', output: 'ok' })
+    await collectYields(new ReActStrategy(llm, { maxIterations: 10, finalizeOnLimit: false }).run('Work steadily', ctx))
+    expect(step).toBe(10)
+    const fiftyMatches = seenContexts.filter(c => c.includes('Budget reminder (50% used'))
+    const eightyMatches = seenContexts.filter(c => c.includes('Budget reminder (80% used'))
+    expect(fiftyMatches).toHaveLength(1)
+    expect(eightyMatches).toHaveLength(1)
+  })
+
+  it('soft-lands with summary when maxDurationMs is reached', async () => {
+    const origNow = Date.now
+    let fakeNow = 1_000_000
+    Date.now = () => fakeNow
+    try {
+      let calls = 0
+      const llm: LLMAdapter = {
+        provider: 'openai',
+        model: 'gpt-test',
+        complete: vi.fn(),
+        stream: vi.fn().mockImplementation(async function* (_messages: any[], options: any) {
+          calls++
+          if (calls === 1) {
+            fakeNow += 120_000
+            yield {
+              toolCalls: [{ id: 'tc-1', name: 'read_file', args: '{"path":"a.ts"}', index: 0 }],
+              done: true,
+              usage: { promptTokens: 10, completionTokens: 5 },
+            }
+            return
+          }
+          expect(options?.tools).toEqual([])
+          yield { content: 'Duration soft-landing summary.', done: true, usage: { promptTokens: 10, completionTokens: 5 } }
+        }),
+      }
+      const outcome = vi.fn()
+      const ctx = makeCtx({ runObserver: { onOutcome: outcome } })
+      ctx.tools.execute = vi.fn().mockResolvedValue({ status: 'succeeded', output: 'ok' })
+      const output = await collectYields(new ReActStrategy(llm, { maxIterations: 5, maxDurationMs: 60_000 }).run('Long task', ctx))
+      expect(calls).toBe(2)
+      expect(output.join('')).toContain('Duration soft-landing summary.')
+      expect(outcome).toHaveBeenLastCalledWith(expect.objectContaining({
+        status: 'failed',
+        stopReason: 'timeout',
+        error: expect.objectContaining({ code: 'TURN_DURATION_EXCEEDED' }),
+      }))
+    } finally {
+      Date.now = origNow
+    }
+  })
+
+  it('soft-lands with diagnostic summary when consecutive tool failure breaker trips', async () => {
+    let calls = 0
+    const llm: LLMAdapter = {
+      provider: 'openai',
+      model: 'gpt-test',
+      complete: vi.fn(),
+      stream: vi.fn().mockImplementation(async function* (_messages: any[], options: any) {
+        calls++
+        if (Array.isArray(options?.tools) && options.tools.length === 0 && calls > 8) {
+          yield { content: 'Failure soft-landing summary with root cause.', done: true, usage: { promptTokens: 10, completionTokens: 5 } }
+          return
+        }
+        yield {
+          toolCalls: [{ id: `tc-${calls}`, name: 'edit_file', args: JSON.stringify({ path: 'a.ts', n: calls }), index: 0 }],
+          done: true,
+          usage: { promptTokens: 10, completionTokens: 5 },
+        }
+      }),
+    }
+    const outcome = vi.fn()
+    const ctx = makeCtx({ runObserver: { onOutcome: outcome } })
+    ctx.tools.execute = vi.fn().mockResolvedValue({ status: 'failed', output: 'OLD_TEXT_NOT_FOUND' })
+    const output = await collectYields(new ReActStrategy(llm, { maxIterations: 15 }).run('Fix file', ctx))
+    expect(output.join('')).toContain('Failure soft-landing summary with root cause.')
+    expect(outcome).toHaveBeenLastCalledWith(expect.objectContaining({
+      status: 'failed',
+      stopReason: 'repeated_failure',
+      error: expect.objectContaining({ code: 'REPEATED_TOOL_FAILURE' }),
+    }))
+  })
+
+  it('proactively compacts before next request when server-observed promptTokens crosses threshold and resets baseline', async () => {
+    let calls = 0
+    const llm: LLMAdapter = {
+      provider: 'openai',
+      model: 'gpt-test',
+      complete: vi.fn(),
+      stream: vi.fn().mockImplementation(async function* () {
+        calls++
+        if (calls === 1) {
+          yield {
+            toolCalls: [{ id: 'tc-1', name: 'read_file', args: '{"path":"a.ts"}', index: 0 }],
+            done: true,
+            promptTokens: 185_000,
+            completionTokens: 20,
+          }
+          return
+        }
+        yield { content: 'Finished after proactive compaction.', done: true, promptTokens: 5_000, completionTokens: 10 }
+      }),
+    }
+    const ctx = makeCtx({ tokenBudget: 100_000 })
+    await ctx.history.append({ role: 'user', content: 'earlier question 1', createdAt: 1 }, ctx)
+    await ctx.history.append({ role: 'assistant', content: 'earlier answer 1', createdAt: 2 }, ctx)
+    await ctx.history.append({ role: 'user', content: 'earlier question 2', createdAt: 3 }, ctx)
+    await ctx.history.append({ role: 'assistant', content: 'earlier answer 2', createdAt: 4 }, ctx)
+    ctx.tools.execute = vi.fn().mockResolvedValue({ status: 'succeeded', output: 'ok' })
+    ctx.history.microCompactToolResults = vi.fn().mockResolvedValue({ cleared: 1, freedTokens: 40_000 })
+    const output = await collectYields(new ReActStrategy(llm, { maxIterations: 4 }).run('Check file', ctx))
+    expect(ctx.history.microCompactToolResults).toHaveBeenCalled()
+    expect(calls).toBe(2)
+    expect(output.join('')).toContain('Finished after proactive compaction.')
+  })
+
+  it('auto-continues into next execution window after max_steps soft-landing when enabled', async () => {
+    let calls = 0
+    const seenContexts: string[] = []
+    const llm: LLMAdapter = {
+      provider: 'openai',
+      model: 'gpt-test',
+      complete: vi.fn(),
+      stream: vi.fn().mockImplementation(async function* (_messages: any[], options: any) {
+        calls++
+        seenContexts.push(String(options?.requestContext ?? ''))
+        if (calls === 1) {
+          yield {
+            toolCalls: [{ id: 'tc-1', name: 'read_file', args: '{"path":"a.ts"}', index: 0 }],
+            done: true,
+            promptTokens: 10,
+            completionTokens: 5,
+          }
+          return
+        }
+        if (calls === 2) {
+          // Window 1 final iteration (max_steps soft-landing)
+          expect(options?.tools).toEqual([])
+          yield { content: 'Window 1 handoff summary.', done: true, promptTokens: 10, completionTokens: 5 }
+          return
+        }
+        // Window 2 normal completion
+        yield { content: 'Window 2 completed the task.', done: true, promptTokens: 10, completionTokens: 5 }
+      }),
+    }
+    const outcome = vi.fn()
+    const ctx = makeCtx({ runObserver: { onOutcome: outcome } })
+    ctx.tools.execute = vi.fn().mockResolvedValue({ status: 'succeeded', output: 'ok' })
+    const output = await collectYields(new ReActStrategy(llm, { maxIterations: 2, finalizeOnLimit: true, autoContinueWindows: 1 }).run('Long task', ctx))
+    expect(calls).toBe(3)
+    expect(seenContexts[2]).toContain('已自动进入第 2 个执行窗口')
+    expect(output.join('')).toContain('Window 2 completed the task.')
+    expect(outcome).toHaveBeenLastCalledWith(expect.objectContaining({ status: 'succeeded' }))
+  })
+
+  it('stops auto-continuing when maxTotalDurationMs global cap is reached', async () => {
+    const origNow = Date.now
+    let fakeNow = 2_000_000
+    Date.now = () => fakeNow
+    try {
+      let calls = 0
+      const llm: LLMAdapter = {
+        provider: 'openai',
+        model: 'gpt-test',
+        complete: vi.fn(),
+        stream: vi.fn().mockImplementation(async function* (_messages: any[], options: any) {
+          calls++
+          if (calls === 1) {
+            fakeNow += 120_000
+            yield {
+              toolCalls: [{ id: 'tc-1', name: 'read_file', args: '{"path":"a.ts"}', index: 0 }],
+              done: true,
+              promptTokens: 10,
+              completionTokens: 5,
+            }
+            return
+          }
+          expect(options?.tools).toEqual([])
+          yield { content: 'Global cap reached summary.', done: true, promptTokens: 10, completionTokens: 5 }
+        }),
+      }
+      const outcome = vi.fn()
+      const ctx = makeCtx({ runObserver: { onOutcome: outcome } })
+      ctx.tools.execute = vi.fn().mockResolvedValue({ status: 'succeeded', output: 'ok' })
+      await collectYields(new ReActStrategy(llm, {
+        maxIterations: 4,
+        maxDurationMs: 60_000,
+        autoContinueWindows: 3,
+        maxTotalDurationMs: 100_000,
+      }).run('Long task', ctx))
+      expect(calls).toBe(2)
+      expect(outcome).toHaveBeenLastCalledWith(expect.objectContaining({
+        status: 'failed',
+        stopReason: 'timeout',
+        error: expect.objectContaining({ code: 'TURN_DURATION_EXCEEDED' }),
+      }))
+    } finally {
+      Date.now = origNow
+    }
+  })
+
+  it('never auto-continues after repeated_failure soft-landing even when autoContinueWindows is set', async () => {
+    let calls = 0
+    const llm: LLMAdapter = {
+      provider: 'openai',
+      model: 'gpt-test',
+      complete: vi.fn(),
+      stream: vi.fn().mockImplementation(async function* (_messages: any[], options: any) {
+        calls++
+        if (Array.isArray(options?.tools) && options.tools.length === 0 && calls > 8) {
+          yield { content: 'Repeated failure summary.', done: true, promptTokens: 10, completionTokens: 5 }
+          return
+        }
+        yield {
+          toolCalls: [{ id: `tc-${calls}`, name: 'edit_file', args: `{"path":"f${calls}.ts"}`, index: 0 }],
+          done: true,
+          promptTokens: 10,
+          completionTokens: 5,
+        }
+      }),
+    }
+    const outcome = vi.fn()
+    const ctx = makeCtx({ runObserver: { onOutcome: outcome } })
+    ctx.tools.execute = vi.fn().mockResolvedValue({ status: 'failed', error: 'permission denied' })
+    await collectYields(new ReActStrategy(llm, { maxIterations: 15, autoContinueWindows: 2 }).run('Fix files', ctx))
+    expect(calls).toBe(9)
+    expect(outcome).toHaveBeenLastCalledWith(expect.objectContaining({
+      status: 'failed',
+      stopReason: 'repeated_failure',
+      error: expect.objectContaining({ code: 'REPEATED_TOOL_FAILURE' }),
+    }))
+  })
+
+  it('reuses async background pre-compaction summary during subsequent compress call', async () => {
+    let streamCalls = 0
+    const completeMock = vi.fn().mockResolvedValue({
+      content: 'Precomputed structured handoff summary.',
+      usage: { promptTokens: 50, completionTokens: 20 },
+    })
+    const llm: LLMAdapter = {
+      provider: 'openai',
+      model: 'gpt-test',
+      complete: completeMock,
+      stream: vi.fn().mockImplementation(async function* () {
+        streamCalls++
+        if (streamCalls === 1) {
+          // Exceeds 68% pre-compact threshold (150k / 200k) -> triggers background pre-compaction during tool execution
+          yield {
+            toolCalls: [{ id: 'tc-1', name: 'read_file', args: '{"path":"a.ts"}', index: 0 }],
+            done: true,
+            promptTokens: 150_000,
+            completionTokens: 20,
+          }
+          return
+        }
+        if (streamCalls === 2) {
+          // Exceeds 92% sync compress threshold (190k / 200k) -> next iteration triggers compress and reuses precomputedSummary
+          yield {
+            toolCalls: [{ id: 'tc-2', name: 'read_file', args: '{"path":"b.ts"}', index: 0 }],
+            done: true,
+            promptTokens: 190_000,
+            completionTokens: 20,
+          }
+          return
+        }
+        yield { content: 'Done with precomputed compaction.', done: true, promptTokens: 5_000, completionTokens: 10 }
+      }),
+    }
+    const ctx = makeCtx({ tokenBudget: 100_000 })
+    for (let i = 1; i <= 4; i++) {
+      await ctx.history.append({ id: `u-${i}`, role: 'user', content: `question ${i}`, createdAt: i * 2 - 1 }, ctx)
+      await ctx.history.append({ id: `a-${i}`, role: 'assistant', content: `answer ${i}`, createdAt: i * 2 }, ctx)
+    }
+    ctx.tools.execute = vi.fn().mockResolvedValue({ status: 'succeeded', output: 'ok' })
+    const compressSpy = vi.fn().mockResolvedValue({ preTokens: 96_000, postTokens: 8_000 })
+    ctx.history.compress = compressSpy
+    const output = await collectYields(new ReActStrategy(llm, { maxIterations: 5 }).run('Continue work', ctx))
+    expect(compressSpy).toHaveBeenCalled()
+    const compressOpts = compressSpy.mock.calls[0]?.[2] as { precomputedSummary?: string } | undefined
+    expect(compressOpts?.precomputedSummary).toContain('Precomputed structured handoff summary.')
+    expect(output.join('')).toContain('Done with precomputed compaction.')
   })
 })

@@ -15,12 +15,135 @@ export function isRetryable(error: unknown): boolean {
   if (error instanceof AnthropicConnectionError || error instanceof OpenAIConnectionError) return true
   const status = value.status ?? value.statusCode ?? value.httpStatus
   if (status !== undefined) return status === 408 || status === 429 || status >= 500 && status <= 599
-  return value.retryable === true || /^(ECONNRESET|ECONNREFUSED|ETIMEDOUT|EPIPE)$/.test(value.code ?? '') || /timeout|network|fetch failed|socket hang up|terminated|rate limit|overload|upstream[_ ]stream[_ ]error|error decoding response body/i.test(value.message ?? '')
+  return value.retryable === true || /^(ECONNRESET|ECONNREFUSED|ETIMEDOUT|EPIPE|UND_ERR_SOCKET|ERR_STREAM_PREMATURE_CLOSE)$/.test(value.code ?? '') || /timeout|network|fetch failed|socket hang up|other side closed|terminated|rate limit|overload|upstream[_ ]stream[_ ]error|error decoding response body/i.test(value.message ?? '')
 }
 
-function getDelay(attempt: number, options: RetryOptions): number {
-  const delay = options.baseDelayMs * Math.pow(2, attempt)
-  return Math.min(delay, options.maxDelayMs)
+/**
+ * Identifies upstream or local context-window overflow errors that can be
+ * recovered by compacting conversation history. Explicitly excludes output
+ * parameter errors, HTTP 413 payload limits, auth/rate/server errors, and
+ * content inspection refusals to avoid false-positive compaction loops.
+ */
+export function isContextOverflowError(error: unknown): boolean {
+  if (isAbortError(error) || !error || typeof error !== 'object') return false
+  const value = error as {
+    status?: number
+    statusCode?: number
+    httpStatus?: number
+    code?: unknown
+    providerErrorCode?: unknown
+    param?: unknown
+    message?: unknown
+    error?: { code?: unknown; param?: unknown; message?: unknown }
+  }
+  const status = value.status ?? value.statusCode ?? value.httpStatus
+  // P0: Exclude non-context HTTP statuses and content-inspection refusals.
+  if (status !== undefined && status !== 400) return false
+  const codes = [value.code, value.providerErrorCode, value.error?.code]
+    .filter((c): c is string => typeof c === 'string')
+  if (codes.some(c => /^(?:DATA_INSPECTION_FAILED|DataInspectionFailed)$/i.test(c))) return false
+
+  const messages = [value.message, value.error?.message]
+    .filter((m): m is string => typeof m === 'string')
+  const combinedMessage = messages.join(' ')
+  if (/\b(?:max_tokens|max_completion_tokens|max_output_tokens|output[_ ]tokens?)\b/i.test(combinedMessage)) {
+    return false
+  }
+
+  // P1: Exact engine/provider context-overflow error codes.
+  if (codes.some(c => /^(?:CONTEXT_WINDOW_EXCEEDED|context_length_exceeded|model_context_window_exceeded)$/i.test(c))) {
+    return true
+  }
+  const param = typeof value.param === 'string' ? value.param : typeof value.error?.param === 'string' ? value.error.param : ''
+  if (codes.some(c => /^string_above_max_length$/i.test(c)) && /^(?:messages|input)\b/i.test(param)) {
+    return true
+  }
+
+  // P2: High-confidence provider phrases (only for HTTP 400 or status-less BadRequest errors).
+  return /maximum context length is \d+ tokens|resulted in \d+ tokens|reduce the length of the messages|prompt is too long:\s*\d+\s*tokens|exceeds the context window|input token count.*exceeds the maximum|exceeds the maximum number of tokens allowed|context[_ ]window[_ ]exceeded|context[_ ]length[_ ]exceeded|(?<!output )(?<!completion )token limit exceeded/i.test(combinedMessage)
+}
+
+export interface DualTrackRetryOptions extends RetryOptions {
+  maxConnectionRetries?: number
+  connectionBaseDelayMs?: number
+  connectionMaxDelayMs?: number
+  maxRetryAfterMs?: number
+}
+
+const DEFAULT_MAX_CONNECTION_RETRIES = 5
+const DEFAULT_CONNECTION_BASE_DELAY_MS = 5000
+const DEFAULT_CONNECTION_MAX_DELAY_MS = 60_000
+const DEFAULT_MAX_RETRY_AFTER_MS = 120_000
+
+/**
+ * Classifies transport-level disconnects and stream drops onto the dedicated
+ * connection retry track (5s -> 60s exponential backoff, independent of normal
+ * HTTP 429/5xx retries).
+ */
+export function isConnectionError(error: unknown): boolean {
+  if (!error || typeof error !== 'object' || isAbortError(error)) return false
+  const value = error as { retryable?: boolean; code?: unknown; message?: unknown }
+  if (value.retryable === false) return false
+  if (typeof value.code === 'string' && /^(ECONNRESET|ECONNREFUSED|ETIMEDOUT|EPIPE|UND_ERR_SOCKET|ERR_STREAM_PREMATURE_CLOSE)$/.test(value.code)) {
+    return true
+  }
+  return typeof value.message === 'string'
+    && /socket hang up|other side closed|fetch failed|network|terminated|upstream[_ ]stream[_ ]error|error decoding response body/i.test(value.message)
+}
+
+function readHeaderValue(headers: unknown, name: string): string | undefined {
+  if (!headers || typeof headers !== 'object') return undefined
+  if (typeof (headers as { get?: unknown }).get === 'function') {
+    const val = (headers as { get(k: string): string | null }).get(name)
+    return typeof val === 'string' ? val : undefined
+  }
+  const lower = name.toLowerCase()
+  for (const [k, v] of Object.entries(headers as Record<string, unknown>)) {
+    if (k.toLowerCase() === lower && typeof v === 'string') return v
+  }
+  return undefined
+}
+
+/**
+ * Extracts a server-provided Retry-After delay in milliseconds, supporting both
+ * numeric delta-seconds and HTTP-date formats, clamped to `maxRetryAfterMs`.
+ */
+export function extractRetryAfterMs(error: unknown, now = Date.now(), maxRetryAfterMs = DEFAULT_MAX_RETRY_AFTER_MS): number | undefined {
+  if (!error || typeof error !== 'object') return undefined
+  const value = error as {
+    retryAfterMs?: unknown
+    retryAfter?: unknown
+    headers?: unknown
+    response?: { headers?: unknown }
+  }
+  if (typeof value.retryAfterMs === 'number' && Number.isFinite(value.retryAfterMs) && value.retryAfterMs >= 0) {
+    return Math.min(Math.floor(value.retryAfterMs), maxRetryAfterMs)
+  }
+  const raw = typeof value.retryAfter === 'string' || typeof value.retryAfter === 'number'
+    ? String(value.retryAfter)
+    : readHeaderValue(value.headers, 'retry-after') ?? readHeaderValue(value.response?.headers, 'retry-after')
+  if (!raw) return undefined
+  const trimmed = raw.trim()
+  if (!trimmed) return undefined
+  if (/^\d+(?:\.\d+)?$/.test(trimmed)) {
+    const ms = Math.ceil(Number(trimmed) * 1000)
+    return Number.isFinite(ms) ? Math.min(Math.max(0, ms), maxRetryAfterMs) : undefined
+  }
+  const parsedDate = Date.parse(trimmed)
+  if (!Number.isNaN(parsedDate)) {
+    return Math.min(Math.max(0, parsedDate - now), maxRetryAfterMs)
+  }
+  return undefined
+}
+
+function getDelay(attempt: number, baseDelayMs: number, maxDelayMs: number): number {
+  const delay = baseDelayMs * Math.pow(2, attempt)
+  return Math.min(delay, maxDelayMs)
+}
+
+interface RetryTrackState {
+  generalAttempts: number
+  connectionAttempts: number
 }
 
 const capacityRetries = [
@@ -37,44 +160,66 @@ function isCapacityError(error: unknown): boolean {
     || [value.message, value.error?.message].some(text => typeof text === 'string' && /\b(?:capacity_exceeded|no_capacity|model capacity is unavailable)\b/i.test(text))
 }
 
-// One attempt counter for both policies: a gateway reporting a different failure
-// on each request must not multiply the retry budget or switch models mid-retry.
-function nextRetry(error: unknown, attempt: number, options: RetryOptions) {
+function nextRetry(error: unknown, state: RetryTrackState, options: DualTrackRetryOptions) {
+  const maxRetryAfterMs = options.maxRetryAfterMs ?? DEFAULT_MAX_RETRY_AFTER_MS
+  const retryAfterMs = extractRetryAfterMs(error, Date.now(), maxRetryAfterMs)
+
   if (isCapacityError(error)) {
-    const retry = capacityRetries[attempt]
-    if (retry && attempt < options.maxRetries) return retry
+    const retry = capacityRetries[state.generalAttempts]
+    if (retry && state.generalAttempts < options.maxRetries) {
+      state.generalAttempts++
+      const delay = retryAfterMs !== undefined ? Math.min(maxRetryAfterMs, Math.max(retry.delay, retryAfterMs)) : retry.delay
+      return { attempt: retry.attempt, delay }
+    }
     const message = error instanceof Error ? error.message : 'Model capacity is unavailable.'
     throw Object.assign(new Error(message, { cause: error }), { code: 'CAPACITY_RETRIES_EXHAUSTED', retryable: false })
   }
-  if (attempt >= options.maxRetries || !isRetryable(error)) throw error
-  return { attempt: undefined, delay: getDelay(attempt, options) }
+
+  if (!isRetryable(error)) throw error
+
+  if (isConnectionError(error)) {
+    const maxConn = options.maxConnectionRetries ?? DEFAULT_MAX_CONNECTION_RETRIES
+    if (state.connectionAttempts >= maxConn) throw error
+    const baseDelay = getDelay(
+      state.connectionAttempts,
+      options.connectionBaseDelayMs ?? DEFAULT_CONNECTION_BASE_DELAY_MS,
+      options.connectionMaxDelayMs ?? DEFAULT_CONNECTION_MAX_DELAY_MS,
+    )
+    state.connectionAttempts++
+    const delay = retryAfterMs !== undefined ? Math.min(maxRetryAfterMs, Math.max(baseDelay, retryAfterMs)) : baseDelay
+    return { attempt: undefined, delay }
+  }
+
+  if (state.generalAttempts >= options.maxRetries) throw error
+  const baseDelay = getDelay(state.generalAttempts, options.baseDelayMs, options.maxDelayMs)
+  state.generalAttempts++
+  const delay = retryAfterMs !== undefined ? Math.min(maxRetryAfterMs, Math.max(baseDelay, retryAfterMs)) : baseDelay
+  return { attempt: undefined, delay }
 }
 
 export async function withRetry<T>(
   fn: () => Promise<T>,
-  options: RetryOptions = { maxRetries: 3, baseDelayMs: 1000, maxDelayMs: 30000 },
+  options: DualTrackRetryOptions = { maxRetries: 3, baseDelayMs: 1000, maxDelayMs: 30000 },
   signal?: AbortSignal,
 ): Promise<T> {
-  let lastError: unknown
+  const state: RetryTrackState = { generalAttempts: 0, connectionAttempts: 0 }
 
-  for (let attempt = 0; attempt <= options.maxRetries; attempt++) {
+  while (true) {
     throwIfAborted(signal)
     try {
       return await fn()
     } catch (err) {
-      lastError = err
       throwIfAborted(signal)
-      await abortableDelay(nextRetry(err, attempt, options).delay, signal)
+      const retry = nextRetry(err, state, options)
+      await abortableDelay(retry.delay, signal)
     }
   }
-
-  throw lastError
 }
 
 export class RetryingAdapter implements LLMAdapter {
   constructor(
     private readonly inner: LLMAdapter,
-    private readonly retryOptions: RetryOptions = {
+    private readonly retryOptions: DualTrackRetryOptions = {
       maxRetries: 3,
       baseDelayMs: 1000,
       maxDelayMs: 30000,
@@ -99,7 +244,8 @@ export class RetryingAdapter implements LLMAdapter {
 
   async *stream(messages: Message[], options?: LLMAdapterOptions): AsyncIterable<LLMStreamChunk> {
     let capacityPending = false
-    for (let attempt = 0; attempt <= this.retryOptions.maxRetries; attempt++) {
+    const state: RetryTrackState = { generalAttempts: 0, connectionAttempts: 0 }
+    while (true) {
       throwIfAborted(options?.signal)
       let emitted = false
       try {
@@ -119,7 +265,7 @@ export class RetryingAdapter implements LLMAdapter {
         let retry
         try {
           if (emitted) throw error
-          retry = nextRetry(error, attempt, this.retryOptions)
+          retry = nextRetry(error, state, this.retryOptions)
         } catch (terminalError) {
           throw enrichEmptyBodyHttpError(terminalError, {
             provider: this.provider,

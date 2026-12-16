@@ -39,10 +39,10 @@ Before providing your final summary, wrap your analysis in <analysis> tags to or
 Your summary should include the following sections:
 1. Primary Request and Intent: Capture all of the user's explicit requests and intents in detail.
 2. Key Technical Concepts: List all important technical concepts, technologies, and frameworks discussed.
-3. Files and Code Sections: Enumerate specific files and code sections examined, modified, or created. Include full code snippets where applicable.
+3. Files and Code Sections: Enumerate specific files and code sections examined, modified, or created. Include full code snippets and latest known file hashes where applicable.
 4. Errors and fixes: List all errors encountered, and how they were resolved.
-5. Problem Solving: Document problems solved and any ongoing troubleshooting efforts.
-6. All user messages: List ALL user messages that are not tool results. Preserve security-relevant instructions verbatim.
+5. Verified Progress, Pending Items & Next Action: Explicitly separate completed/verified work (with exact test/build commands and outcomes), remaining unverified or blocked items, and the immediate next action to continue without redoing finished steps.
+6. All user messages: List ALL user messages that are not tool results. Preserve security-relevant instructions and explicit constraints verbatim.
 
 ${VISUAL_REVIEW_EVIDENCE}
 
