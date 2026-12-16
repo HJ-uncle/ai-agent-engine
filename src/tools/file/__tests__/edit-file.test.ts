@@ -1,5 +1,4 @@
 import fs from 'node:fs'
-import os from 'node:os'
 import path from 'node:path'
 import { createClient, type Client } from '@libsql/client'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
@@ -11,13 +10,17 @@ import { hashFileContent, withFileLocks } from '../../../shared/file-version.js'
 import { editFileTool } from '../edit-file.js'
 import { readFileTool, writeFileTool } from '../super-file-tool.js'
 import { MAX_FILE_SIZE } from '../constants.js'
+import { MAX_CHANGE_CONTENT_BYTES } from '../change-recorder.js'
+
+const fixtureRoot = path.resolve('.e2e-tmp', 'edit-file')
 
 let root: string
 let db: Client
 let ctx: AgentContext
 let store: ChangeStore
 beforeEach(() => {
-  root = fs.mkdtempSync(path.join(os.tmpdir(), 'aether-d6-edit-'))
+  fs.mkdirSync(fixtureRoot, { recursive: true })
+  root = fs.mkdtempSync(path.join(fixtureRoot, 'aether-d6-edit-'))
   vi.stubEnv('AUTH_ENABLED', 'false')
   vi.stubEnv('DATA_DIR', path.join(root, 'agent.db'))
   db = createClient({ url: 'file::memory:' })
@@ -33,7 +36,7 @@ afterEach(() => {
   clearSecurityMode(ctx.tenantId, ctx.sessionId)
   db.close()
   vi.restoreAllMocks()
-  if (path.dirname(root) !== path.resolve(os.tmpdir()) || !path.basename(root).startsWith('aether-d6-edit-')) throw new Error('Unsafe fixture path')
+  if (path.dirname(root) !== fixtureRoot || !path.basename(root).startsWith('aether-d6-edit-')) throw new Error('Unsafe fixture path')
   fs.rmSync(root, { recursive: true, force: true, maxRetries: 3, retryDelay: 20 })
   vi.unstubAllEnvs()
 })
@@ -44,6 +47,129 @@ function seed(content: string | Buffer = 'alpha=1\r\nbeta=2\r\n', name = 'file.t
   fs.writeFileSync(file, content)
   return { file, expectedHash: hashFileContent(Buffer.from(content)) }
 }
+
+function batchItem([name, content, replacement]: [string, string, string]) {
+  const { file, expectedHash } = seed(content, name)
+  return { path: file, expectedHash, edits: [{ oldText: 'alpha', newText: replacement }] }
+}
+
+describe('batch exact edit', () => {
+  it('advertises both mutually exclusive argument shapes', () => {
+    expect(editFileTool.parameters).toMatchObject({
+      additionalProperties: false,
+      properties: { files: { minItems: 1, maxItems: 16, items: { required: ['path', 'expectedHash', 'edits'] } } },
+      oneOf: [
+        { required: ['path', 'expectedHash', 'edits'], not: { required: ['files'] } },
+        { required: ['files'], not: { anyOf: [{ required: ['path'] }, { required: ['expectedHash'] }, { required: ['edits'] }] } },
+      ],
+    })
+  })
+
+  it('writes in request order, preserves exact bytes, and returns measured versions and change records', async () => {
+    const first = batchItem(['z.txt', '\uFEFFalpha\r\n', '新✨'])
+    const unchanged = batchItem(['a.txt', 'alpha', 'alpha'])
+    const last = batchItem(['b.txt', 'alpha\n', 'beta'])
+    const result = await editFileTool.execute({ files: [first, unchanged, last] }, ctx)
+    const expected = ['\uFEFF新✨\r\n', 'alpha', 'beta\n']
+    const rows = [first, unchanged, last].map((item, i) => ({
+      path: fs.realpathSync.native(item.path), success: true, error: null,
+      output: { expectedHash: hashFileContent(expected[i]), sha256: hashFileContent(expected[i]).slice(7),
+        requestedHash: item.expectedHash, fileMutationApplied: i !== 1 },
+    }))
+    expect(result.success).toBe(true)
+    expect(JSON.parse(result.output)).toMatchObject({ batch: true, batchStatus: 'all_succeeded', preflightFailed: false,
+      succeededCount: 3, failedCount: 0, files: rows })
+    expect(result.metadata).toMatchObject({ files: rows, fileMutationApplied: true })
+    expect(result.changes?.map(change => change.newHash)).toEqual([hashFileContent(expected[0]), hashFileContent(expected[2])])
+    expect([first, unchanged, last].map(item => fs.readFileSync(item.path))).toEqual(expected.map(text => Buffer.from(text)))
+    expect(await store.list(ctx.tenantId, ctx.sessionId)).toHaveLength(2)
+  })
+
+  it.each(['path', 'expectedHash', 'edits'])('rejects mixed top-level %s without writing', async field => {
+    const item = batchItem(['file.txt', 'alpha', 'beta'])
+    expect(await editFileTool.execute({ files: [item], [field]: undefined }, ctx)).toMatchObject({ success: false, error: 'EDIT_INVALID_ARGUMENTS' })
+    expect(fs.readFileSync(item.path, 'utf8')).toBe('alpha')
+  })
+
+  it.each([0, 17])('rejects batches with %s items', async count => {
+    const item = batchItem(['file.txt', 'alpha', 'beta'])
+    expect(await editFileTool.execute({ files: Array.from({ length: count }, () => item) }, ctx)).toMatchObject({ success: false, error: 'EDIT_INVALID_ARGUMENTS' })
+    expect(fs.readFileSync(item.path, 'utf8')).toBe('alpha')
+  })
+
+  it('accepts the maximum of 16 independent files', async () => {
+    const files = Array.from({ length: 16 }, (_, index) => batchItem([`${index}.txt`, 'alpha', 'alpha']))
+    const result = await editFileTool.execute({ files }, ctx)
+    expect(result.success).toBe(true)
+    expect(JSON.parse(result.output)).toMatchObject({ succeededCount: 16, failedCount: 0 })
+  })
+
+  it('rejects a batch before writing when every receipt cannot fit', async () => {
+    vi.stubEnv('TOOL_OUTPUT_MAX_CHARS', '256')
+    vi.stubEnv('OSM_MODE', 'off')
+    const files = [batchItem(['first.txt', 'alpha', 'first']), batchItem(['second.txt', 'alpha', 'second'])]
+    expect(await editFileTool.execute({ files }, ctx)).toMatchObject({ success: false, error: 'FILE_BATCH_OUTPUT_BUDGET' })
+    expect(files.map(file => fs.readFileSync(file.path, 'utf8'))).toEqual(['alpha', 'alpha'])
+  })
+
+  it.each(['duplicate', 'junction', 'hard link'])('rejects a %s target before writing any file', async kind => {
+    const independent = batchItem(['independent.txt', 'alpha', 'would change'])
+    const item = batchItem(['real/file.txt', 'alpha', 'beta'])
+    let alias = item.path
+    if (kind === 'junction') {
+      const directory = path.join(root, 'alias')
+      fs.symlinkSync(path.dirname(item.path), directory, process.platform === 'win32' ? 'junction' : 'dir')
+      alias = path.join(directory, 'file.txt')
+    } else if (kind === 'hard link') {
+      alias = path.join(root, 'linked.txt')
+      fs.linkSync(item.path, alias)
+    }
+    const result = await editFileTool.execute({ files: [independent, item, { ...item, path: alias }] }, ctx)
+    expect(result).toMatchObject({ success: false, error: 'EDIT_BATCH_PREFLIGHT_FAILED' })
+    expect(JSON.parse(result.output)).toMatchObject({ preflightFailed: true, succeededCount: 0, failedCount: 3, files: [
+      { error: 'EDIT_BATCH_NOT_EXECUTED' }, { error: 'FILE_BATCH_TARGET_CONFLICT' }, { error: 'FILE_BATCH_TARGET_CONFLICT' },
+    ] })
+    expect([independent.path, item.path, alias].map(file => fs.readFileSync(file, 'utf8'))).toEqual(['alpha', 'alpha', 'alpha'])
+    expect(await store.list(ctx.tenantId, ctx.sessionId)).toEqual([])
+  })
+
+  it('reports every version or match conflict before any file is edited', async () => {
+    const first = batchItem(['untouched.txt', 'alpha', 'beta'])
+    const stale = batchItem(['stale.txt', 'alpha', 'beta'])
+    const noMatch = batchItem(['no-match.txt', 'different', 'beta'])
+    fs.writeFileSync(stale.path, 'alpha plus external change')
+    const actualHash = hashFileContent('alpha plus external change')
+    const result = await editFileTool.execute({ files: [first, stale, noMatch] }, ctx)
+    expect(JSON.parse(result.output)).toMatchObject({ batchStatus: 'all_failed', preflightFailed: true, files: [
+      { success: false, error: 'EDIT_BATCH_NOT_EXECUTED', output: { expectedHash: null, sha256: null } },
+      { success: false, error: 'EDIT_VERSION_CONFLICT', output: { requestedHash: stale.expectedHash, expectedHash: actualHash, sha256: actualHash.slice(7) } },
+      { success: false, error: 'EDIT_NO_MATCH' },
+    ] })
+    expect(fs.readFileSync(first.path, 'utf8')).toBe('alpha')
+    expect(fs.readFileSync(stale.path, 'utf8')).toBe('alpha plus external change')
+    expect(fs.readFileSync(noMatch.path, 'utf8')).toBe('different')
+    expect(await store.list(ctx.tenantId, ctx.sessionId)).toEqual([])
+  })
+
+  it('reports partial runtime failure, rechecks versions, then executes remaining independent items', async () => {
+    const first = batchItem(['first.txt', 'alpha', 'first'])
+    const second = batchItem(['second.txt', 'alpha', 'second'])
+    const third = batchItem(['third.txt', 'alpha', 'third'])
+    const actual = 'external write after preflight'
+    const originalRecord = ChangeStore.prototype.record
+    vi.spyOn(ChangeStore.prototype, 'record').mockImplementationOnce(function (this: ChangeStore, ...args) {
+      fs.writeFileSync(second.path, actual)
+      return originalRecord.apply(this, args)
+    })
+    const result = await editFileTool.execute({ files: [first, second, third] }, ctx)
+    expect(result).toMatchObject({ success: false, error: 'EDIT_BATCH_FAILED', metadata: { fileMutationApplied: true } })
+    expect(JSON.parse(result.output)).toMatchObject({ batchStatus: 'partial_success', preflightFailed: false,
+      succeededCount: 2, failedCount: 1, files: [{ success: true }, { success: false, error: 'EDIT_VERSION_CONFLICT',
+        output: { expectedHash: hashFileContent(actual), sha256: hashFileContent(actual).slice(7) } }, { success: true }] })
+    expect([first.path, second.path, third.path].map(file => fs.readFileSync(file, 'utf8'))).toEqual(['first', actual, 'third'])
+    expect(await store.list(ctx.tenantId, ctx.sessionId)).toHaveLength(2)
+  })
+})
 
 function deferred() {
   let resolve!: () => void
@@ -282,8 +408,8 @@ describe('D6 exact text edits with full byte versions', () => {
     expect(await store.list(ctx.tenantId, ctx.sessionId)).toEqual([])
   })
 
-  it('edits and reverts a text file larger than the legacy 100KB snapshot limit', async () => {
-    const original = `${'x'.repeat(100_000)}\nUNIQUE_TARGET\n${'y'.repeat(10_000)}`
+  it('edits and reverts a text file above the durable snapshot threshold', async () => {
+    const original = `${'x'.repeat(MAX_CHANGE_CONTENT_BYTES)}\nUNIQUE_TARGET\n${'y'.repeat(10_000)}`
     const { file, expectedHash } = seed(original, 'large.txt')
     const result = await editFileTool.execute({ path: file, expectedHash,
       edits: [{ oldText: 'UNIQUE_TARGET', newText: 'UPDATED_TARGET' }] }, ctx)

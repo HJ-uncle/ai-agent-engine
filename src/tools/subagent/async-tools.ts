@@ -125,13 +125,19 @@ export const subagentSendTool: Tool = {
     const args = argsOnly(raw, ['recipientParticipantId', 'runId', 'message', 'requestKey'])
     const hasParticipant = args.recipientParticipantId !== undefined
     const hasRunId = args.runId !== undefined
-    if (hasParticipant === hasRunId) throw new Error('Provide exactly one of recipientParticipantId or runId')
+    if (hasParticipant && hasRunId) throw new Error('Provide at most one of recipientParticipantId or runId')
     const message = text(args.message, 'message')
     const requestKey = text(args.requestKey ?? ctx.currentToolCallId, 'requestKey')
     const { service, runtime, producer, binding } = await canonical(ctx)
     let recipientParticipantId: string
-    if (hasParticipant) {
-      recipientParticipantId = text(args.recipientParticipantId, 'recipientParticipantId')
+    if (!hasParticipant && !hasRunId) {
+      if (binding.kind !== 'child') throw new Error('Provide recipientParticipantId or runId')
+      recipientParticipantId = `root:${binding.rootRunId}`
+    } else if (hasParticipant) {
+      const rawTarget = text(args.recipientParticipantId, 'recipientParticipantId').trim()
+      recipientParticipantId = /^(parent|root|main)$/i.test(rawTarget)
+        ? `root:${binding.rootRunId}`
+        : rawTarget
     } else {
       const targetRunId = text(args.runId, 'runId')
       const invocations = await runtime.store.executionInvocations(binding)

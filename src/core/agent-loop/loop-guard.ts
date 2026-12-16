@@ -15,6 +15,7 @@ export const DEFAULT_MAX_ITERATIONS = 120
 export const DEFAULT_MAX_DURATION_MS = 30 * 60 * 1000 // 30 minutes
 export const DEFAULT_CONSECUTIVE_FAILURE_WARNING_THRESHOLD = 4
 export const DEFAULT_CONSECUTIVE_FAILURE_BREAK_THRESHOLD = 8
+export const DEFAULT_GLOBAL_CONSECUTIVE_FAILURE_BREAK_THRESHOLD = 15
 
 const READONLY_EXPLORATION_TOOLS = new Set([
   'read_file',
@@ -228,6 +229,7 @@ export class ReadonlyLoopGuard {
 export interface ConsecutiveFailureGuardOptions {
   warningThreshold?: number
   breakThreshold?: number
+  globalBreakThreshold?: number
 }
 
 export type ConsecutiveFailureStatus =
@@ -235,28 +237,85 @@ export type ConsecutiveFailureStatus =
   | { action: 'warn'; prompt: string; toolName?: string; streak: number }
   | { action: 'break'; message: string; toolName?: string; streak: number }
 
+const TARGET_SCOPED_TOOLS = new Set(['read_file', 'edit_file', 'write_file', 'delete_file', 'execute_cmd'])
+
+function isCancellationError(result: ToolResult): boolean {
+  const code = String(result.metadata?.errorCode ?? result.metadata?.code ?? '').toLowerCase()
+  const err = String(result.error ?? '').toLowerCase()
+  return code === 'cancelled' || code === 'aborted' || code === 'aborterror'
+    || /\b(?:aborterror|cancelled|canceled|aborted by user)\b/i.test(err)
+}
+
+function extractTargetScope(call: LoopGuardToolCall): string | undefined {
+  if (!TARGET_SCOPED_TOOLS.has(call.name)) return undefined
+  const args = call.args ?? {}
+  if (typeof args.path === 'string' && args.path.trim()) {
+    return normalizeTargetPath(args.path)
+  }
+  if (typeof args.command === 'string' && args.command.trim()) {
+    return args.command.trim().toLowerCase()
+  }
+  return undefined
+}
+
 /**
- * Tracks consecutive deterministic (non-transient) tool failures both per-tool
- * and globally so parameter-guessing loops (e.g. calling get_skill with dozens
- * of invalid resources) get warned early and circuit-broken before burning tokens.
+ * Normalizes a tool failure into a deterministic fingerprint:
+ * `toolName | errorCode | firstMeaningfulLine[0..120]` (+ target scope for
+ * file/command tools so exploring different files/commands is not misclassified
+ * as a loop). Returns `null` for cancellations that should be excluded.
+ */
+export function normalizeErrorFingerprint(call: LoopGuardToolCall, result: ToolResult): string | null {
+  if (isCancellationError(result)) return null
+  const code = String(result.metadata?.errorCode ?? result.metadata?.code ?? result.metadata?.errorType ?? '').trim().toLowerCase()
+  const rawText = typeof result.error === 'string' && result.error.trim()
+    ? result.error
+    : typeof result.output === 'string'
+      ? result.output
+      : ''
+  const firstLine = rawText
+    .split(/\r?\n/)
+    .map(l => l.trim())
+    .find(l => l.length > 0 && !/^at\s+/.test(l)) ?? ''
+  const normalizedLine = firstLine
+    .replace(/\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}:\d{2}(?:\.\d+)?Z?/g, '<ts>')
+    .replace(/\b[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\b/gi, '<uuid>')
+    .replace(/\b(?:sha256:)?[0-9a-f]{16,64}\b/gi, '<hash>')
+    .replace(/:\d+:\d+\b/g, ':<pos>')
+    .replace(/\b\d+\s*ms\b/gi, '<ms>')
+    .replace(/\s+/g, ' ')
+    .trim()
+    .toLowerCase()
+    .slice(0, 120)
+  const target = extractTargetScope(call)
+  return `${call.name}|${code || 'err'}|${target ?? '*'}|${normalizedLine || 'unknown'}`
+}
+
+/**
+ * Tracks consecutive deterministic (non-transient) tool failures by normalized
+ * error fingerprint (tool + error code + root-cause message + optional target)
+ * with a lenient global fallback so genuine multi-step troubleshooting is never
+ * cut short while true same-error spinning triggers soft-landing promptly.
  */
 export class ConsecutiveFailureGuard {
   private readonly warningThreshold: number
   private readonly breakThreshold: number
+  private readonly globalBreakThreshold: number
+  private readonly perToolLastFingerprint = new Map<string, string>()
   private readonly perToolStreak = new Map<string, number>()
-  private readonly warnedTools = new Set<string>()
+  private readonly warnedFingerprints = new Set<string>()
   private globalStreak = 0
   private globalWarned = false
 
   constructor(options: ConsecutiveFailureGuardOptions = {}) {
     this.warningThreshold = options.warningThreshold ?? DEFAULT_CONSECUTIVE_FAILURE_WARNING_THRESHOLD
     this.breakThreshold = options.breakThreshold ?? DEFAULT_CONSECUTIVE_FAILURE_BREAK_THRESHOLD
+    this.globalBreakThreshold = options.globalBreakThreshold ?? Math.max(DEFAULT_GLOBAL_CONSECUTIVE_FAILURE_BREAK_THRESHOLD, this.breakThreshold)
   }
 
   recordBatch(calls: LoopGuardToolCall[], results: ToolResult[]): ConsecutiveFailureStatus {
     let anySuccess = false
     let worstBreak: { toolName?: string; streak: number } | undefined
-    let worstWarn: { toolName?: string; streak: number } | undefined
+    let worstWarn: { toolName?: string; fingerprint?: string; streak: number } | undefined
 
     for (let index = 0; index < calls.length; index++) {
       const call = calls[index]
@@ -267,9 +326,14 @@ export class ConsecutiveFailureGuard {
       if (result.status === 'succeeded') {
         anySuccess = true
         this.perToolStreak.delete(call.name)
-        this.warnedTools.delete(call.name)
+        this.perToolLastFingerprint.delete(call.name)
       } else if (result.status === 'failed') {
-        const nextToolStreak = (this.perToolStreak.get(call.name) ?? 0) + 1
+        const fp = normalizeErrorFingerprint(call, result)
+        if (!fp) continue // Cancellation excluded
+
+        const prevFp = this.perToolLastFingerprint.get(call.name)
+        const nextToolStreak = prevFp === fp ? (this.perToolStreak.get(call.name) ?? 0) + 1 : 1
+        this.perToolLastFingerprint.set(call.name, fp)
         this.perToolStreak.set(call.name, nextToolStreak)
         this.globalStreak += 1
 
@@ -277,10 +341,10 @@ export class ConsecutiveFailureGuard {
           worstBreak = { toolName: call.name, streak: nextToolStreak }
         } else if (
           nextToolStreak >= this.warningThreshold
-          && !this.warnedTools.has(call.name)
+          && !this.warnedFingerprints.has(fp)
           && (!worstWarn || nextToolStreak > worstWarn.streak)
         ) {
-          worstWarn = { toolName: call.name, streak: nextToolStreak }
+          worstWarn = { toolName: call.name, fingerprint: fp, streak: nextToolStreak }
         }
       }
     }
@@ -288,10 +352,10 @@ export class ConsecutiveFailureGuard {
     if (anySuccess) {
       this.globalStreak = 0
       this.globalWarned = false
-    } else if (this.globalStreak >= this.breakThreshold && (!worstBreak || this.globalStreak > worstBreak.streak)) {
+    } else if (this.globalStreak >= this.globalBreakThreshold && (!worstBreak || this.globalStreak > worstBreak.streak)) {
       worstBreak = { streak: this.globalStreak }
     } else if (
-      this.globalStreak >= this.warningThreshold
+      this.globalStreak >= Math.max(this.warningThreshold, Math.floor(this.globalBreakThreshold * 0.6))
       && !this.globalWarned
       && (!worstWarn || this.globalStreak > worstWarn.streak)
     ) {
@@ -309,8 +373,8 @@ export class ConsecutiveFailureGuard {
     }
 
     if (worstWarn) {
-      if (worstWarn.toolName) this.warnedTools.add(worstWarn.toolName)
-      if (this.globalStreak >= this.warningThreshold) this.globalWarned = true
+      if (worstWarn.fingerprint) this.warnedFingerprints.add(worstWarn.fingerprint)
+      if (!worstWarn.toolName) this.globalWarned = true
       return {
         action: 'warn',
         toolName: worstWarn.toolName,
@@ -323,8 +387,9 @@ export class ConsecutiveFailureGuard {
   }
 
   reset(): void {
+    this.perToolLastFingerprint.clear()
     this.perToolStreak.clear()
-    this.warnedTools.clear()
+    this.warnedFingerprints.clear()
     this.globalStreak = 0
     this.globalWarned = false
   }

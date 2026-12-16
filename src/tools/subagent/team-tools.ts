@@ -6,6 +6,7 @@ import { getSubagentRunner } from '../../core/subagent/runner.js'
 import { hasSubagentTaskContent } from '../../core/subagent/task-content.js'
 import { isTerminalRun } from '../../core/subagent/types.js'
 import { executeSubagent } from './subagent-tool.js'
+import { subagentSendTool } from './async-tools.js'
 import { captureSubagentWorkspace, subagentWorkspaceMatches } from './workspace-scope.js'
 
 function args(raw: unknown, keys: string[]): Record<string, unknown> {
@@ -197,6 +198,114 @@ export const subagentRequestInputTool: Tool = {
     await authority(ctx)
     const subagentQuestion = { ...detail, ...(receipt ? { receipt } : { deliveryUnavailable: true }) }
     return { success: true, output: JSON.stringify(subagentQuestion), metadata: { subagentQuestion } }
+  }),
+}
+
+/**
+ * Unified parent/child messaging tool (Codex-style simplified mailbox surface).
+ * Hides internal `root:*` / `child:*` participant IDs: accepts semantic `parent`,
+ * `runId`, or `childSessionId`, and automatically dispatches to live `subagent_send`
+ * or terminal `subagent_followup`. Legacy tool names remain registered as aliases.
+ */
+export const subagentMessageTool: Tool = {
+  name: 'subagent_message', displayName: '发送协作消息',
+  description: '统一的父子代理消息入口（隐藏内部 participantId）：传 to="parent"（或子代理省略 to）发给主代理；传子代理 runId 或 childSessionId 时自动按状态分流——运行中实时投递，已结束自动唤醒续跑。',
+  parameters: {
+    type: 'object',
+    properties: {
+      to: { type: 'string', description: '目标：子代理发给主代理传 "parent"（或省略）；主代理传子代理的 runId 或 childSessionId。' },
+      message: { type: 'string' },
+      requestKey: { type: 'string' },
+    },
+    required: ['message'],
+    additionalProperties: false,
+  },
+  execute: guarded(async (raw, ctx) => {
+    const input = args(raw, ['to', 'message', 'requestKey'])
+    const message = required(input.message, 'message')
+    const requestKey = input.requestKey !== undefined ? required(input.requestKey, 'requestKey') : undefined
+    const rawTo = input.to !== undefined ? required(input.to, 'to').trim() : undefined
+    const { binding } = await authority(ctx)
+
+    // Child -> parent shortcut (or explicit semantic alias)
+    if (!rawTo || /^(parent|root|main)$/i.test(rawTo)) {
+      if (binding.kind !== 'child') throw new Error('Specify a target child runId or childSessionId in "to"')
+      return subagentSendTool.execute({
+        recipientParticipantId: 'parent',
+        message,
+        ...(requestKey ? { requestKey } : {}),
+      }, ctx)
+    }
+
+    // Explicit internal participant ID passed through for compatibility
+    if (rawTo.startsWith('root:') || rawTo.startsWith('child:')) {
+      return subagentSendTool.execute({
+        recipientParticipantId: rawTo,
+        message,
+        ...(requestKey ? { requestKey } : {}),
+      }, ctx)
+    }
+
+    // Parent -> child: auto-dispatch between live send and terminal followup
+    if (binding.kind === 'root') {
+      const store = getSubagentRunner().store
+      const byRun = await store.getRunHeader(binding.tenantId, rawTo)
+      if (byRun && byRun.rootSessionId === binding.rootSessionId) {
+        if (!isTerminalRun(byRun.status)) {
+          return subagentSendTool.execute({ runId: rawTo, message, ...(requestKey ? { requestKey } : {}) }, ctx)
+        }
+        return subagentFollowupTool.execute({ runId: rawTo, message, ...(requestKey ? { requestKey } : {}) }, ctx)
+      }
+      return subagentFollowupTool.execute({ childSessionId: rawTo, message, ...(requestKey ? { requestKey } : {}) }, ctx)
+    }
+
+    // Child -> peer by runId
+    return subagentSendTool.execute({ runId: rawTo, message, ...(requestKey ? { requestKey } : {}) }, ctx)
+  }),
+}
+
+/**
+ * Lightweight child-to-parent reporting tool. Encourages natural completion on final
+ * reports instead of looping on communication tools.
+ */
+export const reportToParentTool: Tool = {
+  name: 'report_to_parent', displayName: '向主代理汇报',
+  description: '子代理向主代理汇报进度、提问或结束汇报：kind="question" 暂停并向主代理请求输入；kind="progress" 实时同步进度；kind="final"（默认）表示结论已就绪，随后直接输出最终正文即可自然结束本轮。',
+  parameters: {
+    type: 'object',
+    properties: {
+      message: { type: 'string' },
+      kind: { type: 'string', enum: ['progress', 'question', 'final'] },
+      options: { type: 'array', minItems: 2, maxItems: 5, items: { type: 'string', maxLength: 256 } },
+    },
+    required: ['message'],
+    additionalProperties: false,
+  },
+  execute: guarded(async (raw, ctx) => {
+    const input = args(raw, ['message', 'kind', 'options'])
+    const message = required(input.message, 'message')
+    const kind = (input.kind as 'progress' | 'question' | 'final' | undefined) ?? 'final'
+    const { binding } = await authority(ctx)
+    if (binding.kind !== 'child') throw new Error('Only a live child can call report_to_parent')
+    if (kind === 'question') {
+      return subagentRequestInputTool.execute({
+        question: message,
+        ...(input.options !== undefined ? { options: input.options } : {}),
+      }, ctx)
+    }
+    const sent = await subagentSendTool.execute({ recipientParticipantId: 'parent', message }, ctx)
+    if (kind === 'final') {
+      return {
+        success: sent.success,
+        output: JSON.stringify({
+          action: 'ready_to_finish',
+          delivered: sent.success,
+          note: '汇报已记录；请直接输出最终结论文本自然结束本轮，不要再调用通信工具。',
+        }),
+        metadata: sent.metadata,
+      }
+    }
+    return sent
   }),
 }
 

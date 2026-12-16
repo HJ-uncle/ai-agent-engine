@@ -21,29 +21,84 @@ const INTERNAL_RUNTIME_KEYS = new Set([
   'ENGINE_INSTANCE_TOKEN',
 ])
 
+const SNAPSHOT_TTL_MS = 60_000
+const MAX_SNAPSHOTS_PER_SOURCE = 32
+
+type EnvBinding = [name: string, sourceKey: string]
+interface EnvironmentSnapshot {
+  env: NodeJS.ProcessEnv
+  bindings: EnvBinding[]
+  sourceKeys: string[]
+  expiresAt: number
+}
+
+let environmentSnapshots = new WeakMap<NodeJS.ProcessEnv, Map<string, EnvironmentSnapshot>>()
+
+export function clearCommandEnvironmentCache(): void {
+  environmentSnapshots = new WeakMap()
+}
+
 export function createCommandEnvironment(mode: SecurityMode, cwd: string, source: NodeJS.ProcessEnv = process.env,
   platform: NodeJS.Platform = process.platform): NodeJS.ProcessEnv {
   const windows = platform === 'win32'
-  const env: NodeJS.ProcessEnv = mode === 'full-access' ? { ...source } : { HOME: cwd }
-  if (mode === 'full-access') {
-    for (const key of Object.keys(env)) {
-      if (INTERNAL_RUNTIME_KEYS.has(windows ? key.toUpperCase() : key)) delete env[key]
+  const fullAccess = mode === 'full-access'
+  const key = JSON.stringify([mode, platform, fullAccess ? '' : cwd])
+  const now = Date.now()
+  let snapshots = environmentSnapshots.get(source)
+  if (!snapshots) {
+    snapshots = new Map()
+    environmentSnapshots.set(source, snapshots)
+  }
+  const cached = snapshots.get(key)
+  const sourceKeys = windows || fullAccess ? Object.keys(source) : []
+  // TTL bounds reuse, but changed values (including removed credentials) must
+  // take effect immediately. Hits skip sorting and filtering Windows aliases.
+  if (cached && now < cached.expiresAt && sourceKeys.length === cached.sourceKeys.length
+    && sourceKeys.every((name, index) => name === cached.sourceKeys[index])
+    && cached.bindings.every(([name, sourceKey]) => cached.env[name] === source[sourceKey])) {
+    return { ...cached.env }
+  }
+
+  const bindings: EnvBinding[] = []
+  if (fullAccess) {
+    for (const name of sourceKeys) {
+      const canonical = windows ? name.toUpperCase() : name
+      if (!INTERNAL_RUNTIME_KEYS.has(canonical) && !(windows && canonical === PYTHON_MANAGER_AUTOMATIC_INSTALL)) {
+        bindings.push([name, name])
+      }
+    }
+  } else if (windows) {
+    const aliases = new Map<string, string>()
+    // Preserve the previous lexicographic preference when aliases coexist.
+    for (const name of sourceKeys) {
+      const canonical = name.toUpperCase()
+      const previous = aliases.get(canonical)
+      if (previous === undefined || name < previous) aliases.set(canonical, name)
+    }
+    for (const name of [...BASE_KEYS, ...WINDOWS_DIRECTORY_KEYS]) {
+      const alias = aliases.get(name.toUpperCase())
+      if (alias !== undefined) bindings.push([name, alias])
     }
   } else {
-    const sourceKeys = Object.keys(source).sort()
-    for (const name of [...BASE_KEYS, ...(windows ? WINDOWS_DIRECTORY_KEYS : [])]) {
-      const key = windows ? sourceKeys.find(key => key.toUpperCase() === name.toUpperCase()) : name
-      if (key && source[key] !== undefined) env[name] = source[key]
-    }
+    for (const name of BASE_KEYS) bindings.push([name, name])
+  }
+
+  const entries: [string, string | undefined][] = fullAccess ? [] : [['HOME', cwd]]
+  for (const [name, sourceKey] of bindings) {
+    const value = source[sourceKey]
+    if (fullAccess || value !== undefined) entries.push([name, value])
   }
   if (windows) {
-    // Python Manager 26.4 resolves missing %LocalAppData% to cwd/Python.
-    // Keep directory discovery above, but opt out of its implicit installer:
-    // a read-only `python -c` probe must not install a missing runtime.
-    // The manager's explicit `py install` path does not use this flag.
-    // Source: python/pymanager tag 26.4, manage/config.py and install_command.py.
-    for (const key of Object.keys(env)) if (key.toUpperCase() === PYTHON_MANAGER_AUTOMATIC_INSTALL) delete env[key]
-    env[PYTHON_MANAGER_AUTOMATIC_INSTALL] = 'false'
+    // Python Manager 26.4 may otherwise install a missing runtime during a
+    // read-only probe. Explicit `py install` does not use this flag.
+    entries.push([PYTHON_MANAGER_AUTOMATIC_INSTALL, 'false'])
   }
-  return env
+  const env: NodeJS.ProcessEnv = Object.fromEntries(entries)
+  snapshots.delete(key)
+  if (snapshots.size >= MAX_SNAPSHOTS_PER_SOURCE) {
+    const oldest = snapshots.keys().next().value
+    if (oldest !== undefined) snapshots.delete(oldest)
+  }
+  snapshots.set(key, { env, bindings, sourceKeys, expiresAt: now + SNAPSHOT_TTL_MS })
+  return { ...env }
 }

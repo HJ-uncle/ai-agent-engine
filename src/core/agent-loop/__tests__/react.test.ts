@@ -724,6 +724,7 @@ describe('ReAct in-loop compaction and transient mid-stream recovery', () => {
       provider: 'openai',
       model: 'gpt-test',
       complete: vi.fn(),
+      countTokens: vi.fn().mockReturnValue(10),
       stream: vi.fn().mockImplementation(async function* () {
         calls++
         if (calls === 1) {
@@ -771,6 +772,7 @@ describe('ReAct in-loop compaction and transient mid-stream recovery', () => {
       provider: 'openai',
       model: 'gpt-test',
       complete: vi.fn(),
+      countTokens: vi.fn().mockReturnValue(10),
       stream: vi.fn().mockImplementation(async function* (_messages: any[], options: any) {
         calls++
         if (calls === 1) {
@@ -797,6 +799,7 @@ describe('ReAct in-loop compaction and transient mid-stream recovery', () => {
       provider: 'openai',
       model: 'gpt-test',
       complete: vi.fn(),
+      countTokens: vi.fn().mockReturnValue(10),
       stream: vi.fn().mockImplementation(async function* () {
         calls++
         yield { toolCalls: [{ id: 'tc-partial', name: 'write_file', args: '{"path":"a.txt"', index: 0 }], done: false }
@@ -817,6 +820,7 @@ describe('ReAct in-loop compaction and transient mid-stream recovery', () => {
       provider: 'openai',
       model: 'gpt-test',
       complete: vi.fn(),
+      countTokens: vi.fn().mockReturnValue(10),
       stream: vi.fn().mockImplementation(async function* () {
         calls++
         yield { content: `Chunk ${calls}. `, done: false }
@@ -843,6 +847,7 @@ describe('ReAct tiered budget reminders and duration/failure soft-landing', () =
       provider: 'openai',
       model: 'gpt-test',
       complete: vi.fn(),
+      countTokens: vi.fn().mockReturnValue(10),
       stream: vi.fn().mockImplementation(async function* (_messages: any[], options: any) {
         seenContexts.push(String(options?.requestContext ?? ''))
         step++
@@ -877,6 +882,7 @@ describe('ReAct tiered budget reminders and duration/failure soft-landing', () =
         provider: 'openai',
         model: 'gpt-test',
         complete: vi.fn(),
+        countTokens: vi.fn().mockReturnValue(10),
         stream: vi.fn().mockImplementation(async function* (_messages: any[], options: any) {
           calls++
           if (calls === 1) {
@@ -914,6 +920,7 @@ describe('ReAct tiered budget reminders and duration/failure soft-landing', () =
       provider: 'openai',
       model: 'gpt-test',
       complete: vi.fn(),
+      countTokens: vi.fn().mockReturnValue(10),
       stream: vi.fn().mockImplementation(async function* (_messages: any[], options: any) {
         calls++
         if (Array.isArray(options?.tools) && options.tools.length === 0 && calls > 8) {
@@ -945,6 +952,7 @@ describe('ReAct tiered budget reminders and duration/failure soft-landing', () =
       provider: 'openai',
       model: 'gpt-test',
       complete: vi.fn(),
+      countTokens: vi.fn().mockReturnValue(10),
       stream: vi.fn().mockImplementation(async function* () {
         calls++
         if (calls === 1) {
@@ -979,6 +987,7 @@ describe('ReAct tiered budget reminders and duration/failure soft-landing', () =
       provider: 'openai',
       model: 'gpt-test',
       complete: vi.fn(),
+      countTokens: vi.fn().mockReturnValue(10),
       stream: vi.fn().mockImplementation(async function* (_messages: any[], options: any) {
         calls++
         seenContexts.push(String(options?.requestContext ?? ''))
@@ -1021,6 +1030,7 @@ describe('ReAct tiered budget reminders and duration/failure soft-landing', () =
         provider: 'openai',
         model: 'gpt-test',
         complete: vi.fn(),
+        countTokens: vi.fn().mockReturnValue(10),
         stream: vi.fn().mockImplementation(async function* (_messages: any[], options: any) {
           calls++
           if (calls === 1) {
@@ -1063,6 +1073,7 @@ describe('ReAct tiered budget reminders and duration/failure soft-landing', () =
       provider: 'openai',
       model: 'gpt-test',
       complete: vi.fn(),
+      countTokens: vi.fn().mockReturnValue(10),
       stream: vi.fn().mockImplementation(async function* (_messages: any[], options: any) {
         calls++
         if (Array.isArray(options?.tools) && options.tools.length === 0 && calls > 8) {
@@ -1070,7 +1081,7 @@ describe('ReAct tiered budget reminders and duration/failure soft-landing', () =
           return
         }
         yield {
-          toolCalls: [{ id: `tc-${calls}`, name: 'edit_file', args: `{"path":"f${calls}.ts"}`, index: 0 }],
+          toolCalls: [{ id: `tc-${calls}`, name: 'edit_file', args: '{"path":"a.ts"}', index: 0 }],
           done: true,
           promptTokens: 10,
           completionTokens: 5,
@@ -1099,6 +1110,7 @@ describe('ReAct tiered budget reminders and duration/failure soft-landing', () =
       provider: 'openai',
       model: 'gpt-test',
       complete: completeMock,
+      countTokens: vi.fn().mockReturnValue(10),
       stream: vi.fn().mockImplementation(async function* () {
         streamCalls++
         if (streamCalls === 1) {

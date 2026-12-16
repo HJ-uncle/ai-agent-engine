@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { ConsecutiveFailureGuard, DEFAULT_MAX_DURATION_MS, DEFAULT_MAX_ITERATIONS, ReadonlyLoopGuard, TurnBudgetReminder } from '../loop-guard.js'
+import { ConsecutiveFailureGuard, DEFAULT_MAX_DURATION_MS, DEFAULT_MAX_ITERATIONS, normalizeErrorFingerprint, ReadonlyLoopGuard, TurnBudgetReminder } from '../loop-guard.js'
 import type { ToolResult } from '../../agent-context/types.js'
 import { sanitizeGeminiMessages } from '../../llm-adapter/openai.js'
 
@@ -199,5 +199,48 @@ describe('TurnBudgetReminder', () => {
   it('does not trigger when both step and duration limits are unbounded', () => {
     const reminder = new TurnBudgetReminder()
     expect(reminder.check({ iteration: 500, maxIterations: Number.POSITIVE_INFINITY, elapsedMs: 999_999, maxDurationMs: Number.POSITIVE_INFINITY })).toBeUndefined()
+  })
+})
+
+describe('normalizeErrorFingerprint & fingerprint-aware ConsecutiveFailureGuard', () => {
+  const fail = (error: string): ToolResult => ({ success: false, status: 'failed', output: '', error })
+
+  it('excludes cancellations and strips dynamic noise while keeping target scope for file/cmd tools', () => {
+    expect(normalizeErrorFingerprint({ name: 'read_file', args: { path: 'a.ts' } }, fail('AbortError: cancelled'))).toBeNull()
+    const fp1 = normalizeErrorFingerprint({ name: 'subagent_send' }, fail('Provide recipientParticipantId at 2026-12-16T10:00:01Z (120ms)'))
+    const fp2 = normalizeErrorFingerprint({ name: 'subagent_send' }, fail('Provide recipientParticipantId at 2026-12-16T10:00:09Z (450ms)'))
+    expect(fp1).toBe(fp2)
+    const fileA = normalizeErrorFingerprint({ name: 'read_file', args: { path: 'src/a.ts' } }, fail('ENOENT'))
+    const fileB = normalizeErrorFingerprint({ name: 'read_file', args: { path: 'src/b.ts' } }, fail('ENOENT'))
+    expect(fileA).not.toBe(fileB)
+  })
+
+  it('does not trip early when exploring different files/errors, but breaks at 6 on same-fingerprint spinning and 15 globally', () => {
+    const guard = new ConsecutiveFailureGuard()
+    // 10 different file reads failing with ENOENT -> normal exploration, should not break
+    for (let i = 1; i <= 10; i++) {
+      const status = guard.recordBatch(
+        [{ name: 'read_file', args: { path: `src/f${i}.ts` } }],
+        [fail('ENOENT: file not found')],
+      )
+      expect(status.action).not.toBe('break')
+    }
+    // 5 more different failures reach global fallback threshold 15 -> break
+    let lastStatus = guard.recordBatch([{ name: 'read_file', args: { path: 'src/f11.ts' } }], [fail('ENOENT')])
+    for (let i = 12; i <= 15; i++) {
+      lastStatus = guard.recordBatch([{ name: 'read_file', args: { path: `src/f${i}.ts` } }], [fail('ENOENT')])
+    }
+    expect(lastStatus.action).toBe('break')
+
+    // Same tool + same fingerprint: warns at 4, breaks at 8
+    guard.reset()
+    for (let i = 1; i <= 3; i++) {
+      expect(guard.recordBatch([{ name: 'subagent_send' }], [fail('Provide recipientParticipantId')]).action).toBe('ok')
+    }
+    expect(guard.recordBatch([{ name: 'subagent_send' }], [fail('Provide recipientParticipantId')]).action).toBe('warn')
+    for (let i = 5; i <= 7; i++) {
+      expect(guard.recordBatch([{ name: 'subagent_send' }], [fail('Provide recipientParticipantId')]).action).toBe('ok')
+    }
+    expect(guard.recordBatch([{ name: 'subagent_send' }], [fail('Provide recipientParticipantId')]).action).toBe('break')
   })
 })

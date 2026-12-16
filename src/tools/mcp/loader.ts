@@ -1,9 +1,13 @@
 import { HTTPMCPClient } from './client.js'
-import type { IToolRegistry } from '../../core/agent-context/index.js'
+import type { IToolRegistry, Tool } from '../../core/agent-context/index.js'
+import { ToolRegistry } from '../../core/tool-registry/registry.js'
 import { logger } from '../../observability/index.js'
 import { listServers } from '../../storage/mcp/mcp-config.js'
 import type { NetworkContext } from '../../security/guarded-http.js'
 import { throwIfAborted } from '../../core/utils/abort.js'
+
+// Keep small servers' schemas in the first model request.
+const EAGER_MCP_TOOLS_PER_SERVER = 8
 
 /**
  * 内联 MCP server 配置（来自客户端请求级透传，如 桌面客户端）
@@ -43,6 +47,26 @@ export async function registerMCPTools(
 ): Promise<string[]> {
   throwIfAborted(signal)
   const registeredNames: string[] = []
+  const registerServerTools = (server: Pick<InlineMcpServer, 'id' | 'disabledTools'>, tools: Tool[]) => {
+    const prefix = `mcp_${server.id}_`
+    const available = tools.filter(tool => {
+      const definitionName = tool.name.startsWith(prefix) ? tool.name.slice(prefix.length) : tool.name
+      return !server.disabledTools?.includes(definitionName) && (!toolFilter || toolFilter(tool.name))
+    })
+    const deferred = available.length > EAGER_MCP_TOOLS_PER_SERVER
+    for (const tool of available) {
+      try {
+        // A model definition marks the tool as loadable without changing its execution policy.
+        // The trusted loader may be installed by the factory after MCP registration.
+        if (deferred && registry instanceof ToolRegistry) {
+          registry.register(tool, { description: tool.description, parameters: tool.parameters })
+        } else {
+          registry.register(tool)
+        }
+        registeredNames.push(tool.name)
+      } catch { /* 工具名冲突时跳过 */ }
+    }
+  }
   // Filter before constructing clients so an unbound server never starts a
   // process or receives a handshake merely because another server was selected.
   const allowedServerIds = allowedMcpServers == null ? null : new Set(allowedMcpServers)
@@ -100,14 +124,7 @@ export async function registerMCPTools(
 
       try {
         const tools = await client.toTools(signal)
-        tools.forEach((t) => {
-          const definitionName = t.name.startsWith(`mcp_${server.id}_`) ? t.name.slice(`mcp_${server.id}_`.length) : t.name
-          if (server.disabledTools?.includes(definitionName) || (toolFilter && !toolFilter(t.name))) return
-          try {
-            registry.register(t)
-            registeredNames.push(t.name)
-          } catch { /* 工具名冲突时跳过 */ }
-        })
+        registerServerTools(server, tools)
         logger.info({ id: server.id, toolCount: tools.length }, 'MCP server registered')
       } catch (err) {
         throwIfAborted(signal)
@@ -135,14 +152,7 @@ export async function registerMCPTools(
       }, securityContext)
       try {
         const tools = await client.toTools(signal)
-        tools.forEach((t) => {
-          const definitionName = t.name.startsWith(`mcp_${server.id}_`) ? t.name.slice(`mcp_${server.id}_`.length) : t.name
-          if (server.disabledTools?.includes(definitionName) || (toolFilter && !toolFilter(t.name))) return
-          try {
-            registry.register(t)
-            registeredNames.push(t.name)
-          } catch { /* 工具名冲突时跳过 */ }
-        })
+        registerServerTools(server, tools)
         logger.info(
           { id: server.id, name: server.name, url: server.url, toolCount: tools.length },
           'Inline MCP server registered (request-level)'

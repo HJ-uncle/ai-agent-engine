@@ -18,6 +18,8 @@ export type SecurityMode = 'safe' | 'standard' | 'full-access'
 // 会话级安全模式存储（内存 Map；持久化可选）
 const sessionSecurityModes = new Map<string, SecurityMode>()
 
+import { canonicalizeCommandPrefix } from './command-canonicalization.js'
+
 // 会话级命令白名单（用户通过 ask 审批后，存入此集合，单次会话有效）
 const approvedCommands = new Set<string>()
 
@@ -31,12 +33,20 @@ function commandKey(tenantId: string, sessionId: string, command: string, args: 
   return JSON.stringify([tenantId, sessionId, command, args])
 }
 
+function commandPrefixKey(tenantId: string, sessionId: string, prefix: string): string {
+  return JSON.stringify([tenantId, sessionId, 'canonical-prefix', prefix])
+}
+
 export function approveCommand(tenantId: string, sessionId: string, command: string, args: string[] = []): void {
   approvedCommands.add(commandKey(tenantId, sessionId, command, args))
+  const prefix = canonicalizeCommandPrefix(command, args)
+  if (prefix) approvedCommands.add(commandPrefixKey(tenantId, sessionId, prefix))
 }
 
 export function isCommandApproved(tenantId: string, sessionId: string, command: string, args: string[] = []): boolean {
-  return approvedCommands.has(commandKey(tenantId, sessionId, command, args))
+  if (approvedCommands.has(commandKey(tenantId, sessionId, command, args))) return true
+  const prefix = canonicalizeCommandPrefix(command, args)
+  return prefix !== null && approvedCommands.has(commandPrefixKey(tenantId, sessionId, prefix))
 }
 
 // 合法安全模式集合（校验 DEFAULT_SECURITY_MODE 配置用）
