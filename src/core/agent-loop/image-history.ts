@@ -1,4 +1,5 @@
 import { createHash } from 'node:crypto'
+import type { VisualContext } from './visual-context.js'
 import type { Message } from '../agent-context/types.js'
 import { browserSnapshotImageText } from '../utils/browser-output.js'
 import { modelMessageContent } from '../utils/model-context.js'
@@ -22,6 +23,8 @@ export interface ProjectHistoricalImagesOptions {
   forceUnloadToolCallIds?: ReadonlySet<string>
   forceUnloadMessageIds?: ReadonlySet<string>
   maxBatchBase64Chars?: number
+  visual?: VisualContext
+  retentionWindow?: number
 }
 
 export interface RequestImageStats {
@@ -117,9 +120,7 @@ function unloadedToolImageContent(parsed: Record<string, any>, reason: 'viewed' 
     ? path
       ? `Image pixels for "${path}" were unloaded because the previous request exceeded the upstream gateway's HTTP 413 body size limit. The original file remains untouched; do not re-read the same oversized image as raw pixels on the same gateway. Use read_file({ path: ${JSON.stringify(path)}, mode: "ocr" }) for text, or pass "${path}" directly to generate_image({ referencePaths: [...] }) if you only need it as a generation reference.`
       : 'Image pixels were unloaded because the previous request exceeded the upstream gateway\'s HTTP 413 body size limit. Do not re-read the same oversized image on the same gateway.'
-    : path
-      ? `Previously viewed image pixels were unloaded from this request to keep the request body small. The original file remains untouched; call read_file with "${path}" if you need to inspect the image pixels again.`
-      : 'Previously viewed image pixels were unloaded from this request to keep the request body small. Read the image again if pixel-level inspection is needed.'
+    : 'Image pixels unloaded to reduce request size. Reuse established observations. Reinspect only for missing details, changed content or explicit verification.'
   return JSON.stringify({
     ...payload,
     imagePixelsUnloaded: true,
@@ -243,6 +244,9 @@ export function projectHistoricalImages(
   messages: Message[],
   options?: ProjectHistoricalImagesOptions,
 ): HistoricalImageProjection {
+  const visual = options?.visual
+  visual?.beginProjection(options?.retentionWindow)
+  const candidates: Array<{ id: string; url: string; index: number }> = []
   let lastAssistantIndex = -1
   let lastUserTurnIndex = -1
   for (let i = 0; i < messages.length; i++) {
@@ -261,8 +265,15 @@ export function projectHistoricalImages(
   let unloadedImages = 0
   let deferredImages = 0
   let changed = false
-  let activeBatchImagesKept = 0
   let activeBatchBase64Chars = 0
+  // One ledger for both native user formats and tool results. An explicit lower
+  // batch limit still allows one valid original, never an oversized image.
+  function reserve(chars: number): boolean {
+    if (chars > MAX_NATIVE_IMAGE_BASE64_CHARS || (activeBatchBase64Chars > 0 &&
+      activeBatchBase64Chars + chars > maxBatchBase64Chars)) return false
+    activeBatchBase64Chars += chars
+    return true
+  }
 
   const projected = messages.map((message, index): Message => {
     if (message.role === 'tool') {
@@ -285,13 +296,23 @@ export function projectHistoricalImages(
       if (index < lastAssistantIndex || index < lastUserTurnIndex) {
         unloadedImages++
         changed = true
-        const next: Message = { ...message, content: unloadedToolImageContent(parsed, 'viewed') }
+        if (index > lastUserTurnIndex && message.id && visual?.eligible(message.id)) {
+          candidates.push({ id: message.id, url: parsed.dataUrl, index })
+        }
+        const state = visual?.state(message.id)
+        const content = state === 'deferred' || state === 'loaded'
+          ? JSON.stringify({ ...baseToolImageMetadata(parsed).payload, imagePixelsUnloaded: true,
+            imagePixelsDeferredByBatchBudget: state === 'deferred',
+            note: 'Pixel delivery not confirmed. Do not infer details. Use other verified observations or inspect separately if needed.' })
+          : unloadedToolImageContent(parsed, 'viewed')
+        const next: Message = { ...message, content }
         delete next.modelInputContent
         return next
       }
 
       const b64Chars = base64PayloadLength(parsed.dataUrl)
-      if (activeBatchImagesKept > 0 && activeBatchBase64Chars + b64Chars > maxBatchBase64Chars) {
+      if (!reserve(b64Chars)) {
+        options?.visual?.project(message.id, 'deferred')
         deferredImages++
         changed = true
         const next: Message = { ...message, content: deferredBatchToolImageContent(parsed) }
@@ -299,8 +320,7 @@ export function projectHistoricalImages(
         return next
       }
 
-      activeBatchImagesKept++
-      activeBatchBase64Chars += b64Chars
+      options?.visual?.project(message.id, 'live')
       return message
     }
 
@@ -308,20 +328,29 @@ export function projectHistoricalImages(
       const content = modelMessageContent(message)
       if (!Array.isArray(content)) return message
       const rejectedBy413 = Boolean(message.id && forceUnloadMessageIds?.has(message.id))
-      if (index < lastUserTurnIndex || rejectedBy413) {
+      // Legacy inline messages keep their existing lifetime. Only a registered,
+      // successfully sent attachment can participate in short-term retention.
+      if (index < lastUserTurnIndex || rejectedBy413 || (message.metadata?.initialVisionInput === true && index < lastAssistantIndex)) {
         let replacedInMessage = 0
         const parts = content.map(part => {
           const identity = inlineImageIdentity(part)
           if (!identity) return part
+          const id = visual?.initialId(message.id, replacedInMessage)
+          if (id && !rejectedBy413 && index === lastUserTurnIndex && visual?.eligible(id) && part.type === 'image_url') {
+            candidates.push({ id, url: part.image_url.url, index })
+          }
           replacedInMessage++
           return {
             type: 'text',
             text: rejectedBy413
               ? `[Inline image pixels unloaded after HTTP 413 payload limit (mime=${identity.mime}, sha256=${identity.sha256}...). Original file remains intact.]`
-              : `[Historical image pixels unloaded from this request (mime=${identity.mime}, sha256=${identity.sha256}...). Original file remains intact; call read_file with its workspace path if you need to inspect it again.]`,
+              : `[Historical image pixels unloaded from this request (mime=${identity.mime}, sha256=${identity.sha256}...). Reuse established observations. Reinspect only for missing details, changes or explicit verification.]`,
           }
         })
         if (!replacedInMessage) return message
+        // Restoring a user message must never restore a deferred/rejected sibling.
+        const count = candidates.filter(candidate => candidate.index === index).length
+        if (count && count !== replacedInMessage) candidates.splice(-count)
         unloadedImages += replacedInMessage
         changed = true
         const next: Message = { ...message, content: parts }
@@ -329,17 +358,32 @@ export function projectHistoricalImages(
         return next
       }
 
-      for (const part of content) {
+      let ordinal = 0
+      let deferred = false
+      const parts = content.map(part => {
         const identity = inlineImageIdentity(part)
-        if (!identity) continue
-        activeBatchImagesKept++
-        activeBatchBase64Chars += identity.base64Chars
-      }
-      return message
+        if (!identity) return part
+        const admitted = reserve(identity.base64Chars)
+        options?.visual?.projectInitial(message.id, ordinal++, admitted ? 'live' : 'deferred')
+        if (admitted) return part
+        deferred = true
+        deferredImages++
+        return { type: 'text', text: `[Image ${ordinal} deferred by request budget. No pixels sent; do not infer its contents.]` }
+      })
+      if (!deferred) return message
+      changed = true
+      const next: Message = { ...message, content: parts }
+      delete next.modelInputContent
+      return next
     }
 
     return message
   })
 
+  // Select after the mandatory batch; never retain historical pixels alongside new ones.
+  if (candidates.length && !deferredImages && !activeBatchBase64Chars && visual?.retainGroup(candidates, maxBatchBase64Chars)) {
+    for (const { index } of candidates) projected[index] = messages[index]
+    unloadedImages -= candidates.length
+  }
   return { messages: changed ? projected : messages, unloadedImages, deferredImages }
 }

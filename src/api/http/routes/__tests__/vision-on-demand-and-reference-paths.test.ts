@@ -418,9 +418,9 @@ async function sendTurn(
 describe('vision on-demand reading, view-once pixel unloading, and generate_image referencePaths', () => {
   beforeEach(setup)
 
-  it('defers vision attachment pixels, serves lossless read_file pixels once, unloads them on later turns, and pins sheet across multi-frame generation + historical lineage', async () => {
+  it('sends necessary vision attachments immediately, serves explicit read_file pixels once, unloads them on later turns, and pins sheet across multi-frame generation + historical lineage', async () => {
     const { chatId, imageId } = await registerVisionAndImageModels()
-    const sessionId = 'vision-path-workflow'
+    const sessionId = `vision-path-workflow-${Date.now()}`
     fs.mkdirSync(path.join(project, '.ae', 'attachments'), { recursive: true })
     fs.writeFileSync(path.join(project, '.ae', 'attachments', 'sheet.png'), sheetPng)
 
@@ -432,11 +432,12 @@ describe('vision on-demand reading, view-once pixel unloading, and generate_imag
     })
     expect(turn1.data.run.status).toBe('succeeded')
     expect(chatWires).toHaveLength(2)
-    // First LLM request has ONLY path metadata, zero image bytes.
-    expect(hasInlinePixels(chatWires[0])).toBe(false)
+    // Original pixels should reach the provider before it asks for a tool.
+    expect(chatWires[0].split(sheetPng.toString('base64'))).toHaveLength(2)
     expect(chatWires[0]).toContain('.ae/attachments/sheet.png')
     // Second LLM request (right after read_file) receives full uncompressed PNG pixels.
-    expect(chatWires[1]).toContain(sheetPng.toString('base64'))
+    expect(chatWires[1].split(sheetPng.toString('base64'))).toHaveLength(2)
+    expect(chatWires[1]).toContain('Historical image pixels unloaded')
 
     // Turn 2: generate a 2-frame sequence pinning sheet.png via referencePaths WITHOUT re-attaching it.
     chatWires.length = 0

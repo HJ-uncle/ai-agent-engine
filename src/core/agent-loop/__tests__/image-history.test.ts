@@ -3,6 +3,7 @@ import type { AgentContext, Message, Tool } from '../../agent-context/types.js'
 import type { LLMAdapter, LLMStreamChunk } from '../../llm-adapter/types.js'
 import { publicHistoryMessages } from '../../../api/http/history-projection.js'
 import { projectHistoricalImages } from '../image-history.js'
+import { VisualContext } from '../visual-context.js'
 import { ReActStrategy } from '../react.js'
 
 vi.mock('../../../storage/todo/index.js', () => ({ TodoStore: class { async list() { return [] } } }))
@@ -155,6 +156,7 @@ describe('projectHistoricalImages (view-once pixel unloading)', () => {
       { name: 'noop', description: 'Noop', parameters: { type: 'object' }, execute: async () => ({ success: true, output: 'ok' }) },
     ]
     const seenRequests: Message[][] = []
+    const prompts: string[] = []
     let step = 0
     const llm: LLMAdapter = {
       model: 'vision-test',
@@ -163,9 +165,10 @@ describe('projectHistoricalImages (view-once pixel unloading)', () => {
       countTokens: () => 0,
       stream: vi.fn(async function* (messages: Message[]): AsyncGenerator<LLMStreamChunk> {
         seenRequests.push(messages.map(m => ({ ...m })))
+        prompts.push(arguments[1]?.systemPrompt ?? '')
         const current = step++
-        if (current === 0) {
-          yield { done: true, content: '', toolCalls: [{ id: 'read-1', name: 'read_file', args: '{"path":"sheet.png"}', index: 0 }], promptTokens: 10, completionTokens: 10 }
+        if (current === 0 || current === 2) {
+          yield { done: true, content: '', toolCalls: [{ id: current ? 'read-2' : 'read-1', name: 'read_file', args: '{"path":"sheet.png"}', index: 0 }], promptTokens: 10, completionTokens: 10 }
         } else if (current === 1) {
           yield { done: true, content: 'Looked at sheet.png.', toolCalls: [{ id: 'noop-1', name: 'noop', args: '{}', index: 0 }], promptTokens: 20, completionTokens: 10 }
         } else {
@@ -228,7 +231,12 @@ describe('projectHistoricalImages (view-once pixel unloading)', () => {
       // consume stream
     }
 
-    expect(seenRequests).toHaveLength(3)
+    expect(seenRequests).toHaveLength(4)
+    expect(prompts.slice(0, 3).join('')).not.toContain('已发送过同版本图片')
+    expect(prompts[3]).toContain('已发送过同版本图片')
+    expect(JSON.stringify(seenRequests[3])).toContain(PNG_DATA_URL)
+    expect(ctx.logger.debug).toHaveBeenCalledWith(expect.objectContaining({ imageReads: 2, uniqueImages: 1,
+      presentedImages: 2, duplicateReads: 1, rereadsAfterPresentation: 1 }), 'Task image delivery')
     // Iteration 1 (right after read_file): pixels MUST be present.
     expect(JSON.stringify(seenRequests[1])).toContain(PNG_DATA_URL)
     // Iteration 2 (after model responded and moved on to noop): pixels MUST be unloaded.
@@ -242,6 +250,115 @@ describe('projectHistoricalImages (view-once pixel unloading)', () => {
     // Durable history still preserves the original read_file tool result.
     const storedToolMsg = history.find(m => m.role === 'tool' && m.toolCallId === 'read-1')!
     expect(String(storedToolMsg.content)).toContain(PNG_DATA_URL)
+  })
+
+  it('counts only final dispatches and excludes deferred, failed, changed and unversioned images from reminders', () => {
+    const visual = new VisualContext()
+    const images = [imageToolMessage('a', '1', 'a.png'), imageToolMessage('b', '2', 'b.png')]
+    const [a, b] = images.map(m => JSON.parse(String(m.content)).fileVersion)
+    visual.recordRead('a', a)
+    visual.recordRead('b', b)
+    projectHistoricalImages(images, { visual }) // discarded budget preview
+    expect(visual.state('a')).toBe('loaded')
+    const request = projectHistoricalImages(images, { visual, maxBatchBase64Chars: 1 })
+    visual.finish(request.messages, 'success')
+    expect(visual.state('a')).toBe('presented')
+    expect(visual.state('b')).toBe('deferred')
+    const later = projectHistoricalImages([...images, { role: 'assistant', content: 'next' }], { visual })
+    expect(JSON.parse(String(later.messages[1].content)).imagePixelsDeferredByBatchBudget).toBe(true)
+    visual.recordRead('c', b)
+    visual.recordRead('d', { ...a, expectedHash: 'sha256:' + 'b'.repeat(64) })
+    visual.recordRead('e', undefined)
+    visual.recordRead('f', undefined)
+    expect(visual.reminder()).toBeUndefined()
+    visual.recordRead('g', a)
+    expect(visual.reminder()).toContain('同版本')
+    expect(visual.metrics()).toMatchObject({ presentedImages: 1, deferredImages: 1, duplicateReads: 2, rereadsAfterPresentation: 1 })
+    const other = new VisualContext()
+    other.recordRead('a', a)
+    other.finish(projectHistoricalImages(images, { visual: other }).messages, 'rejected_413')
+    other.recordRead('retry', a)
+    expect(other.metrics()).toMatchObject({ presentedImages: 0, rejectedImages413: 1 })
+    expect(other.reminder()).toBeUndefined()
+  })
+
+  it('shares the batch budget across user and tool pixels and charges only delivered initial images', () => {
+    const visual = new VisualContext()
+    const tool = imageToolMessage('tool', 'read', 'a.png')
+    const file = JSON.parse(String(tool.content)).fileVersion
+    visual.registerInitial('u', [file, { ...file, path: 'b.png' }])
+    const image = { type: 'image_url', image_url: { url: PNG_DATA_URL } }
+    const user: Message = { id: 'u', role: 'user', content: 'compare', createdAt: 1,
+      metadata: { initialVisionInput: true }, modelInputContent: [image, image] }
+    const request = projectHistoricalImages([user, tool], { visual, maxBatchBase64Chars: PNG_DATA_URL.split(',')[1].length })
+    expect(request.deferredImages).toBe(2)
+    expect(JSON.stringify(request.messages).split(PNG_DATA_URL)).toHaveLength(2)
+    expect(request.messages[0].modelInputContent).toBeUndefined()
+    visual.finish(request.messages, 'success')
+    expect(visual.metrics()).toMatchObject({ initialImageCount: 1, imageReads: 0, deferredImages: 1 })
+    visual.recordRead('new-read', file)
+    expect(visual.reminder()).toContain('同版本')
+    const next = projectHistoricalImages([user, { role: 'assistant', content: 'next', createdAt: 2 }, tool])
+    expect(JSON.stringify(next.messages[0])).not.toContain(PNG_DATA_URL)
+    expect(JSON.stringify(next.messages[2])).toContain(PNG_DATA_URL)
+    const recovered = projectHistoricalImages([user], { forceUnloadMessageIds: new Set(['u']) })
+    expect(JSON.stringify(recovered.messages)).toContain('413')
+    expect(JSON.stringify(recovered.messages)).not.toContain(PNG_DATA_URL)
+    expect(user.modelInputContent).toHaveLength(2)
+  })
+
+  it('retains small images briefly during read-only exploration and releases on edits, observations, new images or budget limits', () => {
+    const visual = new VisualContext()
+    const toolA = imageToolMessage('t1', 'c1', 'a.png')
+    const toolB = imageToolMessage('t2', 'c2', 'b.png')
+    const fileA = JSON.parse(String(toolA.content)).fileVersion
+    const fileB = JSON.parse(String(toolB.content)).fileVersion
+    visual.registerInitial('u1', [fileA, fileB])
+    const image = { type: 'image_url', image_url: { url: PNG_DATA_URL } }
+    const user: Message = { id: 'u1', role: 'user', content: 'compare', createdAt: 1,
+      metadata: { initialVisionInput: true }, modelInputContent: [image, image] }
+    const first = projectHistoricalImages([user], { visual, retentionWindow: 128000 })
+    visual.finish(first.messages, 'success')
+
+    // Read-only exploration without a settled observation keeps the comparison pair within budget.
+    visual.afterTools(new Set(['grep']), '')
+    const history: Message[] = [user, { id: 'a1', role: 'assistant', content: '', createdAt: 2 }]
+    const second = projectHistoricalImages(history, { visual, retentionWindow: 128000 })
+    expect(JSON.stringify(second.messages[0]).split(PNG_DATA_URL)).toHaveLength(3)
+    visual.finish(second.messages, 'success')
+    expect(visual.metrics()).toMatchObject({ retainedImages: 2 })
+
+    // A second read-only step still fits the <=256KiB 2-step window.
+    visual.afterTools(new Set(['read_file']), '继续对照细节')
+    const third = projectHistoricalImages(history, { visual, retentionWindow: 128000 })
+    expect(JSON.stringify(third.messages[0]).split(PNG_DATA_URL)).toHaveLength(3)
+    visual.finish(third.messages, 'success')
+    expect(visual.metrics()).toMatchObject({ retainedImages: 4 })
+
+    // Window exhausted on the 3rd extra step -> unloaded automatically.
+    visual.afterTools(new Set(['grep']), '')
+    const fourth = projectHistoricalImages(history, { visual, retentionWindow: 128000 })
+    expect(JSON.stringify(fourth.messages[0])).not.toContain(PNG_DATA_URL)
+
+    // Entering an edit tool releases immediately even with remaining quota.
+    const visualEdit = new VisualContext()
+    visualEdit.recordRead('t1', fileA)
+    const toolFirst = projectHistoricalImages([toolA], { visual: visualEdit, retentionWindow: 128000 })
+    visualEdit.finish(toolFirst.messages, 'success')
+    visualEdit.afterTools(new Set(['edit_file']), '')
+    const afterEdit = projectHistoricalImages([toolA, { id: 'a2', role: 'assistant', content: '', createdAt: 2 }], { visual: visualEdit, retentionWindow: 128000 })
+    expect(JSON.stringify(afterEdit.messages[0])).not.toContain(PNG_DATA_URL)
+
+    // Settled observation without explicit comparison releases early.
+    visualEdit.afterTools(new Set(['grep']), '已完成需求确认，下面修改样式。')
+    const afterObs = projectHistoricalImages([toolA, { id: 'a2', role: 'assistant', content: '', createdAt: 2 }], { visual: visualEdit, retentionWindow: 128000 })
+    expect(JSON.stringify(afterObs.messages[0])).not.toContain(PNG_DATA_URL)
+
+    // File version change invalidates older receipt.
+    visualEdit.recordRead('t1-new', { ...fileA, expectedHash: 'sha256:' + 'c'.repeat(64) })
+    visualEdit.afterTools(new Set(['grep']), '')
+    const afterVersionChange = projectHistoricalImages([toolA, { id: 'a2', role: 'assistant', content: '', createdAt: 2 }], { visual: visualEdit, retentionWindow: 128000 })
+    expect(JSON.stringify(afterVersionChange.messages[0])).not.toContain(PNG_DATA_URL)
   })
 
   it('defers excess parallel unseen images past the single-request byte budget while keeping the first image lossless', () => {

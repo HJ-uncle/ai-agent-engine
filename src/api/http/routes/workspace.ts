@@ -566,6 +566,13 @@ export async function workspaceRoutes(fastify: FastifyInstance) {
   })
 
   // POST /workspace/file
+  const uploadLease = { waitMs: 3000, leaseKind: 'in-process' } as const
+  function uploadConflict(error: { code?: string; message?: string; ownerMetadataError?: string }) {
+    if (error.code === 'WORKSPACE_LEASE_BUSY') return error.ownerMetadataError
+      ? fail(40903, 'WORKSPACE_RECOVERY_REQUIRED') : fail(40901, 'WORKSPACE_LEASE_BUSY')
+    if (/workspace binding changed/i.test(error.message ?? '')) return fail(40902, 'WORKSPACE_BINDING_CHANGED')
+    return undefined
+  }
   fastify.post<{ Body: { sessionId: string; path: string; content: string; encoding?: 'utf-8' | 'base64' } }>('/workspace/file', async (request, reply) => {
     const tenantId = getTenantId(request)
     const { sessionId, path: filePath, content, encoding = 'utf-8' } = request.body
@@ -587,7 +594,7 @@ export async function workspaceRoutes(fastify: FastifyInstance) {
           writtenTarget = target
         })
         lease.assertCurrent()
-      })
+      }, encoding === 'base64' && filePath.startsWith('.ae/attachments/') ? uploadLease : 0)
       const mimeType = writtenTarget ? thumbnailMimeForPath(writtenTarget) : undefined
       if (writtenTarget && mimeType && buffer.length > 0 && buffer.length <= MAX_RESULT_ASSET_BYTES) {
         const stat = await fsp.lstat(writtenTarget, { bigint: true }).catch(() => undefined)
@@ -597,7 +604,8 @@ export async function workspaceRoutes(fastify: FastifyInstance) {
       }
       return reply.code(200).send(success({ path: filePath, size: buffer.length }))
     } catch (e: any) {
-      return reply.code(200).send(fail(50000, `Failed to write file: ${e.message}`))
+      const conflict = encoding === 'base64' && filePath.startsWith('.ae/attachments/') && uploadConflict(e)
+      return reply.code(200).send(conflict || fail(50000, `Failed to write file: ${e.message}`))
     }
   })
 
@@ -659,7 +667,7 @@ export async function workspaceRoutes(fastify: FastifyInstance) {
           writtenTarget = target
         })
         lease.assertCurrent()
-      })
+      }, uploadLease)
       const mimeType = writtenTarget ? thumbnailMimeForPath(writtenTarget) : undefined
       if (writtenTarget && mimeType && buffer.length > 0 && buffer.length <= MAX_RESULT_ASSET_BYTES) {
         const stat = await fsp.lstat(writtenTarget, { bigint: true }).catch(() => undefined)
@@ -669,7 +677,7 @@ export async function workspaceRoutes(fastify: FastifyInstance) {
       }
       return reply.code(200).send(success({ path: uploadPath, size: buffer.length, filename: data.filename }))
     } catch (e: any) {
-      return reply.code(200).send(fail(50000, `Failed to upload file: ${e.message}`))
+      return reply.code(200).send(uploadConflict(e) ?? fail(50000, `Failed to upload file: ${e.message}`))
     }
   })
 

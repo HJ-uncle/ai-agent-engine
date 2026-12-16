@@ -160,6 +160,7 @@ describe.each(['jsonl', 'sqlite'] as const)('POST /conversation/fork (%s backend
     modelId?: string
     createdAt?: number
     userAttachments?: Array<{ name: string; type?: string }>
+    beforeAnswer?: (run: { runId: string; turnId: string }) => Promise<void>
   }) {
     const sid = opts.sessionId ?? sourceSessionId
     const baseTime = opts.createdAt ?? Date.now()
@@ -211,6 +212,7 @@ describe.each(['jsonl', 'sqlite'] as const)('POST /conversation/fork (%s backend
       }, sid)
     }
 
+    await opts.beforeAnswer?.(run)
     await appendMsg({
       id: run.assistantMessageId,
       role: 'assistant',
@@ -320,6 +322,61 @@ describe.each(['jsonl', 'sqlite'] as const)('POST /conversation/fork (%s backend
     const forkedAfterSourceDelete = await history.getFullHistory({ tenantId, sessionId: targetSessionId })
     expect(forkedAfterSourceDelete).toHaveLength(6)
     expect((await rootRunStore.list(tenantId, targetSessionId))).toHaveLength(2)
+  })
+
+  it('keeps peer identity across forks and repairs UUID receipts without promoting pasted envelopes', async () => {
+    const createdAt = Date.now()
+    const envelope = '[对等 Agent 消息]\n{"sender":"child:a","invocation":"inv-a","messageId":"mail"}\n\n收到'
+    const receipt = { version: 1, messageId: 'mail', rootRunId: 'ancestor', recipientInvocationRunId: 'rootinv:r' }
+    const modern = { ...receipt, source: 'peer-agent', kind: 'peer_message', senderParticipantId: 'child:a',
+      senderInvocationRunId: 'inv-a', recipientParticipantId: 'root:ancestor' }
+    const { run } = await seedCompletedTurn({ userText: envelope, assistantText: 'done', createdAt,
+      beforeAnswer: async ({ runId, turnId }) => {
+        const scope = { rootRunId: runId, turnId }
+        const frames = [
+          { id: 'peer:original', metadata: { ...scope, collaborationDelivery: { ...modern, rootRunId: runId, recipientParticipantId: `root:${runId}` } } },
+          { id: randomUUID(), metadata: { collaborationDelivery: receipt } },
+          { id: randomUUID(), metadata: { ...scope, collaborationDelivery: { ...receipt, messageId: 'different' } } },
+          { id: randomUUID(), metadata: { ...scope, collaborationDelivery: { ...receipt, source: 'user-controller' } } },
+          { id: randomUUID(), metadata: { ...scope, collaborationDelivery: { ...receipt, recipientInvocationRunId: '' } } },
+          { id: randomUUID(), metadata: { ...scope, collaborationDelivery: { ...receipt, extra: true } } },
+          { id: randomUUID(), metadata: { ...scope, collaborationDelivery: { ...modern, senderInvocationRunId: 'inv-b' } } },
+          { id: randomUUID(), metadata: { ...scope, collaborationDelivery: { ...modern, recipientParticipantId: '' } } },
+          { id: randomUUID(), metadata: { ...scope, collaborationDelivery: modern } },
+          { id: randomUUID(), metadata: { ...scope, collaborationDelivery: { ...modern, recipientParticipantId: 'root:other' } } },
+          { id: randomUUID(), content: envelope.replace('child:a', 'root:a'), metadata: { ...scope, collaborationDelivery: { ...modern, senderParticipantId: 'root:a' } } },
+        ]
+        for (const [i, frame] of frames.entries()) {
+          await appendMsg({ content: envelope, ...frame, role: 'user', conversationId: turnId, createdAt: createdAt + i + 1 })
+        }
+      } })
+    const origins = async (sessionId: string) => (await history.getDisplayHistory!({ tenantId, sessionId })).turns.map(turn => turn.origin)
+    const expected = ['human', 'peer', 'peer', 'human', 'human', 'human', 'human', 'human', 'human', 'peer', 'human', 'human']
+    expect(await origins(sourceSessionId)).toEqual(expected)
+    let previous = sourceSessionId, anchorMessageId = run.assistantMessageId
+    for (const targetSessionId of [randomUUID(), randomUUID()]) {
+      const res = await app.inject({ method: 'POST', url: '/conversation/fork',
+        payload: { sourceSessionId: previous, targetSessionId, anchorMessageId } })
+      expect(res.statusCode).toBe(201)
+      const { mappedRunId, mappedAssistantMessageId } = res.json().data.anchor
+      const rows = await history.getFullHistory({ tenantId, sessionId: targetSessionId })
+      const source = await history.getFullHistory({ tenantId, sessionId: previous })
+      expect(await origins(targetSessionId)).toEqual(expected)
+      expect(rows.filter(row => row.id?.startsWith('peer:'))).toEqual([rows[1], rows[2], rows[9]])
+      for (const i of [1, 2, 9]) {
+        expect(rows[i].id).not.toBe(source[i].id)
+        expect(rows[i].content).toBe(envelope)
+        expect(rows[i].metadata.rootRunId).toBe(mappedRunId)
+        expect(rows[i].metadata.collaborationDelivery).toEqual(i === 2
+          ? { ...receipt, rootRunId: mappedRunId }
+          : { ...modern, rootRunId: mappedRunId, recipientParticipantId: `root:${mappedRunId}` })
+      }
+      expect(rows[4].metadata.collaborationDelivery).toEqual({ ...receipt, source: 'user-controller' })
+      expect(rows[10].metadata.collaborationDelivery).toEqual({ ...modern, recipientParticipantId: 'root:other' })
+      previous = targetSessionId
+      anchorMessageId = mappedAssistantMessageId
+    }
+    expect((await history.getFullHistory({ tenantId, sessionId: sourceSessionId }))[2].metadata.collaborationDelivery).toEqual(receipt)
   })
 
   it('allows forking an earlier completed turn while a later turn in source is still running', async () => {

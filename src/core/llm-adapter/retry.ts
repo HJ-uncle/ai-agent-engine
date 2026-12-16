@@ -23,6 +23,33 @@ function getDelay(attempt: number, options: RetryOptions): number {
   return Math.min(delay, options.maxDelayMs)
 }
 
+const capacityRetries = [
+  { attempt: 1, delay: 2000 },
+  { attempt: 2, delay: 5000 },
+  { attempt: 3, delay: 10000 },
+] as const
+
+function isCapacityError(error: unknown): boolean {
+  if (!error || typeof error !== 'object' || isAbortError(error)) return false
+  const value = error as { retryable?: boolean; code?: unknown; providerErrorCode?: unknown; message?: unknown; error?: { code?: unknown; message?: unknown } }
+  if (value.retryable === false) return false
+  return [value.code, value.providerErrorCode, value.error?.code].some(code => typeof code === 'string' && /^capacity_exceeded$/i.test(code))
+    || [value.message, value.error?.message].some(text => typeof text === 'string' && /\b(?:capacity_exceeded|model capacity is unavailable)\b/i.test(text))
+}
+
+// One attempt counter for both policies: a gateway reporting a different failure
+// on each request must not multiply the retry budget or switch models mid-retry.
+function nextRetry(error: unknown, attempt: number, options: RetryOptions) {
+  if (isCapacityError(error)) {
+    const retry = capacityRetries[attempt]
+    if (retry && attempt < options.maxRetries) return retry
+    const message = error instanceof Error ? error.message : 'Model capacity is unavailable.'
+    throw Object.assign(new Error(message, { cause: error }), { code: 'CAPACITY_RETRIES_EXHAUSTED', retryable: false })
+  }
+  if (attempt >= options.maxRetries || !isRetryable(error)) throw error
+  return { attempt: undefined, delay: getDelay(attempt, options) }
+}
+
 export async function withRetry<T>(
   fn: () => Promise<T>,
   options: RetryOptions = { maxRetries: 3, baseDelayMs: 1000, maxDelayMs: 30000 },
@@ -36,10 +63,8 @@ export async function withRetry<T>(
       return await fn()
     } catch (err) {
       lastError = err
-      if (signal?.aborted || attempt === options.maxRetries || !isRetryable(err)) {
-        throw err
-      }
-      await abortableDelay(getDelay(attempt, options), signal)
+      throwIfAborted(signal)
+      await abortableDelay(nextRetry(err, attempt, options).delay, signal)
     }
   }
 
@@ -73,26 +98,41 @@ export class RetryingAdapter implements LLMAdapter {
   }
 
   async *stream(messages: Message[], options?: LLMAdapterOptions): AsyncIterable<LLMStreamChunk> {
+    let capacityPending = false
     for (let attempt = 0; attempt <= this.retryOptions.maxRetries; attempt++) {
       throwIfAborted(options?.signal)
       let emitted = false
       try {
         for await (const chunk of this.inner.stream(messages, options)) {
+          if (capacityPending) {
+            capacityPending = false
+            yield { done: false, capacityRetry: 0 }
+            throwIfAborted(options?.signal)
+          }
           // Once a consumer has seen any progress, replay could duplicate content or tool work.
           emitted = true
           yield chunk
         }
         return
       } catch (error) {
-        if (emitted || options?.signal?.aborted || attempt === this.retryOptions.maxRetries || !isRetryable(error)) {
-          throw enrichEmptyBodyHttpError(error, {
+        throwIfAborted(options?.signal)
+        let retry
+        try {
+          if (emitted) throw error
+          retry = nextRetry(error, attempt, this.retryOptions)
+        } catch (terminalError) {
+          throw enrichEmptyBodyHttpError(terminalError, {
             provider: this.provider,
             model: options?.model ?? this.model,
             messages,
             options,
           })
         }
-        await abortableDelay(getDelay(attempt, this.retryOptions), options?.signal)
+        if (retry.attempt) {
+          capacityPending = true
+          yield { done: false, capacityRetry: retry.attempt }
+        }
+        await abortableDelay(retry.delay, options?.signal)
       }
     }
   }

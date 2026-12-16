@@ -65,7 +65,8 @@ it('writes a multipart attachment only inside the captured workspace snapshot', 
   }, { data: Buffer.from('hello attachment'), filename: 'hello.txt' })
   const response = await app.inject({ method: 'POST', url: '/api/v1/workspace/upload', headers: { 'content-type': request.contentType }, payload: request.body })
   expect(response.json()).toMatchObject({ code: 200, data: { path: '.ae/attachments/hello.txt', size: 16 } })
-  expect(fs.readFileSync(path.join(project, '.ae/attachments/hello.txt'), 'utf8')).toBe('hello attachment')
+  expect(fs.readFileSync(path.join(manager.getScratchDirectory(identity), '.ae/attachments/hello.txt'), 'utf8')).toBe('hello attachment')
+  expect(fs.existsSync(path.join(project, '.ae/attachments/hello.txt'))).toBe(false)
   expect(fs.existsSync(path.join(other, '.ae/attachments/hello.txt'))).toBe(false)
 })
 
@@ -79,7 +80,8 @@ it('rejects a stale multipart attachment before it can write the newly selected 
     bindingEpoch: snapshot.epoch,
   }, { data: Buffer.from('must not cross'), filename: 'stale.txt' })
   const response = await app.inject({ method: 'POST', url: '/api/v1/workspace/upload', headers: { 'content-type': request.contentType }, payload: request.body })
-  expect(response.json()).toMatchObject({ code: 50000 })
+  expect(response.json()).toMatchObject({ code: 40902, message: 'WORKSPACE_BINDING_CHANGED' })
+  expect(fs.existsSync(path.join(manager.getScratchDirectory(identity), '.ae/attachments/stale.txt'))).toBe(false)
   expect(fs.existsSync(path.join(project, '.ae/attachments/stale.txt'))).toBe(false)
   expect(fs.existsSync(path.join(other, '.ae/attachments/stale.txt'))).toBe(false)
 })
@@ -107,8 +109,10 @@ it('pre-generates private workspace image thumbnails on upload, refreshes after 
   expect(uploadRes.json()).toMatchObject({ code: 200, data: { path: '.ae/attachments/photo.png', size: firstPng.length } })
 
   // Original file bytes preserved; no thumbnail written into user workspace
-  expect(fs.readFileSync(path.join(project, '.ae/attachments/photo.png')).equals(firstPng)).toBe(true)
-  expect(fs.readdirSync(path.join(project, '.ae/attachments'))).toEqual(['photo.png'])
+  const directory = path.join(manager.getScratchDirectory(identity), '.ae/attachments')
+  expect(fs.readFileSync(path.join(directory, 'photo.png')).equals(firstPng)).toBe(true)
+  expect(fs.readdirSync(directory)).toEqual(['photo.png'])
+  expect(fs.existsSync(path.join(project, '.ae/attachments'))).toBe(false)
 
   const thumbQuery = new URLSearchParams({
     sessionId: identity.sessionId,
@@ -126,7 +130,7 @@ it('pre-generates private workspace image thumbnails on upload, refreshes after 
 
   // Overwriting the workspace file invalidates cache key and returns updated dimensions
   const secondPng = await makePng(600, 900, '#22aa66')
-  const target = path.join(project, '.ae/attachments/photo.png')
+  const target = path.join(directory, 'photo.png')
   fs.writeFileSync(target, secondPng)
   const later = new Date(Date.now() + 2000)
   fs.utimesSync(target, later, later)

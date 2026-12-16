@@ -140,7 +140,7 @@ export function imageToolFramePayload(frame: Record<string, unknown>, maxBytes: 
   return Buffer.byteLength(encoded, 'utf8') <= maxBytes ? encoded : undefined
 }
 
-function imageAllowance(image: ImageIdentity): number {
+export function imageAllowance(image: ImageIdentity): number {
   if (image.lowDetail) return 512
   const match = /^data:(image\/[a-z0-9.+-]+);base64,/i.exec(image.url)
   if (match) {

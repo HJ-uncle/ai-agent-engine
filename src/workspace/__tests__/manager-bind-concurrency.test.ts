@@ -47,6 +47,23 @@ describe('WorkspaceManager asynchronous binding', () => {
     await expect(pending).resolves.toMatchObject({ root: fs.realpathSync(project) })
   })
 
+  it('waits before writing once, refuses live owners and marks upload leases for verified recovery', async () => {
+    const manager = new WorkspaceManager(root)
+    const ctx = { tenantId: 'tenant', sessionId: 'session' }
+    const file = `${bindingsFile}.session-${createHash('sha256').update('tenant\u0000session').digest('hex')}.lock`
+    const snapshot = manager.bindingReadGuard(ctx).snapshot
+    const holder = acquireResourceLease(file, 'workspace session', ctx, { leaseKind: 'in-process' })
+    const write = vi.fn(async () => JSON.parse(fs.readFileSync(file, 'utf8')))
+    await expect(manager.withBindingLease(ctx, snapshot, write, { waitMs: 30, leaseKind: 'in-process' })).rejects.toMatchObject({ code: 'WORKSPACE_LEASE_BUSY' })
+    holder.assertOwned()
+    expect(write).not.toHaveBeenCalled()
+    const upload = manager.withBindingLease(ctx, snapshot, write, { waitMs: 3000, leaseKind: 'in-process' })
+    setTimeout(() => holder.release(), 60)
+    await expect(upload).resolves.toMatchObject({ leaseKind: 'in-process', birth: expect.any(String) })
+    expect(write).toHaveBeenCalledTimes(1)
+    expect(fs.existsSync(file)).toBe(false)
+  })
+
   it('read guards do not wait for Git, but reject a binding changed during I/O', async () => {
     const manager = new WorkspaceManager(root)
     const ctx = { tenantId: 'tenant', sessionId: 'session' }

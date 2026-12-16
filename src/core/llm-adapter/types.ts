@@ -39,6 +39,8 @@ export interface LLMStreamDiagnostics {
 }
 
 export interface LLMStreamChunk {
+  /** Standalone control frame, never model output. Zero clears the pending retry. */
+  capacityRetry?: 1 | 2 | 3 | 0
   content?: string
   reasoningContent?: string
   /** Provider-scoped opaque reasoning items captured from terminal frames; never exposed to UI/logs. */

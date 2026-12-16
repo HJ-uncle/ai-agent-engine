@@ -18,6 +18,7 @@ const PROJECTION_TRUNCATION_MARKER = '\n[…部分内容已归档，可从历史
 
 const jsonFrames: Record<string, string> = {
   __run__: 'run', __user_message__: 'userMessage', __subagent_event__: 'subagentEvent',
+  __capacity_retry__: 'capacityRetry',
   __usage__: 'usage', __tool_start__: 'toolStart', __tool_args__: 'toolArgs',
   __tool_end__: 'toolEnd', __ask_user__: 'ask_user', __tool_call__: 'toolCall',
   __tool_result__: 'toolResult', __permission_request__: 'permissionRequest',

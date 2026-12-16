@@ -1,4 +1,4 @@
-import type { ConversationDisplayOptions, ConversationDisplayTurn, Message } from '../../core/agent-context/types.js'
+import type { ConversationDisplayOptions, ConversationDisplayTurn, ConversationDisplayTurnOrigin, Message } from '../../core/agent-context/types.js'
 
 export class DisplayHistoryAnchorNotFoundError extends Error {
   constructor() { super('请求的对话已删除，请刷新会话导航') }
@@ -67,6 +67,39 @@ export function selectDisplayTurnIds(ids: string[], options: ConversationDisplay
   return ids.slice(-limit)
 }
 
+// Earlier forks replaced the reserved peer: ID with randomUUID(). A UUID and
+// a pasted envelope alone are not evidence of collaboration delivery.
+const forkUuid = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i
+
+export function displayTurnOrigin(message: Message): ConversationDisplayTurnOrigin {
+  if (message.role !== 'user') return 'human'
+  const delivery: unknown = message.metadata?.collaborationDelivery
+  const modern = record(delivery) && delivery.version === 1 && delivery.source === 'peer-agent' && delivery.kind === 'peer_message'
+  const uuid = forkUuid.test(message.id ?? '')
+  if (modern && !uuid) return 'peer'
+  if (!uuid && !message.id?.startsWith('peer:')) return 'human'
+  if (delivery !== undefined || uuid) {
+    if (!record(delivery) || delivery.version !== 1 || !identity(delivery.messageId)
+      || !identity(delivery.rootRunId) || !identity(delivery.recipientInvocationRunId)) return 'human'
+    if (modern ? delivery.recipientParticipantId !== `root:${delivery.rootRunId}` : Object.keys(delivery).length !== 4) return 'human'
+  }
+  const prefix = '[对等 Agent 消息]\n'
+  if (typeof message.content !== 'string' || !message.content.startsWith(prefix)) return 'human'
+  const end = message.content.indexOf('\n\n', prefix.length)
+  if (end <= prefix.length) return 'human'
+  try {
+    const envelope: unknown = JSON.parse(message.content.slice(prefix.length, end))
+    if (!record(envelope) || !identity(envelope.sender) || !identity(envelope.messageId)) return 'human'
+    if (delivery === undefined) return 'peer'
+    if (!record(delivery) || envelope.messageId !== delivery.messageId || !identity(envelope.invocation)) return 'human'
+    if (modern && (!envelope.sender.startsWith('child:') || delivery.senderParticipantId !== envelope.sender
+      || delivery.senderInvocationRunId !== envelope.invocation)) return 'human'
+    return 'peer'
+  } catch {
+    return 'human'
+  }
+}
+
 export function displayTurn(message: Message): ConversationDisplayTurn {
   if (!message.id) throw new Error('Display history user message has no identity')
   // Attachment/provider bodies can be megabytes; navigation only needs bounded display text.
@@ -85,7 +118,8 @@ export function displayTurn(message: Message): ConversationDisplayTurn {
     .slice(0, 4).map(part => part.text.slice(0, 256)).join(' ') : ''
   const preview = text.replace(/data:[^\s]*;base64,[^\s]*/g, '[附件]').replace(/\s+/g, ' ').trim().slice(0, 160) || '附件消息'
   const conversationId = (message as Message & { conversationId?: string }).conversationId
-  return { userMessageId: message.id, preview,
+  const origin = displayTurnOrigin(message)
+  return { userMessageId: message.id, preview, origin,
     ...(conversationId ? { conversationId } : {}),
     ...(typeof message.createdAt === 'number' && Number.isFinite(message.createdAt) ? { createdAt: message.createdAt } : {}) }
 }

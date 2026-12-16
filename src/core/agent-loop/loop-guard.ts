@@ -6,6 +6,7 @@
  * leaving normal write/execute/multi-step workflows untouched.
  */
 
+import { createHash } from 'node:crypto'
 import type { ToolResult } from '../agent-context/types.js'
 import { isTaskPlanControl } from '../task-plan/control.js'
 import { isTransientToolFailure } from './tool-progress.js'
@@ -52,32 +53,76 @@ function normalizeTargetPath(raw: unknown): string | undefined {
   return trimmed || undefined
 }
 
+function normalizeRangePart(raw: unknown): string {
+  if (typeof raw === 'number' && Number.isFinite(raw)) return String(raw)
+  if (typeof raw === 'string' && raw.trim()) return raw.trim().toLowerCase()
+  if (typeof raw === 'boolean') return raw ? '1' : '0'
+  return ''
+}
+
+function readTargetKey(item: Record<string, unknown>): string | undefined {
+  const path = normalizeTargetPath(item.path)
+  if (!path) return undefined
+  // Include explicit read range & mode so paginating through different chunks
+  // of a large file is recognized as forward exploration, not a repeat loop.
+  const mode = normalizeRangePart(item.mode)
+  const startLine = normalizeRangePart(item.start_line)
+  const endLine = normalizeRangePart(item.end_line)
+  const startCol = normalizeRangePart(item.start_column)
+  const range = [mode, startLine, endLine, startCol].some(Boolean)
+    ? `@${mode}:${startLine}-${endLine}:${startCol}`
+    : ''
+  return `read:${path}${range}`
+}
+
+function resultFingerprint(result: ToolResult | undefined): string | undefined {
+  if (!result) return undefined
+  const payload = typeof result.output === 'string'
+    ? result.output
+    : JSON.stringify(result.output ?? '')
+  const err = typeof result.error === 'string' ? result.error : ''
+  const digest = createHash('sha256').update(payload).update('\0').update(err).digest('hex').slice(0, 16)
+  return `${result.status ?? (result.success ? 'succeeded' : 'failed')}:${digest}`
+}
+
 function extractReadonlyTargets(call: LoopGuardToolCall): string[] {
   const args = call.args ?? {}
   const targets: string[] = []
   if (call.name === 'read_file') {
-    const single = normalizeTargetPath(args.path)
-    if (single) targets.push(`read:${single}`)
+    const single = readTargetKey(args)
+    if (single) targets.push(single)
     if (Array.isArray(args.files)) {
       for (const item of args.files) {
         if (item && typeof item === 'object') {
-          const p = normalizeTargetPath((item as Record<string, unknown>).path)
-          if (p) targets.push(`read:${p}`)
+          const key = readTargetKey(item as Record<string, unknown>)
+          if (key) targets.push(key)
         }
       }
     }
   } else if (call.name === 'grep') {
     const p = normalizeTargetPath(args.path) ?? '*'
-    const pat = typeof args.pattern === 'string' ? args.pattern.trim().slice(0, 64) : ''
-    targets.push(`grep:${p}:${pat}`)
+    const pat = typeof args.pattern === 'string' ? args.pattern.trim().slice(0, 128) : ''
+    const fp = normalizeRangePart(args.filePattern)
+    const offset = normalizeRangePart(args.offset)
+    const cs = normalizeRangePart(args.caseSensitive)
+    targets.push(`grep:${p}:${pat}:${fp}:${offset}:${cs}`)
   } else if (call.name === 'glob' || call.name === 'list_files') {
     const p = normalizeTargetPath(args.path ?? args.cwd) ?? '*'
-    const pat = typeof args.pattern === 'string' ? args.pattern.trim().slice(0, 64) : ''
-    targets.push(`${call.name}:${p}:${pat}`)
+    const pat = typeof args.pattern === 'string' ? args.pattern.trim().slice(0, 128) : ''
+    const extra = [
+      normalizeRangePart(args.recursive),
+      normalizeRangePart(args.offset),
+      normalizeRangePart(args.limit),
+      normalizeRangePart(args.countOnly),
+    ].join(':')
+    targets.push(`${call.name}:${p}:${pat}:${extra}`)
   } else if (call.name === 'codegraph') {
     const action = typeof args.action === 'string' ? args.action : ''
-    const query = typeof args.query === 'string' ? args.query.trim().slice(0, 64) : ''
-    targets.push(`codegraph:${action}:${query}`)
+    const p = normalizeTargetPath(args.path) ?? ''
+    const query = typeof args.query === 'string' ? args.query.trim().slice(0, 128) : ''
+    const nodeId = normalizeRangePart(args.nodeId)
+    const depth = normalizeRangePart(args.depth)
+    targets.push(`codegraph:${action}:${p}:${query}:${nodeId}:${depth}`)
   } else if (call.name === 'get_skill') {
     const skillName = typeof args.name === 'string' ? args.name.trim().toLowerCase() : ''
     const resource = typeof args.resource === 'string' ? args.resource.trim().toLowerCase() : ''
@@ -92,6 +137,7 @@ export class ReadonlyLoopGuard {
   private readonly warningThreshold: number
   private readonly breakThreshold: number
   private readonly targetCounts = new Map<string, number>()
+  private readonly targetFingerprints = new Map<string, string>()
   private readonlyStreak = 0
   private warned = false
 
@@ -100,7 +146,7 @@ export class ReadonlyLoopGuard {
     this.breakThreshold = options.breakThreshold ?? 12
   }
 
-  recordIteration(calls: LoopGuardToolCall[]): ReadonlyLoopStatus {
+  recordIteration(calls: LoopGuardToolCall[], results?: ToolResult[]): ReadonlyLoopStatus {
     if (!calls.length) return { action: 'ok' }
 
     const allReadonly = calls.every(call => READONLY_EXPLORATION_TOOLS.has(call.name))
@@ -112,10 +158,21 @@ export class ReadonlyLoopGuard {
     this.readonlyStreak += 1
     const repeatedTargets: string[] = []
     const seenInIteration = new Set<string>()
-    for (const call of calls) {
+    for (let index = 0; index < calls.length; index++) {
+      const call = calls[index]
+      const fp = results ? resultFingerprint(results[index]) : undefined
       for (const target of extractReadonlyTargets(call)) {
         if (seenInIteration.has(target)) continue
         seenInIteration.add(target)
+        const prevFp = this.targetFingerprints.get(target)
+        // If the same target returned different evidence (e.g. file changed on
+        // disk), treat it as fresh observation rather than a stagnant repeat.
+        if (fp !== undefined && prevFp !== undefined && fp !== prevFp) {
+          this.targetFingerprints.set(target, fp)
+          this.targetCounts.set(target, 1)
+          continue
+        }
+        if (fp !== undefined) this.targetFingerprints.set(target, fp)
         const nextCount = (this.targetCounts.get(target) ?? 0) + 1
         this.targetCounts.set(target, nextCount)
         if (nextCount >= 3) {
@@ -153,6 +210,7 @@ export class ReadonlyLoopGuard {
   reset(): void {
     this.readonlyStreak = 0
     this.targetCounts.clear()
+    this.targetFingerprints.clear()
     this.warned = false
   }
 }

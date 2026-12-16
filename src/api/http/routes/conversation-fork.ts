@@ -5,6 +5,7 @@ import type { FastifyInstance, FastifyRequest } from 'fastify'
 import type { ConversationHistory, Message } from '../../../core/agent-context/types.js'
 import type { FinalResult, FinalResultItem } from '../../../core/final-result.js'
 import { clearSecurityMode, getExplicitSecurityMode, setSecurityMode } from '../../../security/policy-engine.js'
+import { displayTurnOrigin } from '../../../storage/conversation/display-history.js'
 import { withHistoryLock } from '../../../storage/conversation/serialization.js'
 import { sessionMediaAssets } from '../../../storage/media-assets/index.js'
 import { peekMemoryDb, resolveMemoryDbPath } from '../../../storage/memory/db.js'
@@ -589,6 +590,12 @@ export async function registerConversationForkRoute(
           return next
         }
 
+        // Reserve peer IDs before any run or attachment can reference them.
+        for (const msg of prefixMessages) {
+          if (msg.id && displayTurnOrigin(msg) === 'peer') messageIdMap.set(msg.id, `peer:${randomUUID()}`)
+        }
+        const runByTurn = new Map(selectedRuns.map(run => [run.turnId, run.runId]))
+
         // Pre-populate run/turn/message IDs so cross-references (e.g. sourceImage, sourceAttachment) resolve deterministically.
         for (const run of selectedRuns) {
           mapRunId(run.runId)
@@ -669,6 +676,20 @@ export async function registerConversationForkRoute(
             if (cloned.metadata && typeof cloned.metadata === 'object') {
               const meta = cloned.metadata as Record<string, unknown>
               if (typeof meta.rootRunId === 'string') meta.rootRunId = mapRunId(meta.rootRunId)
+              const delivery = cloned.metadata.collaborationDelivery
+              if (cloned.id.startsWith('peer:') && delivery?.version === 1 && typeof delivery.rootRunId === 'string' && delivery.rootRunId) {
+                // Old forks remapped only the outer run; early deliveries lacked it entirely.
+                // Invocation and mailbox IDs identify the historical receipt, not the cloned run.
+                const turnId = msg.conversationId ?? msg.metadata?.turnId
+                const root = msg.metadata?.rootRunId ?? (typeof turnId === 'string' ? runByTurn.get(turnId) : undefined)
+                const mappedRoot = mapRunId(typeof root === 'string' ? root : delivery.rootRunId)
+                // Only move an existing root recipient; never manufacture one for legacy or conflicting receipts.
+                if (delivery.source === 'peer-agent' && delivery.recipientParticipantId === `root:${delivery.rootRunId}`) {
+                  delivery.recipientParticipantId = `root:${mappedRoot}`
+                }
+                meta.rootRunId = mappedRoot
+                delivery.rootRunId = mappedRoot
+              }
               if (typeof meta.runId === 'string') meta.runId = mapRunId(meta.runId)
               if (typeof meta.turnId === 'string') meta.turnId = mapTurnId(meta.turnId)
               if (typeof meta.attemptId === 'string') meta.attemptId = mapAttemptId(meta.attemptId)

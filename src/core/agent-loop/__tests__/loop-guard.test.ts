@@ -47,6 +47,43 @@ describe('ReadonlyLoopGuard & turn budget defaults', () => {
     expect(guard.recordIteration([{ name: 'list_skills', args: {} }]).action).toBe('ok')
     expect(guard.recordIteration([{ name: 'get_skill', args: { name: 'ui-ux-pro-max', resource: '' } }]).action).toBe('break')
   })
+
+  it('does not count distinct line ranges of the same file as repeats', () => {
+    const guard = new ReadonlyLoopGuard({ warningThreshold: 4, breakThreshold: 6 })
+    for (let i = 0; i < 15; i++) {
+      const start = i * 100 + 1
+      const end = start + 99
+      expect(
+        guard.recordIteration(
+          [{ name: 'read_file', args: { path: 'src/Composer.tsx', start_line: start, end_line: end } }],
+          [makeResult('succeeded', `chunk-${i}`)],
+        ).action,
+      ).toBe('ok')
+    }
+  })
+
+  it('resets repeat count when the same read target returns changed content', () => {
+    const guard = new ReadonlyLoopGuard({ warningThreshold: 3, breakThreshold: 5 })
+    for (let i = 0; i < 8; i++) {
+      expect(
+        guard.recordIteration(
+          [{ name: 'read_file', args: { path: 'src/Composer.tsx', start_line: 1, end_line: 100 } }],
+          [makeResult('succeeded', `version-${i}`)],
+        ).action,
+      ).toBe('ok')
+    }
+  })
+
+  it('still warns and breaks when the exact same range returns identical output repeatedly', () => {
+    const guard = new ReadonlyLoopGuard({ warningThreshold: 3, breakThreshold: 5 })
+    const call = [{ name: 'read_file', args: { path: 'src/Composer.tsx', start_line: 1, end_line: 100 } }]
+    const same = [makeResult('succeeded', 'unchanged-body')]
+    expect(guard.recordIteration(call, same).action).toBe('ok')
+    expect(guard.recordIteration(call, same).action).toBe('ok')
+    expect(guard.recordIteration(call, same).action).toBe('warn')
+    expect(guard.recordIteration(call, same).action).toBe('ok')
+    expect(guard.recordIteration(call, same).action).toBe('break')
+  })
 })
 
 function makeResult(status: 'succeeded' | 'failed', error?: string): ToolResult {

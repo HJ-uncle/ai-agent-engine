@@ -437,7 +437,7 @@ export class WorkspaceManager {
 
   /** Hold the selection through asynchronous side effects. CAS also guards
    * every actual dispatch against direct external state edits while awaiting. */
-  async withBindingLease<T>(ctx: CtxLike, expected: WorkspaceBindingSnapshot | undefined, action: (lease: WorkspaceBindingLease) => Promise<T>, waitMs = 0): Promise<T> {
+  async withBindingLease<T>(ctx: CtxLike, expected: WorkspaceBindingSnapshot | undefined, action: (lease: WorkspaceBindingLease) => Promise<T>, waitMs: number | { waitMs: number; leaseKind: 'in-process' } = 0): Promise<T> {
     this.assertContext(ctx)
     if (fs.existsSync(this.sessionLeaseFile(ctx)) || fs.existsSync(this.sessionLeaseFile(ctx) + '.recovery.lock')) {
       const current = this.getBindingSnapshot(ctx)
@@ -448,7 +448,10 @@ export class WorkspaceManager {
         commonDir => this.canAccessExternalGitCommonDir(ctx, commonDir, current.root)
       )
     }
-    const held = await acquireResourceLeaseAsync(this.sessionLeaseFile(ctx), 'workspace session', { tenantId: ctx.tenantId!, sessionId: ctx.sessionId! }, waitMs)
+    // Only pure file operations opt in: Git descendants need their own recovery proof.
+    const held = await acquireResourceLeaseAsync(this.sessionLeaseFile(ctx), 'workspace session',
+      { tenantId: ctx.tenantId!, sessionId: ctx.sessionId! }, typeof waitMs === 'number' ? waitMs : waitMs.waitMs,
+      typeof waitMs === 'number' ? undefined : { leaseKind: waitMs.leaseKind })
     try {
       const snapshot = this.getBindingSnapshot(ctx)
       if (expected && (expected.root !== snapshot.root || expected.epoch !== snapshot.epoch)) throw new Error('Workspace binding changed; refresh the task target before retrying')

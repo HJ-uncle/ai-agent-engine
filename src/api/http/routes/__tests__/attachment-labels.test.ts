@@ -1,5 +1,6 @@
 /** Model-input evidence: labels remain beside their actual image bytes, including
  * a missing middle image, and history keeps labels without copying file content. */
+import { createHash } from 'node:crypto'
 import { describe, expect, it, vi } from 'vitest'
 import type { AgentContext } from '../../../../core/agent-context/index.js'
 
@@ -8,11 +9,21 @@ vi.mock('node:fs', () => ({
   default: {
     constants: { O_RDONLY: 0, O_NOFOLLOW: 0, R_OK: 4 },
     existsSync: (path: string) => !path.includes('missing'),
-    readFileSync: (path: string) => Buffer.from(path),
+    readFileSync: (path: string) => {
+      if (!path.endsWith('.gif')) return Buffer.from(path)
+      const bytes = Buffer.alloc(Number(/(\d+)mb/.exec(path)?.[1] ?? 0) * 1024 * 1024 || 64)
+      bytes.write('GIF89a')
+      const edge = path.includes('large') ? 1600 : 16
+      bytes.writeUInt16LE(edge, 6)
+      bytes.writeUInt16LE(edge, 8)
+      bytes.write(path, 13)
+      return bytes
+    },
     lstatSync: (path: string) => {
       if (path.includes('missing')) throw Object.assign(new Error('ENOENT'), { code: 'ENOENT' })
       if (path.includes('oversized-12mb')) return { isFile: () => true, size: 12 * 1024 * 1024 }
       if (path.includes('huge-40mb')) return { isFile: () => true, size: 40 * 1024 * 1024 }
+      if (path.endsWith('.gif')) return { isFile: () => true, size: Number(/(\d+)mb/.exec(path)?.[1] ?? 0) * 1024 * 1024 || 64 }
       return { isFile: () => true, size: path.length }
     },
     accessSync: (path: string) => {
@@ -28,6 +39,78 @@ import { autoProcessAttachments } from '../attachment-auto-processor.js'
 import { attachmentHistoryMetadata } from '../../../../core/attachment-input.js'
 
 const context = { logger: { warn: vi.fn() } } as unknown as AgentContext
+
+describe('automatic initial vision input', () => {
+  const options = { isVisionModel: true, autoVisionInput: true, deferVisionImageInlining: true }
+  const process = (messageText: string, names: string[], reader = true, ctx = context) =>
+    autoProcessAttachments(ctx, messageText, messageText, names.map(name => ({ name })), {
+      ...options, messageText, deferVisionImageInlining: reader, hasImageGeneration: true,
+    })
+
+  it('keeps selected images in attachment order with their original labels, bytes and hashes', async () => {
+    const messageText = '比较第五张和图2的不同'
+    const result = await autoProcessAttachments(context, [
+      { type: 'text', text: messageText }, { type: 'workspace_image', name: 'b.gif' },
+      { type: 'workspace_file', name: 'e.gif' },
+    ], messageText, ['a.gif', 'notes.txt', 'b.gif', 'missing.gif', 'd.gif'].map(name => ({ name })), { ...options, messageText })
+    expect(result.initialVisionImages?.map(image => image.path)).toEqual(['b.gif', 'e.gif'])
+    expect(result.prompt).toEqual([
+      expect.objectContaining({ type: 'text' }), { type: 'text', text: '【图2（文件：b.gif）】' },
+      expect.objectContaining({ type: 'image_url' }), { type: 'text', text: '【图5（文件：e.gif）】' },
+      expect.objectContaining({ type: 'image_url' }), expect.objectContaining({ text: expect.stringContaining('图3（文件：missing.gif）') }),
+    ])
+    if (!Array.isArray(result.prompt)) throw new Error('expected native images')
+    const prompt = result.prompt
+    for (const [index, name] of ['b.gif', 'e.gif'].entries()) {
+      const bytes = Buffer.from(prompt[2 + 2 * index].image_url.url.split(',')[1], 'base64')
+      expect(bytes.toString('ascii', 13, 18)).toBe(name)
+      expect(result.initialVisionImages?.[index].expectedHash).toBe(`sha256:${createHash('sha256').update(bytes).digest('hex')}`)
+    }
+  })
+
+  it.each(['只复制图1到新目录', '不要看图，告诉我路径', '不要分析图片', '仅作为参考图生成一张海报', 'copy the image'])('keeps paths only for %s', async text => {
+    for (const reader of [true, false]) {
+      const result = await process(text, ['first.png'], reader)
+      expect(result.visionInlined).toBe(false)
+      expect(result.initialVisionImages).toBeUndefined()
+      expect(result.prompt).toContain('first.png')
+      expect(result.prompt).not.toContain('data:image/')
+    }
+  })
+
+  it('allows visual work before generation, and uses frozen labels rather than array offsets', async () => {
+    const messageText = '先分析图10，再生成图片'
+    const result = await autoProcessAttachments(context, messageText, messageText, [
+      { name: 'first.png', referenceLabel: '图1' }, { name: 'last.png', referenceLabel: '图10' },
+    ], { ...options, messageText, hasImageGeneration: true })
+    expect(result.initialVisionImages).toEqual([{ path: 'last.png', expectedHash: `sha256:${createHash('sha256').update('last.png').digest('hex')}` }])
+  })
+
+  it('limits reader-enabled input to four, 3 MiB, and 8192 visual tokens or 10% of context', async () => {
+    const count = await process('对比所有图片', ['1.gif', '2.gif', '3.gif', '4.gif', '5.gif'])
+    expect(count.initialVisionImages?.map(image => image.path)).toEqual(['1.gif', '2.gif', '3.gif', '4.gif'])
+    expect(count.prompt.at(-1)).toEqual(expect.objectContaining({ text: expect.stringContaining('read_file({ path: "5.gif" })') }))
+    const bytes = await process('看看', ['2mb.gif', 'other-2mb.gif', '1mb.gif'])
+    expect(bytes.initialVisionImages?.map(image => image.path)).toEqual(['2mb.gif', '1mb.gif'])
+    const tokens = await process('', ['large.gif', 'first.jpg', 'second.webp'])
+    expect(tokens.initialVisionImages?.map(image => image.path)).toEqual(['first.jpg'])
+    const small = { ...context, modelCaps: { contextWindow: 10_000 } } as AgentContext
+    expect((await process('看看', ['a.gif', 'b.gif'], true, small)).initialVisionImages?.map(image => image.path)).toEqual(['a.gif'])
+  })
+
+  it('preserves native input without a reader up to 9 MiB total, never recommending unavailable tools', async () => {
+    const result = await process('描述', ['large-5mb.gif', '5mb.gif', '4mb.gif', 'oversized-12mb.png'], false)
+    expect(result.initialVisionImages?.map(image => image.path)).toEqual(['large-5mb.gif', '4mb.gif'])
+    expect(result.prompt.at(-1)).toEqual(expect.objectContaining({ text: expect.stringContaining('超过聊天视觉单图 9 MiB') }))
+    expect(result.prompt.at(-1)).not.toEqual(expect.objectContaining({ text: expect.stringContaining('read_file') }))
+  })
+
+  it('does not activate automatic native vision on text-only models', async () => {
+    const result = await autoProcessAttachments(context, '', '', [{ name: 'first.png' }], { ...options, messageText: '', isVisionModel: false })
+    expect(result.prompt).toContain('text of first.png')
+    expect(result.initialVisionImages).toBeUndefined()
+  })
+})
 
 describe('attachment reference labels', () => {
   it('keeps image label and bytes adjacent without renumbering after a failed image', async () => {

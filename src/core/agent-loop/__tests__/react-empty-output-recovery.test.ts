@@ -4,6 +4,7 @@ import type { LLMAdapter, LLMAdapterOptions, LLMStreamChunk, LLMStreamDiagnostic
 import type { RunOutcome } from '../../subagent/types.js'
 import { RequestBudget } from '../../subagent/budget.js'
 import { AnthropicAdapter } from '../../llm-adapter/anthropic.js'
+import { decodeStreamChunk } from '../../stream-pipeline/stream-projection.js'
 import { ReActStrategy, type ReActOptions } from '../react.js'
 
 vi.mock('../../../storage/todo/index.js', () => ({ TodoStore: class { async list() { return [] } } }))
@@ -39,6 +40,27 @@ function fixture() {
   }
   return { ctx, llm, history, outcomes, run }
 }
+
+it('forwards backoff without closing the run or replaying tools, then reports exhaustion once', async () => {
+  const f = fixture()
+  let calls = 0
+  f.llm.stream = async function* () {
+    if (++calls === 1) { yield tool(); return }
+    for (const capacityRetry of [1, 2, 3] as const) yield { capacityRetry, done: false }
+    throw Object.assign(new Error('capacity_exceeded'), { code: 'CAPACITY_RETRIES_EXHAUSTED' })
+  }
+  const progress: number[] = []
+  await f.run({}, frame => {
+    const attempt = decodeStreamChunk(frame)?.capacityRetry
+    if (typeof attempt === 'number') {
+      progress.push(attempt)
+      expect(f.outcomes).toHaveLength(0)
+    }
+  })
+  expect(progress).toEqual([1, 2, 3])
+  expect(f.ctx.tools.execute).toHaveBeenCalledTimes(1)
+  expect(f.outcomes).toMatchObject([{ status: 'failed', error: { code: 'CAPACITY_RETRIES_EXHAUSTED', message: 'capacity_exceeded' } }])
+})
 
 describe('one empty terminal response recovery', () => {
   it('continues the same root from completed tool evidence without replaying the write', async () => {

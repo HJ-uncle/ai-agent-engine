@@ -316,11 +316,14 @@ export interface ConversationDisplayOptions {
   groupRootFollowups?: boolean
 }
 
+export type ConversationDisplayTurnOrigin = 'human' | 'peer' | 'system'
+
 export interface ConversationDisplayTurn {
   userMessageId: string
   conversationId?: string
   preview: string
   createdAt?: number
+  origin?: ConversationDisplayTurnOrigin
 }
 
 export interface ConversationDisplayHistory {

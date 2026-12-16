@@ -55,6 +55,25 @@ describe('command environment projection', () => {
     expect(Object.keys(source)).toHaveLength(3)
   })
 
+  it('strips internal engine runtime env vars even in full access', () => {
+    const source = {
+      HOME: 'original-home',
+      AETHER_ASSOCIATED_DB: 'C:\\live\\associations.db',
+      aether_global_dir: 'C:\\live\\.aether',
+      DATA_DIR: 'C:\\live\\agent.db',
+      AETHER_DESKTOP_OWNED: '1',
+      AETHER_INSTANCE_TOKEN: 'secret-token',
+      ENCRYPTION_KEY: 'secret-key',
+      USER_CUSTOM_VAR: 'keep-me',
+    }
+    expect(createCommandEnvironment('full-access', 'C:\\project', source, 'win32')).toEqual({
+      HOME: 'original-home',
+      USER_CUSTOM_VAR: 'keep-me',
+      PYTHON_MANAGER_AUTOMATIC_INSTALL: 'false',
+    })
+    expect(source.AETHER_ASSOCIATED_DB).toBe('C:\\live\\associations.db')
+  })
+
   it('leaves the non-Windows restricted projection and full-access inheritance unchanged', () => {
     const source = { PATH: '/usr/bin', HOME: '/user', LOCALAPPDATA: 'irrelevant', PRIVATE_VALUE: 'private-sentinel' }
     expect(createCommandEnvironment('standard', '/project', source, 'linux')).toEqual({ HOME: '/project', PATH: '/usr/bin' })

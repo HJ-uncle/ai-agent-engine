@@ -134,9 +134,28 @@ it('keeps attachment data out of index previews and reports SQLite-imported miss
   Object.assign(summary.payload, { metadata: { isCompactSummary: true } })
   write([summary, row('image-user', 'user', 2, [{ type: 'text', text: '请检查这张图' }, { type: 'image_url', image_url: { url: 'data:image/png;base64,' + 'A'.repeat(100000) } }])])
   const result = await new JSONLConversationHistory().getDisplayHistory(scope)
-  expect(result.turns).toEqual([{ userMessageId: 'image-user', conversationId: 'image-user', preview: '请检查这张图', createdAt: 2 }])
+  expect(result.turns).toEqual([{ userMessageId: 'image-user', conversationId: 'image-user', preview: '请检查这张图', createdAt: 2, origin: 'human' }])
   expect(result.completeness).toBe('sqlite_compacted')
   expect(result.messages.map(message => message.id)).toEqual(['image-user'])
+})
+
+it('classifies peer-agent deliveries separately from human turns in display index', async () => {
+  const peerStructured = row('peer-structured', 'user', 2, '内部协作投递')
+  Object.assign(peerStructured.payload, {
+    metadata: { collaborationDelivery: { version: 1, source: 'peer-agent', kind: 'peer_message', messageId: 'm1' } }
+  })
+  const peerEnvelope = row('peer:legacy-1', 'user', 3, '[对等 Agent 消息]\n{"sender":"child:1","messageId":"m2"}\n\n收到')
+  write([
+    row('human-1', 'user', 1, '真实提问'),
+    peerStructured,
+    peerEnvelope
+  ])
+  const result = await new JSONLConversationHistory().getDisplayHistory(scope)
+  expect(result.turns.map(turn => [turn.userMessageId, turn.origin])).toEqual([
+    ['human-1', 'human'],
+    ['peer-structured', 'peer'],
+    ['peer:legacy-1', 'peer']
+  ])
 })
 
 it('tracks SQLite mutations durably while disclosing compaction loss', async () => {

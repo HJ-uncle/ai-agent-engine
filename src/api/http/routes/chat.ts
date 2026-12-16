@@ -1605,7 +1605,7 @@ export async function chatRoutes(fastify: FastifyInstance, options: ChatRouteOpt
     // 白白烧掉大量 token 却始终无法自证。
     //
     // 因此这里根据模型真实视觉能力给出**互斥**的两句话，绝不两头都说：
-    //   - 视觉模型 → 明确告知「已内嵌，禁止再用读图工具」，并明确「不要怀疑自己能否看到」
+    //   - 视觉模型按实际图片块判断，路径和延迟标记不能作为视觉证据。
     //   - 非视觉模型 → 明确告知「你无法直接看图」，只依据实际提供的文字与描述，
     //                 并**明确封死**「自己动手解码图片」这条死路
     const hasGenerateImage = registry.has('generate_image')
@@ -1614,8 +1614,8 @@ export async function chatRoutes(fastify: FastifyInstance, options: ChatRouteOpt
       ? registry.has('read_file') ? 'with-reader' : 'without-reader' : undefined
     const visionCapabilityNote = modelCaps.vision === true
       ? deferVisionImageInlining
-        ? `\n本机当前模型具备视觉能力：为避免多轮请求体超限，附件图片默认仅提供工作区路径而不直接内嵌像素。**你确实能够看到图片内容**——需要查看画面时，请直接调用 \`read_file\` 读取对应路径的无损原图（读完后旧轮次图片像素会自动从后续请求中卸载，需要再看时可再次调用 \`read_file\`）。`
-        : `\n本机当前模型具备视觉能力：以上图片已内嵌到消息中，**你确实能够看到图片内容**。请直接基于看到的画面作答，不要怀疑自己的视觉能力，也不要再调用 \`read_file\` / \`smart_read\` 等工具重复读取。`
+        ? `\n本机当前模型具备视觉能力：为避免多轮请求体超限，必要图片会在预算内随首次请求发送。直接分析收到的图片块，不要重复读取；只有路径不代表看到了图片。未送达且确需查看时用 \`read_file\` 按需读取。若还要继续查代码或使用工具，请在当前回复中简要保留与任务相关的视觉事实和待确认项。旧图像素卸载后优先复用已有结论，不因切换工具反复看图。仅在图片尚未送达、缺少新细节、内容变化或用户要求复核时再读。`
+        : `\n本机当前模型具备视觉能力：请直接分析实际收到的图片块。只有路径或未送达的图片不能作为视觉证据，请明确说明缺少的内容。`
       : `\n当前模型不具备视觉能力，附件像素不会进入你的上下文。如有提取的文字或描述，只依据实际提供的内容作答，不要猜测画面或自行解码图片。`
 
     // ── Thinking Mode 注入：根据能力 + 模型族 决定具体 thinking 参数 ────────
@@ -2089,6 +2089,7 @@ export async function chatRoutes(fastify: FastifyInstance, options: ChatRouteOpt
         // 视觉能力来自统一注册表（已在前面解析过）
         const isVisionModel = modelCaps.vision === true
 
+        let initialVisionImages: Array<{ path: string; expectedHash: string }> | undefined
         let prompt: string | any[] | null = toolResponse || continuation ? null : messageText || null
 
         if (!toolResponse && !continuation) {
@@ -2097,10 +2098,12 @@ export async function chatRoutes(fastify: FastifyInstance, options: ChatRouteOpt
             messageText,
             isVisionModel,
             deferVisionImageInlining,
+            autoVisionInput: isVisionModel,
             hasImageGeneration: hasGenerateImage,
             imageEditing,
           })
           prompt = result.prompt
+          initialVisionImages = result.initialVisionImages
           // 记录「图片是否真的进了多模态上下文」，便于线上排查视觉相关死循环
           if (attachments && attachments.length > 0) {
             reqLogger.info(
@@ -2149,6 +2152,7 @@ export async function chatRoutes(fastify: FastifyInstance, options: ChatRouteOpt
           thinkingConfig: finalThinkingConfig,
           responseThinkingField: finalResponseThinkingField,
           reasoningEffort: ctx.resolvedModel.reasoningEffort,
+          initialVisionImages,
           displayContent: admittedInputContent ?? (keyedAdmission ? keyedAdmission.userContent : message || null),
           metadata: { ...requestedMetadata,
             attachments: attachments?.map(attachmentHistoryMetadata),

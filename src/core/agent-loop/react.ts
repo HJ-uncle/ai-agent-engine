@@ -1,3 +1,4 @@
+import { VisualContext } from './visual-context.js'
 import { deliveredImageScope, deliverImageAfterTextInterruption, isInterruptedImageCloseout } from '../image-generation/interrupted-answer.js'
 import { appendRunHistory } from './append-run-history.js'
 import { inspectionFailure } from '../llm-adapter/data-inspection.js'
@@ -255,6 +256,7 @@ export interface ReActOptions {
    * 与 input（LLM prompt）分离：LLM 看到文本化的 prompt，DB/UI 保留原始格式。
    */
   displayContent?: string | any[] | null
+  initialVisionImages?: Array<{ path: string; expectedHash: string }>
   /**
    * 业务元数据（可选）
    * 随 user 消息存入历史 DB。
@@ -336,7 +338,8 @@ function formatPayloadTooLargeMessage(stats: RequestImageStats): string {
 }
 
 /** Read the complete active history so backend windows cannot hide system constraints. */
-async function requestHistory(ctx: AgentContext, recoveryToolInRequest: boolean, projectCompletedWrites = false): Promise<ReadonlyHistoryProjection & { emptyRecoveryUsed: boolean }> {
+type VisualRun = AgentContext & { visual?: VisualContext }
+async function requestHistory(ctx: VisualRun, recoveryToolInRequest: boolean, projectCompletedWrites = false): Promise<ReadonlyHistoryProjection & { emptyRecoveryUsed: boolean }> {
   const sqlite = ctx.sqliteDelivery ? await readSQLiteReActHistory(ctx.sqliteDelivery, ctx)
     : ctx.jsonlDelivery ? await readJSONLReActHistory(ctx.jsonlDelivery, ctx)
       : await readAuthenticatedSQLiteHistory(ctx.history, ctx) ?? await readAuthenticatedJSONLHistory(ctx.history, ctx)
@@ -370,6 +373,8 @@ async function requestHistory(ctx: AgentContext, recoveryToolInRequest: boolean,
   const modelMessages = projectHistoricalImages(
     writes.messages.map(message => projectModelMessage(message, searchHistoryAvailable)),
     {
+      visual: ctx.visual,
+      retentionWindow: ctx.modelCaps?.vision === true ? effectiveContextWindow(ctx.modelCaps.contextWindow, ctx.tokenBudget) : 0,
       forceUnloadToolCallIds: rejectedAnchors.toolCallIds,
       forceUnloadMessageIds: rejectedAnchors.messageIds,
     },
@@ -571,7 +576,7 @@ export class ReActStrategy implements LoopStrategy {
   }
 
   /** Settle one invocation without letting storage/observer failure skip siblings. */
-  private async *settleTool(item: RegisteredToolCall, rawResult: ToolResult, ctx: AgentContext): AsyncGenerator<string, { tokens: number; failedToPersist: boolean }> {
+  private async *settleTool(item: RegisteredToolCall, rawResult: ToolResult, ctx: VisualRun): AsyncGenerator<string, { tokens: number; failedToPersist: boolean }> {
     let result = normalizeToolResult(rawResult)
     const { call, messageId } = item
     const internalPlan = isTaskPlanControl(call.name)
@@ -633,6 +638,7 @@ export class ReActStrategy implements LoopStrategy {
         const evidence = captureFileBatchEvidence(result, { id: resultMessageId, toolCallId: call.id })
         if (evidence) metadata[TOOL_FILE_BATCH_EVIDENCE_KEY] = evidence
       }
+      if (result.success && modelImage && vision) ctx.visual?.recordRead(resultMessageId, modelImage.fileVersion)
       if (ctx.tools.supportsScreenshotEvidence?.(call.name) === true) {
         const evidence = captureScreenshotEvidence(result, { id: resultMessageId, toolCallId: call.id })
         if (evidence) metadata[TOOL_SCREENSHOT_EVIDENCE_KEY] = evidence
@@ -728,7 +734,8 @@ export class ReActStrategy implements LoopStrategy {
   async *run(input: string | any[] | null, ctx: AgentContext): AsyncIterable<string> {
     let outcome: RunOutcome | undefined
     const observer = ctx.runObserver
-    const runCtx: AgentContext = { ...ctx, runObserver: {
+    const visual = new VisualContext()
+    const runCtx: VisualRun = { ...ctx, visual, runObserver: {
       ...observer,
       onOutcome: async (value) => { outcome = value; await observer?.onOutcome?.(value) },
     } }
@@ -744,6 +751,8 @@ export class ReActStrategy implements LoopStrategy {
         stopReason: ctx.signal?.aborted ? 'cancelled' : 'runtime_error', error: { retryable: false, code: 'RUNTIME_ERROR', message } })
       if (!ctx.signal?.aborted) yield '\n\n[Error: ' + message + ']'
     } finally {
+      const metrics = visual.metrics()
+      if (metrics) ctx.logger.debug?.(metrics, 'Task image delivery')
       if (!outcome) await runCtx.runObserver?.onOutcome?.({
         status: ctx.signal?.aborted ? 'cancelled' : 'failed',
         stopReason: ctx.signal?.aborted ? 'cancelled' : 'incomplete',
@@ -760,7 +769,7 @@ export class ReActStrategy implements LoopStrategy {
     }
   }
 
-  private async *runInternal(input: string | any[] | null, ctx: AgentContext): AsyncIterable<string> {
+  private async *runInternal(input: string | any[] | null, ctx: VisualRun): AsyncIterable<string> {
     if (ctx.executionContinuation && input !== null) throw new Error('EXECUTION_CONTINUATION_REQUIRES_RETAINED_INPUT')
     const unboundedCode = this.options.unboundedCode === true || ctx.toolProfile === 'code'
     // 迭代上限决策顺序（与 agent-context/factory.ts 的 tokenBudget 规则对齐）：
@@ -781,6 +790,7 @@ export class ReActStrategy implements LoopStrategy {
     const readonlyLoopGuard = new ReadonlyLoopGuard()
     const consecutiveFailureGuard = new ConsecutiveFailureGuard()
     let pendingReadonlyLoopWarning: string | undefined
+    let pendingReadonlyLoopBreakMessage: string | undefined
     let pendingFailureLoopWarning: string | undefined
 
     // User questions are interactions, not a work budget.
@@ -800,12 +810,16 @@ export class ReActStrategy implements LoopStrategy {
         content: historyContent,
         ...(input !== historyContent ? { modelInputContent: input } : {}),
         createdAt: Date.now(),
-        tokens: estimateTokens(input),
+        tokens: Array.isArray(input) ? estimateModelMessageTokens({ role: 'user', content: input }) : estimateTokens(input),
         ...(conversationId ? { conversationId } : {}),
-        metadata: { ...this.options.metadata, rootRunId: ctx.rootRunId, turnId: ctx.turnId },
+        metadata: { ...this.options.metadata, rootRunId: ctx.rootRunId, turnId: ctx.turnId,
+          ...(this.options.initialVisionImages?.length ? { initialVisionInput: true } : {}) },
       }
       const savedUserMsgId = await appendRunHistory(userMessage, ctx) ?? userMessage.id
       currentTurnUserMessageId = savedUserMsgId
+      if (savedUserMsgId && this.options.initialVisionImages?.length) {
+        ctx.visual?.registerInitial(savedUserMsgId, this.options.initialVisionImages)
+      }
       if (ctx.sqliteDelivery) await bindSQLiteReActBoundary(ctx.sqliteDelivery, ctx, savedUserMsgId, userMessage.content)
       else if (ctx.jsonlDelivery) await bindJSONLReActBoundary(ctx.jsonlDelivery, ctx, savedUserMsgId, userMessage.content)
       // ★ 把后端 message_id 回传给前端，前端用它做删除/重发的准确定位
@@ -1011,12 +1025,14 @@ export class ReActStrategy implements LoopStrategy {
       // A restarted or compacted restricted Agent may have no todo_list. Its
       // session's durable plan is control state, so restore it before each
       // request instead of relying on old model text or a parent's plan.
-      const loopWarnings = [pendingReadonlyLoopWarning, pendingFailureLoopWarning].filter(Boolean)
-      const loopWarningPrompt = loopWarnings.length ? `\n\n${loopWarnings.join('\n\n')}` : ''
+      // Keep transient loop/visual warnings out of baseSystemPrompt so the
+      // static system prefix stays invariant for KV prefix caching; deliver them
+      // via steeringExtras in the trailing requestContext message instead.
+      const loopWarnings = [pendingReadonlyLoopWarning, pendingFailureLoopWarning, ctx.visual?.reminder()].filter(Boolean)
       pendingReadonlyLoopWarning = undefined
       pendingFailureLoopWarning = undefined
-      const injectedPlanPrompt = (planEnabled && !this.options.systemPrompt?.includes(TASK_PLAN_EXECUTION_PROMPT)
-        ? TASK_PLAN_EXECUTION_PROMPT : '') + loopWarningPrompt
+      const injectedPlanPrompt = planEnabled && !this.options.systemPrompt?.includes(TASK_PLAN_EXECUTION_PROMPT)
+        ? TASK_PLAN_EXECUTION_PROMPT : ''
       let planContext = ''
       if (planEnabled && typeof todoStore.getPlan === 'function') {
         try {
@@ -1093,6 +1109,7 @@ export class ReActStrategy implements LoopStrategy {
         steeringExtras = [
           ctx.executionContinuation ? EXECUTION_CONTINUATION_PROMPT : undefined,
           deliveryPrompt, recoveryPrompt, workflowReviewPrompt, readonlyHistoryNotice(readonlyHistoryPairs),
+          ...loopWarnings,
           childReview.pending ? CHILD_RESULT_REVIEW_PROMPT : undefined,
           delegationCorrectionUsed && this.options.hasPendingDelegations?.()
             ? '用户已选择的协作者尚未分工，不能直接宣称完成。现在用 collaborator_dispatch 为全部选择提交互不重复的具体任务，再收取并验收结果；不要让用户重复确认。' : undefined,
@@ -1369,20 +1386,25 @@ export class ReActStrategy implements LoopStrategy {
         return
       }
 
-      let finalizationReason: 'budget' | 'max_steps' | undefined
+      let finalizationReason: 'budget' | 'max_steps' | 'readonly_loop' | undefined
       let systemPrompt = baseSystemPrompt
       let requestInputTokenEstimate = estimateRequestInput(messages, systemPrompt, effectiveTools, requestContext)
       // One more exploration request must leave enough for a summary, including likely tool-result growth.
       const summaryReserve = unboundedCode ? 0 : estimateRequestInput(messages, systemPrompt, [], requestContext) + 4096 + 8192
       ctx.finalizationReserveTokens = unboundedCode ? 0 : summaryReserve + 8192
-      if (!unboundedCode && ctx.requestBudget && !ctx.requestBudget.canAfford(requestInputTokenEstimate + outputReservation + summaryReserve)) {
+      if (pendingReadonlyLoopBreakMessage) {
+        finalizationReason = 'readonly_loop'
+      } else if (!unboundedCode && ctx.requestBudget && !ctx.requestBudget.canAfford(requestInputTokenEstimate + outputReservation + summaryReserve)) {
         finalizationReason = 'budget'
       } else if (this.options.finalizeOnLimit && iteration > 0 && iteration === maxIterations - 1) {
         finalizationReason = 'max_steps'
       }
-      const finalizationNotice = finalizationReason === 'budget'
-        ? '已接近本次任务的引擎本地累计用量上限，停止探索并交回已有证据；尚未完成全部核实。'
-        : '已达到本次子任务的探索步数上限，停止探索并交回已有证据；尚未完成全部核实。'
+      const finalizationNotice = finalizationReason === 'readonly_loop'
+        ? pendingReadonlyLoopBreakMessage!
+        : finalizationReason === 'budget'
+          ? '已接近本次任务的引擎本地累计用量上限，停止探索并交回已有证据；尚未完成全部核实。'
+          : '已达到本次子任务的探索步数上限，停止探索并交回已有证据；尚未完成全部核实。'
+      pendingReadonlyLoopBreakMessage = undefined
       if (finalizationReason) messages = restoreCompletedWriteHistory(messages).map(message => projectModelMessage(message, false))
       const recordedEvidence = finalizationReason ? partialEvidence(messages) : ''
       if (finalizationReason) {
@@ -1664,6 +1686,11 @@ export class ReActStrategy implements LoopStrategy {
         } as LLMAdapterOptions & { signal?: AbortSignal })
 
         for await (const chunk of stream) {
+          // Backoff is not output or usage and must not count as partial completion.
+          if (chunk.capacityRetry !== undefined) {
+            if (!ctx.signal?.aborted) yield `\x00__capacity_retry__${chunk.capacityRetry}`
+            continue
+          }
           // Non-provider/test adapters may omit physical attempt events.
           recordModelDispatch()
           if (ctx.signal?.aborted) throw Object.assign(new Error('Model request cancelled'), { name: 'AbortError' })
@@ -1782,6 +1809,9 @@ export class ReActStrategy implements LoopStrategy {
         if (response.toolCalls.length > 0 && response.finishReason !== 'length' && response.finishReason !== 'error') {
           response.finishReason = 'tool_calls'
         }
+        if (receivedTerminalChunk && response.finishReason !== 'error' && !ctx.signal?.aborted && ctx.modelCaps?.vision !== false) {
+          ctx.visual?.finish(messages, 'success')
+        }
         streamCompleted = true
       } catch (err: any) {
         if (err instanceof RequestHistoryChangedError && !providerAttemptStarted && streamChunkCount === 0
@@ -1820,6 +1850,7 @@ export class ReActStrategy implements LoopStrategy {
             contextWindow: Number.isFinite(err?.contextWindow) ? Math.floor(err.contextWindow) : effectiveBudget,
           } : undefined
         const payloadTooLarge = failureReason === 'provider_error' && !refusal && !contextWindowExceeded && isPayloadTooLargeError(err)
+        if (payloadTooLarge) ctx.visual?.finish(messages, 'rejected_413')
         const requestImageStats = payloadTooLarge ? collectRequestImageStats(messages) : undefined
         const payloadTooLargeMessage = payloadTooLarge && requestImageStats
           ? formatPayloadTooLargeMessage(requestImageStats)
@@ -1886,6 +1917,10 @@ export class ReActStrategy implements LoopStrategy {
             await ctx.runObserver?.onOutcome?.({ status: 'failed', stopReason: 'provider_error', partialOutput,
               error: { code: refusal.code, message: refusal.message, retryable: false } })
             failureNotice = '\n\n' + refusal.message
+          } else if (err?.code === 'CAPACITY_RETRIES_EXHAUSTED') {
+            await ctx.runObserver?.onOutcome?.({ status: 'failed', stopReason: 'provider_error', partialOutput,
+              error: { code: err.code, message: err.message, retryable: false } })
+            failureNotice = '\n\n当前模型服务容量不足，已自动重试 3 次，请稍后重试或切换模型。'
           } else if (payloadTooLargeMessage) {
             ctx.logger.warn({ err, imageCount: requestImageStats?.totalImages ?? 0, totalBase64Chars: requestImageStats?.totalBase64Chars ?? 0 }, 'Provider rejected oversized request payload (HTTP 413)')
             await ctx.runObserver?.onOutcome?.({ status: 'failed', stopReason: 'provider_error', partialOutput,
@@ -1941,9 +1976,13 @@ export class ReActStrategy implements LoopStrategy {
     // A provider may ignore the empty tool list. Never execute new work during the reserved summary.
     if (finalizationReason && response.toolCalls.length > 0) {
       const evidence = emittedOutput || recordedEvidence || partialEvidence(messages)
-      await persistPartial('failed', finalizationReason)
-      await ctx.runObserver?.onOutcome?.({ status: 'failed', stopReason: finalizationReason, partialOutput: evidence,
-        error: { code: finalizationReason === 'budget' ? 'TOKEN_BUDGET_EXCEEDED' : 'MAX_STEPS', message: finalizationNotice, retryable: false } })
+      const stopReason = finalizationReason === 'readonly_loop' ? 'repeated_failure' : finalizationReason
+      const errorCode = finalizationReason === 'readonly_loop'
+        ? 'REPEATED_READONLY_LOOP'
+        : finalizationReason === 'budget' ? 'TOKEN_BUDGET_EXCEEDED' : 'MAX_STEPS'
+      await persistPartial('failed', stopReason)
+      await ctx.runObserver?.onOutcome?.({ status: 'failed', stopReason, partialOutput: evidence,
+        error: { code: errorCode, message: finalizationNotice, retryable: false } })
       if (!response.content && !emittedOutput) yield evidence
       return
     }
@@ -2240,6 +2279,7 @@ export class ReActStrategy implements LoopStrategy {
         deferredTextPrefix = ''
         const calls = response.toolCalls as ParsedToolCall[]
         lastUsedToolNames = new Set(calls.map(call => call.name))
+        ctx.visual?.afterTools(lastUsedToolNames, response.content || '')
         const registered: RegisteredToolCall[] = []
         try {
         for (let index = 0; index < calls.length; index++) {
@@ -2347,12 +2387,18 @@ export class ReActStrategy implements LoopStrategy {
         const guardStatus = readonlyLoopGuard.recordIteration(calls.map(call => ({
           name: call.name,
           args: typeof call.args === 'string' ? (() => { try { return JSON.parse(call.args) } catch { return undefined } })() : (call.args as Record<string, unknown> | undefined),
-        })))
+        })), batch.results)
         if (guardStatus.action === 'warn') {
           ctx.logger.warn({ iteration, streak: guardStatus.streak, repeatedTargets: guardStatus.repeatedTargets }, 'Readonly loop warning injected')
           pendingReadonlyLoopWarning = guardStatus.prompt
         } else if (guardStatus.action === 'break') {
           ctx.logger.warn({ iteration, streak: guardStatus.streak, repeatedTargets: guardStatus.repeatedTargets }, 'Readonly loop circuit breaker triggered')
+          if (iteration < maxIterations - 1) {
+            // Soft-land into a tool-free finalization turn so gathered evidence
+            // is synthesized instead of discarded.
+            pendingReadonlyLoopBreakMessage = guardStatus.message
+            continue
+          }
           await ctx.runObserver?.onOutcome?.({ status: 'failed', stopReason: 'repeated_failure', partialOutput: emittedOutput || undefined,
             error: { retryable: false, code: 'REPEATED_READONLY_LOOP', message: guardStatus.message } })
           yield `\n\n[${guardStatus.message}]`
@@ -2499,8 +2545,18 @@ export class ReActStrategy implements LoopStrategy {
       await appendRunHistory(finalMsg, ctx)
       yield `\x00__assistant_msg_id__${messageId}`
       await ctx.runObserver?.onOutcome?.(ctx.signal?.aborted ? { status: 'cancelled', stopReason: 'cancelled' }
-        : finalizationReason ? { status: 'failed', stopReason: finalizationReason, partialOutput: emittedOutput,
-          error: { code: finalizationReason === 'budget' ? 'TOKEN_BUDGET_EXCEEDED' : 'MAX_STEPS', message: finalizationNotice, retryable: false } }
+        : finalizationReason ? {
+          status: 'failed',
+          stopReason: finalizationReason === 'readonly_loop' ? 'repeated_failure' : finalizationReason,
+          partialOutput: emittedOutput,
+          error: {
+            code: finalizationReason === 'readonly_loop'
+              ? 'REPEATED_READONLY_LOOP'
+              : finalizationReason === 'budget' ? 'TOKEN_BUDGET_EXCEEDED' : 'MAX_STEPS',
+            message: finalizationNotice,
+            retryable: false,
+          },
+        }
         : { status: 'succeeded', output: answeredAfterCollaboration ? finalTextPrefix + (response.content || '') : emittedOutput,
           finalOutput: finalTextPrefix + (response.content || ''), stopReason: 'completed' })
 

@@ -8,6 +8,7 @@ import { attachmentDescription, type ChatAttachmentInput } from '../../../core/a
 import { isSupportedImageAttachment } from '../../../core/image-generation/references.js'
 import { MAX_IMAGE_REFERENCE_BYTES } from '../../../core/image-generation/client.js'
 import { MAX_NATIVE_IMAGE_BYTES } from '../../../core/utils/multimodal-context.js'
+import { VisualInput } from './visual-input.js'
 
 interface ImageUrlPart {
   type: 'image_url'
@@ -30,7 +31,7 @@ interface FileHandler {
   /** Return true if this handler should process the file */
   match: (fileName: string) => boolean
   /** Process the file in the workspace; return processed content (or null to skip) */
-  process: (ctx: AgentContext, fileName: string, opts: AutoProcessOptions, attachment?: ChatAttachmentInput) => Promise<{
+  process: (ctx: AgentContext, fileName: string, opts: AutoProcessOptions, attachment?: ChatAttachmentInput, visual?: VisualInput) => Promise<{
     text?: string
     imageParts?: ImageUrlPart[]
   } | null>
@@ -41,7 +42,9 @@ export interface AutoProcessOptions {
   messageText: string
   /** Whether the current LLM supports vision natively */
   isVisionModel: boolean
-  /** Defer inlining image pixels when the vision model can read the original file on demand via read_file. */
+  /** Opt into turn-local pixel selection and budgets. Omitted preserves legacy behavior. */
+  autoVisionInput?: boolean
+  /** An allowed read_file is available; without autoVisionInput defer all images. */
   deferVisionImageInlining?: boolean
   /** Whether generate_image is available in this request for direct path-based reference binding. */
   hasImageGeneration?: boolean
@@ -65,6 +68,7 @@ export interface AutoProcessResult {
    * 在非视觉模型上就与实际（走 OCR / 纯文本）矛盾。
    */
   visionInlined: boolean
+  initialVisionImages?: Array<{ path: string; expectedHash: string; precision?: 'original' | 'high' | 'standard' | 'overview' }>
 }
 
 // ── Built-in handlers ──────────────────────────────────────────────────
@@ -74,7 +78,7 @@ const imageHandler: FileHandler = {
     const ext = path.extname(fileName).toLowerCase()
     return ext in MIME_MAP
   },
-  process: async (ctx, fileName, opts, attachment) => {
+  process: async (ctx, fileName, opts, attachment, visual) => {
     const safePath = workspaceManager.resolveSafePath(ctx, fileName)
     if (!fs.existsSync(safePath)) return null
 
@@ -82,15 +86,19 @@ const imageHandler: FileHandler = {
     const mime = MIME_MAP[ext] || 'image/png'
 
     if (opts.isVisionModel) {
-      if (opts.deferVisionImageInlining) {
+      if (opts.deferVisionImageInlining || visual) {
         try {
           const st = fs.lstatSync(safePath)
           if (!st.isFile()) return null
           fs.accessSync(safePath, fs.constants.R_OK)
           const sizeLabel = st.size > 0 ? `，大小 ${st.size} 字节` : ''
           const canBindToImageGen = Boolean(opts.hasImageGeneration) && isSupportedImageAttachment(attachment ?? { name: fileName, type: mime })
+          if (visual && st.size <= 0) return null
           if (st.size > MAX_NATIVE_IMAGE_BYTES) {
             const sizeMiB = (st.size / (1024 * 1024)).toFixed(1)
+            if (!opts.deferVisionImageInlining) return {
+              text: `图片附件（路径：${fileName}，类型：${mime}，约 ${sizeMiB} MiB）超过聊天视觉单图 9 MiB 上限，未内嵌原图像素以避免请求体超限（未做压缩）。请告知用户原因，或换用更小/裁剪后的图片。`,
+            }
             const imageGenHint = canBindToImageGen
               ? st.size <= MAX_IMAGE_REFERENCE_BYTES
                 ? '若仅需将其作为生图底图/参考图，该图未超过生图 32 MiB 上限，可直接调用 generate_image（本轮附件默认自动附带；后续轮次或连续多帧需持续固定引用时，在 referencePaths 中传入此路径），无需先读图。'
@@ -103,6 +111,30 @@ const imageHandler: FileHandler = {
           const generateHint = canBindToImageGen
             ? '若仅需将其作为生图底图/参考图，可直接调用 generate_image（本轮附件默认自动附带；后续轮次或连续多帧需持续固定引用时，在 referencePaths 中传入此路径），无需先读图。'
             : ''
+          if (visual) {
+            const reference = canBindToImageGen && !!attachment && attachment.content === undefined && attachment.encoding === undefined
+            const wanted = visual.wantsPixels(attachment?.referenceLabel ?? '', reference)
+            if (wanted) {
+              const buffer = fs.readFileSync(safePath)
+              if (!buffer.length) return null
+              const prepared = await visual.admitPrepared(fileName, mime, buffer)
+              if (prepared) {
+                const variantNote = prepared.isAnalysisVariant
+                  ? `（当前为临时分析图 ${prepared.width}×${prepared.height}，原图未改动；如需像素级核对可调用 read_file({ path: ${JSON.stringify(fileName)} }) 查看原图。）`
+                  : ''
+                return {
+                  imageParts: [{ type: 'image_url', image_url: { url: `data:${prepared.mime};base64,${prepared.buffer.toString('base64')}` } }],
+                  ...(variantNote ? { text: variantNote } : {}),
+                }
+              }
+            }
+            const reason = wanted ? '超过本轮图片输入预算' : '本轮无需直接查看该图'
+            const readHint = wanted && opts.deferVisionImageInlining
+              ? `需要查看时可调用 read_file({ path: ${JSON.stringify(fileName)} }) 按需读取。` : ''
+            return {
+              text: `图片附件已就绪（路径：${fileName}，类型：${mime}${sizeLabel}）。${reason}，未内嵌原图像素。${readHint}${reference ? generateHint : ''}`,
+            }
+          }
           return {
             text: `图片附件已就绪（路径：${fileName}，类型：${mime}${sizeLabel}）。为避免请求体过大，原图二进制未直接内嵌到消息中。需要查看画面内容时，调用 read_file({ path: ${JSON.stringify(fileName)} }) 按需读取无损原图。${generateHint}`,
           }
@@ -208,7 +240,7 @@ export async function autoProcessAttachments(
 
   if (Array.isArray(message)) {
     for (const part of message) {
-      if (part.name && (part.type === 'workspace_image' || part.type === 'workspace_file')) {
+      if (typeof part?.name === 'string' && part.name && (part.type === 'workspace_image' || part.type === 'workspace_file')) {
         fileNames.push(part.name)
       }
     }
@@ -223,12 +255,17 @@ export async function autoProcessAttachments(
   const imageParts: Array<ImageUrlPart | { type: 'text'; text: string }> = []
   const textBlocks: string[] = []
   const processed: string[] = []
+  const visual = opts.autoVisionInput && opts.isVisionModel
+    ? new VisualInput(messageText, !!opts.deferVisionImageInlining, ctx.modelCaps?.contextWindow) : undefined
 
   for (const name of uniqueNames) {
-    const description = attachmentDescription(metadata.get(name) ?? { name })
+    const file = metadata.get(name) ?? { name }
+    // Reserve the ordinal before checking the file, even if it turns out to be missing.
+    const position = visual && imageHandler.match(name) ? ++visual.position : undefined
+    const description = attachmentDescription(position && !file.referenceLabel ? { ...file, referenceLabel: `图${position}` } : file)
     for (const handler of FILE_HANDLERS) {
       if (!handler.match(name)) continue
-      const result = await handler.process(ctx, name, opts, metadata.get(name))
+      const result = await handler.process(ctx, name, opts, metadata.get(name), visual)
       if (!result) {
         textBlocks.push(`\n\n【${description}】\n附件读取失败，此编号没有对应的图片或文件内容。`)
         break
@@ -244,7 +281,9 @@ export async function autoProcessAttachments(
   }
 
   if (imageParts.length > 0) {
-    const inlineNote = `\n\n[系统提示：以上图片已通过视觉通道直接内嵌到本消息中，你确实能看到图片内容。请直接基于画面作答，不要再调用 read_file / smart_read 等工具重复读取。]`
+    const inlineNote = visual
+      ? '\n\n[仅下方紧邻图像的标签对应已内嵌原图，请直接使用画面，不要重复读取；其他附件以各自的说明为准。]'
+      : `\n\n[系统提示：以上图片已通过视觉通道直接内嵌到本消息中，你确实能看到图片内容。请直接基于画面作答，不要再调用 read_file / smart_read 等工具重复读取。]`
     const multimodal: any[] = [
       { type: 'text', text: (messageText || '') + inlineNote },
       ...imageParts,
@@ -252,7 +291,8 @@ export async function autoProcessAttachments(
     if (textBlocks.length > 0) {
       multimodal.push({ type: 'text', text: textBlocks.join('') })
     }
-    return { prompt: multimodal, processedFiles: processed, visionInlined: true }
+    return { prompt: multimodal, processedFiles: processed, visionInlined: true,
+      ...(visual ? { initialVisionImages: visual.images } : {}) }
   }
 
   return {
