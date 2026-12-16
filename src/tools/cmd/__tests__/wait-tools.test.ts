@@ -90,11 +90,11 @@ describe('bounded command waits', () => {
     expect(observed.metadata?.commandJob).toBe(snapshots.get('build'))
   })
 
-  it('uses 10 seconds by default and returns true running state without cancelling the job', async () => {
+  it('uses 30 seconds by default and returns true running state without cancelling the job', async () => {
     job('watch')
     let resolved = false
     const result = waitCommandTool.execute({ jobId: 'watch' }, context).then(value => { resolved = true; return value })
-    await vi.advanceTimersByTimeAsync(9999)
+    await vi.advanceTimersByTimeAsync(29999)
     expect(resolved).toBe(false)
     await vi.advanceTimersByTimeAsync(1)
     expect(JSON.parse((await result).output)).toMatchObject({ status: 'running', exitCode: null })
@@ -215,7 +215,7 @@ describe('bounded command waits', () => {
     expect(commandJobs.output).not.toHaveBeenCalled()
   })
 
-  it.each([null, {}, { jobId: '' }, { jobId: 'a', waitMs: -1 }, { jobId: 'a', waitMs: 60_001 },
+  it.each([null, {}, { jobId: '' }, { jobId: 'a', waitMs: -1 }, { jobId: 'a', waitMs: 300_001 },
     { jobId: 'a', waitMs: 0.5 }, { jobId: 'a', cursor: -1 }, { jobId: 'a', cursorOffset: NaN }])('rejects invalid single arguments %j', async input => {
     expect(await waitCommandTool.execute(input, context)).toMatchObject({ success: false, error: 'COMMAND_INVALID_ARGUMENTS' })
     expect(commandJobs.waitForCompletion).not.toHaveBeenCalled()

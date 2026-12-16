@@ -93,7 +93,7 @@ export async function preflightCommand(rawArgs: unknown, ctx: AgentContext): Pro
 
 export const cmdTool: Tool = {
   name: 'execute_cmd', displayName: '执行命令',
-  description: '按当前策略执行程序及参数，默认不经shell、前台等退出。后台返回jobId，启动不等于成功；command_output分页读取完整输出/退出状态，cancel_command停止。结束（含失败/取消）返回cwd内有界changes/changeTracking；排除依赖/内部目录、链接、超限文件和目录外副作用，可能含并发编辑，须审阅并明确选择回退，非全部副作用可撤回。重启不重跑或接管原进程。',
+  description: '按当前策略执行程序及参数，默认不经shell、前台等退出。构建、测试、检查等有限命令请直接前台执行（background=false）直到结束，避免拆后台反复wait_command轮询；仅watch/dev server等常驻进程使用background=true。后台返回jobId，启动不等于成功；command_output分页读取完整输出/退出状态，cancel_command停止。结束（含失败/取消）返回cwd内有界changes/changeTracking；排除依赖/内部目录、链接、超限文件和目录外副作用，可能含并发编辑，须审阅并明确选择回退，非全部副作用可撤回。重启不重跑或接管原进程。',
   preflight: preflightCommand,
   parameters: {
     type: 'object',
@@ -102,7 +102,7 @@ export const cmdTool: Tool = {
       args: { type: 'array', items: { type: 'string' }, description: '逐项原文，不加shell引号；例["-v"]。Node/Python源码直接跟在-e/-c后。管道/重定向显式用shell解析：Windows command="cmd.exe", args=["/d","/s","/c","脚本"]。' },
       cwd: { type: 'string', description: '工作目录，受工作区策略限制' },
       timeoutMs: { type: 'number', description: '可选正数毫秒；省略则直到退出或取消' },
-      background: { type: 'boolean', description: '默认false；true启动后立即返回jobId' },
+      background: { type: 'boolean', description: '默认false（构建/测试等有限命令保持false前台直等）；仅watch/常驻服务设true启动后返回jobId' },
     }, required: ['command'],
   },
   async execute(rawArgs: unknown, ctx: AgentContext): Promise<ToolResult> {

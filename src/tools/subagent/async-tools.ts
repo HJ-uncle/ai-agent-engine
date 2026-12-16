@@ -123,8 +123,8 @@ export const subagentSendTool: Tool = {
   }, required: ['message'], additionalProperties: false },
   execute: guarded(async (raw, ctx) => {
     const args = argsOnly(raw, ['recipientParticipantId', 'runId', 'message', 'requestKey'])
-    const hasParticipant = args.recipientParticipantId !== undefined
-    const hasRunId = args.runId !== undefined
+    const hasParticipant = typeof args.recipientParticipantId === 'string' ? args.recipientParticipantId.trim().length > 0 : args.recipientParticipantId !== undefined
+    const hasRunId = typeof args.runId === 'string' ? args.runId.trim().length > 0 : args.runId !== undefined
     if (hasParticipant && hasRunId) throw new Error('Provide at most one of recipientParticipantId or runId')
     const message = text(args.message, 'message')
     const requestKey = text(args.requestKey ?? ctx.currentToolCallId, 'requestKey')

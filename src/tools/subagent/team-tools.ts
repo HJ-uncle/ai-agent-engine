@@ -99,8 +99,8 @@ export const subagentFollowupTool: Tool = {
   }, required: ['message'], additionalProperties: false },
   execute: guarded(async (raw, ctx) => {
     const input = args(raw, ['childSessionId', 'runId', 'message', 'requestKey'])
-    const hasChild = input.childSessionId !== undefined
-    const hasRun = input.runId !== undefined
+    const hasChild = typeof input.childSessionId === 'string' ? input.childSessionId.trim().length > 0 : input.childSessionId !== undefined
+    const hasRun = typeof input.runId === 'string' ? input.runId.trim().length > 0 : input.runId !== undefined
     if (hasChild === hasRun) throw new Error('Provide exactly one of childSessionId or runId')
     const message = required(input.message, 'message')
     if (!hasSubagentTaskContent(message)) throw new Error('续派消息需要包含实际任务，不能只有空白或标点。请补充要完成的工作。')
@@ -224,7 +224,9 @@ export const subagentMessageTool: Tool = {
     const input = args(raw, ['to', 'message', 'requestKey'])
     const message = required(input.message, 'message')
     const requestKey = input.requestKey !== undefined ? required(input.requestKey, 'requestKey') : undefined
-    const rawTo = input.to !== undefined ? required(input.to, 'to').trim() : undefined
+    const rawTo = typeof input.to === 'string'
+      ? (input.to.trim() || undefined)
+      : input.to !== undefined ? required(input.to, 'to').trim() : undefined
     const { binding } = await authority(ctx)
 
     // Child -> parent shortcut (or explicit semantic alias)

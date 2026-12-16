@@ -5,8 +5,8 @@ import { throwIfAborted } from '../../core/utils/abort.js'
 import { commandJobScope } from './execute-command.js'
 import { readCommandReceipt } from './command-receipt.js'
 
-const DEFAULT_WAIT_MS = 10_000
-const MAX_WAIT_MS = 60_000
+const DEFAULT_WAIT_MS = 30_000
+const MAX_WAIT_MS = 300_000
 const MAX_JOBS = 8
 
 interface JobRequest { jobId: string; cursor?: number; cursorOffset?: number }
@@ -63,11 +63,11 @@ async function waitTogether(jobs: readonly JobRequest[], waitMs: number, ctx: Ag
 
 export const waitCommandTool: Tool = {
   name: 'wait_command', displayName: '等待命令',
-  description: '等待当前会话命令结束并读取有界增量输出，默认10秒、最多60秒；waitMs=0立即读取。超时返回真实running/cancelling状态，不取消、不重新执行。首次cursor=0，续读将nextCursor/nextOffset原样传为cursor/cursorOffset；hasMore时继续读取。子代理只可读取自身运行拥有的命令。',
+  description: '等待当前会话命令结束并读取有界增量输出，默认30秒、最多300秒；waitMs=0立即读取。超时返回真实running/cancelling状态，不取消、不重新执行。首次cursor=0，续读将nextCursor/nextOffset原样传为cursor/cursorOffset；hasMore时继续读取。子代理只可读取自身运行拥有的命令。',
   parameters: { type: 'object', properties: { ...jobProperties, waitMs: waitProperty }, required: ['jobId'] },
   async execute(rawArgs: unknown, ctx: AgentContext): Promise<ToolResult> {
     if (!isRecord(rawArgs) || !validJob(rawArgs) || !validWait(rawArgs.waitMs)) {
-      return failure(ctx, 'Expected jobId, optional nonnegative integer cursor/cursorOffset and waitMs from 0 to 60000.', 'COMMAND_INVALID_ARGUMENTS')
+      return failure(ctx, 'Expected jobId, optional nonnegative integer cursor/cursorOffset and waitMs from 0 to 300000.', 'COMMAND_INVALID_ARGUMENTS')
     }
     const args = rawArgs as JobRequest & { waitMs?: number }
     const failures = await waitTogether([args], args.waitMs ?? DEFAULT_WAIT_MS, ctx)
