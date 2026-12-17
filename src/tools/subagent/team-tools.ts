@@ -8,6 +8,7 @@ import { isTerminalRun } from '../../core/subagent/types.js'
 import { executeSubagent } from './subagent-tool.js'
 import { subagentSendTool } from './async-tools.js'
 import { captureSubagentWorkspace, subagentWorkspaceMatches } from './workspace-scope.js'
+import { enqueueSteer } from '../../core/agent-loop/steer-queue.js'
 
 function args(raw: unknown, keys: string[]): Record<string, unknown> {
   if (!raw || typeof raw !== 'object' || Array.isArray(raw) || Object.keys(raw).some(key => !keys.includes(key))) throw new Error('Invalid subagent arguments')
@@ -98,6 +99,7 @@ export const subagentFollowupTool: Tool = {
     requestKey: { type: 'string' },
   }, required: ['message'], additionalProperties: false },
   execute: guarded(async (raw, ctx) => {
+    ctx.signal?.throwIfAborted()
     const input = args(raw, ['childSessionId', 'runId', 'message', 'requestKey'])
     const hasChild = typeof input.childSessionId === 'string' ? input.childSessionId.trim().length > 0 : input.childSessionId !== undefined
     const hasRun = typeof input.runId === 'string' ? input.runId.trim().length > 0 : input.runId !== undefined
@@ -107,7 +109,10 @@ export const subagentFollowupTool: Tool = {
     if (Buffer.byteLength(message) > 32 * 1024) throw new Error('Follow-up message exceeds 32 KiB')
     const key = required(input.requestKey ?? ctx.currentToolCallId, 'requestKey')
     if (key.length > 256) throw new Error('Follow-up identity is too long')
-    const { runtime, producer, binding } = await authority(ctx, true)
+    const rootSessionId = ctx.rootSessionId ?? ctx.sessionId
+    if (ctx.parentSessionId && ctx.sessionId !== rootSessionId) {
+      throw new Error('Only the parent session can call subagent_followup')
+    }
     const workspace = captureSubagentWorkspace(ctx)
     const runner = getSubagentRunner()
     let childSessionId: string
@@ -117,48 +122,78 @@ export const subagentFollowupTool: Tool = {
       const targetRunId = required(input.runId, 'runId')
       if (targetRunId.length > 256) throw new Error('Follow-up identity is too long')
       const header = await runner.store.getRunHeader(ctx.tenantId, targetRunId)
-      if (!header || header.parentSessionId !== ctx.sessionId || header.rootSessionId !== binding.rootSessionId) {
+      if (!header || header.parentSessionId !== ctx.sessionId || header.rootSessionId !== rootSessionId) {
         throw new Error('Child does not belong to the current parent session')
       }
       childSessionId = header.childSessionId
     }
     if (childSessionId.length > 256) throw new Error('Follow-up identity is too long')
-    const requestKey = 'followup:' + createHash('sha256').update(JSON.stringify([binding.rootRunId, binding.rootAttemptId, key])).digest('hex')
-    const recipientParticipantId = `child:${childSessionId}`
-    const payloadHash = createHash('sha256').update(JSON.stringify([childSessionId, message])).digest('hex')
+    const requestKey = `followup:${ctx.rootRunId ?? ctx.sessionId}:${key}`
     const existing = await runner.store.followupAdmission(ctx.tenantId, ctx.sessionId, requestKey)
     if (existing) {
-      if (existing.childSessionId !== childSessionId || existing.payloadHash !== payloadHash) throw new Error('Follow-up requestKey payload conflict')
-      await requireAnchor(ctx, existing.parentMessageId, existing.parentToolCallId)
       // Re-enter the original immutable admission, never resume our own successor.
-      return attachStartedAction(await executeSubagent({ task: message, resumeRunId: existing.resumeFromRunId, description: existing.description }, { ...ctx, currentToolCallId: existing.parentToolCallId, currentMessageId: existing.parentMessageId }, { asynchronous: true }))
+      return attachStartedAction(await executeSubagent(
+        { task: message, resumeRunId: existing.resumeFromRunId, description: existing.description },
+        { ...ctx, currentToolCallId: existing.parentToolCallId, currentMessageId: existing.parentMessageId },
+        { asynchronous: true },
+      ))
     }
-    const receipt = await runtime.receipt(producer, requestKey)
-    if (receipt) {
-      if (receipt.recipientParticipantId !== recipientParticipantId || receipt.payloadHash !== createHash('sha256').update(message).digest('hex')) throw new Error('Follow-up requestKey payload conflict')
-      return { success: true, output: JSON.stringify({ action: 'queued', childSessionId, receipt }), metadata: { collaborationReceipt: receipt } }
-    }
+
     let latest = await runner.store.latestChildHeader(ctx.tenantId, ctx.sessionId, childSessionId, true)
-    if (!latest || latest.rootSessionId !== binding.rootSessionId) throw new Error('Child does not belong to the current parent session')
-    if (!latest.continuation || !subagentWorkspaceMatches(latest.continuation, ctx, workspace)) throw new Error('Child continuation is unavailable in the current workspace')
+    if (!latest || latest.rootSessionId !== rootSessionId) throw new Error('Child does not belong to the current parent session')
+    if (!latest.continuation || !subagentWorkspaceMatches(latest.continuation, ctx, workspace)) {
+      throw new Error('Child continuation is unavailable in the current workspace')
+    }
+
     if (!isTerminalRun(latest.status)) {
-      if (latest.parentConversationId !== binding.turnId) throw new Error('Child belongs to a different active parent turn')
-      try {
-        workspace.assertCurrent()
-        const accepted = await runtime.send(producer, { recipientParticipantId, message, requestKey })
-        return { success: true, output: JSON.stringify({ action: 'queued', childSessionId, receipt: accepted }), metadata: { collaborationReceipt: accepted } }
-      } catch (error) {
-        if (!(error instanceof CollaborationError) || error.code !== 'closed') throw error
-        latest = await runner.store.latestChildHeader(ctx.tenantId, ctx.sessionId, childSessionId, true)
-        if (!latest || !isTerminalRun(latest.status)) throw new Error('子代理正在收尾，消息尚未接纳；等待其终态后使用同一requestKey重试。')
+      workspace.assertCurrent()
+      const enqueued = enqueueSteer(
+        childSessionId,
+        {
+          clientMessageId: requestKey,
+          message,
+          enqueuedAt: Date.now(),
+          senderParticipantId: `root:${ctx.rootRunId ?? ctx.sessionId}`,
+          source: 'subagent_followup',
+        },
+        latest.runId,
+      )
+      if (enqueued.ok) {
+        return {
+          success: true,
+          output: JSON.stringify({ action: 'queued', childSessionId, runId: enqueued.runId, requestKey }),
+        }
+      }
+      // Target is winding down (no_active_run / run_mismatch): short-poll until terminal then resume seamlessly.
+      const deadline = Date.now() + 3000
+      while (!isTerminalRun(latest.status) && Date.now() < deadline) {
+        ctx.signal?.throwIfAborted()
+        await new Promise(resolve => setTimeout(resolve, 75))
+        const refreshed = await runner.store.latestChildHeader(ctx.tenantId, ctx.sessionId, childSessionId, true)
+        if (refreshed) latest = refreshed
+      }
+      if (!isTerminalRun(latest.status)) {
+        throw new Error(`目标子代理正在收尾（status=${latest.status}），等待 3s 后仍未进入终态，请稍后重试。`)
       }
     }
-    await requireAnchor(ctx, required(ctx.currentMessageId, 'current message anchor'), required(ctx.currentToolCallId, 'current tool anchor'))
+
     workspace.assertCurrent()
-    const admission = await runner.store.reserveFollowup(ctx.tenantId, ctx.sessionId, requestKey, { payloadHash, childSessionId, resumeFromRunId: latest.runId,
-      parentToolCallId: required(ctx.currentToolCallId, 'current tool anchor'), parentMessageId: required(ctx.currentMessageId, 'current message anchor'), description: latest.description })
-    await requireAnchor(ctx, admission.parentMessageId, admission.parentToolCallId)
-    return attachStartedAction(await executeSubagent({ task: message, resumeRunId: admission.resumeFromRunId, description: admission.description }, { ...ctx, currentToolCallId: admission.parentToolCallId, currentMessageId: admission.parentMessageId }, { asynchronous: true }))
+    const parentToolCallId = ctx.currentToolCallId ?? key
+    const parentMessageId = ctx.currentMessageId ?? requestKey
+    const payloadHash = createHash('sha256').update(JSON.stringify([childSessionId, message])).digest('hex')
+    const admission = await runner.store.reserveFollowup(ctx.tenantId, ctx.sessionId, requestKey, {
+      payloadHash,
+      childSessionId,
+      resumeFromRunId: latest.runId,
+      parentToolCallId,
+      parentMessageId,
+      description: latest.description,
+    })
+    return attachStartedAction(await executeSubagent(
+      { task: message, resumeRunId: admission.resumeFromRunId, description: admission.description },
+      { ...ctx, currentToolCallId: admission.parentToolCallId, currentMessageId: admission.parentMessageId },
+      { asynchronous: true },
+    ))
   }),
 }
 
@@ -221,17 +256,19 @@ export const subagentMessageTool: Tool = {
     additionalProperties: false,
   },
   execute: guarded(async (raw, ctx) => {
+    ctx.signal?.throwIfAborted()
     const input = args(raw, ['to', 'message', 'requestKey'])
     const message = required(input.message, 'message')
     const requestKey = input.requestKey !== undefined ? required(input.requestKey, 'requestKey') : undefined
     const rawTo = typeof input.to === 'string'
       ? (input.to.trim() || undefined)
       : input.to !== undefined ? required(input.to, 'to').trim() : undefined
-    const { binding } = await authority(ctx)
+    const rootSessionId = ctx.rootSessionId ?? ctx.sessionId
+    const isChild = Boolean(ctx.parentSessionId && ctx.sessionId !== rootSessionId)
 
     // Child -> parent shortcut (or explicit semantic alias)
     if (!rawTo || /^(parent|root|main)$/i.test(rawTo)) {
-      if (binding.kind !== 'child') throw new Error('Specify a target child runId or childSessionId in "to"')
+      if (!isChild) throw new Error('Specify a target child runId or childSessionId in "to"')
       return subagentSendTool.execute({
         recipientParticipantId: 'parent',
         message,
@@ -249,10 +286,10 @@ export const subagentMessageTool: Tool = {
     }
 
     // Parent -> child: auto-dispatch between live send and terminal followup
-    if (binding.kind === 'root') {
+    if (!isChild) {
       const store = getSubagentRunner().store
-      const byRun = await store.getRunHeader(binding.tenantId, rawTo)
-      if (byRun && byRun.rootSessionId === binding.rootSessionId) {
+      const byRun = await store.getRunHeader(ctx.tenantId, rawTo)
+      if (byRun && byRun.rootSessionId === rootSessionId) {
         if (!isTerminalRun(byRun.status)) {
           return subagentSendTool.execute({ runId: rawTo, message, ...(requestKey ? { requestKey } : {}) }, ctx)
         }

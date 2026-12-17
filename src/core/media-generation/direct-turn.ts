@@ -1,8 +1,6 @@
 import type { AgentContext, Message } from '../agent-context/index.js'
 import type { DirectMediaRequest } from '../../shared/direct-media-contract.js'
 import { appendRunHistory } from '../agent-loop/append-run-history.js'
-import { bindSQLiteReActBoundary } from '../collaboration/sqlite-react-boundary.js'
-import { bindJSONLReActBoundary } from '../collaboration/jsonl-react-boundary.js'
 import { assertOwnedDispatch } from '../collaboration/execution-owner.js'
 import { throwIfAborted } from '../utils/abort.js'
 import { finalResults } from '../../storage/results/index.js'
@@ -46,8 +44,6 @@ export async function* runDirectMediaTurn(
     conversationId: ctx.turnId, createdAt: Date.now(), metadata: { ...metadata, ...base },
   }
   const savedUserId = (await appendRunHistory(user, ctx)) ?? ctx.userMessageId
-  if (ctx.sqliteDelivery) await bindSQLiteReActBoundary(ctx.sqliteDelivery, ctx, savedUserId, displayContent)
-  else if (ctx.jsonlDelivery) await bindJSONLReActBoundary(ctx.jsonlDelivery, ctx, savedUserId, displayContent)
   yield '\x00__user_msg_id__' + savedUserId
   check()
   const job = await jobs.submit({

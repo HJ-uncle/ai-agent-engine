@@ -8,7 +8,6 @@ import * as database from '../../../../storage/sqlite/db.js'
 import { LocalSqliteProcessClient } from '../../../../storage/sqlite/local-process-client.js'
 import { rootRunStore } from '../../../../storage/root-runs/index.js'
 import { createConversationHistory } from '../../../../storage/conversation/factory.js'
-import * as boundary from '../../../../core/collaboration/production-boundary.js'
 import * as modelResolver from '../../../../core/llm-adapter/resolve-model.js'
 import { resolveCapabilities } from '../../../../core/model-capabilities/index.js'
 import { activeStreams } from '../../../../core/stream-pipeline/stream-bus.js'
@@ -47,18 +46,6 @@ beforeEach(async () => {
   vi.spyOn(database, 'getDb').mockImplementation(() => db); await database.initDb()
   contexts = []
   preloadOrchestration = true
-  const install = boundary.installProductionCollaborationBoundary
-  vi.spyOn(boundary, 'installProductionCollaborationBoundary').mockImplementation(ctx => {
-    install(ctx)
-    // These scripted adapters exercise lifecycle ordering, not tool discovery.
-    // Preload only authorized orchestration schemas; real-model evaluations and
-    // model-tool-projection tests cover load_tools admission and next-request use.
-    if (preloadOrchestration && ctx.tools.hasModelToolLoader?.()) {
-      const names = ctx.tools.list().map(tool => tool.name).filter(name => name.startsWith('subagent'))
-      if (names.length) ctx.tools.loadForModel?.(names)
-    }
-    contexts.push(ctx)
-  })
   vi.spyOn(modelResolver, 'resolveModelConfig').mockImplementation(async ({ model }) => ({ model: model ?? 'root-scripted', provider: 'fixture',
     capabilities: resolveCapabilities({ model: 'gpt-4o', provider: 'openai' }), thinkingEnabled: false }))
   app = Fastify(); app.decorateRequest('authContext', null)
@@ -506,10 +493,6 @@ describe.each(['jsonl', 'sqlite'])('%s actual async model tools', backend => {
     expect(rows.filter(message => message.role === 'tool' && message.toolCallId === 'async-start')).toHaveLength(1)
     expectJoinedNotification(rows, 'parent-final-join', runId, 'Actual async child final')
     expect(rows.find(message => message.id === 'subagent-result:' + runId)).toMatchObject({ role: 'assistant', metadata: { subagentNotification: { runId, parentToolCallId: 'async-start' } } })
-    const mail = (await db.execute('SELECT sender_participant_id,recipient_participant_id FROM collaboration_messages ORDER BY seq')).rows
-    expect(mail).toEqual([{ sender_participant_id: 'root:' + root.runId, recipient_participant_id: 'child:' + childSessionId }, { sender_participant_id: 'child:' + childSessionId, recipient_participant_id: 'root:' + root.runId }])
-    const deliveryTable = backend === 'jsonl' ? 'collaboration_jsonl_deliveries' : 'collaboration_deliveries'
-    expect((await db.execute('SELECT state FROM ' + deliveryTable)).rows).toEqual([{ state: 'integrated' }, { state: 'integrated' }])
     for (const messages of providerInputs) {
       const resultIds = messages.filter(message => message.role === 'tool').map(message => message.toolCallId)
       expect(new Set(resultIds).size).toBe(resultIds.length)

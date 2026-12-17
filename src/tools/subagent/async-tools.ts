@@ -5,6 +5,7 @@ import { getSubagentRunner, type SubagentRunner, type SubagentWait, type Subagen
 import { isTerminalRun } from '../../core/subagent/types.js'
 import { getToolOutputLimit } from '../../core/agent-loop/tool-output-limit.js'
 import { fitResultPage, SUBAGENT_RESULT_PAGE_BYTES } from '../../core/subagent/result.js'
+import { enqueueSteer, peekPendingSteers } from '../../core/agent-loop/steer-queue.js'
 
 function argsOnly(raw: unknown, allowed: string[]): Record<string, unknown> {
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) throw new Error('Arguments must be an object')
@@ -122,42 +123,90 @@ export const subagentSendTool: Tool = {
     requestKey: { type: 'string' },
   }, required: ['message'], additionalProperties: false },
   execute: guarded(async (raw, ctx) => {
+    ctx.signal?.throwIfAborted()
     const args = argsOnly(raw, ['recipientParticipantId', 'runId', 'message', 'requestKey'])
     const hasParticipant = typeof args.recipientParticipantId === 'string' ? args.recipientParticipantId.trim().length > 0 : args.recipientParticipantId !== undefined
     const hasRunId = typeof args.runId === 'string' ? args.runId.trim().length > 0 : args.runId !== undefined
+    if (hasParticipant && hasRunId) throw new Error('Provide either recipientParticipantId or runId, not both')
     const message = text(args.message, 'message')
     const requestKey = text(args.requestKey ?? ctx.currentToolCallId, 'requestKey')
-    const { service, runtime, producer, binding } = await canonical(ctx)
+    const rootSessionId = ctx.rootSessionId ?? ctx.sessionId
+    const isChild = Boolean(ctx.parentSessionId && ctx.sessionId !== rootSessionId)
+    const senderParticipantId = isChild ? `child:${ctx.sessionId}` : `root:${ctx.rootRunId ?? ctx.runId ?? ctx.sessionId}`
+    const runner = getSubagentRunner()
+
+    let targetSessionId: string
     let recipientParticipantId: string
+    let expectedRunId: string | undefined
+
     if (!hasParticipant && !hasRunId) {
-      if (binding.kind !== 'child') throw new Error('Provide recipientParticipantId or runId')
-      recipientParticipantId = `root:${binding.rootRunId}`
-    } else if (hasParticipant && !hasRunId) {
+      if (!isChild) throw new Error('Provide recipientParticipantId or runId')
+      targetSessionId = rootSessionId
+      recipientParticipantId = `root:${ctx.rootRunId ?? rootSessionId}`
+      expectedRunId = ctx.rootRunId
+    } else if (hasParticipant) {
       const rawTarget = text(args.recipientParticipantId, 'recipientParticipantId').trim()
-      recipientParticipantId = /^(parent|root|main)$/i.test(rawTarget)
-        ? `root:${binding.rootRunId}`
-        : rawTarget
+      if (/^(parent|root|main)$/i.test(rawTarget)) {
+        targetSessionId = rootSessionId
+        recipientParticipantId = `root:${ctx.rootRunId ?? rootSessionId}`
+        expectedRunId = ctx.rootRunId
+      } else if (rawTarget.startsWith('root:')) {
+        targetSessionId = rootSessionId
+        recipientParticipantId = rawTarget
+        expectedRunId = rawTarget.slice('root:'.length).trim() || ctx.rootRunId
+      } else if (rawTarget.startsWith('child:')) {
+        const childSessionId = rawTarget.slice('child:'.length).trim()
+        if (!childSessionId) throw new Error('Invalid recipientParticipantId')
+        const latest = await runner.store.latestChildHeader(ctx.tenantId, rootSessionId, childSessionId, true)
+        if (!latest || latest.rootSessionId !== rootSessionId) {
+          throw new Error('Target child does not belong to the current active root collaboration')
+        }
+        if (isTerminalRun(latest.status)) {
+          throw new Error('Target child has already terminated; use subagent_followup to continue or supplement it')
+        }
+        targetSessionId = childSessionId
+        recipientParticipantId = rawTarget
+        expectedRunId = latest.runId
+      } else {
+        throw new Error('Invalid recipientParticipantId')
+      }
     } else {
       const targetRunId = text(args.runId, 'runId')
-      const invocations = await runtime.store.executionInvocations(binding)
-      const matched = invocations.find(item => item.runId === targetRunId)
-      if (!matched) throw new Error('Target runId does not belong to the current active root collaboration')
-      if (matched.terminal) throw new Error('Target runId has already terminated; use subagent_followup to continue or supplement it')
-      const header = await getSubagentRunner().store.getRunHeader(binding.tenantId, targetRunId)
-      if (!header || header.rootSessionId !== binding.rootSessionId) throw new Error('Target runId does not belong to the current active root collaboration')
-      if (isTerminalRun(header.status)) throw new Error('Target runId has already terminated; use subagent_followup to continue or supplement it')
+      const header = await runner.store.getRunHeader(ctx.tenantId, targetRunId)
+      if (!header || header.rootSessionId !== rootSessionId) {
+        throw new Error('Target runId does not belong to the current active root collaboration')
+      }
+      if (isTerminalRun(header.status)) {
+        throw new Error('Target runId has already terminated; use subagent_followup to continue or supplement it')
+      }
+      targetSessionId = header.childSessionId
       recipientParticipantId = `child:${header.childSessionId}`
+      expectedRunId = targetRunId
     }
-    let receipt
-    try { receipt = await runtime.send(producer, { recipientParticipantId, message, requestKey }) }
-    catch (error) {
-      // Only the exact immutable payload can reconcile an uncertain COMMIT ACK.
-      const prior = await runtime.receipt(producer, requestKey)
-      if (!prior || prior.recipientParticipantId !== recipientParticipantId || prior.payloadHash !== createHash('sha256').update(message).digest('hex')
-        || prior.payloadBytes !== Buffer.byteLength(message)) throw error
-      receipt = prior
+
+    const enqueued = enqueueSteer(
+      targetSessionId,
+      {
+        clientMessageId: requestKey,
+        message,
+        enqueuedAt: Date.now(),
+        senderParticipantId,
+        source: 'subagent_send',
+      },
+      expectedRunId,
+    )
+    if (!enqueued.ok) {
+      if (enqueued.reason === 'run_mismatch') {
+        throw new Error(`Target run mismatch (active run: ${enqueued.activeRunId})`)
+      }
+      throw new Error('Target is not actively running; use subagent_followup to continue or supplement it')
     }
-    await runtime.store.assertProducer(service.db, binding); service.producerForExecution(ctx.executionOwner!)
+    const receipt = {
+      status: 'queued' as const,
+      requestKey,
+      recipientParticipantId,
+      runId: enqueued.runId,
+    }
     return { success: true, output: JSON.stringify(receipt), metadata: { collaborationReceipt: receipt } }
   }),
 }
@@ -213,22 +262,62 @@ export const subagentCancelTool: Tool = {
 }
 export const subagentParticipantsTool: Tool = {
   name: 'subagent_participants', displayName: '查看协作参与者',
-  description: '分页查看当前 canonical 根任务的参与者（每页至多 64）。cursor 绑定当前根任务和接纳前缀，不能用于其它根任务。', parameters: pageParameters,
+  description: '分页查看当前根任务的参与者（每页至多 64）。', parameters: pageParameters,
   execute: guarded(async (raw, ctx) => {
-    const options = page(argsOnly(raw, ['cursor', 'limit'])), { service, runtime, binding } = await canonical(ctx)
-    const result = await runtime.store.participants(binding, options)
-    await runtime.store.assertProducer(service.db, binding); service.producerForExecution(ctx.executionOwner!)
-    return { success: true, output: JSON.stringify({ participantId: binding.participantId, ...result }) }
+    ctx.signal?.throwIfAborted()
+    const options = page(argsOnly(raw, ['cursor', 'limit']))
+    const rootSessionId = ctx.rootSessionId ?? ctx.sessionId
+    const isChild = Boolean(ctx.parentSessionId && ctx.sessionId !== rootSessionId)
+    const participantId = isChild ? `child:${ctx.sessionId}` : `root:${ctx.rootRunId ?? ctx.sessionId}`
+    const result = await getSubagentRunner().store.listChildSessionsPage(ctx.tenantId, rootSessionId, options)
+    const participants = [
+      { participantId: `root:${ctx.rootRunId ?? rootSessionId}`, kind: 'root', sessionId: rootSessionId, runId: ctx.rootRunId },
+      ...result.items.map(({ run }) => ({
+        participantId: `child:${run.childSessionId}`,
+        kind: 'child',
+        sessionId: run.childSessionId,
+        runId: run.runId,
+        agentId: run.agentId,
+        agentName: run.agentName,
+        status: run.status,
+      })),
+    ]
+    return {
+      success: true,
+      output: JSON.stringify({
+        participantId,
+        participants,
+        hasMore: result.hasMore,
+        ...(result.nextCursor ? { nextCursor: result.nextCursor } : {}),
+      }),
+    }
   }),
 }
 export const subagentInboxTool: Tool = {
   name: 'subagent_inbox', displayName: '查看协作收件回执',
-  description: '分页查看当前真实参与者自己的收件队列回执（不含正文）。queued 仅代表已接纳；正文由执行边界自动整合，不表示模型已处理。不能指定其它收件人。', parameters: pageParameters,
+  description: '查看当前参与者待消费的内存插话/协作消息队列。', parameters: pageParameters,
   execute: guarded(async (raw, ctx) => {
-    const options = page(argsOnly(raw, ['cursor', 'limit'])), { service, runtime, binding } = await canonical(ctx)
-    const result = await runtime.store.receipts(binding, binding.participantId, options)
-    await runtime.store.assertProducer(service.db, binding); service.producerForExecution(ctx.executionOwner!)
-    return { success: true, output: JSON.stringify({ participantId: binding.participantId, ...result }) }
+    ctx.signal?.throwIfAborted()
+    const options = page(argsOnly(raw, ['cursor', 'limit']))
+    const rootSessionId = ctx.rootSessionId ?? ctx.sessionId
+    const isChild = Boolean(ctx.parentSessionId && ctx.sessionId !== rootSessionId)
+    const participantId = isChild ? `child:${ctx.sessionId}` : `root:${ctx.rootRunId ?? ctx.sessionId}`
+    const pending = peekPendingSteers(ctx.sessionId, ctx.runId ?? ctx.rootRunId)
+    const limit = options.limit ?? 64
+    const items = pending.slice(0, limit).map(item => ({
+      clientMessageId: item.clientMessageId,
+      senderParticipantId: item.senderParticipantId,
+      source: item.source,
+      enqueuedAt: item.enqueuedAt,
+    }))
+    return {
+      success: true,
+      output: JSON.stringify({
+        participantId,
+        items,
+        hasMore: pending.length > limit,
+      }),
+    }
   }),
 }
 

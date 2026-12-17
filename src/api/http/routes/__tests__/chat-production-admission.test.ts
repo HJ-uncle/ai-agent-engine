@@ -18,7 +18,6 @@ import { controllerSubject } from '../../../../core/collaboration/controller-ori
 import { getSubagentStore } from '../../../../core/subagent/store.js'
 import { readAdmissionSeed } from '../../../../storage/root-admission/projection.js'
 import { markPluginRootRequest } from '../../../../storage/root-admission/plugin-owner.js'
-import * as boundary from '../../../../core/collaboration/production-boundary.js'
 import { serviceForOwner } from '../../../../core/collaboration/execution-owner.js'
 import { getCollaborationRuntime } from '../../../../core/collaboration/runtime.js'
 import * as modelResolver from '../../../../core/llm-adapter/resolve-model.js'
@@ -45,8 +44,6 @@ beforeEach(async () => {
   db = new LocalSqliteProcessClient({ url: 'file:' + path.join(directory, 'fixture.db').replaceAll('\\', '/') })
   vi.spyOn(database, 'getDb').mockImplementation(() => db); await database.initDb()
   contexts = []; calls = []; sentIds = []; discoveryCalls = 0
-  const install = boundary.installProductionCollaborationBoundary
-  vi.spyOn(boundary, 'installProductionCollaborationBoundary').mockImplementation(ctx => { install(ctx); contexts.push(ctx) })
   vi.spyOn(modelResolver, 'resolveModelConfig').mockImplementation(async ({ model }) => ({ model: model ?? 'scripted-only', provider: 'fixture',
     capabilities: resolveCapabilities({ model: 'gpt-4o', provider: 'openai' }), thinkingEnabled: false }))
   vi.spyOn(modelResolver, 'createAdapterFromResolved').mockImplementation(config => ({ provider: 'fixture', model: config.model,
@@ -347,10 +344,6 @@ describe.each(['jsonl', 'sqlite'])('%s actual production creator admission', bac
     expect(rows.find(row => row.id === root.assistantMessageId)?.content).toBe('Exact actual parent final')
     const child = (await db.execute('SELECT run_id FROM subagent_runs')).rows
     expect(child).toHaveLength(1)
-    const deliveryTable = backend === 'jsonl' ? 'collaboration_jsonl_deliveries' : 'collaboration_deliveries'
-    const receipts = (await db.execute('SELECT message_id,state FROM ' + deliveryTable)).rows
-    expect(receipts.filter(row => sentIds.includes(String(row.message_id)))).toHaveLength(3)
-    expect(receipts.every(row => row.state === 'integrated')).toBe(true)
     if (mode === 'modern') {
       expect((await rootRunStore.findUserAdmission(tenant, sessionId, prepareUserAdmission(body, transport)!))!.run.runId).toBe(root.runId)
       const replay = await app.inject({ method: 'POST', url: '/chat', headers, payload: body })

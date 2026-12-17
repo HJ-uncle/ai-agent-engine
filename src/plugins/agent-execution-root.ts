@@ -1,6 +1,5 @@
 import type { AgentContext, DeferredToolCall, Pending } from '../core/agent-context/types.js'
 import { getExecutionOwners, type ExecutionOwner } from '../core/collaboration/execution-owner.js'
-import { installProductionCollaborationBoundary } from '../core/collaboration/production-boundary.js'
 import { admissionProjectingHistory, readAdmissionSeed } from '../storage/root-admission/projection.js'
 import { markPluginRootRequest, readPluginRootProvenance } from '../storage/root-admission/plugin-owner.js'
 import { rootRunStore, type RootRun, type RootPending } from '../storage/root-runs/index.js'
@@ -80,7 +79,6 @@ export async function executePluginAgentRoot(input: {
     unbind = bindPluginWorkbench(owner, { sessionId: input.boundSessionId, pluginId: access.id, userId: input.execution?.browserPrincipal?.userId })
     const seed = await readAdmissionSeed(getDb(), ctx, root.runId)
     ctx.history = admissionProjectingHistory(ctx.history, seed.anchor)
-    installProductionCollaborationBoundary(ctx)
     const resumedList = Array.isArray(input.resumedPending)
       ? input.resumedPending
       : input.resumedPending

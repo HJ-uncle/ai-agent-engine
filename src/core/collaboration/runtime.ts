@@ -4,12 +4,8 @@ import { SubagentStore, getSubagentStore } from '../subagent/store.js'
 import type { CreateSubagentRun, SubagentMutation } from '../subagent/types.js'
 import { admissionFingerprint, CollaborationStore, rootInvocationId } from './store.js'
 import { CollaborationError, type CollaborationBinding, type CollaborationProducer, type CollaborationReceipt } from './types.js'
-import { SQLiteCollaborationDelivery, type SQLiteDeliveryConsumer, type SQLiteDeliveryBatch, type SQLiteDeliveryReceipt } from './sqlite-delivery.js'
 import type { Client, Row } from '@libsql/client'
-import { JSONLCollaborationDelivery, type JSONLDeliveryConsumer } from './jsonl-delivery.js'
-import type { JSONLHistoryOrigin } from '../../storage/conversation/jsonl-origin.js'
 import type { Message } from '../agent-context/types.js'
-import type { HistoryMaintenanceLease } from './history-maintenance.js'
 import type { ExecutionOwner } from './execution-owner.js'
 
 /** Server services retain these capabilities; model/HTTP args can only supply targets. */
@@ -19,52 +15,7 @@ export class CollaborationRuntime {
   private readonly roots = new Map<string, CollaborationProducer>()
   private readonly children = new Map<string, CollaborationProducer>()
   private operation: Promise<unknown> = Promise.resolve()
-  private readonly sqliteDelivery: SQLiteCollaborationDelivery
-  private readonly jsonlDelivery: JSONLCollaborationDelivery
-  constructor(readonly store: CollaborationStore, private readonly subagents: SubagentStore) {
-    this.sqliteDelivery = new SQLiteCollaborationDelivery(store, producer => this.binding(producer))
-    this.jsonlDelivery = new JSONLCollaborationDelivery(store, producer => this.binding(producer))
-  }
-
-  bindJSONLDelivery(producer: CollaborationProducer, history: { origin: JSONLHistoryOrigin; tenantId: string; sessionId: string; anchorId: string; anchorContent?: string; executionOwner?: ExecutionOwner }): Promise<JSONLDeliveryConsumer> {
-    this.binding(producer)
-    return this.serialize(() => this.jsonlDelivery.bind(producer, history))
-  }
-  consumeJSONLDelivery(consumer: JSONLDeliveryConsumer, budget?: { maxRows?: number; maxBytes?: number }): Promise<SQLiteDeliveryBatch> {
-    return this.serialize(() => this.jsonlDelivery.consume(consumer, budget))
-  }
-  jsonlDeliverySnapshot(consumer: JSONLDeliveryConsumer, inheritContext: boolean): Promise<Message[]> {
-    return this.jsonlDelivery.snapshot(consumer, inheritContext)
-  }
-  jsonlMaintenanceLease(producer: CollaborationProducer, consumer: JSONLDeliveryConsumer): Promise<HistoryMaintenanceLease> {
-    this.binding(producer)
-    return this.jsonlDelivery.maintenanceLease(producer, consumer)
-  }
-  jsonlDeliveryReceipt(producer: CollaborationProducer, messageId: string): Promise<SQLiteDeliveryReceipt | null> {
-    this.binding(producer)
-    return this.serialize(() => this.jsonlDelivery.receipt(producer, messageId))
-  }
-
-  bindSQLiteDelivery(producer: CollaborationProducer, history: { db: Client; tenantId: string; sessionId: string; anchorId: string; anchorContent?: string; executionOwner?: ExecutionOwner }): Promise<SQLiteDeliveryConsumer> {
-    this.binding(producer)
-    return this.serialize(() => this.sqliteDelivery.bind(producer, history))
-  }
-  consumeSQLiteDelivery(consumer: SQLiteDeliveryConsumer, budget?: { maxRows?: number; maxBytes?: number }): Promise<SQLiteDeliveryBatch> {
-    return this.serialize(() => this.sqliteDelivery.consume(consumer, budget))
-  }
-  sqliteDeliverySnapshot(consumer: SQLiteDeliveryConsumer, inheritContext: boolean): Promise<Row[]> {
-    // A read snapshot authenticates its own durable revision; it must not hold
-    // the runtime's global mutation queue while another root accepts a send.
-    return this.sqliteDelivery.snapshot(consumer, inheritContext)
-  }
-  sqliteMaintenanceLease(producer: CollaborationProducer, consumer: SQLiteDeliveryConsumer): Promise<HistoryMaintenanceLease> {
-    this.binding(producer)
-    return this.sqliteDelivery.maintenanceLease(producer, consumer)
-  }
-  sqliteDeliveryReceipt(producer: CollaborationProducer, messageId: string): Promise<SQLiteDeliveryReceipt | null> {
-    this.binding(producer)
-    return this.serialize(() => this.sqliteDelivery.receipt(producer, messageId))
-  }
+  constructor(readonly store: CollaborationStore, private readonly subagents: SubagentStore) {}
 
   private serialize<T>(operation: () => Promise<T>): Promise<T> {
     const pending = this.operation.catch(() => undefined).then(operation)

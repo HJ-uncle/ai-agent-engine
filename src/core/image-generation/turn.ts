@@ -3,8 +3,6 @@ import path from 'node:path'
 import { randomUUID } from 'node:crypto'
 import type { AgentContext, Message } from '../agent-context/index.js'
 import { appendRunHistory } from '../agent-loop/append-run-history.js'
-import { bindSQLiteReActBoundary } from '../collaboration/sqlite-react-boundary.js'
-import { bindJSONLReActBoundary } from '../collaboration/jsonl-react-boundary.js'
 import { assertOwnedDispatch } from '../collaboration/execution-owner.js'
 import { throwIfAborted } from '../utils/abort.js'
 import { workspaceManager } from '../../workspace/index.js'
@@ -236,8 +234,6 @@ export async function* runImageTurn(
     metadata: { ...metadata, ...base }
   }
   const savedUserId = (await appendRunHistory(user, ctx)) ?? ctx.userMessageId
-  if (ctx.sqliteDelivery) await bindSQLiteReActBoundary(ctx.sqliteDelivery, ctx, savedUserId, displayContent)
-  else if (ctx.jsonlDelivery) await bindJSONLReActBoundary(ctx.jsonlDelivery, ctx, savedUserId, displayContent)
   yield `\x00__user_msg_id__${savedUserId}`
   const frames = directPlan(prompt, batch)
   const shareOriginal =

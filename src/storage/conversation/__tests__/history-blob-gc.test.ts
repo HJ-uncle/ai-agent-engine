@@ -33,7 +33,6 @@ beforeEach(async () => {
   root = path.resolve('.e2e-tmp', 'history-blob-gc-' + randomUUID()); await fsp.mkdir(path.join(root, 'sessions'), { recursive: true })
   dbPath = path.join(root, 'agent.db'); db = new DatabaseSync(dbPath); store = new HistoryBlobStore(dbPath, 32)
   db.exec('CREATE TABLE collaboration_history_maintenance(payload_json TEXT,payload_hash TEXT,state TEXT,backend TEXT)')
-  db.exec('CREATE TABLE collaboration_jsonl_deliveries(encoded_row TEXT,row_hash TEXT,row_bytes INTEGER)')
   query = { all: sql => db.prepare(sql).all(), iterate: sql => db.prepare(sql).iterate() }
 })
 afterEach(async () => {
@@ -46,7 +45,7 @@ afterEach(async () => {
 describe.skipIf(!DatabaseSync)('offline content blob GC', () => {
   it('marks active, sealed, cold, pending and every collaboration encoded_row before deleting only aged orphans', async () => {
     const active = await encoded('active'), sealed = await encoded('sealed'), cold = await encoded('cold')
-    const pending = await encoded('pending'), delivery = await encoded('delivery'), orphan = await encoded('orphan'), young = await encoded('young')
+    const pending = await encoded('pending'), orphan = await encoded('orphan'), young = await encoded('young')
     await fsp.utimes(young.file, new Date(), new Date())
     await fsp.writeFile(path.join(root, 'sessions/active.jsonl'), active.line)
     await fsp.writeFile(path.join(root, 'sessions/sealed.jsonl.123456.bak'), sealed.line)
@@ -54,17 +53,16 @@ describe.skipIf(!DatabaseSync)('offline content blob GC', () => {
     await archiveSealedHistoryBackup(path.join(root, 'sessions'), 'cold.jsonl.bak', path.join(root, 'history-cold'), { removeSource: true })
     const payload = JSON.stringify({ kind: 'update', plan: { encoded: pending.line, bytes: Buffer.byteLength(pending.line), hash: digest(pending.line) } })
     db.prepare('INSERT INTO collaboration_history_maintenance VALUES(?,?,?,?)').run(payload, digest(payload), 'pending', 'jsonl')
-    db.prepare('INSERT INTO collaboration_jsonl_deliveries VALUES(?,?,?)').run(delivery.line, digest(delivery.line), Buffer.byteLength(delivery.line))
     const dry = await collectHistoryBlobGarbage({ dataRoot: root, database: query })
     expect(dry, JSON.stringify(dry.errors)).toMatchObject({ safeToSweep: true, mode: 'dry-run', scannedJsonlFiles: 2,
-      scannedColdArchives: 1, scannedDatabaseRows: 2, referencedBlobs: 5, blobFiles: 7, retainedYoungBlobs: 1, deletedFiles: 0 })
+      scannedColdArchives: 1, scannedDatabaseRows: 1, referencedBlobs: 4, blobFiles: 6, retainedYoungBlobs: 1, deletedFiles: 0 })
     expect(dry.orphanFiles).toHaveLength(1); expect(fs.existsSync(orphan.file)).toBe(true)
     db.exec('BEGIN EXCLUSIVE')
     const applied = await collectHistoryBlobGarbage({ dataRoot: root, database: query, apply: true, engineStopped: true })
     db.exec('COMMIT')
     expect(applied, JSON.stringify(applied.errors)).toMatchObject({ mode: 'applied', safeToSweep: true, deletedFiles: 1 })
     expect(fs.existsSync(orphan.file)).toBe(false)
-    for (const retained of [active, sealed, cold, pending, delivery, young]) expect(fs.existsSync(retained.file)).toBe(true)
+    for (const retained of [active, sealed, cold, pending, young]) expect(fs.existsSync(retained.file)).toBe(true)
   })
 
   it.each(['truncated JSONL', 'unknown envelope', 'out-of-bounds reference', 'corrupt blob', 'pending hash mismatch', 'unknown source file'])

@@ -151,20 +151,6 @@ export function ensureControllerSchema(db: Client): Promise<void> {
         root_session_id TEXT NOT NULL, generation TEXT NOT NULL, subject_key TEXT NOT NULL,
         subject_kind TEXT NOT NULL CHECK(subject_kind IN ('account','instance')), auth_method TEXT NOT NULL,
         PRIMARY KEY(tenant_id,root_run_id,root_attempt_id))`)
-      await db.execute(`CREATE TABLE IF NOT EXISTS collaboration_controller_origins (
-        tenant_id TEXT NOT NULL, root_run_id TEXT NOT NULL, root_attempt_id TEXT NOT NULL, message_id TEXT NOT NULL,
-        subject_key TEXT NOT NULL, subject_kind TEXT NOT NULL CHECK(subject_kind IN ('account','instance')),
-        auth_method TEXT NOT NULL, root_session_id TEXT NOT NULL, generation TEXT NOT NULL,
-        sender_id TEXT NOT NULL, sender_invocation_id TEXT NOT NULL, request_key TEXT NOT NULL,
-        recipient_participant_id TEXT NOT NULL, recipient_invocation_id TEXT NOT NULL,
-        payload_hash TEXT NOT NULL, payload_bytes INTEGER NOT NULL, payload_body TEXT NOT NULL, attachments_json TEXT, accepted_at INTEGER NOT NULL,
-        PRIMARY KEY(tenant_id,root_run_id,root_attempt_id,message_id),
-        UNIQUE(tenant_id,root_run_id,root_attempt_id,subject_key,request_key))`)
-      const originColumns = await db.execute('PRAGMA table_info(collaboration_controller_origins)')
-      if (!originColumns.rows.some(row => row.name === 'attachments_json'))
-        await db.execute('ALTER TABLE collaboration_controller_origins ADD COLUMN attachments_json TEXT')
-      await db.execute(`CREATE INDEX IF NOT EXISTS collaboration_controller_target
-        ON collaboration_controller_origins(tenant_id,recipient_invocation_id)`)
     })().catch(error => { prepared.delete(db); throw error })
     prepared.set(db, pending)
   }
@@ -223,77 +209,14 @@ export async function registerControllerRoot(db: Client, b: CollaborationBinding
   finally { tx.close() }
 }
 
-/** All source fields are checked against the independent SQL origin, not a readable prefix. */
-export async function authenticatedControllerOrigin(q: Query, b: CollaborationRootScope, row: Row,
-  recipientInvocationId?: string): Promise<Row | undefined> {
-  const origin = (await q.execute({ sql: `SELECT o.*,r.subject_key AS root_subject_key,r.subject_kind AS root_subject_kind,
-    r.root_session_id AS owned_root_session_id,r.generation AS owned_generation FROM collaboration_controller_origins o
-    LEFT JOIN collaboration_controller_roots r ON r.tenant_id=o.tenant_id AND r.root_run_id=o.root_run_id AND r.root_attempt_id=o.root_attempt_id
-    WHERE o.tenant_id=? AND o.root_run_id=? AND o.root_attempt_id=? AND o.message_id=?`, args: [...scope(b), row.message_id] })).rows[0]
-  const controllerClaim = String(row.sender_participant_id).startsWith('controller:') || String(row.sender_invocation_run_id).startsWith('controllerinv:')
-  if (!origin) { if (controllerClaim) conflict('Controller message has no authenticated user origin'); return undefined }
-  if (!controllerClaim || origin.subject_key !== origin.root_subject_key || origin.subject_kind !== origin.root_subject_kind
-    || origin.root_session_id !== b.rootSessionId || origin.root_session_id !== origin.owned_root_session_id
-    || origin.generation !== origin.owned_generation || !['api-key','jwt','session','local-instance'].includes(String(origin.auth_method))
-    || origin.subject_kind === 'instance' && origin.auth_method !== 'local-instance'
-    || origin.subject_kind === 'account' && origin.auth_method === 'local-instance'
-    || origin.sender_id !== 'controller:' + String(origin.subject_key)
-    || origin.sender_invocation_id !== 'controllerinv:' + controllerDigest(JSON.stringify([...scope(b), origin.subject_key]))
-    || origin.sender_id !== row.sender_participant_id || origin.sender_invocation_id !== row.sender_invocation_run_id
-    || origin.request_key !== row.request_key || origin.recipient_participant_id !== row.recipient_participant_id
-    || origin.payload_hash !== row.payload_hash || origin.payload_body !== row.body || Number(origin.payload_bytes) !== Number(row.payload_bytes)
-    || (origin.attachments_json ?? null) !== (row.attachments_json ?? null)
-    || Number(origin.accepted_at) !== Number(row.accepted_at)
-    || !controllerPayloadMatches(String(row.body), row.attachments_json, row.payload_hash, row.payload_bytes)
-    || recipientInvocationId !== undefined && origin.recipient_invocation_id !== recipientInvocationId)
-    conflict('Controller message source no longer matches its accepted user provenance')
-  return origin
+/** Legacy controller_origins table removed. */
+export async function authenticatedControllerOrigin(_q: Query, _b: CollaborationRootScope, _row: Row,
+  _recipientInvocationId?: string): Promise<Row | undefined> {
+  return undefined
 }
 
-/** Finish exact-invocation mail with the child, before its participant can continue. */
-export async function interruptControllerInvocation(q: Query, child: { tenantId: string; runId: string; childSessionId: string }): Promise<void> {
-  // A standalone/legacy SubagentStore may never have enabled collaboration.
-  const enabled = (await q.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='collaboration_controller_origins'")).rows.length
-  if (!enabled) return
-  // The controller ledger can be prepared before the collaboration main tables.
-  // Only this tenant's exact invocation can require terminal mail cleanup; an
-  // unrelated origin must not break a standalone child or force feature setup.
-  const relevant = await q.execute({ sql: `SELECT 1 FROM collaboration_controller_origins
-    WHERE tenant_id=? AND recipient_invocation_id=? LIMIT 1`, args: [child.tenantId, child.runId] })
-  if (!relevant.rows.length) return
-  const pending = `o.tenant_id=? AND o.recipient_invocation_id=? AND m.state='queued'
-    AND NOT EXISTS (SELECT 1 FROM collaboration_deliveries d WHERE d.tenant_id=m.tenant_id
-      AND d.root_run_id=m.root_run_id AND d.root_attempt_id=m.root_attempt_id AND d.message_id=m.message_id)
-    AND NOT EXISTS (SELECT 1 FROM collaboration_jsonl_deliveries d WHERE d.tenant_id=m.tenant_id
-      AND d.root_run_id=m.root_run_id AND d.root_attempt_id=m.root_attempt_id AND d.message_id=m.message_id AND d.state IN ('integrated','suppressed'))`
-  const joined = `FROM collaboration_controller_origins o JOIN collaboration_messages m ON m.tenant_id=o.tenant_id
-    AND m.root_run_id=o.root_run_id AND m.root_attempt_id=o.root_attempt_id AND m.message_id=o.message_id
-    LEFT JOIN collaboration_controller_roots r ON r.tenant_id=o.tenant_id AND r.root_run_id=o.root_run_id AND r.root_attempt_id=o.root_attempt_id`
-  const invalid = await q.execute({ sql: `SELECT 1 ${joined} WHERE ${pending} AND (
-    r.subject_key IS NULL OR o.subject_key IS NOT r.subject_key OR o.subject_kind IS NOT r.subject_kind
-    OR o.root_session_id IS NOT r.root_session_id OR o.generation IS NOT r.generation
-    OR o.sender_id IS NOT m.sender_participant_id OR o.sender_invocation_id IS NOT m.sender_invocation_run_id
-    OR o.sender_id IS NOT 'controller:'||o.subject_key OR substr(o.sender_invocation_id,1,14)<>'controllerinv:'
-    OR o.request_key IS NOT m.request_key OR o.recipient_participant_id IS NOT m.recipient_participant_id
-    OR o.recipient_participant_id IS NOT ? OR o.payload_hash IS NOT m.payload_hash OR o.payload_bytes IS NOT m.payload_bytes
-    OR o.payload_body IS NOT m.body OR o.attachments_json IS NOT m.attachments_json OR o.accepted_at IS NOT m.accepted_at
-    OR o.auth_method NOT IN ('api-key','jwt','session','local-instance')
-    OR o.subject_kind='instance' AND o.auth_method<>'local-instance' OR o.subject_kind='account' AND o.auth_method='local-instance') LIMIT 1`,
-    args: [child.tenantId, child.runId, 'child:' + child.childSessionId] })
-  if (invalid.rows.length) conflict('Unconsumed controller mail lost its exact authenticated invocation source')
-  // An interrupted receipt remains queryable with its original identity/body.
-  // A pending JSONL file reservation may already have physical bytes; retain
-  // and suppress that origin instead of letting those bytes become human input.
-  await q.execute({ sql: `UPDATE collaboration_messages SET state='interrupted',reason='target_invocation_finished_before_consumption'
-    WHERE (tenant_id,root_run_id,root_attempt_id,message_id) IN (SELECT m.tenant_id,m.root_run_id,m.root_attempt_id,m.message_id ${joined}
-      WHERE ${pending} AND EXISTS (SELECT 1 FROM subagent_runs s WHERE s.tenant_id=o.tenant_id AND s.run_id=o.recipient_invocation_id
-        AND s.child_session_id=? AND s.status IN ('succeeded','failed','cancelled','blocked','interrupted')))`,
-    args: [child.tenantId, child.runId, child.childSessionId] })
-  await q.execute({ sql: `UPDATE collaboration_jsonl_deliveries SET state='suppressed',reason='target_invocation_finished_before_consumption'
-    WHERE state='pending' AND recipient_invocation_run_id=? AND (tenant_id,root_run_id,root_attempt_id,message_id) IN (
-      SELECT m.tenant_id,m.root_run_id,m.root_attempt_id,m.message_id ${joined} WHERE o.tenant_id=? AND o.recipient_invocation_id=?
-        AND m.state='interrupted' AND m.reason='target_invocation_finished_before_consumption')`, args: [child.runId, child.tenantId, child.runId] })
-}
+/** Legacy controller_origins table removed. */
+export async function interruptControllerInvocation(_q: Query, _child: { tenantId: string; runId: string; childSessionId: string }): Promise<void> {}
 
 export function collaborationEnvelope(b: CollaborationBinding, row: Row, origin?: Row): {
   historyMessageId: string; content: string; modelInputContent?: string; metadata: { rootRunId: string; turnId: string;
@@ -318,35 +241,5 @@ export function collaborationEnvelope(b: CollaborationBinding, row: Row, origin?
     }) } } }
 }
 
-/** Projection reads revalidate SQL provenance as well as the physical history receipt. */
-export async function assertControllerDeliveryOrigins(q: Query, history: { tenantId: string; sessionId: string }, backend: 'sqlite' | 'jsonl'): Promise<void> {
-  const table = backend === 'sqlite' ? 'collaboration_deliveries' : 'collaboration_jsonl_deliveries'
-  const hasController = await q.execute({ sql: `SELECT 1 FROM ${table} d WHERE d.tenant_id=? AND d.history_session_id=? AND d.state='integrated'
-    AND (substr(d.history_message_id,1,11)='controller:' OR EXISTS (SELECT 1 FROM collaboration_controller_origins o
-      WHERE o.tenant_id=d.tenant_id AND o.root_run_id=d.root_run_id AND o.root_attempt_id=d.root_attempt_id AND o.message_id=d.message_id)) LIMIT 1`,
-    args: [history.tenantId, history.sessionId] })
-  if (!hasController.rows.length) return
-  // Compare large bodies inside SQLite. Normal history reads must not fetch one
-  // duplicate body per historical controller message or add N round trips.
-  const bad = await q.execute({ sql: `SELECT 1 FROM ${table} d
-    LEFT JOIN collaboration_messages m ON m.tenant_id=d.tenant_id AND m.root_run_id=d.root_run_id
-      AND m.root_attempt_id=d.root_attempt_id AND m.message_id=d.message_id
-    LEFT JOIN collaboration_controller_origins o ON o.tenant_id=d.tenant_id AND o.root_run_id=d.root_run_id
-      AND o.root_attempt_id=d.root_attempt_id AND o.message_id=d.message_id
-    LEFT JOIN collaboration_controller_roots r ON r.tenant_id=d.tenant_id AND r.root_run_id=d.root_run_id AND r.root_attempt_id=d.root_attempt_id
-    WHERE d.tenant_id=? AND d.history_session_id=? AND d.state='integrated'
-      AND (o.message_id IS NOT NULL OR substr(m.sender_participant_id,1,11)='controller:'
-        OR substr(m.sender_invocation_run_id,1,14)='controllerinv:' OR substr(d.history_message_id,1,11)='controller:')
-      AND (o.message_id IS NULL OR m.message_id IS NULL OR r.subject_key IS NULL
-        OR o.subject_key IS NOT r.subject_key OR o.subject_kind IS NOT r.subject_kind
-        OR o.root_session_id IS NOT r.root_session_id OR o.generation IS NOT r.generation
-        OR o.sender_id IS NOT m.sender_participant_id OR o.sender_invocation_id IS NOT m.sender_invocation_run_id
-        OR o.sender_id IS NOT 'controller:'||o.subject_key OR substr(o.sender_invocation_id,1,14)<>'controllerinv:'
-        OR o.request_key IS NOT m.request_key OR o.recipient_participant_id IS NOT m.recipient_participant_id
-        OR o.recipient_invocation_id IS NOT d.recipient_invocation_run_id OR o.payload_hash IS NOT m.payload_hash
-        OR o.payload_bytes IS NOT m.payload_bytes OR o.payload_body IS NOT m.body OR o.attachments_json IS NOT m.attachments_json OR o.accepted_at IS NOT m.accepted_at
-        OR o.auth_method NOT IN ('api-key','jwt','session','local-instance')
-        OR o.subject_kind='instance' AND o.auth_method<>'local-instance' OR o.subject_kind='account' AND o.auth_method='local-instance'
-        OR substr(d.history_message_id,1,11)<>'controller:') LIMIT 1`, args: [history.tenantId, history.sessionId] })
-  if (bad.rows.length) conflict('An integrated controller delivery lost its authenticated user provenance')
-}
+/** Legacy delivery origin verification removed. */
+export async function assertControllerDeliveryOrigins(_q: Query, _history: { tenantId: string; sessionId: string }, _backend: 'sqlite' | 'jsonl'): Promise<void> {}

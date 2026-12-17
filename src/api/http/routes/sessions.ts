@@ -5,6 +5,7 @@ import { resolveMainAgent } from '../../../core/builtin-agents.js'
 import { recommendedAgentTools } from '../../../core/agent-management.js'
 import { success, fail } from '../response.js'
 import { getSessionToolkits } from '../../../storage/session/toolkits.js'
+import { enqueueSteer, type SteerAttachment } from '../../../core/agent-loop/steer-queue.js'
 
 // ── Helpers ──────────────────────────────────────────────────────────────────
 const getTenantId = (req: FastifyRequest) => (req as any).authContext?.tenantId ?? 'default'
@@ -57,6 +58,62 @@ export async function sessionRoutes(fastify: FastifyInstance) {
         name: agent.name,
         description: agent.description,
       } : null,
+    }))
+  })
+
+  fastify.post<{
+    Params: { sessionId: string }
+    Body: {
+      clientMessageId?: unknown
+      message?: unknown
+      expectedRunId?: unknown
+      attachments?: unknown
+    }
+  }>('/sessions/:sessionId/steer', async (request, reply) => {
+    const { sessionId } = request.params
+    const body = request.body ?? {}
+
+    if (typeof body.clientMessageId !== 'string' || body.clientMessageId.trim().length === 0) {
+      return reply.code(400).send(fail(40001, 'clientMessageId must be a non-empty string'))
+    }
+    if (typeof body.message !== 'string') {
+      return reply.code(400).send(fail(40001, 'message must be a string'))
+    }
+    if (body.expectedRunId !== undefined && typeof body.expectedRunId !== 'string') {
+      return reply.code(400).send(fail(40001, 'expectedRunId must be a string'))
+    }
+    if (body.attachments !== undefined && !Array.isArray(body.attachments)) {
+      return reply.code(400).send(fail(40001, 'attachments must be an array'))
+    }
+
+    const attachments = body.attachments as SteerAttachment[] | undefined
+    if (body.message.trim().length === 0 && (!attachments || attachments.length === 0)) {
+      return reply.code(400).send(fail(40001, 'message must be non-empty when attachments are absent'))
+    }
+
+    const clientMessageId = body.clientMessageId.trim()
+    const result = enqueueSteer(
+      sessionId,
+      {
+        clientMessageId,
+        message: body.message,
+        ...(attachments ? { attachments } : {}),
+        enqueuedAt: Date.now(),
+      },
+      body.expectedRunId as string | undefined,
+    )
+
+    if (!result.ok) {
+      if (result.reason === 'no_active_run') {
+        return reply.code(404).send(fail(404, 'NO_ACTIVE_RUN', { code: 'NO_ACTIVE_RUN' }))
+      }
+      return reply.code(409).send(fail(409, 'RUN_MISMATCH', { code: 'RUN_MISMATCH', activeRunId: result.activeRunId }))
+    }
+
+    return reply.code(200).send(success({
+      queued: true,
+      runId: result.runId,
+      clientMessageId,
     }))
   })
 

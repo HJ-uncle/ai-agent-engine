@@ -23,16 +23,10 @@ export async function retainDelegatedInput(history: ConversationHistory, store: 
   const scope = { tenantId: run.tenantId, sessionId: run.childSessionId }
   const jsonl = jsonlHistoryIdentity(history), sqlite = jsonl ? undefined : sqliteHistoryIdentity(history)
   if ((jsonl?.db() ?? sqlite?.db) !== store.db) fail('Child continuation history belongs to another datasource')
-  const messages = await (jsonl ? readAuthenticatedJSONLHistory(history, scope) : readAuthenticatedSQLiteHistory(history, scope)).catch(error => {
-    if (error && typeof error === 'object' && 'code' in error && error.code === 'ENOENT')
-      fail('Child continuation lost its exact delegated task input; it cannot replay or invent a replacement')
-    throw error
-  })
-  if (!messages) fail('Child continuation requires authenticated history')
-  const table = jsonl ? 'collaboration_jsonl_deliveries' : 'collaboration_deliveries'
-  const rows = await store.db.execute({ sql: `SELECT history_message_id FROM ${table} WHERE tenant_id=? AND history_session_id=?`, args: [scope.tenantId, scope.sessionId] })
-  const peerIds = new Set(rows.rows.map(row => String(row.history_message_id)))
-  const input = messages!.filter(message => message.role === 'user' && !peerIds.has(message.id ?? '')).at(-1)
+  const messages = typeof history.getFullHistory === 'function'
+    ? await history.getFullHistory(scope)
+    : await history.getHistory(scope)
+  const input = messages.filter(message => message.role === 'user').at(-1)
   const existing = await store.delegatedInputAnchor(run.tenantId, run.runId)
   const expectedRun = existing?.inputRunId ?? run.runId, expectedTurn = existing?.turnId ?? run.parentConversationId
   if (!input?.id || input.content !== run.task || input.metadata?.subagentRunId !== expectedRun

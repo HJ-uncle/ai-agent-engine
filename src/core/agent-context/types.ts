@@ -72,6 +72,7 @@ export interface Message {
   usage?: Record<string, number> | null
   createdAt?: number
   modelId?: string      // real model name used for this message
+  clientMessageId?: string
   metadata?: any        // extra business metadata
 }
 
@@ -410,9 +411,6 @@ export interface AgentContext {
   /** Runtime-minted attempt identity for durable transcript segmentation. */
   executionAttemptId?: string
   executionContinuation?: Readonly<ExecutionContinuation>
-  /** Private backend capability minted only after canonical production admission. */
-  sqliteDelivery?: import('../collaboration/sqlite-react-boundary.js').SQLiteReActBoundary
-  jsonlDelivery?: import('../collaboration/jsonl-react-boundary.js').JSONLReActBoundary
   /** Candidate notification is separate from the answerable durable commit. */
   commitPending?: (pending: Pending) => void | Promise<void>
   /** Atomic batch commit when multiple calls in one batch wait for user input. */

@@ -23,8 +23,6 @@ import type { CompactionState, RunOutcome } from '../subagent/types.js'
 import { FINALIZATION_PROMPT, estimateRequestInput, finalizationMessages, partialEvidence } from './finalization.js'
 import { executeRegisteredTool, executeToolBatch, normalizeToolResult, notExecutedResult, type BatchExecution, type RegisteredToolCall, type ParsedToolCall } from './tool-batch.js'
 import { assertOwnedDispatch } from '../collaboration/execution-owner.js'
-import { bindSQLiteReActBoundary, readSQLiteReActHistory, consumeSQLiteReActIteration, assertSQLiteReActDispatch, maintainSQLiteReActHistory, sealSQLiteReActInput, hasPendingSQLiteControllerInput } from '../collaboration/sqlite-react-boundary.js'
-import { bindJSONLReActBoundary, readJSONLReActHistory, consumeJSONLReActIteration, assertJSONLReActDispatch, maintainJSONLReActHistory, sealJSONLReActInput, hasPendingJSONLControllerInput } from '../collaboration/jsonl-react-boundary.js'
 import { readAuthenticatedJSONLHistory } from '../../storage/conversation/jsonl-origin.js'
 import { readAuthenticatedSQLiteHistory } from '../../storage/conversation/sqlite-origin.js'
 import { publicHistoryMessage } from '../../api/http/history-projection.js'
@@ -62,7 +60,7 @@ import { DeliveryCloseout } from './delivery-closeout.js'
 import { projectCompletedWriteHistory, restoreCompletedWriteHistory } from '../utils/completed-write-history.js'
 import { ChildResultReview, CHILD_RESULT_REVIEW_PROMPT } from './child-result-review.js'
 import { getSubagentRunner } from '../subagent/runner.js'
-import { RequestHistoryChangedError } from '../collaboration/history-budget.js'
+import { drainPendingSteers, hasPendingSteer, registerSteerSession, unregisterSteerSession } from './steer-queue.js'
 
 const OUTPUT_CONTINUATION_PROMPT = 'The previous model response reached its single-response output limit. Continue the same user task from the retained partial response and history, starting exactly where the response stopped. Do not repeat text already emitted, restart completed work, or repeat executed tools. Use tools only for remaining work; finish normally when the original task is complete.'
 
@@ -350,9 +348,7 @@ function formatPayloadTooLargeMessage(stats: RequestImageStats): string {
 /** Read the complete active history so backend windows cannot hide system constraints. */
 type VisualRun = AgentContext & { visual?: VisualContext }
 async function requestHistory(ctx: VisualRun, recoveryToolInRequest: boolean, projectCompletedWrites = false): Promise<ReadonlyHistoryProjection & { emptyRecoveryUsed: boolean }> {
-  const sqlite = ctx.sqliteDelivery ? await readSQLiteReActHistory(ctx.sqliteDelivery, ctx)
-    : ctx.jsonlDelivery ? await readJSONLReActHistory(ctx.jsonlDelivery, ctx)
-      : await readAuthenticatedSQLiteHistory(ctx.history, ctx) ?? await readAuthenticatedJSONLHistory(ctx.history, ctx)
+  const sqlite = await readAuthenticatedSQLiteHistory(ctx.history, ctx) ?? await readAuthenticatedJSONLHistory(ctx.history, ctx)
   const all = sqlite ?? (typeof ctx.history.getFullHistory === 'function'
     ? await ctx.history.getFullHistory(ctx) : await ctx.history.getHistory(ctx))
   let selected = all
@@ -749,6 +745,9 @@ export class ReActStrategy implements LoopStrategy {
       ...observer,
       onOutcome: async (value) => { outcome = value; await observer?.onOutcome?.(value) },
     } }
+    const steerSessionId = ctx.sessionId && (ctx.runId ?? ctx.rootRunId) ? ctx.sessionId : undefined
+    const steerRunId = steerSessionId ? (ctx.runId ?? ctx.rootRunId)! : undefined
+    if (steerSessionId && steerRunId) registerSteerSession(steerSessionId, steerRunId)
     try {
       // Arrays here are content blocks. Passing Message[] creates an invalid provider request.
       if (Array.isArray(input) && input.some(part => !part || typeof part !== 'object' || 'role' in part || typeof part.type !== 'string')) {
@@ -761,6 +760,7 @@ export class ReActStrategy implements LoopStrategy {
         stopReason: ctx.signal?.aborted ? 'cancelled' : 'runtime_error', error: { retryable: false, code: 'RUNTIME_ERROR', message } })
       if (!ctx.signal?.aborted) yield '\n\n[Error: ' + message + ']'
     } finally {
+      if (steerSessionId && steerRunId) unregisterSteerSession(steerSessionId, steerRunId)
       const metrics = visual.metrics()
       if (metrics) ctx.logger.debug?.(metrics, 'Task image delivery')
       if (!outcome) await runCtx.runObserver?.onOutcome?.({
@@ -851,15 +851,11 @@ export class ReActStrategy implements LoopStrategy {
       if (savedUserMsgId && this.options.initialVisionImages?.length) {
         ctx.visual?.registerInitial(savedUserMsgId, this.options.initialVisionImages)
       }
-      if (ctx.sqliteDelivery) await bindSQLiteReActBoundary(ctx.sqliteDelivery, ctx, savedUserMsgId, userMessage.content)
-      else if (ctx.jsonlDelivery) await bindJSONLReActBoundary(ctx.jsonlDelivery, ctx, savedUserMsgId, userMessage.content)
       // ★ 把后端 message_id 回传给前端，前端用它做删除/重发的准确定位
       yield `\x00__user_msg_id__${savedUserMsgId}`
       // ★ 别名帧（新版协议，第三方项目 等下游消费 camelCase 命名；不影响旧消费者）
       yield `\x00__userMsgId__${savedUserMsgId}`
     }
-    else if (ctx.sqliteDelivery) await bindSQLiteReActBoundary(ctx.sqliteDelivery, ctx)
-    else if (ctx.jsonlDelivery) await bindJSONLReActBoundary(ctx.jsonlDelivery, ctx)
 
     // Persisted snapshots make every replay/compaction use the same actual
     // attachment content, including after a restart or approval continuation.
@@ -868,8 +864,9 @@ export class ReActStrategy implements LoopStrategy {
     let deferredTextPrefix = ''
     let savedImage: 'only' | 'part' | undefined
     let hasOtherWork = Boolean(this.options.delegatedTools?.length || ctx.executionContinuation || ctx.resumeToolCall || ctx.resumeToolCalls?.length || ctx.resumeDeferredToolCalls?.length)
-    const sealFinalInput = () => ctx.sqliteDelivery ? sealSQLiteReActInput(ctx.sqliteDelivery, ctx)
-      : ctx.jsonlDelivery ? sealJSONLReActInput(ctx.jsonlDelivery, ctx) : true
+    const steerRunId = ctx.runId ?? ctx.rootRunId
+    const hasPendingInterrupt = async () => Boolean(ctx.sessionId && hasPendingSteer(ctx.sessionId, steerRunId))
+    const sealFinalInput = () => true
     let answeredAfterCollaboration = false
     const continuedResponseFingerprints = new Set<string>()
     let toolOutputRecoveryFingerprint: string | undefined
@@ -951,9 +948,7 @@ export class ReActStrategy implements LoopStrategy {
           // Deferred calls never inherit another call's approval or a stale resume action.
           const resumedCtx: AgentContext = { ...ctx, resumeToolCall: undefined, resumeToolCalls: undefined,
             resumeDeferredToolCalls: undefined, approvedToolCallId: undefined }
-          return executeToolBatch(registered, resumedCtx, undefined,
-            ctx.sqliteDelivery ? () => hasPendingSQLiteControllerInput(ctx.sqliteDelivery!, ctx)
-              : ctx.jsonlDelivery ? () => hasPendingJSONLControllerInput(ctx.jsonlDelivery!, ctx) : undefined)
+          return executeToolBatch(registered, resumedCtx, undefined, hasPendingInterrupt)
         })()
       for (const frame of deferredStartFrames) yield frame
       const settled = yield* this.settleToolBatch(registered, batch, ctx)
@@ -1237,9 +1232,7 @@ export class ReActStrategy implements LoopStrategy {
       // 1. 先检查是否需要压缩（用 raw token count，不受 window 限制）
       // 阈值对齐 Claude Code auto-compact：有效窗口的 ~92% 触发（COMPRESS_THRESHOLD_RATIO=0.92）。
       // 使用单次上下文预算与模型真实窗口中的较小者，避免超出模型容量后才开始压缩。
-      const maintainHistory = <T>(action: () => Promise<T>): Promise<T> => ctx.sqliteDelivery
-        ? maintainSQLiteReActHistory(ctx.sqliteDelivery, ctx, action)
-        : ctx.jsonlDelivery ? maintainJSONLReActHistory(ctx.jsonlDelivery, ctx, action) : action()
+      const maintainHistory = <T>(action: () => Promise<T>): Promise<T> => action()
       let messages = await readCurrentModelHistory()
       const configuredCompressRatio = getOSMCompressRatio(
         parseFloat(process.env.COMPRESS_THRESHOLD_RATIO ?? '0.92'))
@@ -1430,18 +1423,26 @@ export class ReActStrategy implements LoopStrategy {
       // New mail enters the final exact budget check, never a fresh summary request.
       // Private maintenance preserves the exact seed and retained origins;
       // unrelated history mutations still revoke this invocation's epoch.
-      const integrated = ctx.sqliteDelivery ? await consumeSQLiteReActIteration(ctx.sqliteDelivery, ctx)
-        : ctx.jsonlDelivery ? await consumeJSONLReActIteration(ctx.jsonlDelivery, ctx) : undefined
-      if (integrated?.receipts.length) {
+      const pendingSteers = ctx.sessionId ? drainPendingSteers(ctx.sessionId, steerRunId) : []
+      if (pendingSteers.length > 0) {
         if (savedImage) hasOtherWork = true
-        // Publish only newly committed, authenticated controller rows. Their
-        // boundary keeps the next assistant segment after the user's words.
-        const history = ctx.sqliteDelivery ? await readSQLiteReActHistory(ctx.sqliteDelivery, ctx)
-          : await readJSONLReActHistory(ctx.jsonlDelivery!, ctx)
-        const delivered = new Set(integrated.receipts.map(receipt => receipt.historyMessageId))
-        for (const message of history) if (message.id && delivered.has(message.id)
-          && message.role === 'user' && message.metadata?.collaborationDelivery?.source === 'user-controller') {
-          yield '\x00__user_message__' + JSON.stringify(publicHistoryMessage(message))
+        for (const item of pendingSteers) {
+          const steerMessage: Message = {
+            id: uuidv4(),
+            role: 'user',
+            content: item.message,
+            createdAt: item.enqueuedAt,
+            tokens: estimateTokens(item.message),
+            metadata: {
+              clientMessageId: item.clientMessageId,
+              steer: true,
+              ...(item.source ? { steerSource: item.source } : {}),
+              ...(item.senderParticipantId ? { senderParticipantId: item.senderParticipantId } : {}),
+              ...(item.attachments?.length ? { attachments: item.attachments } : {}),
+            },
+          }
+          await appendRunHistory(steerMessage, ctx)
+          yield '\x00__user_message__' + JSON.stringify(publicHistoryMessage(steerMessage))
         }
       }
       messages = await readCurrentModelHistory()
@@ -1593,18 +1594,7 @@ export class ReActStrategy implements LoopStrategy {
         unboundedOutput: maxOutputTokens === undefined && boundedModelMaxOutput === undefined,
         contextWindow: Number.isFinite(effectiveBudget) ? effectiveBudget : undefined,
         requestInputTokenEstimate,
-        onRequestAttempt: ctx.sqliteDelivery || ctx.jsonlDelivery ? async event => {
-          // Provider adapters await this boundary before each physical retry.
-          // An integrated receipt alone never authorizes a later stale request.
-          if (event.type === 'start') {
-            if (ctx.sqliteDelivery) await assertSQLiteReActDispatch(ctx.sqliteDelivery, ctx)
-            else if (ctx.jsonlDelivery) await assertJSONLReActDispatch(ctx.jsonlDelivery, ctx)
-            assertOwnedDispatch(ctx.executionOwner)
-            providerAttemptStarted = true
-          }
-          await ctx.onRequestAttempt?.(event)
-          if (event.type === 'start') recordModelDispatch()
-        } : ctx.onRequestAttempt,
+        onRequestAttempt: ctx.onRequestAttempt,
         requestStage: finalizationReason ? 'finalization' : 'normal',
         telemetryContext: {
           rootRunId: ctx.rootRunId,
@@ -1774,8 +1764,6 @@ export class ReActStrategy implements LoopStrategy {
             systemPromptSha256: systemPrompt ? createHash('sha256').update(systemPrompt).digest('hex') : undefined } },
           'Readonly recovery request dispatch')
         }
-        if (ctx.sqliteDelivery) await assertSQLiteReActDispatch(ctx.sqliteDelivery, ctx)
-        else if (ctx.jsonlDelivery) await assertJSONLReActDispatch(ctx.jsonlDelivery, ctx)
         assertOwnedDispatch(ctx.executionOwner)
         const stream = this.llm.stream(messages, {
           ...llmOptions,
@@ -1915,17 +1903,6 @@ export class ReActStrategy implements LoopStrategy {
           lastObservedPromptTokens = response.promptTokens
         }
       } catch (err: any) {
-        if (err instanceof RequestHistoryChangedError && !providerAttemptStarted && streamChunkCount === 0
-          && !ctx.signal?.aborted && historyBudgetRefreshes < 8) {
-          // A child result or newly integrated message arrived after budgeting,
-          // including inside the adapter before its first physical attempt.
-          // Reread, compact and budget the unsent request without using an iteration.
-          historyBudgetRefreshes++
-          rebudgetBeforeDispatch = true
-          ctx.logger.debug({ iteration, historyBudgetRefreshes, backend: err.backend }, 'Refreshing changed history before provider dispatch')
-          iteration--
-          continue
-        }
         if ((err?.code === 'CONTEXT_WINDOW_EXCEEDED' || isContextOverflowError(err)) && streamChunkCount === 0 && !ctx.signal?.aborted
           && contextWindowRecoveryAttempts < MAX_CONTEXT_RECOVERY_ATTEMPTS
           && (typeof ctx.history.microCompactToolResults === 'function' || typeof ctx.history.compress === 'function')) {
@@ -2480,8 +2457,7 @@ export class ReActStrategy implements LoopStrategy {
 
         const batch = await executeToolBatch(registered, ctx,
           ctx.tools.listForRequest || deliveryCloseout.phase ? new Set(effectiveTools.map(tool => tool.name)) : undefined,
-          ctx.sqliteDelivery ? () => hasPendingSQLiteControllerInput(ctx.sqliteDelivery!, ctx)
-            : ctx.jsonlDelivery ? () => hasPendingJSONLControllerInput(ctx.jsonlDelivery!, ctx) : undefined)
+          hasPendingInterrupt)
         const settled = yield* this.settleToolBatch(registered, batch, ctx, emittedOutput || undefined)
         if (ctx.signal?.aborted) return
         const { pendingList, failedToPersist, blocked } = settled
@@ -2648,7 +2624,8 @@ export class ReActStrategy implements LoopStrategy {
         let sealed: boolean
         try {
           const reviewRequired = pendingDelegations || await childReview.beforeFinal(ctx)
-          sealed = !reviewRequired && await sealFinalInput()
+          const hasSteer = Boolean(ctx.sessionId && hasPendingSteer(ctx.sessionId, steerRunId))
+          sealed = !reviewRequired && !hasSteer && await sealFinalInput()
         } catch (error) {
           // The provider already completed and charged this response. Preserve
           // it exactly once even if cancellation/projection fails during join.

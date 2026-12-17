@@ -21,9 +21,6 @@ import { ensureUserAdmissionSchema, prepareUserAdmission, readDatabaseNamespace,
 import { CollaborationRuntime } from '../../collaboration/runtime.js'
 import { CollaborationStore } from '../../collaboration/store.js'
 import { ExecutionOwners } from '../../collaboration/execution-owner.js'
-import { installProductionCollaborationBoundary } from '../../collaboration/production-boundary.js'
-import { bindJSONLReActBoundary } from '../../collaboration/jsonl-react-boundary.js'
-import { bindSQLiteReActBoundary } from '../../collaboration/sqlite-react-boundary.js'
 import { SubagentRunner, type SubagentExecution } from '../../subagent/runner.js'
 import * as subagentRunners from '../../subagent/runner.js'
 import { SubagentStore } from '../../subagent/store.js'
@@ -128,10 +125,7 @@ beforeEach(async () => {
     logger,
     runObserver: { onOutcome: vi.fn() },
   } as unknown as AgentContext
-  installProductionCollaborationBoundary(ctx)
   await ctx.history.append(seed.message, scope)
-  if (ctx.jsonlDelivery) await bindJSONLReActBoundary(ctx.jsonlDelivery, ctx, ctx.userMessageId)
-  else await bindSQLiteReActBoundary(ctx.sqliteDelivery!, ctx, ctx.userMessageId)
   runner = new SubagentRunner(agents, new SubagentPool(4))
   vi.spyOn(subagentRunners, 'getSubagentRunner').mockReturnValue(runner)
 })

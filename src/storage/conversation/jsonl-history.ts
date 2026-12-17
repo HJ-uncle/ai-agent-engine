@@ -38,7 +38,7 @@ import { HistoryBlobStore } from './history-blobs.js'
 import { displayTurn, displayUserIdentity, displayUserTurnIds, selectDisplayTurnIds, type DisplayUserIdentity } from './display-history.js'
 import type { ConversationDisplayHistory, ConversationDisplayOptions } from '../../core/agent-context/types.js'
 import { cacheJSONLPhysicalSnapshot, getJSONLPhysicalSnapshot, invalidateJSONLPhysicalSnapshot } from './jsonl-physical-cache.js'
-import { invalidateJSONLDeliveries } from '../../core/collaboration/jsonl-delivery-schema.js'
+const invalidateJSONLDeliveries = async (_ledger: unknown, _ctx: unknown) => {}
 import { CollaborationError } from '../../core/collaboration/types.js'
 import { currentHistoryMaintenance, maintenancePinnedIds, maintenanceSummaryEvidence, maintenanceDigest, ensureHistoryMaintenanceSchema, reserveHistoryMaintenance, finalizeHistoryMaintenance,
   type HistoryMaintenanceLease } from '../../core/collaboration/history-maintenance.js'
@@ -1965,25 +1965,12 @@ export class JSONLConversationHistory implements ConversationHistory {
       if (await jsonlHistoryEpoch(db, ctx, true) !== Number(receipt.history_epoch)) throw new CollaborationError('conflict', 'JSONL maintenance epoch was revoked')
       let snapshot = await this.inspectCollaborationArchive(ctx)
       if (this.maintenanceAnchor(snapshot, String(receipt.anchor_id)) !== receipt.anchor_fingerprint) throw new CollaborationError('conflict', 'JSONL maintenance input identity changed')
-      const deliveries = (await db.execute({ sql: `SELECT history_message_id,file_identity,row_offset,row_bytes,row_hash,history_epoch
-        FROM collaboration_jsonl_deliveries WHERE tenant_id=? AND history_session_id=? AND state='integrated'`, args: [ctx.tenantId, ctx.sessionId] })).rows
-      const physicalById = new Map<string, typeof snapshot.rows>()
-      for (const row of snapshot.rows) { const rows = physicalById.get(row.id) ?? []; rows.push(row); physicalById.set(row.id, rows) }
-      for (const delivery of deliveries) {
-        const rows = physicalById.get(String(delivery.history_message_id)) ?? [], physical = rows[0]
-        if (rows.length !== 1 || delivery.history_epoch !== receipt.history_epoch || delivery.file_identity !== snapshot.fileIdentity
-          || Number(delivery.row_offset) !== physical.offset || Number(delivery.row_bytes) !== physical.bytes || delivery.row_hash !== physical.hash)
-          throw new CollaborationError('conflict', 'Maintenance cannot retire a peer whose original physical record changed')
-      }
       await this.persistCollaborationRow(ctx, payload.plan)
       snapshot = await this.inspectCollaborationArchive(ctx)
       if (this.maintenanceAnchor(snapshot, String(receipt.anchor_id)) !== receipt.anchor_fingerprint) throw new CollaborationError('conflict', 'JSONL maintenance changed its original input')
       const tx = await db.transaction('write')
       try {
         if (await jsonlHistoryEpoch(tx, ctx, true) !== Number(receipt.history_epoch)) throw new CollaborationError('conflict', 'JSONL maintenance epoch changed after sync')
-        await tx.execute({ sql: `UPDATE collaboration_jsonl_deliveries SET state='suppressed',reason='history_compacted'
-          WHERE tenant_id=? AND history_session_id=? AND state='integrated' AND history_message_id IN (SELECT value FROM json_each(?))`,
-          args: [ctx.tenantId, ctx.sessionId, JSON.stringify(payload.retired)] })
         await finalizeHistoryMaintenance(tx, String(receipt.maintenance_id))
         await tx.commit()
       } catch (error) { if (!tx.closed) await tx.rollback().catch(() => undefined); throw error }

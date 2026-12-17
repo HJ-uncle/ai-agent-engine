@@ -4,9 +4,6 @@ import type { Client, Transaction } from '@libsql/client'
 import type { Message } from '../agent-context/types.js'
 import type { CollaborationBinding } from './types.js'
 import { CollaborationError } from './types.js'
-import { serviceForOwner, type ExecutionOwner } from './execution-owner.js'
-import type { SQLiteDeliveryConsumer } from './sqlite-delivery.js'
-import type { JSONLDeliveryConsumer } from './jsonl-delivery.js'
 import { ensureHistoryMaintenanceStorageSchema, finalizeHistoryMaintenance } from './history-maintenance-storage.js'
 export { finalizeHistoryMaintenance, invalidatePendingHistoryMaintenance, compactTerminalHistoryMaintenance,
   getHistoryMaintenanceStorageStats, type HistoryMaintenanceTerminalManifest, type HistoryMaintenanceCompactionOptions,
@@ -27,18 +24,6 @@ interface ActiveMaintenance { lease: HistoryMaintenanceLease; active: boolean }
 const active = new AsyncLocalStorage<ActiveMaintenance>()
 export const maintenanceDigest = (value: string): string => createHash('sha256').update(value).digest('hex')
 
-/** Only a bound private delivery consumer enters this scope; no readable ID can rebind it. */
-export async function withAuthenticatedHistoryMaintenance<T>(owner: ExecutionOwner, consumer: SQLiteDeliveryConsumer | JSONLDeliveryConsumer,
-  backend: HistoryMaintenanceLease['backend'], action: () => Promise<T>): Promise<T> {
-  if (active.getStore()?.active) throw new CollaborationError('conflict', 'History maintenance is already active')
-  const service = serviceForOwner(owner), producer = service.producerForExecution(owner)
-  const lease = backend === 'sqlite' ? await service.collaboration.sqliteMaintenanceLease(producer, consumer as SQLiteDeliveryConsumer)
-    : await service.collaboration.jsonlMaintenanceLease(producer, consumer as JSONLDeliveryConsumer)
-  await lease.check()
-  const record = { lease, active: true }
-  try { return await active.run(record, action) }
-  finally { record.active = false }
-}
 export function currentHistoryMaintenance(db: Client, scope: Scope, backend: HistoryMaintenanceLease['backend']): HistoryMaintenanceLease | undefined {
   const record = active.getStore()
   if (!record?.active) return undefined

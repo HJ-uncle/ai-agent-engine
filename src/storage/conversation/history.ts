@@ -17,7 +17,9 @@ import { assertCompressionContext, withHistoryLock, withSessionHistoryCompressio
 import { ensureProjectionReceipts, findActiveToolCallAnchor, readProjectionReceipt, validateProjection, writeProjectionReceipt } from './projection-receipts.js'
 import { acknowledgeAdmissionUser, readAdmissionSeed, validateAdmissionUser } from '../root-admission/projection.js'
 import { admissionError } from '../root-admission/index.js'
-import { ensureSQLiteDeliverySchema, invalidateSQLiteDeliveryStatements, sqliteHistoryScope } from '../../core/collaboration/delivery-schema.js'
+const ensureSQLiteDeliverySchema = async (_db: unknown) => {}
+const invalidateSQLiteDeliveryStatements = (_scope: unknown) => [] as const
+const sqliteHistoryScope = (tenantId: string, sessionId: string) => ({ tenantId, sessionId })
 import { currentHistoryMaintenance, maintenancePinnedIds, maintenanceSummaryEvidence, reserveHistoryMaintenance } from '../../core/collaboration/history-maintenance.js'
 import { registerSQLiteHistory } from './sqlite-origin.js'
 import { displayTurn, displayUserIdentity, displayUserTurnIds, selectDisplayTurnIds } from './display-history.js'
@@ -560,11 +562,7 @@ export class SQLiteConversationHistory implements ConversationHistory {
     const db = getDb()
     await ensureUsageArchive(db)
     await ensureSQLiteDeliverySchema(db)
-    await db.batch([...invalidateSQLiteDeliveryStatements({
-      sql: `SELECT tenant_id,session_id FROM conversations WHERE tenant_id=? AND message_id=?
-        UNION SELECT tenant_id,history_session_id AS session_id FROM collaboration_deliveries WHERE tenant_id=? AND history_message_id=?`,
-      args: [tenantId, messageId, tenantId, messageId],
-    }), {
+    await db.batch([{
       sql: `DELETE FROM conversations WHERE message_id = ? AND tenant_id = ?`,
       args: [messageId, tenantId],
     }, { sql: 'DELETE FROM conversation_usage_archive WHERE message_id=? AND tenant_id=?', args: [messageId, tenantId] }], 'write')
@@ -893,9 +891,6 @@ export class SQLiteConversationHistory implements ConversationHistory {
           conversation_id=excluded.conversation_id, row_id=excluded.row_id, token_usage=excluded.token_usage`,
         args: [ctx.tenantId, ctx.sessionId] })
       const retiredIds = JSON.stringify(prepared.retiredRows.map(row => Number(row.id)))
-      if (maintenance) await tx.execute({ sql: `UPDATE collaboration_deliveries SET state='suppressed',reason='history_compacted'
-        WHERE tenant_id=? AND history_session_id=? AND state='integrated' AND history_row_id IN (SELECT value FROM json_each(?))`,
-        args: [ctx.tenantId, ctx.sessionId, retiredIds] })
       await tx.execute({ sql: `DELETE FROM conversations WHERE tenant_id=? AND session_id=?${maintenance ? ' AND id IN (SELECT value FROM json_each(?))' : ''}`,
         args: maintenance ? [ctx.tenantId, ctx.sessionId, retiredIds] : [ctx.tenantId, ctx.sessionId] })
       // A privileged compaction retains physical rows. Readable UUIDs never

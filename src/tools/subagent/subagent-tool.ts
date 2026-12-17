@@ -27,7 +27,6 @@ import { guardPluginAgentChildRegistry } from '../../plugins/agent-registry-auth
 import { trustBuiltinTool } from '../../security/tool-policy.js'
 import { todoTools } from '../todo/todo-tool.js'
 import { officeInspectTool } from '../office/index.js'
-import { installProductionCollaborationBoundary } from '../../core/collaboration/production-boundary.js'
 import { BUILTIN_AGENT_ROLES, BUILTIN_AGENT_TEMPLATES, isBuiltinAgentRole } from '../../core/subagent/builtin-roles.js'
 import { workspaceManager } from '../../workspace/index.js'
 import { captureSubagentWorkspace, continuationWorkspacePaths, subagentWorkspaceMatches } from './workspace-scope.js'
@@ -549,7 +548,6 @@ export async function executeSubagent(rawArgs: unknown, ctx: AgentContext, optio
       if (snapshot.continuationMode === 'continue') child.executionContinuation = Object.freeze({ kind: 'child',
         previousAttemptId: snapshot.resumeFromRunId!, attemptId: snapshot.runId, previousRunId: snapshot.resumeFromRunId })
       if (executionOwner) workspaceManager.inheritChildWorkspace(child, ctx, continuationWorkspacePaths(continuation))
-        if (child.executionOwner && (ctx.sqliteDelivery || ctx.jsonlDelivery || snapshot.continuationMode === 'continue')) installProductionCollaborationBoundary(child)
         const projectContext = getProjectContextBlock(child.projectRoot)
         const strategy = new ReActStrategy(llm, {
           maxIterations: maxSteps,

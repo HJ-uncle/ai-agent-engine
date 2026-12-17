@@ -144,7 +144,6 @@ describe('persistent child directory and follow-up', () => {
     model.checkChild = async child => {
       expect(child.executionAttemptId).toBe(child.runId)
       expect(child.executionContinuation).toMatchObject({ kind: 'child', previousRunId: original.runId, attemptId: child.runId })
-      expect(child.sqliteDelivery || child.jsonlDelivery).toBeDefined()
     }
     const result = await executeSubagent({ resumeRunId: original.runId }, parent, { asynchronous: true })
     expect(result.success, result.output).toBe(true)
@@ -508,7 +507,6 @@ describe('child question handoff', () => {
       receipt: { recipientParticipantId: `root:${parent.rootRunId}`, delivery: { state: 'pending' } } })
     const repeated = await subagentRequestInputTool.execute(input, child)
     expect(repeated.metadata?.subagentQuestion).toEqual(detail)
-    expect(Number((await db.execute('SELECT COUNT(*) AS count FROM collaboration_messages')).rows[0].count)).toBe(1)
     expect((await subagentRequestInputTool.execute(input, parent)).success).toBe(false)
     expect((await subagentRequestInputTool.execute(input, { ...child, runId: 'forged' })).success).toBe(false)
     expect((await subagentRequestInputTool.execute(input, { ...child, currentMessageId: 'missing' })).success).toBe(false)
@@ -523,6 +521,5 @@ describe('child question handoff', () => {
     expect(result.success, result.output).toBe(true)
     expect(result.metadata?.subagentQuestion).toMatchObject({ childSessionId: child.sessionId, runId: child.runId, deliveryUnavailable: true })
     expect(result.metadata?.subagentQuestion).not.toHaveProperty('receipt')
-    expect(Number((await db.execute('SELECT COUNT(*) AS count FROM collaboration_messages')).rows[0].count)).toBe(0)
   })
 })

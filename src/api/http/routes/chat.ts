@@ -74,7 +74,6 @@ import { CODE_AGENT_EXECUTION_PROMPT } from '../../../core/code-agent-prompt.js'
 import { normalizeClientCapabilities, type ClientCapabilityManifest } from '../../../core/client-capabilities.js'
 import { publicSessionHistoryMessages } from '../history-projection.js'
 import { getExecutionOwners, serviceForOwner, type ExecutionOwner } from '../../../core/collaboration/execution-owner.js'
-import { installProductionCollaborationBoundary } from '../../../core/collaboration/production-boundary.js'
 import { prepareUserAdmission, type UserAdmissionSelector } from '../../../storage/root-admission/index.js'
 import { prepareRootContinuation, switchedModelRequest, type RootContinuationSelector } from '../../../storage/root-admission/continuation.js'
 import { admissionProjectingHistory, projectTerminalAdmissionUsers, readAdmissionSeed } from '../../../storage/root-admission/projection.js'
@@ -1863,7 +1862,6 @@ export async function chatRoutes(fastify: FastifyInstance, options: ChatRouteOpt
           const seed = await readAdmissionSeed(getDb(), { tenantId, sessionId }, rootRun.runId)
           ctx.history = admissionProjectingHistory(ctx.history, seed.anchor)
           admittedInputContent = seed.message.content
-          installProductionCollaborationBoundary(ctx)
         }
         if (resumedPendingBatch.length) {
           // Validate the original pending identity above; only execution maps old
