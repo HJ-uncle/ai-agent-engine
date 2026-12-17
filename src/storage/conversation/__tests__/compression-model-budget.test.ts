@@ -38,6 +38,47 @@ afterEach(() => {
 describe.each(['sqlite', 'jsonl'] as const)('%s model-input compaction', backend => {
   const create = () => backend === 'sqlite' ? new SQLiteConversationHistory() : new JSONLConversationHistory()
 
+  it('keeps bounded comparison anchors in the prompt and metadata across failure, reload and precomputed compaction', async () => {
+    vi.stubEnv('AETHER_IMAGE_CONTEXT_POLICY', undefined)
+    const history = create()
+    const url = 'data:image/png;base64,cGl4ZWxz'
+    await history.append({ id: 'compare', role: 'user', content: 'Compare', modelInputContent: [
+      { type: 'text', text: 'Compare' }, { type: 'image_url', image_url: { url } },
+      { type: 'image_url', image_url: { url: 'https://private.invalid/?secret' } },
+    ] }, ctx)
+    for (let i = 0; i < 10; i++) await history.append({ id: `img-${i}`, role: 'tool', toolCallId: `call-${i}`,
+      content: JSON.stringify({ dataUrl: url, page: i + 1, path: '/private/file', description: 'secret', nested: url }) }, ctx)
+    const before = await history.getFullHistory(ctx)
+    await expect(history.compress(ctx, async () => { throw new Error('failed') }, 0)).rejects.toThrow('failed')
+    expect(await create().getFullHistory(ctx)).toEqual(before)
+    const complete = vi.fn(async (_messages: Message[]) => ({ content: 'Comparison requested.' }))
+    await history.compress(ctx, buildCompactSummarizeFn({ complete }, { archiveAvailable: backend === 'jsonl', contextWindow: 100_000 }), 0)
+    expect(complete.mock.calls[0][0][0].content).not.toMatch(/private|secret|base64|cGl4ZWxz/)
+    const [summary] = await create().getFullHistory(ctx)
+    expect(summary.metadata?.visualEvidence).toMatchObject({ version: 1, entries: [
+      { messageId: 'compare', part: 2 }, { messageId: 'compare', part: 3 }, { messageId: 'img-9', page: 10 },
+      ...Array(5).fill(expect.anything()),
+    ] })
+    expect(summary.content).toContain('messageId=compare part=3')
+    expect(summary.content).toContain('messageId=img-9 part=1 page=10')
+    if (backend === 'jsonl') expect(JSON.parse(String(summary.content).split('AETHER_ARCHIVED_SUMMARY_V1\n')[1]).digest).toBe('Comparison requested.')
+    expect(JSON.stringify([summary.content, summary.metadata?.visualEvidence])).not.toMatch(/private|secret|base64|cGl4ZWxz/)
+    await history.compress(ctx, async () => { throw new Error('unexpected') }, { keepRecentTokens: 0, precomputedSummary: 'Cached' })
+    const [again] = await create().getFullHistory(ctx)
+    expect(again.metadata?.visualEvidence).toEqual(summary.metadata?.visualEvidence)
+    expect(String(again.content).match(/Visual refs v1/g)).toHaveLength(1)
+  })
+
+  it.each(['legacy', 'stable'])('leaves ordinary compaction untouched with %s', async policy => {
+    vi.stubEnv('AETHER_IMAGE_CONTEXT_POLICY', policy)
+    const history = create()
+    await history.append({ role: 'user', id: 'image', content: [{ type: 'image_url', image_url: { url: 'data:image/png;base64,YQ==' } }] }, ctx)
+    await history.compress(ctx, async () => 'Original', 0)
+    const [summary] = await create().getFullHistory(ctx)
+    expect(summary.metadata?.visualEvidence).toBeUndefined()
+    expect(String(summary.content).replace(/^【历史上下文摘要】/, '')).toBe('Original')
+  })
+
   it('compacts real oversized tool arguments even with zero stored token counts, preserving directives and recent UI data', async () => {
     const history = create()
     const constraint = 'Modify only the approved project; do not upload credentials.'

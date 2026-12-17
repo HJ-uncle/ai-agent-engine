@@ -60,7 +60,7 @@ function shouldUseQwen(provider: string, model: string, baseUrl?: string): boole
 function createBaseAdapter(provider: string, model: string, options?: CreateAdapterOptions): LLMAdapter {
   const eh = options?.extraHeaders
   if (options?.apiFormat === 'google') {
-    return new GoogleAdapter(model, options.apiKey, options.baseUrl, eh)
+    return new GoogleAdapter(model, options.apiKey, options.baseUrl, eh, options.capabilities?.vision)
   }
   if (options?.apiFormat === 'openai-responses') {
     return new OpenAIResponsesAdapter(model, options.apiKey, options.baseUrl, options.capabilities?.vision, eh)
@@ -97,7 +97,7 @@ function createBaseAdapter(provider: string, model: string, options?: CreateAdap
     case 'anthropic':
       return new AnthropicAdapter(model, options?.apiKey, options?.baseUrl, eh, options?.capabilities?.vision)
     case 'google':
-      return new GoogleAdapter(model, options?.apiKey, options?.baseUrl, eh)
+      return new GoogleAdapter(model, options?.apiKey, options?.baseUrl, eh, options?.capabilities?.vision)
     case 'ollama':
       return new OllamaAdapter(model, options?.baseUrl)
     case 'custom':

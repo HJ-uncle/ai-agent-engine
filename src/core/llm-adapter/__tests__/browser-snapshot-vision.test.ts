@@ -1,6 +1,7 @@
 /** Browser snapshots reach the real provider serializers as one native image plus
  * full bounded page semantics; transport is intercepted, with no browser or model. */
 import { afterEach, expect, it, vi } from 'vitest'
+import { createConnectionTestAdapter } from '../factory.js'
 import { AnthropicAdapter } from '../anthropic.js'
 import { OpenAIAdapter } from '../openai.js'
 import type { Message } from '../../agent-context/types.js'
@@ -12,14 +13,21 @@ const png = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwM
 const base64 = Buffer.concat([Buffer.from(png, 'base64'), Buffer.alloc(600_000)]).toString('base64')
 const dataUrl = `data:image/png;base64,${base64}`
 
+const shortReceipt = JSON.stringify({ hasDataUrl: false, imagePixelsUnloaded: true, note: 'Reuse established observations.' })
+
 it.each([
+  { provider: 'google', vision: true }, { provider: 'google', vision: false },
   { provider: 'openai', vision: true }, { provider: 'openai', vision: false },
   { provider: 'anthropic', vision: true }, { provider: 'anthropic', vision: false },
 ] as const)('$provider complete/stream preserve page refs and honor vision=$vision', async ({ provider, vision }) => {
-  const bodies: Array<{ messages: unknown[] }> = []
+  const bodies: Array<{ messages?: unknown[]; contents?: { parts: { functionResponse?: unknown; inlineData?: unknown }[] }[] }> = []
   vi.stubGlobal('fetch', vi.fn(async (_url: unknown, init?: RequestInit) => {
     const body = JSON.parse(String(init?.body)) as { messages: unknown[]; stream?: boolean }
     bodies.push(body)
+    if (provider === 'google') {
+      const answer = { candidates: [{ content: { parts: [{ text: 'checked' }] }, finishReason: 'STOP' }] }
+      return String(_url).includes('streamGenerateContent') ? new Response(`data: ${JSON.stringify(answer)}\n\n`) : Response.json(answer)
+    }
     if (provider === 'openai') {
       if (!body.stream) return Response.json({ choices: [{ message: { content: 'checked' }, finish_reason: 'stop' }], usage: { prompt_tokens: 1000, completion_tokens: 2 } })
       return new Response('data: ' + JSON.stringify({ choices: [{ index: 0, delta: { content: 'checked' }, finish_reason: 'stop' }], usage: { prompt_tokens: 1000, completion_tokens: 2 } })
@@ -48,20 +56,30 @@ it.each([
   const messages: Message[] = [
     { role: 'user', content: 'Inspect the page.' },
     { role: 'assistant', content: '', toolCall: { id: 'read-page', name: 'browser_snapshot', args: { tabId: 'owned-tab' } } }, receipt,
+    { role: 'assistant', content: '', toolCall: { id: 'repeat', name: 'browser_snapshot', args: {} } },
+    { ...receipt, toolCallId: 'repeat', modelInputContent: shortReceipt },
   ]
-  const adapter = provider === 'openai' ? new OpenAIAdapter('gpt-4o', 'fixture-key', 'http://model.invalid', vision)
+  const adapter = provider === 'google' ? createConnectionTestAdapter({ provider, model: 'gemini-test', apiKey: 'fixture-key',
+    baseUrl: 'http://model.invalid', capabilities: { vision }, apiFormat: vision ? undefined : 'google' })
+    : provider === 'openai' ? new OpenAIAdapter('gpt-4o', 'fixture-key', 'http://model.invalid', vision)
     : new AnthropicAdapter('claude-test', 'fixture-key', 'http://model.invalid', undefined, vision)
   await adapter.complete(messages, { model: adapter.model })
   for await (const _chunk of adapter.stream(messages, { model: adapter.model })) { /* inspect actual SDK requests */ }
   expect(bodies).toHaveLength(2)
   for (const body of bodies) {
-    const wire = JSON.stringify(body.messages)
+    const wire = JSON.stringify(body.contents ?? body.messages)
+    expect(wire).toContain('Reuse established observations.')
+    if (provider === 'google') {
+      const parts = body.contents!.flatMap(c => c.parts)
+      expect(JSON.stringify(parts.map(p => p.functionResponse))).not.toMatch(/base64|iVBORw0KGgo/)
+      expect(parts.filter(p => p.inlineData).map(p => p.inlineData)).toEqual(vision ? [{ mimeType: 'image/png', data: base64 }] : [])
+    }
     expect(wire.split(base64).length - 1).toBe(vision ? 1 : 0)
     expect(wire).toContain('PAGE_SEMANTICS_AFTER_1024')
     expect(wire).toContain('3:42')
     expect(wire).toContain('owned-tab')
-    if (vision) expect(wire).toContain(provider === 'openai' ? '"type":"image_url"' : '"type":"image"')
-    else expect(wire).toContain('vision is disabled')
+    if (!vision) expect(wire).toContain('vision is disabled')
+    else if (provider !== 'google') expect(wire).toContain(provider === 'openai' ? '"type":"image_url"' : '"type":"image"')
   }
   expect(estimateModelMessageTokens(receipt)).toBeLessThan(4000)
   expect(receipt.content).toBe(presentation.displayOutput)

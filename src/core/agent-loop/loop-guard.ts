@@ -140,6 +140,7 @@ export class ReadonlyLoopGuard {
   private readonly targetCounts = new Map<string, number>()
   private readonly targetFingerprints = new Map<string, string>()
   private stagnantStreak = 0
+  private previousTargets?: string
   private warned = false
 
   constructor(options: ReadonlyLoopGuardOptions = {}) {
@@ -151,7 +152,8 @@ export class ReadonlyLoopGuard {
     if (!calls.length) return { action: 'ok' }
 
     const allReadonly = calls.every(call => READONLY_EXPLORATION_TOOLS.has(call.name))
-    if (!allReadonly) {
+    // Failed calls belong to the failure guard, not a second read-only limit.
+    if (!allReadonly || results?.some(result => !result.success)) {
       this.reset()
       return { action: 'ok' }
     }
@@ -188,7 +190,12 @@ export class ReadonlyLoopGuard {
       }
     }
 
-    if (madeProgress || repeatedTargets.length === 0) {
+    // Cross-query cycles already receive request-local advice. Only identical
+    // consecutive target sets qualify for the no-progress circuit breaker.
+    const targets = JSON.stringify([...seenInIteration].sort())
+    const changed = this.previousTargets !== targets
+    this.previousTargets = targets
+    if (changed || madeProgress || repeatedTargets.length === 0) {
       this.stagnantStreak = 0
       this.warned = false
       return { action: 'ok' }
@@ -219,6 +226,7 @@ export class ReadonlyLoopGuard {
   }
 
   reset(): void {
+    this.previousTargets = undefined
     this.stagnantStreak = 0
     this.targetCounts.clear()
     this.targetFingerprints.clear()

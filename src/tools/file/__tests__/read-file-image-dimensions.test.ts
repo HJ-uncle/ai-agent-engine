@@ -1,5 +1,7 @@
 /** Regression: existing screenshot dimensions reach the model without a shell
  * probe, including the Work text budget and real provider serialization. */
+import { createHash } from 'node:crypto'
+import { createCanvas } from '@napi-rs/canvas'
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
@@ -39,10 +41,56 @@ it.each([
 ])('$name returns dimensions from its original bytes and keeps its version identity', async ({ name, width, height, bytes }) => {
   const result = await readFileTool.execute({ path: name, mode: 'vision' }, ctx)
   expect(result.success).toBe(true)
+  expect(JSON.parse(result.output)).toMatchObject({ precision: 'original', exact: true })
   const payload = imageToolPayload(truncateToolOutput(result.output, 8000))
   expect(payload).toMatchObject({ width, height, fileVersion: result.metadata })
   expect(payload?.dataUrl.split(',')[1]).toBe(bytes.toString('base64'))
   expect(fs.readFileSync(path.join(root, name))).toEqual(bytes)
+})
+
+it('offers imageDetail only on a single read and rejects incompatible arguments', async () => {
+  const properties = readFileTool.parameters.properties!
+  expect(properties.imageDetail.enum).toEqual(['auto', 'overview', 'standard', 'high', 'original'])
+  expect(properties.files.items).not.toHaveProperty('properties.imageDetail')
+  fs.writeFileSync(path.join(root, 'note.txt'), 'note')
+  for (const args of [{ path: 'layout.png', mode: 'ocr' }, { path: 'note.txt' }, { path: 'layout.png', imageDetail: 'bad' }]) {
+    expect(await readFileTool.execute({ imageDetail: 'auto', ...args }, ctx)).toMatchObject({ success: false, error: 'INVALID_IMAGE_DETAIL' })
+  }
+})
+
+it('uses analysis pixels but keeps the original file identity, including explicit auto in vision mode', async () => {
+  vi.stubEnv('AETHER_IMAGE_CONTEXT_POLICY', 'stable')
+  const canvas = createCanvas(3200, 256)
+  const draw = canvas.getContext('2d')
+  for (let x = 0; x < canvas.width; x++) {
+    draw.fillStyle = `rgb(${x % 251},${x % 241},${x % 239})`
+    draw.fillRect(x, 0, 1, canvas.height)
+  }
+  const original = canvas.toBuffer('image/png')
+  const file = path.join(root, 'wide.png')
+  fs.writeFileSync(file, original)
+  const expectedHash = 'sha256:' + createHash('sha256').update(original).digest('hex')
+  for (const [args, precision] of [[{}, 'standard'], [{ mode: 'vision', imageDetail: 'auto' }, 'standard'],
+    [{ imageDetail: 'high' }, 'high'], [{ imageDetail: 'overview' }, 'overview'], [{ imageDetail: 'original' }, 'original']] as const) {
+    const result = await readFileTool.execute({ path: 'wide.png', ...args }, ctx)
+    expect(result.success).toBe(true)
+    const payload = JSON.parse(result.output)
+    expect(payload).toMatchObject({ precision, exact: precision === 'original', fileVersion: { path: file, expectedHash } })
+    expect(payload.fileVersion).toEqual(result.metadata)
+    const bytes = Buffer.from(payload.dataUrl.split(',')[1], 'base64')
+    expect(bytes.equals(original)).toBe(precision === 'original')
+    expect(payload.size).toBe(bytes.length)
+    expect(imageDimensionsFromHeader(bytes)).toEqual({ width: payload.width, height: payload.height })
+  }
+  vi.stubEnv('AETHER_IMAGE_CONTEXT_POLICY', 'legacy')
+  const legacy = await readFileTool.execute({ path: 'wide.png' }, ctx)
+  expect(JSON.parse(legacy.output)).toMatchObject({ precision: 'original', exact: true })
+  expect(fs.readFileSync(file).equals(original)).toBe(true)
+})
+
+it('distinguishes unchanged bytes from an explicit demand for lossless pixels', async () => {
+  const result = await readFileTool.execute({ path: 'pixel.gif', imageDetail: 'standard' }, ctx)
+  expect(JSON.parse(result.output)).toMatchObject({ precision: 'original', exact: false })
 })
 
 const corruptPng = (offset: number, value: number) => { const bytes = Buffer.from(png.buffer); bytes.writeUInt32BE(value, offset); return bytes }

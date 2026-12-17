@@ -629,6 +629,35 @@ describe('D3 batch side effects and terminal evidence', () => {
     expect(f.outcomes.at(-1)).toMatchObject({ status: 'failed' })
   })
 
+  it('parks duplicate command prompts once without deferring a duplicate execution', async () => {
+    const cmd = { id: 'one', name: 'execute_cmd', args: { command: 'echo', args: ['a'] } }
+    const f = fixture([cmd, { ...cmd, id: 'two' }, { ...cmd, id: 'three', args: { command: 'echo', args: ['b'] } }])
+    f.ctx.tools.preflight = vi.fn(async () => ({ success: false, output: 'confirm', needsConfirmation: true, pendingAction: { type: 'confirm_command' } }))
+    f.ctx.commitPendingBatch = vi.fn(async () => {})
+    const frames = await f.run()
+    expect(f.ctx.commitPendingBatch).toHaveBeenCalledTimes(1)
+    expect(f.ctx.commitPendingBatch).toHaveBeenCalledWith([
+      expect.objectContaining({ requestId: 'one' }), expect.objectContaining({ requestId: 'three' }),
+    ], [])
+    expect(f.llm.stream).toHaveBeenCalledTimes(1)
+    expect(f.ctx.tools.execute).not.toHaveBeenCalled()
+    expect(toolResults(frames).map(frame => frame.status)).toEqual(['waiting', 'interrupted', 'waiting'])
+  })
+
+  it('executes an approved replay once and rejects a conflicting replay before execution', async () => {
+    const answer = { toolCall: call('same', 'execute_cmd'), decision: 'approved' as const }
+    const f = fixture([])
+    f.ctx.resumeToolCalls = [answer, structuredClone(answer)]
+    await f.run(null)
+    expect(f.ctx.tools.execute).toHaveBeenCalledTimes(1)
+    const conflict = fixture([])
+    conflict.ctx.resumeToolCalls = [answer, { ...answer, decision: 'rejected' }]
+    expect((await conflict.run(null)).join('')).toContain('[Error: Conflicting approval decisions]')
+    expect(conflict.llm.stream).not.toHaveBeenCalled()
+    expect(conflict.outcomes.at(-1)).toMatchObject({ status: 'failed' })
+    expect(conflict.ctx.tools.execute).not.toHaveBeenCalled()
+  })
+
   it('resumes the exact approved call once before the model and emits its original terminal card', async () => {
     const f = fixture([])
     f.ctx.resumeToolCall = { toolCall: call('approved', 'execute_cmd'), messageId: 'original-tool-message', decision: 'approved' }

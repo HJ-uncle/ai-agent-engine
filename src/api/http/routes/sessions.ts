@@ -96,6 +96,7 @@ export async function sessionRoutes(fastify: FastifyInstance) {
       sessionId,
       {
         clientMessageId,
+        source: 'user',
         message: body.message,
         ...(attachments ? { attachments } : {}),
         enqueuedAt: Date.now(),

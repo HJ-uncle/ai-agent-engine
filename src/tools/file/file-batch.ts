@@ -19,11 +19,13 @@ const record = (value: unknown): value is Record<string, unknown> => Boolean(val
 export const hasFileBatch = (args: unknown): boolean => record(args) && Object.hasOwn(args, 'files')
 
 /** Preserve the legacy single-file shape; a batch is exclusively {files:[...]}. */
-export function fileBatchSchema(single: JSONSchema): JSONSchema {
+export function fileBatchSchema(single: JSONSchema, singleOnly: string[] = []): JSONSchema {
+  const properties = { ...single.properties }
+  for (const key of singleOnly) delete properties[key]
   return { type: 'object', properties: { ...single.properties,
     files: { type: 'array', minItems: 1, maxItems: MAX_BATCH_FILES,
       description: 'Independent files in one tool call and one combined receipt. Do not mix with top-level single-file fields. Split batches that exceed the shared output budget.',
-      items: { ...single, additionalProperties: false } } },
+      items: { ...single, properties, additionalProperties: false } } },
     oneOf: [
       { required: single.required ?? [], ...(single.oneOf ? { oneOf: single.oneOf } : {}), not: { required: ['files'] } },
       { required: ['files'], not: { anyOf: Object.keys(single.properties ?? {}).map(key => ({ required: [key] })) } },

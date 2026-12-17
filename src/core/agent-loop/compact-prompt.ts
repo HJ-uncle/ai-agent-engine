@@ -11,8 +11,7 @@ import { randomUUID } from 'node:crypto'
 import type { CompactionArchiveEvidence, Message } from '../agent-context/types.js'
 import type { LLMAdapterOptions } from '../llm-adapter/types.js'
 import { estimateRequestInput } from './finalization.js'
-import { modelMessageContent } from '../utils/model-context.js'
-import { multimodalSummaryText } from '../utils/multimodal-context.js'
+import { ARCHIVED_SUMMARY_PREFIX, compactEvidenceText as originalText } from './visual-evidence.js'
 
 interface CompactLLM {
   complete?(messages: Message[], options?: any): Promise<unknown>
@@ -55,7 +54,6 @@ Here is the conversation to summarize:
 const PER_MESSAGE_CAP = 2000
 /** 压缩输入总长度上限（字符）；超出时从头部继续截断 */
 const TOTAL_INPUT_CAP = 120_000
-const ARCHIVED_SUMMARY_PREFIX = 'AETHER_ARCHIVED_SUMMARY_V1\n'
 
 const ARCHIVED_PROMPT = `Summarize this part of a retained conversation for continued development.
 Preserve active user requirements, prohibitions, corrections, architectural decisions, exact important values,
@@ -66,11 +64,6 @@ ${VISUAL_REVIEW_EVIDENCE}
 Return a concise <summary> covering all provided material. Raw messages remain available through search_history;
 do not reproduce all user messages, source files or tool output. Preserve important details beyond this page.
 Conversation part:\n`
-
-function originalText(message: Message): string {
-  const content = modelMessageContent(message)
-  return multimodalSummaryText(content, message.role === 'tool')
-}
 
 function archivedDigest(message: Message): { systemInstructions: string[]; digest: string } | undefined {
   if (message.role !== 'system' || !message.metadata?.isCompactSummary) return undefined
@@ -83,8 +76,7 @@ function archivedDigest(message: Message): { systemInstructions: string[]; diges
 }
 
 function serializeMessage(m: Message): string {
-  const content = modelMessageContent(m)
-  const text = multimodalSummaryText(content, m.role === 'tool')
+  const text = originalText(m)
   const evidence = m.toolCall
     ? `Tool call ${m.toolCall.name} (${m.toolCall.id}): ${JSON.stringify(m.toolCall.args)}\n${text}` : text
   const capped = evidence.length > PER_MESSAGE_CAP ? `${evidence.slice(0, PER_MESSAGE_CAP)}…[truncated]` : evidence

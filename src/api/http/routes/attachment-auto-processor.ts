@@ -68,7 +68,7 @@ export interface AutoProcessResult {
    * 在非视觉模型上就与实际（走 OCR / 纯文本）矛盾。
    */
   visionInlined: boolean
-  initialVisionImages?: Array<{ path: string; expectedHash: string; precision?: 'original' | 'high' | 'standard' | 'overview' }>
+  initialVisionImages?: VisualInput['images']
 }
 
 // ── Built-in handlers ──────────────────────────────────────────────────
@@ -114,13 +114,13 @@ const imageHandler: FileHandler = {
           if (visual) {
             const reference = canBindToImageGen && !!attachment && attachment.content === undefined && attachment.encoding === undefined
             const wanted = visual.wantsPixels(attachment?.referenceLabel ?? '', reference)
-            if (wanted) {
+            if (wanted && visual.canAttempt()) {
               const buffer = fs.readFileSync(safePath)
               if (!buffer.length) return null
-              const prepared = await visual.admitPrepared(fileName, mime, buffer)
+              const prepared = await visual.admitPrepared(safePath, mime, buffer)
               if (prepared) {
                 const variantNote = prepared.isAnalysisVariant
-                  ? `（当前为临时分析图 ${prepared.width}×${prepared.height}，原图未改动；如需像素级核对可调用 read_file({ path: ${JSON.stringify(fileName)} }) 查看原图。）`
+                  ? `（当前为临时分析图 ${prepared.width}×${prepared.height}，原图未改动${opts.deferVisionImageInlining ? `；如需像素级核对可调用 read_file({ path: ${JSON.stringify(fileName)}, mode: "vision" }) 查看原图` : ''}。）`
                   : ''
                 return {
                   imageParts: [{ type: 'image_url', image_url: { url: `data:${prepared.mime};base64,${prepared.buffer.toString('base64')}` } }],
@@ -282,7 +282,7 @@ export async function autoProcessAttachments(
 
   if (imageParts.length > 0) {
     const inlineNote = visual
-      ? '\n\n[仅下方紧邻图像的标签对应已内嵌原图，请直接使用画面，不要重复读取；其他附件以各自的说明为准。]'
+      ? '\n\n[仅下方紧邻图像的标签对应已内嵌图片，请直接使用画面，不要重复读取；其他附件以各自的说明为准。]'
       : `\n\n[系统提示：以上图片已通过视觉通道直接内嵌到本消息中，你确实能看到图片内容。请直接基于画面作答，不要再调用 read_file / smart_read 等工具重复读取。]`
     const multimodal: any[] = [
       { type: 'text', text: (messageText || '') + inlineNote },

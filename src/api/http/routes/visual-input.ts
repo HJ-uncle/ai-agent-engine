@@ -1,6 +1,7 @@
 import { createHash } from 'node:crypto'
 import { effectiveContextWindow } from '../../../core/context-budget.js'
 import { prepareImageForAnalysis, type ImagePrecision, type PreparedImage } from '../../../core/utils/image-preparation.js'
+import { imageLimits, stableImages } from '../../../core/utils/image-policy.js'
 import { imageAllowance, MAX_NATIVE_IMAGE_BYTES } from '../../../core/utils/multimodal-context.js'
 
 const noView = /(?:不要|不必|不用|无需|不需要|禁止|别|不)\s*(?:再|去|先|直接|给模型)?\s*(?:看|查看|读取|读图|打开|识别|分析|理解|描述|解析|发送像素|传图|传像素)|\b(?:do not|don't|never|no need to)\s+(?:look|view|inspect|read|analy[sz]e|describe)\b/i
@@ -28,28 +29,35 @@ function requestedImages(text: string): Set<number> {
 
 /** One instance per user turn. Failed, unrequested and deferred files spend no budget. */
 export class VisualInput {
-  readonly images: Array<{ path: string; expectedHash: string; precision?: ImagePrecision }> = []
+  readonly images: Array<{ path: string; expectedHash: string; precision?: ImagePrecision; exact?: true }> = []
   private readonly selected: Set<number>
   private readonly pathsOnly: boolean
   private readonly generationOnly: boolean
   private readonly preferredPrecision: ImagePrecision
   position = 0
-  private readonly maxTokens: number
-  private readonly maxBytes: number
+  private readonly stable = stableImages()
+  private readonly exact: boolean
+  private readonly limits: ReturnType<typeof imageLimits>
   private tokens = 0
   private bytes = 0
 
   constructor(message: string, private readonly reader: boolean, contextWindow?: number) {
     // The desktop client's appended delivery instructions aren't user intent.
     const text = message.split('<!--aether-delivery:v1-->', 1)[0].normalize('NFKC')
+      .replace(/【图\d+\s*[(（]文件[：:][^】]*】/g, '')
     const visual = visualTask.test(text)
     this.pathsOnly = noView.test(text) || (!visual && (fileTask.test(text) || generation.test(text)))
     this.generationOnly = !visual && /参考图|绘制|合成|换成|改成|换掉|去掉|图生图|绑定.*三视图|\bas (?:a )?reference\b/i.test(text)
     this.preferredPrecision = originalPrecision.test(text) ? 'original' : 'standard'
-    // Do not treat filenames in an injected attachment list as instructions to select a subset.
-    this.selected = requestedImages(text.replace(/【图\d+\s*[(（]文件[：:][^】]*】/g, ''))
-    this.maxTokens = Math.min(8192, Math.floor(effectiveContextWindow(contextWindow) / 10))
-    this.maxBytes = reader ? 3 * 1024 * 1024 : MAX_NATIVE_IMAGE_BYTES
+    this.exact = this.stable && /原图|不要压缩|无损|像素级|\b(?:original|lossless|exact pixel|pixel-level|don't compress|do not compress)\b/i.test(text)
+    if (this.exact) this.preferredPrecision = 'original'
+    this.selected = requestedImages(text)
+    const window = effectiveContextWindow(contextWindow)
+    const limits = imageLimits(window)
+    this.limits = this.stable ? limits : {
+      ...limits, hardTokens: reader ? Math.min(8192, Math.floor(window / 10)) : Infinity,
+      hardBytes: reader ? 3 * 1024 * 1024 : MAX_NATIVE_IMAGE_BYTES,
+    }
   }
 
   wantsPixels(label: string, generationReference: boolean): boolean {
@@ -58,18 +66,29 @@ export class VisualInput {
     return !this.selected.size || this.selected.has(id)
   }
 
+  private get useSoftLimits(): boolean {
+    return this.stable && this.reader && !this.exact && !this.selected.size && this.images.length > 0
+  }
+
+  canAttempt(): boolean {
+    const { softCount, softBytes, softTokens, hardTokens, hardBytes } = this.limits
+    if (this.useSoftLimits) return this.images.length < softCount && this.bytes < softBytes && this.tokens < softTokens
+    return (this.stable || !this.reader || this.images.length < 4) && this.bytes < hardBytes && this.tokens < hardTokens
+  }
+
   fits(size: number): boolean {
-    return this.bytes + size <= this.maxBytes && (!this.reader || (this.images.length < 4 && this.tokens < this.maxTokens))
+    return this.canAttempt() && this.bytes + size <= (this.useSoftLimits ? this.limits.softBytes : this.limits.hardBytes)
   }
 
   admit(path: string, mime: string, buffer: Buffer, originalHash?: string, precision: ImagePrecision = 'original'): boolean {
     // Recheck the bytes actually read, not just the earlier stat or client metadata.
     if (!this.fits(buffer.length)) return false
-    if (this.reader) {
+    if (this.reader || this.stable) {
       // The shared estimator only needs the header; defer full encoding until admitted.
-      const url = `data:${mime};base64,${buffer.subarray(0, 48).toString('base64')}`
+      const probe = this.stable && mime === 'image/jpeg' ? 96 * 1024 : 48
+      const url = `data:${mime};base64,${buffer.subarray(0, probe).toString('base64')}`
       const cost = imageAllowance({ url })
-      if (this.tokens + cost > this.maxTokens) return false
+      if (this.tokens + cost > (this.useSoftLimits ? this.limits.softTokens : this.limits.hardTokens)) return false
       this.tokens += cost
     }
     this.bytes += buffer.length
@@ -77,12 +96,13 @@ export class VisualInput {
       path,
       expectedHash: originalHash ?? `sha256:${createHash('sha256').update(buffer).digest('hex')}`,
       ...(precision !== 'original' ? { precision } : {}),
+      ...(this.exact ? { exact: true as const } : {}),
     })
     return true
   }
 
   async admitPrepared(path: string, mime: string, originalBuffer: Buffer): Promise<PreparedImage | null> {
-    if (this.reader && (this.images.length >= 4 || this.tokens >= this.maxTokens)) return null
+    if (!this.canAttempt() || !originalBuffer.length || originalBuffer.length > MAX_NATIVE_IMAGE_BYTES) return null
     const originalHash = `sha256:${createHash('sha256').update(originalBuffer).digest('hex')}`
     const prepared = await prepareImageForAnalysis(originalBuffer, mime, this.preferredPrecision, { originalHash })
     if (!this.admit(path, prepared.mime, prepared.buffer, originalHash, prepared.precision)) return null

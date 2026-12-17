@@ -1,4 +1,9 @@
-import { afterEach, describe, expect, it } from 'vitest'
+import { afterEach, describe, expect, it, vi } from 'vitest'
+import type { AgentContext, Message } from '../../agent-context/types.js'
+import { ReActStrategy } from '../react.js'
+
+vi.mock('../../../storage/todo/index.js', () => ({ TodoStore: class { async list() { return [] } } }))
+vi.mock('../../../storage/results/index.js', () => ({ finalResults: { stalePaths: async () => [] }, TOOL_RESULT_IMAGE_ASSETS: '__assets' }))
 import {
   drainPendingSteers,
   enqueueSteer,
@@ -103,6 +108,45 @@ describe('steer-queue', () => {
       message: 'after unregister',
       enqueuedAt: 1001,
     })).toEqual({ ok: false, reason: 'no_active_run' })
+  })
+
+  it.each([false, true])('projects each steer once with receiving turn identity (child=%s)', async child => {
+    const history: Message[] = []
+    const turnId = child ? 'local-turn' : 'root-turn'
+    const ctx = {
+      tenantId: 'tenant', sessionId, rootRunId: 'run-1', turnId, userMessageId: 'input', executionAttemptId: 'attempt',
+      ...(child ? { parentSessionId: 'parent', runId: 'run-2' } : {}),
+      tokenBudget: 100000, logger: { debug: vi.fn(), info: vi.fn(), warn: vi.fn(), error: vi.fn() },
+      history: { append: async (m: Message) => { history.push(m); return m.id },
+        getHistory: async () => [...history], getRawTokenCount: async () => 0 },
+      tools: { list: () => [], has: () => false },
+    } as unknown as AgentContext
+    const strategy = new ReActStrategy({ model: 'test', provider: 'test', complete: vi.fn(), countTokens: () => 0,
+      stream: async function* () { yield { done: true, content: 'ok' } } })
+    const events = []
+    const participants = child
+      ? { senderParticipantId: 'root:run-1', recipientParticipantId: `child:${sessionId}` }
+      : { senderParticipantId: 'child:worker', recipientParticipantId: 'root:run-1' }
+    const source = child ? 'subagent_followup' : 'subagent_send'
+    const prefix = '\x00__user_message__'
+    for await (const frame of strategy.run('initial', ctx)) {
+      if (frame.startsWith('\x00__user_msg_id__')) {
+        const item = { message: 'update', clientMessageId: 'cm', enqueuedAt: Date.now() }
+        enqueueSteer(sessionId, item)
+        enqueueSteer(sessionId, item)
+        enqueueSteer(sessionId, { ...item, clientMessageId: 'reply', ...participants, source })
+      }
+      if (frame.startsWith(prefix)) events.push(JSON.parse(frame.slice(prefix.length)))
+      if (events.length === 2) break
+    }
+    const saved = history.filter(m => m.metadata?.steer)
+    expect(saved).toHaveLength(2)
+    expect(events).toEqual(saved.map(publicHistoryMessage))
+    const identity = { steer: true, turnId, rootRunId: 'run-1', executionAttemptId: 'attempt',
+      ...(child ? { subagentRunId: 'run-2' } : { rootUserMessageId: 'input' }) }
+    expect(events[0]).toMatchObject({ conversationId: turnId, clientMessageId: 'cm', metadata: { ...identity, steerSource: 'user' } })
+    expect(events[1]).toMatchObject({ conversationId: turnId, clientMessageId: 'reply', metadata: { ...identity, ...participants, steerSource: source } })
+    if (child) expect(events[1].metadata).not.toHaveProperty('rootUserMessageId')
   })
 
   it('publicHistoryMessage projects metadata.clientMessageId to top-level clientMessageId', () => {

@@ -1,7 +1,7 @@
 /** Model-input evidence: labels remain beside their actual image bytes, including
  * a missing middle image, and history keeps labels without copying file content. */
 import { createHash } from 'node:crypto'
-import { describe, expect, it, vi } from 'vitest'
+import { afterEach, describe, expect, it, vi } from 'vitest'
 import type { AgentContext } from '../../../../core/agent-context/index.js'
 
 vi.mock('node:fs', () => ({
@@ -31,7 +31,7 @@ vi.mock('node:fs', () => ({
     },
   },
 }))
-vi.mock('../../../../workspace/index.js', () => ({ workspaceManager: { resolveSafePath: (_ctx: unknown, path: string) => path } }))
+vi.mock('../../../../workspace/index.js', () => ({ workspaceManager: { resolveSafePath: (_ctx: unknown, path: string) => path === 'verified.gif' ? '/workspace/verified.gif' : path } }))
 vi.mock('../../../../tools/file/index.js', () => ({ readFileTool: { execute: async ({ path }: { path: string }) => ({ success: true, output: 'text of ' + path }) } }))
 vi.mock('../../../../tools/file/vision-proxy.js', () => ({ isVisionProxyConfigured: () => false, describeImageWithVisionProxy: vi.fn() }))
 
@@ -86,7 +86,28 @@ describe('automatic initial vision input', () => {
     expect(result.initialVisionImages).toEqual([{ path: 'last.png', expectedHash: `sha256:${createHash('sha256').update('last.png').digest('hex')}` }])
   })
 
-  it('limits reader-enabled input to four, 3 MiB, and 8192 visual tokens or 10% of context', async () => {
+  afterEach(() => { vi.unstubAllEnvs() })
+
+  it('uses validated paths and distinguishes exact requests from small originals', async () => {
+    const exact = await process('分析原图', ['verified.gif'])
+    expect(exact.initialVisionImages?.[0]).toMatchObject({ path: '/workspace/verified.gif', exact: true })
+    expect((await process('分析', ['verified.gif'])).initialVisionImages?.[0]).not.toHaveProperty('exact')
+  })
+
+  it('applies soft limits after the first image, never exceeding hard limits', async () => {
+    const names = Array.from({ length: 9 }, (_, i) => `${i + 1}.gif`)
+    expect((await process('分析', names)).initialVisionImages).toHaveLength(8)
+    expect((await process('分析', ['4mb.gif', '3mb.gif', '2mb.gif'])).initialVisionImages?.map(i => i.path)).toEqual(['4mb.gif', '2mb.gif'])
+    expect((await process('分析', ['7mb.gif', '2mb.gif'])).initialVisionImages).toHaveLength(1)
+    expect((await process('分析原图', ['7mb.gif', '2mb.gif', 'extra.gif'])).initialVisionImages).toHaveLength(2)
+    const small = { ...context, modelCaps: { contextWindow: 10_000 } } as AgentContext
+    expect((await process('分析', names, true, small)).initialVisionImages).toHaveLength(3)
+    expect((await process('分析原图', names, false, small)).initialVisionImages).toHaveLength(5)
+    expect((await process('分析', ['large.gif'], false, small)).visionInlined).toBe(false)
+  })
+
+  it('limits legacy reader-enabled input to four, 3 MiB, and 8192 visual tokens or 10% of context', async () => {
+    vi.stubEnv('AETHER_IMAGE_CONTEXT_POLICY', 'legacy')
     const count = await process('对比所有图片', ['1.gif', '2.gif', '3.gif', '4.gif', '5.gif'])
     expect(count.initialVisionImages?.map(image => image.path)).toEqual(['1.gif', '2.gif', '3.gif', '4.gif'])
     expect(count.prompt.at(-1)).toEqual(expect.objectContaining({ text: expect.stringContaining('read_file({ path: "5.gif" })') }))

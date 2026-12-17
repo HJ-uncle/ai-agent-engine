@@ -2,6 +2,11 @@ import type { AgentContext, Message } from '../agent-context/index.js'
 
 /** Keep the original history object so authenticated collaboration origins remain intact. */
 export function appendRunHistory(message: Message, ctx: AgentContext): ReturnType<AgentContext['history']['append']> {
+  return ctx.history.append(runHistoryMessage(message, ctx), ctx)
+}
+
+/** Prepare once when the same runtime identity must reach both history and the event stream. */
+export function runHistoryMessage(message: Message, ctx: AgentContext): Message {
   const metadata = { ...message.metadata }
   // This display identity is minted by the runtime, never by tool/provider metadata.
   delete metadata.subagentRunId
@@ -19,5 +24,5 @@ export function appendRunHistory(message: Message, ctx: AgentContext): ReturnTyp
   if (ctx.executionContinuation) {
     metadata.executionContinuation = { ...ctx.executionContinuation }
   }
-  return ctx.history.append({ ...message, metadata }, ctx)
+  return { ...message, metadata }
 }

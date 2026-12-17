@@ -237,19 +237,22 @@ export async function conversationRoutes(fastify: FastifyInstance) {
   })
 
   // Display history is independent of the compact model projection, including during a live run.
-  fastify.get<{ Querystring: { sessionId?: string; anchorMessageId?: string; limit?: string; groupRootFollowups?: string } }>('/conversation/display', async (request, reply) => {
+  fastify.get<{ Querystring: { sessionId?: string; anchorMessageId?: string; limit?: string; groupRootFollowups?: string; groupSteers?: string } }>('/conversation/display', async (request, reply) => {
     const { sessionId, anchorMessageId } = request.query
     const limit = request.query.limit === undefined ? 2 : Number(request.query.limit)
     if (!sessionId || !Number.isSafeInteger(limit) || limit < 1 || limit > 10 || anchorMessageId === '')
       return reply.code(400).send(fail(40001, 'sessionId 不能为空，limit 必须是 1 到 10 的整数'))
     if (request.query.groupRootFollowups !== undefined && !['true', 'false'].includes(request.query.groupRootFollowups))
       return reply.code(400).send(fail(40001, 'groupRootFollowups 必须是 true 或 false'))
+    if (request.query.groupSteers !== undefined && !['true', 'false'].includes(request.query.groupSteers))
+      return reply.code(400).send(fail(40001, 'groupSteers 必须是 true 或 false'))
     if (!history.getDisplayHistory) return reply.code(501).send(fail(50101, '当前历史后端不支持完整对话展示'))
     const tenantId = getTenantId(request)
     try {
       await projectPendingSubagents(history, tenantId)
       const display = await history.getDisplayHistory({ tenantId, sessionId }, { anchorMessageId, limit,
-        ...(request.query.groupRootFollowups === 'true' ? { groupRootFollowups: true } : {}) })
+        ...(request.query.groupRootFollowups === 'true' ? { groupRootFollowups: true,
+          ...(request.query.groupSteers === 'true' ? { groupSteers: true } : {}) } : {}) })
       const subagentRuns = await getSubagentStore().listRunsForParent(tenantId, sessionId)
       const jobs = await commandJobs.list({ tenantId, sessionId })
       for (const message of display.messages) {
@@ -453,12 +456,53 @@ export async function conversationRoutes(fastify: FastifyInstance) {
   })
 
   // DELETE /conversation/turns/:conversationId — 删除一整轮（该 conversation_id 的所有行）
-  fastify.delete<{ Params: { conversationId: string }, Querystring: { sessionId?: string } }>('/conversation/turns/:conversationId', async (request, reply) => {
+  fastify.delete<{ Params: { conversationId: string }, Querystring: { sessionId?: string; expectedUserMessageId?: string } }>('/conversation/turns/:conversationId', async (request, reply) => {
     const { conversationId } = request.params
     const { sessionId } = request.query
     const tenantId = getTenantId(request)
     if (!conversationId || !sessionId) return reply.code(400).send(fail(40001, 'conversationId and sessionId are required'))
+    const { expectedUserMessageId } = request.query
+    if (expectedUserMessageId !== undefined && (typeof expectedUserMessageId !== 'string' || !expectedUserMessageId.trim()))
+      return reply.code(400).send(fail(40001, 'expectedUserMessageId 不能为空'))
+    let conflict: string | undefined
     const removed = await mutateHistory(tenantId, sessionId, 'Turn deleted by user', async () => {
+      // Both checks run under the mutation lease, before stopping anything and again after settlement.
+      const runs = await rootRunStore.list(tenantId, sessionId)
+      if (runs.some(run => run.turnId !== conversationId && (run.status === 'running' || run.status === 'waiting'))) {
+        conflict = '其他轮次正在运行，请稍后重试'
+        return null
+      }
+      if (expectedUserMessageId !== undefined) {
+        const targets = runs.filter(run => run.turnId === conversationId || run.userMessageId === expectedUserMessageId)
+        const target = targets[0]
+        if (targets.length > 1 || (target && (target.turnId !== conversationId || target.userMessageId !== expectedUserMessageId))) {
+          conflict = '轮次与用户消息不匹配，请刷新后重试'
+          return null
+        }
+        // The model projection can omit archived roots. Resolve against the same complete display as the client.
+        if (!history.getDisplayHistory) { conflict = '当前历史后端无法校验轮次'; return null }
+        const options = { anchorMessageId: expectedUserMessageId, limit: 1, groupRootFollowups: true, groupSteers: true }
+        try {
+          const display = await history.getDisplayHistory({ tenantId, sessionId }, options)
+          const turns = display.turns.filter(turn => turn.conversationId === conversationId)
+          const messages = display.messages as TurnMessage[]
+          const anchor = messages[0]
+          const meta = anchor?.metadata
+          if (turns.length !== 1 || turns[0].userMessageId !== expectedUserMessageId
+            || anchor?.role !== 'user' || anchor.id !== expectedUserMessageId || anchor.conversationId !== conversationId
+            || meta?.steer === true || (meta?.rootUserMessageId !== undefined && meta.rootUserMessageId !== expectedUserMessageId)
+            || (meta?.turnId !== undefined && meta.turnId !== conversationId)
+            || (target && meta?.rootRunId !== undefined && meta.rootRunId !== target.runId)
+            || messages.some(message => message.conversationId && message.conversationId !== conversationId)) {
+            conflict = '轮次锚点不唯一或已改变，请刷新后重试'
+            return null
+          }
+          return messages.filter(message => message.conversationId === conversationId)
+        } catch (error) {
+          if (error instanceof DisplayHistoryAnchorNotFoundError) return null
+          throw error
+        }
+      }
       const messages = (await history.getFullHistory({ tenantId, sessionId }) as TurnMessage[]).filter(message => message.conversationId === conversationId)
       return messages.length ? messages : null
     }, async messages => {
@@ -468,6 +512,7 @@ export async function conversationRoutes(fastify: FastifyInstance) {
       // session safe even if it reused this legacy conversation ID.
       return history.deleteByConversationId(conversationId, tenantId, sessionId)
     })
+    if (conflict) return reply.code(409).send(fail(40901, conflict))
     if (removed === null) return reply.code(404).send(fail(40400, 'Turn not found in this session'))
     return reply.code(200).send(success({ success: true, removed }))
   })

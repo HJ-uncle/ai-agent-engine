@@ -437,7 +437,8 @@ describe('vision on-demand reading, view-once pixel unloading, and generate_imag
     expect(chatWires[0]).toContain('.ae/attachments/sheet.png')
     // Second LLM request (right after read_file) receives full uncompressed PNG pixels.
     expect(chatWires[1].split(sheetPng.toString('base64'))).toHaveLength(2)
-    expect(chatWires[1]).toContain('Historical image pixels unloaded')
+    expect(chatWires[1]).not.toContain('Historical image pixels unloaded')
+    expect(chatWires[1]).toContain('Same version as earlier image')
 
     // Turn 2: generate a 2-frame sequence pinning sheet.png via referencePaths WITHOUT re-attaching it.
     chatWires.length = 0

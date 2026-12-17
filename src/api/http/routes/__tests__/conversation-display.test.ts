@@ -220,6 +220,19 @@ it('rejects missing anchors and malformed limits without silently opening a diff
   expect(isolated.json().data.turns).toEqual([])
 })
 
+it('requires both flags for steer grouping and supports old bookmarks', async () => {
+  const seed = row('seed', 'user', 1, 'seed', 't'), steer = row('steer', 'user', 2, 'extra', 't')
+  const metadata = { rootRunId: 'r', turnId: 't' }
+  Object.assign(seed.payload, { metadata })
+  Object.assign(steer.payload, { metadata: { ...metadata, steer: true, clientMessageId: 'c' } })
+  write([seed, steer])
+  const http = await server(), url = `/conversation/display?sessionId=${scope.sessionId}&anchorMessageId=steer&limit=1`
+  for (const flags of ['', '&groupSteers=true', '&groupRootFollowups=true&groupSteers=false'])
+    expect((await http.inject(url + flags)).json().data.loadedTurnIds).toEqual(['steer'])
+  expect((await http.inject(url + '&groupRootFollowups=true&groupSteers=true')).json().data).toMatchObject({ grouping: 'root', loadedTurnIds: ['seed'] })
+  expect((await http.inject(url + '&groupSteers=1')).statusCode).toBe(400)
+})
+
 it('opts into root followup grouping through HTTP while keeping legacy requests unchanged', async () => {
   const seed = row('root-seed', 'user', 1, 'Root request', 'root-turn')
   const follow = row('root-followup', 'user', 3, 'Exact complete continuation '.repeat(1000), 'root-turn')

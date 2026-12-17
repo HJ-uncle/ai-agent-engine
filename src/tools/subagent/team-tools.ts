@@ -154,6 +154,7 @@ export const subagentFollowupTool: Tool = {
           message,
           enqueuedAt: Date.now(),
           senderParticipantId: `root:${ctx.rootRunId ?? ctx.sessionId}`,
+          recipientParticipantId: `child:${childSessionId}`,
           source: 'subagent_followup',
         },
         latest.runId,

@@ -7,6 +7,8 @@ import { isVisionModelAvailable } from '../utils.js'
 import { extractTextWithOCR } from '../ocr.js'
 import { describeImageWithVisionProxy, isVisionProxyConfigured } from '../vision-proxy.js'
 import { imageDimensionsFromHeader, MAX_NATIVE_IMAGE_BYTES } from '../../../core/utils/multimodal-context.js'
+import { stableImages } from '../../../core/utils/image-policy.js'
+import { prepareImageForAnalysis } from '../../../core/utils/image-preparation.js'
 import { MAX_IMAGE_REFERENCE_BYTES } from '../../../core/image-generation/client.js'
 
 export class ImageHandler implements FileHandler {
@@ -80,18 +82,25 @@ export class ImageHandler implements FileHandler {
         }
         return base
       }
-      const initialSize = fs.statSync(filePath).size
-      if (initialSize > MAX_NATIVE_IMAGE_BYTES) throw new Error(oversizeMessage(initialSize, false))
-      const buffer = fs.readFileSync(filePath)
-      if (buffer.length > MAX_NATIVE_IMAGE_BYTES) throw new Error(oversizeMessage(buffer.length, true))
-      const base64 = buffer.toString('base64')
-      const dataUrl = `data:${mimeType};base64,${base64}`
+      const detail = options?.imageDetail ?? (mode === 'auto' && stableImages() ? 'standard' : 'original')
+      const exact = detail === 'original'
+      const source = options?.imageSource
+      const initialSize = source?.buffer.length ?? fs.statSync(filePath).size
+      if (initialSize > MAX_NATIVE_IMAGE_BYTES && (exact || !source)) throw new Error(oversizeMessage(initialSize, false))
+      const original = source?.buffer ?? fs.readFileSync(filePath)
+      if (!source && original.length > MAX_NATIVE_IMAGE_BYTES) throw new Error(oversizeMessage(original.length, true))
+      const prepared = await prepareImageForAnalysis(original, mimeType, detail === 'auto' ? 'standard' : detail, { originalHash: source?.originalHash })
+      const { buffer, mime, precision } = prepared
+      if (buffer.length > MAX_NATIVE_IMAGE_BYTES) throw new Error(oversizeMessage(buffer.length, false))
+      const dataUrl = `data:${mime};base64,${buffer.toString('base64')}`
 
       const resultData = {
         filename: path.basename(filePath),
-        mimeType,
+        mimeType: mime,
+        precision,
+        exact,
         size: buffer.length,
-        ...imageDimensionsFromHeader(buffer),
+        ...(prepared.width && prepared.height ? { width: prepared.width, height: prepared.height } : imageDimensionsFromHeader(buffer)),
         dataUrl,
         hasDataUrl: true as const
       }

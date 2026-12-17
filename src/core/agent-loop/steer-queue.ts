@@ -8,6 +8,7 @@ export interface SteerItem {
   attachments?: SteerAttachment[]
   enqueuedAt: number
   senderParticipantId?: string
+  recipientParticipantId?: string
   source?: string
 }
 

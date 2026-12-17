@@ -32,6 +32,13 @@ beforeEach(() => {
 })
 
 describe('Responses image delegation and replay', () => {
+  it('keeps a compacted receipt as text instead of restoring display pixels', async () => {
+    const receipt = JSON.stringify({ hasDataUrl: false, imagePixelsUnloaded: true, note: 'Reuse established observations.' })
+    await adapter(true).complete([toolHistory[0], { ...toolHistory[1], modelInputContent: receipt }], options)
+    expect(body().input[1]).toMatchObject({ type: 'function_call_output', output: receipt })
+    expect(JSON.stringify(body())).not.toContain('base64')
+  })
+
   it('switches to a text model after a user image and keeps the tool evidence and call in order', async () => {
     const messages: Message[] = [
       { role: 'user', content: [text('上一轮的原图'), picture(storedImage)] }, ...toolHistory,

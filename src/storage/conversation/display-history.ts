@@ -6,7 +6,19 @@ export class DisplayHistoryAnchorNotFoundError extends Error {
 
 const record = (value: unknown): value is Record<string, unknown> => value !== null && typeof value === 'object' && !Array.isArray(value)
 const identity = (value: unknown): value is string => typeof value === 'string' && value.length > 0 && value.length <= 8192
+export type DisplayOptions = ConversationDisplayOptions & { groupSteers?: boolean }
+
+function validSteer(metadata: Record<string, unknown>): boolean {
+  const { clientMessageId, steerSource, senderParticipantId, recipientParticipantId, rootRunId } = metadata
+  if (!identity(clientMessageId) || !clientMessageId.trim() || metadata.collaborationDelivery !== undefined
+    || (recipientParticipantId !== undefined && recipientParticipantId !== `root:${rootRunId}`)) return false
+  if (steerSource === 'subagent_send') return identity(senderParticipantId) && /^child:[^\s:]+$/.test(senderParticipantId)
+  return (steerSource === undefined || steerSource === 'user') && senderParticipantId === undefined
+}
+
 export interface DisplayUserIdentity {
+  steer?: boolean
+  rootUserMessageId?: string | null
   id: string
   rootRunId?: string
   turnId?: string
@@ -20,6 +32,8 @@ export function displayUserIdentity(message: Pick<Message, 'id' | 'metadata'> & 
   if (!message.id) throw new Error('Display history user message has no identity')
   const metadata = record(message.metadata) ? message.metadata : {}, delivery = metadata.collaborationDelivery
   return { id: message.id, hasDelivery: delivery !== undefined,
+    ...(metadata.steer === true ? { steer: validSteer(metadata) } : {}),
+    ...(metadata.rootUserMessageId !== undefined ? { rootUserMessageId: identity(metadata.rootUserMessageId) ? metadata.rootUserMessageId : null } : {}),
     ...(identity(metadata.rootRunId) && (metadata.runId === undefined || metadata.runId === metadata.rootRunId)
       ? { rootRunId: metadata.rootRunId } : {}),
     ...(identity(metadata.turnId) ? { turnId: metadata.turnId } : {}),
@@ -30,7 +44,7 @@ export function displayUserIdentity(message: Pick<Message, 'id' | 'metadata'> & 
 }
 
 /** Presentation only: metadata never grants execution authority. Unmatched or ambiguous users remain visible turns. */
-export function displayUserTurnIds(users: readonly DisplayUserIdentity[], groupRootFollowups = false): Map<string, string> {
+export function displayUserTurnIds(users: readonly DisplayUserIdentity[], groupRootFollowups = false, groupSteers = false): Map<string, string> {
   if (new Set(users.map(user => user.id)).size !== users.length) throw new Error('Display history contains duplicate user message identities')
   const groups = new Map(users.map(user => [user.id, user.id]))
   if (!groupRootFollowups) return groups
@@ -38,13 +52,17 @@ export function displayUserTurnIds(users: readonly DisplayUserIdentity[], groupR
   const anchors = new Map<string, { id: string; index: number } | null>()
   users.forEach((user, index) => {
     if (user.hasDelivery || !user.rootRunId || !user.turnId || user.conversationId !== user.turnId) return
+    if (groupSteers && (user.steer !== undefined || (user.rootUserMessageId !== undefined && user.rootUserMessageId !== user.id))) return
     const binding = key(user)
     anchors.set(binding, anchors.has(binding) ? null : { id: user.id, index })
   })
   let currentAnchor: { id: string; index: number } | undefined
   users.forEach((user, index) => {
     const anchor = anchors.get(key(user))
-    if (user.followup && user.followup.rootRunId === user.rootRunId && user.turnId && user.conversationId === user.turnId
+    const continuation = groupSteers && user.steer !== undefined
+      ? user.steer && (user.rootUserMessageId === undefined || user.rootUserMessageId === anchor?.id)
+      : user.followup && user.followup.rootRunId === user.rootRunId
+    if (continuation && user.turnId && user.conversationId === user.turnId
       && anchor && anchor === currentAnchor && anchor.index < index) {
       groups.set(user.id, anchor.id)
       return
@@ -55,12 +73,14 @@ export function displayUserTurnIds(users: readonly DisplayUserIdentity[], groupR
   return groups
 }
 
-export function selectDisplayTurnIds(ids: string[], options: ConversationDisplayOptions = {}): string[] {
+export function selectDisplayTurnIds(ids: string[], options: DisplayOptions = {}, userTurns?: ReadonlyMap<string, string>): string[] {
   const limit = options.limit ?? 2
   if (!Number.isSafeInteger(limit) || limit < 1 || limit > 10) throw new Error('Display history limit must be an integer between 1 and 10')
   if (new Set(ids).size !== ids.length) throw new Error('Display history contains duplicate user message identities')
   if (options.anchorMessageId !== undefined) {
-    const start = ids.indexOf(options.anchorMessageId)
+    // A bookmark saved by an older client can point inside a newly grouped turn.
+    const anchor = options.groupRootFollowups && options.groupSteers ? userTurns?.get(options.anchorMessageId) : undefined
+    const start = ids.indexOf(anchor ?? options.anchorMessageId)
     if (start < 0) throw new DisplayHistoryAnchorNotFoundError()
     return ids.slice(start, start + limit)
   }

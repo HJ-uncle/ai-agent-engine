@@ -1,3 +1,4 @@
+import { isDeepStrictEqual } from 'node:util'
 import type { AgentContext, Pending, ToolCall, ToolNotExecutedReason, ToolOutcomeStatus, ToolResult } from '../agent-context/index.js'
 import { isAbortError } from '../utils/abort.js'
 
@@ -225,7 +226,17 @@ export async function executeToolBatch(items: RegisteredToolCall[], ctx: AgentCo
 
   if (waitingIndexes.length > 0 && !ctx.signal?.aborted) {
     const waitingSet = new Set(waitingIndexes)
-    const pendingList = waitingIndexes.map(index => pendingFor(items[index], results[index]!))
+    const pendingList: Pending[] = []
+    for (const index of waitingIndexes) {
+      const pending = pendingFor(items[index], results[index]!)
+      // Coalesce only identical pre-execution command prompts in this batch.
+      // Never grant the duplicate an approval or enqueue it for later execution.
+      if (pending.toolName === 'execute_cmd' && pending.pendingAction?.type === 'confirm_command'
+        && pendingList.some(first => first.toolName === pending.toolName && isDeepStrictEqual(first.args, pending.args)
+          && isDeepStrictEqual(first.pendingAction, pending.pendingAction))) {
+        results[index] = { ...statusResult('interrupted', '同批相同命令已请求确认，此重复调用未执行'), metadata: { notExecuted: true } }
+      } else pendingList.push(pending)
+    }
     const deferredToolCalls: DeferredRegisteredToolCall[] = []
     for (let index = 0; index < items.length; index++) {
       if (!waitingSet.has(index) && !results[index]) {

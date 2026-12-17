@@ -38,6 +38,37 @@ function imageToolMessage(id: string, callId: string, filePath: string, withMode
   }
 }
 
+describe('stable request projection', () => {
+  const tool = imageToolMessage('tool', 'call', '/shot.png')
+  const payload = JSON.parse(String(tool.content))
+  const user: Message = { id: 'u', role: 'user', content: [{ type: 'image_url', image_url: { url: PNG_DATA_URL } }], createdAt: 1,
+    metadata: { initialVisionInput: true, initialVisionImages: [{ ...payload.fileVersion, precision: 'standard' }] } }
+  const history: Message[] = [user, ...Array.from({ length: 10 }, (_, i): Message => ({ role: 'assistant', createdAt: i + 2, content: '定位代码' }))]
+  const project = (patch: object, window = 128000) => projectHistoricalImages([...history,
+    { ...tool, content: JSON.stringify({ ...payload, precision: 'standard', dataUrl: 'data:image/png;base64,YWJj', ...patch }) }],
+    { stable: true, retentionWindow: window }).messages
+  it('defaults only missing binary fields on visual-input attachments without mutating history', () => {
+    const { path, expectedHash } = payload.fileVersion
+    const file = Object.freeze({ path, expectedHash, precision: 'standard', exact: false })
+    const reuse = (entry: object) => projectHistoricalImages([
+      { ...user, metadata: { ...user.metadata, initialVisionImages: [entry] } }, tool,
+    ], { stable: true, retentionWindow: 128000 }).messages[1].content
+    expect(reuse(file)).toContain('"reused":true')
+    expect(reuse({ ...file, encoding: 'invalid' })).not.toContain('"reused":true')
+    expect(reuse({ ...file, utf8Bom: 'false' })).not.toContain('"reused":true')
+    expect(reuse({ ...file, lineEnding: 'invalid' })).not.toContain('"reused":true')
+  })
+  it('keeps the attachment through ten steps, and only reuses a matching version and sufficient precision', () => {
+    expect(project({})[0]).toBe(user)
+    expect(project({}).at(-1)?.content).toContain('"reused":true')
+    expect(project({ precision: 'high' }).at(-1)?.content).toContain('base64,YWJj')
+    expect(project({ fileVersion: { ...payload.fileVersion, expectedHash: 'sha256:' + 'b'.repeat(64) } }).at(-1)?.content).toContain('base64,YWJj')
+    expect(project({}, 1024).at(-1)?.content).toContain('imagePixelsDeferredByBatchBudget')
+    expect(project({}, 1024).at(-1)?.content).not.toContain('"reused":true')
+    expect(projectHistoricalImages([...history, { role: 'user', content: 'next', createdAt: 20 }], { stable: true }).messages[0].content).not.toEqual(user.content)
+  })
+})
+
 describe('projectHistoricalImages (view-once pixel unloading)', () => {
   it('keeps trailing unseen parallel image tool results intact until an assistant response follows', () => {
     const messages: Message[] = [
@@ -149,7 +180,7 @@ describe('projectHistoricalImages (view-once pixel unloading)', () => {
     expect(JSON.stringify(projected.messages[3].content)).toContain(PNG_DATA_URL)
   })
 
-  it('sends read_file image pixels to the immediately following LLM iteration and unloads them on later iterations while keeping durable history intact', async () => {
+  it.each(['legacy', 'stable'])('preserves durable pixels with %s request projection after intervening tools', async policy => {
     const history: Message[] = []
     const toolDefs: Tool[] = [
       { name: 'read_file', description: 'Read file', parameters: { type: 'object' }, execute: async () => ({ success: true, output: '' }) },
@@ -165,7 +196,8 @@ describe('projectHistoricalImages (view-once pixel unloading)', () => {
       countTokens: () => 0,
       stream: vi.fn(async function* (messages: Message[]): AsyncGenerator<LLMStreamChunk> {
         seenRequests.push(messages.map(m => ({ ...m })))
-        prompts.push(arguments[1]?.systemPrompt ?? '')
+        // Mid-turn steering is sent as requestContext, not the cached system header.
+        prompts.push([arguments[1]?.systemPrompt, arguments[1]?.requestContext].join('\n'))
         const current = step++
         if (current === 0 || current === 2) {
           yield { done: true, content: '', toolCalls: [{ id: current ? 'read-2' : 'read-1', name: 'read_file', args: '{"path":"sheet.png"}', index: 0 }], promptTokens: 10, completionTokens: 10 }
@@ -227,11 +259,22 @@ describe('projectHistoricalImages (view-once pixel unloading)', () => {
       logger: { debug: vi.fn(), info: vi.fn(), warn: vi.fn(), error: vi.fn() },
     } as unknown as AgentContext
 
-    for await (const _frame of new ReActStrategy(llm, { maxIterations: 5, maxOutputTokens: 100 }).run('Inspect sheet.png and continue.', ctx)) {
-      // consume stream
-    }
-
+    vi.stubEnv('AETHER_IMAGE_CONTEXT_POLICY', policy)
+    try {
+      for await (const _frame of new ReActStrategy(llm, { maxIterations: 5, maxOutputTokens: 100 }).run('Inspect sheet.png and continue.', ctx)) {
+        // consume stream
+      }
+    } finally { vi.unstubAllEnvs() }
     expect(seenRequests).toHaveLength(4)
+    if (policy === 'stable') {
+      for (const request of seenRequests.slice(1)) expect(JSON.stringify(request).split(PNG_DATA_URL)).toHaveLength(2)
+      expect(seenRequests[3].find(m => m.role === 'tool' && m.toolCallId === 'read-1')).toEqual(
+        seenRequests[1].find(m => m.role === 'tool' && m.toolCallId === 'read-1'))
+      expect(seenRequests[3].find(m => m.role === 'tool' && m.toolCallId === 'read-2')?.content).toContain('"reused":true')
+      expect(prompts.join('')).not.toContain('已发送过同版本图片')
+      expect(history.filter(m => m.role === 'tool' && String(m.content).includes(PNG_DATA_URL))).toHaveLength(2)
+      return
+    }
     expect(prompts.slice(0, 3).join('')).not.toContain('已发送过同版本图片')
     expect(prompts[3]).toContain('已发送过同版本图片')
     expect(JSON.stringify(seenRequests[3])).toContain(PNG_DATA_URL)

@@ -1,6 +1,10 @@
 import type { AgentContext } from '../../../core/agent-context/index.js'
 
+import type { ImagePrecision } from '../../../core/utils/image-preparation.js'
+
 export interface ReadOptions {
+  imageDetail?: ImagePrecision | 'auto'
+  imageSource?: { buffer: Buffer; originalHash: string }
   mode?: 'auto' | 'full' | 'summary' | 'vision' | 'ocr'
   language?: string
   encoding?: string
@@ -12,7 +16,7 @@ export interface ReadResult {
   type: string
   data: any
   /** Set by the image handler itself, never inferred from ordinary file JSON. */
-  image?: { filename: string; mimeType: string; size: number; width?: number; height?: number; dataUrl: string; hasDataUrl: true }
+  image?: { filename: string; mimeType: string; size: number; precision: ImagePrecision; exact: boolean; width?: number; height?: number; dataUrl: string; hasDataUrl: true }
   raw?: string
   content?: string // 用于向 AI 展示的文本内容
 }

@@ -2,11 +2,11 @@ import fs from 'node:fs'
 import path from 'node:path'
 import { createHash } from 'node:crypto'
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from 'vitest'
-import type { ConversationDisplayOptions, Message } from '../../../core/agent-context/types.js'
+import type { Message } from '../../../core/agent-context/types.js'
 import { initDb, closeDb } from '../../sqlite/db.js'
 import { JSONLConversationHistory } from '../jsonl-history.js'
 import { SQLiteConversationHistory } from '../history.js'
-import { DisplayHistoryAnchorNotFoundError } from '../display-history.js'
+import { DisplayHistoryAnchorNotFoundError, type DisplayOptions } from '../display-history.js'
 
 type DisplayMessage = Message & { conversationId?: string }
 const fixture = path.dirname(process.env.DATA_DIR!)
@@ -39,10 +39,43 @@ async function setup(backend: 'sqlite' | 'jsonl', messages: DisplayMessage[]) {
       type: message.role, timestamp: new Date(1_000_000 + index * 1000).toISOString(), ...scope, isSidechain: false,
       dbSeq: index + 1, conversationId: message.conversationId, payload: { ...message, createdAt: 1_000_000 + index * 1000 } })).join('\n') + '\n')
   }
-  return { history, read: (options: ConversationDisplayOptions = {}) => history.getDisplayHistory(scope, options) }
+  return { history, read: (options: DisplayOptions = {}) => history.getDisplayHistory(scope, options) }
 }
 
 describe.each(['sqlite', 'jsonl'] as const)('%s opt-in root followup display', backend => {
+  const both = { groupRootFollowups: true, groupSteers: true, limit: 1 }
+  function steer(id: string, data: Record<string, unknown> = {}) {
+    const message = user(id)
+    message.metadata = { ...message.metadata, steer: true, clientMessageId: id, ...data }
+    return message
+  }
+  it('pages complete mixed turns and resolves old physical bookmarks only with both flags', async () => {
+    const group = [user(), steer('s'), followup('f'), steer('human', { steerSource: 'user', rootUserMessageId: 'seed' }),
+      steer('child', { steerSource: 'subagent_send', senderParticipantId: 'child:abc', recipientParticipantId: 'root:root-one' }), answer('done')]
+    const { read } = await setup(backend, [...group, user('next', 'other', 'two')])
+    expect((await read({ groupSteers: true })).turns).toEqual((await read()).turns)
+    expect((await read({ groupRootFollowups: true, anchorMessageId: 's', limit: 1 })).loadedTurnIds).toEqual(['s'])
+    for (const anchorMessageId of ['s', 'f', 'child']) {
+      const page = await read({ ...both, anchorMessageId })
+      expect(page).toMatchObject({ grouping: 'root', loadedTurnIds: ['seed'] })
+      expect(page.messages.map(m => m.id)).toEqual(group.map(m => m.id))
+    }
+    expect((await read(both)).loadedTurnIds).toEqual(['next'])
+    await expect(read({ ...both, anchorMessageId: 'missing' })).rejects.toBeInstanceOf(DisplayHistoryAnchorNotFoundError)
+  })
+  it.each([{ clientMessageId: ' ' }, { senderParticipantId: 'child:a' }, { steerSource: 'unknown' }, { rootUserMessageId: 'other' },
+    { steerSource: 'subagent_send', senderParticipantId: 'child:' }, { recipientParticipantId: 'root:other' }, { rootRunId: 'other' },
+    { turnId: 'other' }, { collaborationDelivery: followup('mail').metadata?.collaborationDelivery }])('rejects invalid steer %j and stops grouping', async data => {
+    const { read } = await setup(backend, [user(), steer('bad', data), steer('late')])
+    expect((await read({ ...both, limit: 3 })).loadedTurnIds).toEqual(['seed', 'bad', 'late'])
+  })
+  it('does not group steers in child sessions or with ambiguous roots', async () => {
+    const { read } = await setup(backend, [user(), steer('s'), user('duplicate')])
+    expect((await read({ ...both, limit: 3 })).loadedTurnIds).toEqual(['seed', 's', 'duplicate'])
+    scope.sessionId = 'subagent-' + scope.sessionId
+    const child = await setup(backend, [user('child-root'), steer('child-s')])
+    expect((await child.read(both)).loadedTurnIds).toEqual(['child-s'])
+  })
   it('counts a root with multiple followups as one complete turn and preserves every body in physical order', async () => {
     const first = { ...followup('follow-one'), content: 'Large exact human continuation '.repeat(8000) }
     const second = { ...followup('follow-two'), content: [{ type: 'text', text: 'Second complete continuation' },

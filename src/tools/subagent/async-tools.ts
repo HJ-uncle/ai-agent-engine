@@ -191,6 +191,7 @@ export const subagentSendTool: Tool = {
         message,
         enqueuedAt: Date.now(),
         senderParticipantId,
+        recipientParticipantId,
         source: 'subagent_send',
       },
       expectedRunId,

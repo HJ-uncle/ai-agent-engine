@@ -19,6 +19,11 @@ import { readTextPage } from './text-page.js'
 import { fullReadRangeFailure } from './read-mode.js'
 import { fileBatchSchema, hasFileBatch, isFileBatchReadContext, readFileBatch, preflightFileReadBatch, preflightFileWriteBatch, writeFileBatch } from './file-batch.js'
 
+import { ImageHandler } from './handlers/image-handler.js'
+import type { ReadOptions } from './handlers/interface.js'
+
+const imageDetails: NonNullable<ReadOptions['imageDetail']>[] = ['auto', 'overview', 'standard', 'high', 'original']
+
 const singleReadFileTool: Tool = {
   name: 'read_file',
   displayName: '读取文件',
@@ -30,12 +35,13 @@ const singleReadFileTool: Tool = {
       start_line: { type: 'number', description: '起始行号（从 1 开始），默认 1' },
       end_line: { type: 'number', description: '结束源行号。Work文本、批量文本/JSON/CSV按预算分页，参考hasMore/nextStartLine/nextStartColumn；续页用mode=auto并保留原end_line。单读JSON/CSV显式范围按源文分页；未指定范围保留格式化展示。full与所有范围参数互斥；exact按原文合同。' },
       start_column: { type: 'integer', minimum: 1, description: 'auto源文分页的1起UTF-16列偏移，不拆代理对；支持Work文本、批量文本/JSON/CSV及JSON/CSV单读续页。使用回执nextStartLine/nextStartColumn，片段不保证是完整JSON。' },
+      imageDetail: { type: 'string', enum: imageDetails, description: '仅单张图片的 auto/vision 模式。auto 按 standard 分析，original 要求原图；vision 未指定精度时保留原图。' },
       mode: { type: 'string', enum: ['auto', 'full', 'summary', 'vision', 'ocr', 'exact'], description: 'auto(默认，显式范围及续页用此模式), full(从头读取，不接受start_line/end_line/start_column，仍受输出预算限制；续页切换auto及返回游标), summary(支持代码签名；普通文档保留原文并按预算分页，续页用auto及返回游标), vision(图片预览), ocr(文本提取), exact(原始UTF-8 JSON，含完整expectedHash，可按行分页)' },
     },
     required: ['path'],
   },
   async execute(rawArgs: unknown, ctx: AgentContext): Promise<ToolResult> {
-    const { path: filePath, mode = 'auto', start_line, end_line, start_column } = rawArgs as { path: string; mode?: any; start_line?: number; end_line?: number; start_column?: number }
+    const { path: filePath, mode = 'auto', imageDetail, start_line, end_line, start_column } = rawArgs as { path: string; mode?: any; imageDetail?: ReadOptions['imageDetail']; start_line?: number; end_line?: number; start_column?: number }
     const startTime = performance.now()
     
     try {
@@ -62,6 +68,9 @@ const singleReadFileTool: Tool = {
         if (before.content.byteLength > MAX_FILE_SIZE) return { success: false, output: `File too large (${before.content.byteLength} bytes, max ${MAX_FILE_SIZE} bytes)` }
         const text = decodeEditableText(canonicalPath, before.content)
         const handler = handlerRegistry.getHandler(canonicalPath)
+        if (imageDetail !== undefined && (!(handler instanceof ImageHandler) || !['auto', 'vision'].includes(mode) || !imageDetails.includes(imageDetail))) {
+          return { success: false, error: 'INVALID_IMAGE_DETAIL', output: `imageDetail requires a single image in auto or vision mode. Choose ${imageDetails.join(', ')}.` }
+        }
         const batchRead = isFileBatchReadContext(ctx)
         const structuredSource = handler instanceof JsonHandler
           || handler instanceof ExcelHandler && path.extname(canonicalPath).toLowerCase() === '.csv'
@@ -123,7 +132,9 @@ const singleReadFileTool: Tool = {
           ctx.logger.info(`[read_file] ${canonicalPath} - ${before.content.byteLength}B, ${page.output.length} output chars, ${(performance.now() - startTime).toFixed(2)}ms`)
           return page
         }
-        const result = await handler.read(canonicalPath, ctx, { mode, startLine: start_line, endLine: end_line })
+        // Bind the analysis cache key and pixels to the same authorized snapshot.
+        const imageSource = handler instanceof ImageHandler ? { buffer: before.content, originalHash: before.hash } : undefined
+        const result = await handler.read(canonicalPath, ctx, { mode, startLine: start_line, endLine: end_line, imageDetail, imageSource })
         if (readFileVersionSync(canonicalPath).hash !== before.hash) return { success: false, output: 'File changed while being read; read it again to obtain a matching content and expectedHash.' }
         const timeMs = performance.now() - startTime
         const originalBytes = before.content.byteLength
@@ -298,7 +309,7 @@ const singleWriteFileTool: Tool = {
 
 export const readFileTool: Tool = {
   ...singleReadFileTool,
-  parameters: fileBatchSchema(singleReadFileTool.parameters),
+  parameters: fileBatchSchema(singleReadFileTool.parameters, ['imageDetail']),
   description: singleReadFileTool.description + ' 已知且互不依赖的多个文件可用 files:[{path,...}] 一次读取并返回合并回执；每项单独分页和版本，总输出受同一预算约束。图片/vision/OCR必须单独调用。',
   preflight: async (args, ctx) => hasFileBatch(args) ? preflightFileReadBatch(args, ctx) : fullReadRangeFailure(args, ctx),
   execute: (args, ctx) => hasFileBatch(args) ? readFileBatch(args, ctx, singleReadFileTool) : singleReadFileTool.execute(args, ctx),

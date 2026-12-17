@@ -635,13 +635,28 @@ describe('run resource and permission boundaries', () => {
     expect(ctx.tokenBudget).toBe(100_000)
   })
 
-  it('a forbidden child tool ends as blocked without another model call', async () => {
-    const llm = makeLLMAdapter([{ content: '', toolCalls: [{ id: 'forbidden', name: 'write_file', args: {} }], promptTokens: 5, completionTokens: 1, finishReason: 'tool_calls' }])
+  it('returns a denied preflight to the next model request without executing it', async () => {
+    const llm = makeLLMAdapter([
+      { content: '', toolCalls: [{ id: 'deny', name: 'execute_cmd', args: {} }], promptTokens: 5, completionTokens: 1, finishReason: 'tool_calls' },
+      { content: '已停止被拒操作', promptTokens: 10, completionTokens: 4, finishReason: 'stop' },
+    ])
+    const onOutcome = vi.fn(), onToolEnd = vi.fn()
+    const ctx = makeCtx({ runId: 'denied', runObserver: { onOutcome, onToolEnd } })
+    ctx.tools.preflight = async () => ({ success: false, output: '命令被策略拒绝: 禁止删除', metadata: { blocked: true } })
+    await collectYields(new ReActStrategy(llm).run('task', ctx))
+    expect(ctx.tools.execute).not.toHaveBeenCalled()
+    expect(onToolEnd).toHaveBeenCalledWith(expect.objectContaining({ error: expect.objectContaining({ code: 'TOOL_NOT_ALLOWED', message: 'execute_cmd：命令被策略拒绝: 禁止删除' }) }))
+    expect(vi.mocked(llm.stream).mock.calls[1][0]).toContainEqual(expect.objectContaining({ role: 'tool', content: '命令被策略拒绝: 禁止删除' }))
+    expect(onOutcome).toHaveBeenLastCalledWith(expect.objectContaining({ status: 'succeeded' }))
+  })
+
+  it('a disabled subagent ends as blocked with the actual reason', async () => {
+    const llm = makeLLMAdapter([{ content: '', toolCalls: [{ id: 'forbidden', name: 'subagent_start', args: {} }], promptTokens: 5, completionTokens: 1, finishReason: 'tool_calls' }])
     const onOutcome = vi.fn()
     const ctx = makeCtx({ runId: 'blocked', runObserver: { onOutcome } })
-    ctx.tools.execute = async () => ({ success: false, output: 'Permission denied', metadata: { blocked: true } })
+    ctx.tools.execute = async () => ({ success: false, output: '已停用新子代理', metadata: { blocked: true, code: 'SUBAGENT_DISABLED' } })
     await collectYields(new ReActStrategy(llm).run('task', ctx))
-    expect(onOutcome).toHaveBeenLastCalledWith(expect.objectContaining({ status: 'blocked', stopReason: 'permission' }))
+    expect(onOutcome).toHaveBeenLastCalledWith(expect.objectContaining({ status: 'blocked', stopReason: 'permission', error: expect.objectContaining({ code: 'TOOL_NOT_ALLOWED', message: 'subagent_start：已停用新子代理' }) }))
     expect(llm.stream).toHaveBeenCalledTimes(1)
   })
 })

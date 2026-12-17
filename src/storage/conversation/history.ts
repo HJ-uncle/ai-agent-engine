@@ -6,6 +6,8 @@ import { estimateTokens } from '../../core/utils/tokens.js'
 import { estimateModelHistoryTokens, estimateModelMessageTokens } from '../../core/utils/model-context.js'
 import { toolResultTextLength } from '../../core/utils/multimodal-context.js'
 import { CLEARED_TOOL_RESULT, CLEARED_TOOL_EVIDENCE_KEY, clearedToolEvidence, withoutToolEvidence } from '../../core/utils/tool-evidence.js'
+import { adaptiveImages } from '../../core/utils/image-policy.js'
+import { compactEvidenceText, withVisualEvidence } from '../../core/agent-loop/visual-evidence.js'
 import { compressionSplitIndex, type CompressionOptions } from './compression.js'
 import { applyOSMMultiplier } from '../../core/osm.js'
 import { serializeMessageMetadata, restoreModelInputContent } from './model-input-content.js'
@@ -22,9 +24,9 @@ const invalidateSQLiteDeliveryStatements = (_scope: unknown) => [] as const
 const sqliteHistoryScope = (tenantId: string, sessionId: string) => ({ tenantId, sessionId })
 import { currentHistoryMaintenance, maintenancePinnedIds, maintenanceSummaryEvidence, reserveHistoryMaintenance } from '../../core/collaboration/history-maintenance.js'
 import { registerSQLiteHistory } from './sqlite-origin.js'
-import { displayTurn, displayUserIdentity, displayUserTurnIds, selectDisplayTurnIds } from './display-history.js'
+import { displayTurn, displayUserIdentity, displayUserTurnIds, selectDisplayTurnIds, type DisplayOptions } from './display-history.js'
 import { ensureDisplayHistoryRevision } from './sqlite-display-revision.js'
-import type { ConversationDisplayHistory, ConversationDisplayOptions } from '../../core/agent-context/types.js'
+import type { ConversationDisplayHistory } from '../../core/agent-context/types.js'
 
 type Ctx = { tenantId: string; sessionId: string }
 function messageTimeSeconds(message: Message): number {
@@ -439,7 +441,7 @@ export class SQLiteConversationHistory implements ConversationHistory {
     }
   }
 
-  async getDisplayHistory(ctx: Ctx, options: ConversationDisplayOptions = {}): Promise<ConversationDisplayHistory> {
+  async getDisplayHistory(ctx: Ctx, options: DisplayOptions = {}): Promise<ConversationDisplayHistory> {
     selectDisplayTurnIds([], { limit: options.limit })
     const db = getDb()
     await ensureDisplayHistoryRevision(db)
@@ -457,9 +459,10 @@ export class SQLiteConversationHistory implements ConversationHistory {
         return { ...message, id: message.id || `sqlite-row:${row.id}` }
       })
       const userMessages = all.filter(message => message.role === 'user')
-      const userTurns = displayUserTurnIds(userMessages.map(displayUserIdentity), options.groupRootFollowups)
+      const userTurns = displayUserTurnIds(userMessages.map(displayUserIdentity), options.groupRootFollowups,
+        options.groupSteers && !ctx.sessionId.startsWith('subagent-'))
       const turns = userMessages.filter(message => userTurns.get(message.id!) === message.id).map(displayTurn)
-      const loadedTurnIds = selectDisplayTurnIds(turns.map(turn => turn.userMessageId), options)
+      const loadedTurnIds = selectDisplayTurnIds(turns.map(turn => turn.userMessageId), options, userTurns)
       const selected = new Set(loadedTurnIds), messages: Message[] = []
       let currentUser: string | undefined, completeness: ConversationDisplayHistory['completeness'] = 'complete'
       for (const message of all) {
@@ -863,7 +866,8 @@ export class SQLiteConversationHistory implements ConversationHistory {
     const precomputed = typeof keepRecent === 'object' && typeof keepRecent?.precomputedSummary === 'string' && keepRecent.precomputedSummary.trim()
       ? keepRecent.precomputedSummary.trim()
       : undefined
-    const summaryContent = precomputed ?? await awaitCompressionSummary(() => summarizeFn(maintenanceSummaryEvidence(prepared.olderMessages, maintenance)), ctx.signal)
+    const digestText = precomputed ?? await awaitCompressionSummary(() => summarizeFn(maintenanceSummaryEvidence(prepared.olderMessages, maintenance)), ctx.signal)
+    const { summary: summaryContent, visualEvidence } = withVisualEvidence(digestText, prepared.olderMessages)
     const summaryTokens = estimateTokens(summaryContent)
     return withHistoryLock(ctx.tenantId, async () => {
     assertCompressionContext(ctx)
@@ -871,7 +875,7 @@ export class SQLiteConversationHistory implements ConversationHistory {
     // ⚠️ 不经 this.clear()：它是独立连接的非事务删除，失败时已无法回滚。
     // Keep the summary before the retained rows while preserving their original timestamps.
     const summaryMsg: Message = { role: 'system', content: summaryContent, tokens: summaryTokens,
-      metadata: { isCompactSummary: true },
+      metadata: { isCompactSummary: true, ...(visualEvidence && { visualEvidence }) },
       createdAt: prepared.olderMessages.at(-1)?.createdAt ?? Date.now() }
     const rebuilt: Message[] = [summaryMsg, ...recentMessages]
     const tx = await db.transaction('write')
@@ -1051,7 +1055,7 @@ export class SQLiteConversationHistory implements ConversationHistory {
 
     // Build a simple extractive summary without requiring an LLM instance.
     // Callers that want a proper LLM-based summary should override this method.
-    const summaryContent = `[Previous conversation summary: ${toSummarize.length} messages exchanged covering: ${toSummarize.map((m) => m.content.slice(0, 50)).join('; ')}]`
+    const summaryContent = `[Previous conversation summary: ${toSummarize.length} messages exchanged covering: ${toSummarize.map((m) => (adaptiveImages() ? compactEvidenceText(m) : m.content).slice(0, 50)).join('; ')}]`
 
     await this.compress(ctx, async () => summaryContent, 4)
   }

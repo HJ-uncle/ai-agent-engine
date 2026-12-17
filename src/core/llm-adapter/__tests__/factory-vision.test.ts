@@ -12,6 +12,21 @@ const messages: Message[] = [
 ]
 
 describe('explicit vision configuration reaches compatible provider wire', () => {
+  it.each([true, false])('Google handles multipart and invalid tool images with vision=%s', async vision => {
+    vi.stubEnv('LLM_FALLBACK_MODEL', '')
+    const fetch = vi.fn(async (_url: unknown, _init?: RequestInit) => Response.json({ candidates: [{ content: { parts: [{ text: 'checked' }] } }] }))
+    vi.stubGlobal('fetch', fetch)
+    const adapter = createLLMAdapter({ provider: 'google', model: 'gemini-test', capabilities: { vision } })
+    await adapter.complete([messages[0], messages[1], { ...messages[2], content: messages[0].content },
+      { role: 'assistant', content: '', toolCall: { id: 'invalid', name: 'read_image', args: {} } },
+      { role: 'tool', toolCallId: 'invalid', content: JSON.stringify({ dataUrl: image + '!' }) }])
+    const wire = String(fetch.mock.calls[0][1]?.body)
+    expect(wire).not.toContain('base64')
+    expect(wire).toContain('invalid or exceeds')
+    expect(wire.split('aGVsbG8=').length - 1).toBe(vision ? 2 : 0)
+    if (!vision) expect(wire).toContain('vision is disabled')
+  })
+
   it.each([
     { provider: 'deepseek', model: 'deepseek-v4.1-flash', vision: true, expected: true },
     { provider: 'deepseek', model: 'deepseek-v4.1-flash', vision: false, expected: false },

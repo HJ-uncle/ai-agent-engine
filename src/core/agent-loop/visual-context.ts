@@ -124,8 +124,10 @@ export class VisualContext {
     return true
   }
 
-  project(id: string | undefined, mode: 'live' | 'deferred'): void {
-    if (id && this.receipts.has(id)) this.projection.set(id, mode)
+  project(id: string | undefined, mode: 'live' | 'deferred', retainedChars?: number): void {
+    if (!id || !this.receipts.has(id)) return
+    if (retainedChars && this.state(id) === 'presented') this.extra.set(id, Math.floor(retainedChars * 3 / 4))
+    this.projection.set(id, mode)
   }
 
   state(id: string | undefined): Delivery | undefined {

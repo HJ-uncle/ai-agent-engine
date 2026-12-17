@@ -1,4 +1,7 @@
 import { createHash } from 'node:crypto'
+import { recentImages } from './recent-images.js'
+import { adaptiveImages } from '../utils/image-policy.js'
+import { chooseImages, admitHistory, type Candidate } from './image-budget.js'
 import type { VisualContext } from './visual-context.js'
 import type { Message } from '../agent-context/types.js'
 import { browserSnapshotImageText } from '../utils/browser-output.js'
@@ -25,6 +28,10 @@ export interface ProjectHistoricalImagesOptions {
   maxBatchBase64Chars?: number
   visual?: VisualContext
   retentionWindow?: number
+  stable?: boolean
+  adaptiveScope?: string
+  currentUserMissing?: boolean
+  currentTurnId?: string
 }
 
 export interface RequestImageStats {
@@ -78,6 +85,14 @@ export function collectRejectedImageAnchors(messages: Message[]): {
 function base64PayloadLength(dataUrl: string): number {
   const comma = dataUrl.indexOf(',')
   return comma >= 0 ? Math.max(0, dataUrl.length - comma - 1) : dataUrl.length
+}
+
+// visual-input records the original path/hash without text-file metadata.
+// Only default absent fields on attachments; tool receipts remain strict.
+function initialImageVersion(file: unknown) {
+  if (!file || typeof file !== 'object') return undefined
+  const { path, expectedHash, encoding = 'binary-or-non-utf8', lineEnding = 'none', utf8Bom = false } = file as Record<string, unknown>
+  return path ? imageFileVersion({ path, expectedHash, encoding, lineEnding, utf8Bom }) : undefined
 }
 
 function toolImagePath(parsed: Record<string, any>): string | undefined {
@@ -258,6 +273,8 @@ export function projectHistoricalImages(
     else if (message.role === 'user' && !isControllerDelivery(message)) lastUserTurnIndex = i
   }
 
+  // A lost anchor must not promote an earlier turn to active.
+  if (options?.currentUserMissing) lastUserTurnIndex = messages.length
   const forceUnloadToolCallIds = options?.forceUnloadToolCallIds
   const forceUnloadMessageIds = options?.forceUnloadMessageIds
   const maxBatchBase64Chars = options?.maxBatchBase64Chars ?? MAX_BATCH_NATIVE_IMAGE_BASE64_CHARS
@@ -275,7 +292,120 @@ export function projectHistoricalImages(
     return true
   }
 
+  // Keep the legacy projection for completed turns and rejected anchors. Only
+  // the active suffix competes for budget. A new tool batch takes precedence
+  // under hard pressure so deferred images can actually be inspected later.
+  const active = new Map<number, Candidate[]>()
+  const parsedTools = new Map<number, Record<string, any>>()
+  if (options?.stable) {
+    for (let i = options.currentUserMissing ? 0 : Math.max(0, lastUserTurnIndex); i < messages.length; i++) {
+      const msg = messages[i]
+      if (options.currentUserMissing && (msg.role !== 'tool' || !options.currentTurnId || msg.metadata?.turnId !== options.currentTurnId)) continue
+      if (msg.id && forceUnloadMessageIds?.has(msg.id)) continue
+      const content = modelMessageContent(msg)
+      if (msg.role === 'tool') {
+        if (msg.toolCallId && forceUnloadToolCallIds?.has(msg.toolCallId)) continue
+        const image = imageToolPayload(content)
+        if (!image) continue
+        parsedTools.set(i, image)
+        const file = msg.toolName === 'read_file' && image.page == null ? imageFileVersion(image.fileVersion) : undefined
+        active.set(i, [{ url: image.dataUrl, version: file, precision: image.precision,
+          order: i, priority: i > lastAssistantIndex ? 0 : file ? 2 : 3 }])
+      } else if (msg.role === 'user' && Array.isArray(content)) {
+        const batch: Candidate[] = []
+        for (const part of content) {
+          if (!inlineImageIdentity(part)) continue
+          const file = msg.metadata?.initialVisionImages?.[batch.length]
+          const url = part.type === 'image_url' ? part.image_url.url : `data:${part.source.media_type};base64,${part.source.data}`
+          batch.push({ url, version: initialImageVersion(file), precision: file?.precision, order: i, priority: 1 })
+        }
+        if (batch.length) active.set(i, batch)
+      }
+    }
+  }
+  const decisions = chooseImages([...active.values()].flat(), options?.retentionWindow ?? 0, maxBatchBase64Chars)
+  // Only use available inline evidence. Never reopen paths, resurrect archived
+  // messages or let an old duplicate displace a current attachment.
+  const retained = new Set<number>()
+  if (options?.stable && options.adaptiveScope && adaptiveImages() && !options.currentUserMissing && lastUserTurnIndex > 0) {
+    const indices = recentImages(messages, lastUserTurnIndex, options.adaptiveScope)
+    const history: Candidate[] = []
+    const complete = indices.length > 0 && indices.length <= 4 && indices.every(index => {
+      const msg = messages[index]
+      if (!msg.id || forceUnloadMessageIds?.has(msg.id)) return false
+      const parts = modelMessageContent(msg)
+      const files = msg.metadata?.initialVisionImages
+      if (!Array.isArray(parts) || !Array.isArray(files) || !files.length || files.length + history.length > 4) return false
+      let n = 0
+      for (const part of parts) {
+        if (part?.type === 'text') continue
+        if (!inlineImageIdentity(part)) return false
+        const file = files[n++]
+        const version = initialImageVersion(file)
+        if (!version) return false
+        const url = part.type === 'image_url' ? part.image_url.url : `data:${part.source.media_type};base64,${part.source.data}`
+        history.push({ url, version, precision: file.precision, priority: 4, order: index })
+      }
+      return n === files.length
+    })
+    if (complete && admitHistory(decisions, history, options.retentionWindow ?? 0, maxBatchBase64Chars)) {
+      for (const index of indices) retained.add(index)
+    }
+  }
   const projected = messages.map((message, index): Message => {
+    if (retained.has(index)) return message
+    const batch = active.get(index)
+    if (batch && message.role === 'tool') {
+      const item = batch[0]
+      const decision = decisions.get(item)!
+      if (decision === 'live') {
+        visual?.project(message.id, 'live', item.url.length - item.url.indexOf(',') - 1)
+        return message
+      }
+      const parsed = parsedTools.get(index)!
+      const payload = baseToolImageMetadata(parsed).payload
+      changed = true
+      if (decision === 'deferred') {
+        visual?.project(message.id, 'deferred')
+        deferredImages++
+      } else unloadedImages++
+      const next: Message = { ...message, content: JSON.stringify(decision === 'deferred'
+        ? { ...payload, imagePixelsDeferredByBatchBudget: true, note: 'Image budget exceeded. Pixels not sent. Do not infer details.' }
+        : { ...payload, reused: true, precision: decision.source.precision,
+          note: decision.repeat >= 3 ? 'Repeated unchanged image. Continue with other evidence; do not repeat this read.'
+            : decision.repeat === 2 ? 'Reused earlier pixels. Request higher imageDetail only for missing details.' : 'Same version as earlier image; no additional pixels.' }) }
+      delete next.modelInputContent
+      return next
+    }
+    if (batch && message.role === 'user') {
+      let ordinal = 0, replaced = false
+      const files = message.metadata?.initialVisionImages
+      const kept: unknown[] = []
+      const parts = (modelMessageContent(message) as any[]).map(part => {
+        if (!inlineImageIdentity(part)) return part
+        const n = ordinal++
+        const item = batch[n]
+        const decision = decisions.get(item)!
+        if (decision === 'live') {
+          visual?.project(visual.initialId(message.id, n), 'live', base64PayloadLength(item.url))
+          kept.push(files?.[n])
+          return part
+        }
+        replaced = changed = true
+        if (decision !== 'deferred') {
+          unloadedImages++
+          return { type: 'text', text: `[Same image as #${batch.indexOf(decision.source) + 1}.]` }
+        }
+        visual?.projectInitial(message.id, n, 'deferred')
+        deferredImages++
+        return { type: 'text', text: `[Image ${n + 1} deferred by request budget. No pixels sent; do not infer its contents.]` }
+      })
+      if (!replaced) return message
+      const next: Message = { ...message, content: parts }
+      if (files) next.metadata = { ...message.metadata, initialVisionImages: kept }
+      delete next.modelInputContent
+      return next
+    }
     if (message.role === 'tool') {
       const content = modelMessageContent(message)
       const parsed = imageToolPayload(content)

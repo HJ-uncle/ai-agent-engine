@@ -314,6 +314,39 @@ describe('destructive conversation routes', () => {
     expect(response.statusCode).toBe(409); expect(mocks.stop).not.toHaveBeenCalled()
     expect((await history.getFullHistory(ctx)).map(message => message.id)).toEqual([one.userMessageId])
   })
+  it('checks the expected anchor before stopping a session and rejects unrelated live runs', async () => {
+    const run = await seedTurn()
+    const url = `/conversation/turns/${run.turnId}?sessionId=${sessionId}&expectedUserMessageId=`
+    const remove = (id: string) => app.inject({ method: 'DELETE', url: url + id })
+    expect((await remove('')).statusCode).toBe(400)
+    expect((await remove('stale')).statusCode).toBe(409)
+    const live = await rootRunStore.create(tenantId, sessionId, 'fixture-model', [], {})
+    expect((await remove(run.userMessageId)).statusCode).toBe(409)
+    expect(mocks.stop).not.toHaveBeenCalled()
+    expect(await rootRunStore.get(tenantId, live.runId)).toMatchObject({ status: 'running' })
+    await rootRunStore.update(tenantId, live.runId, { status: 'succeeded' })
+    expect((await remove(run.userMessageId)).statusCode).toBe(200)
+    expect(await history.getFullHistory(ctx)).toEqual([])
+  })
+  it('deletes the full grouped turn only from its root anchor', async () => {
+    const run = await rootRunStore.create(tenantId, sessionId, 'fixture-model', [], {})
+    const metadata = { turnId: run.turnId, rootRunId: run.runId }
+    await appendTurn({ id: run.userMessageId, role: 'user', content: 'start', conversationId: run.turnId, metadata })
+    await appendTurn({ id: 'extra', role: 'user', content: 'update', conversationId: run.turnId, metadata: { ...metadata, steer: true, clientMessageId: 'id' } })
+    const url = `/conversation/turns/${run.turnId}?sessionId=${sessionId}&expectedUserMessageId=`
+    expect((await app.inject({ method: 'DELETE', url: url + 'extra' })).statusCode).toBe(409)
+    expect(mocks.stop).not.toHaveBeenCalled()
+    expect((await app.inject({ method: 'DELETE', url: url + run.userMessageId })).json()).toMatchObject({ data: { removed: 2 } })
+    expect(await history.getFullHistory(ctx)).toEqual([])
+  })
+  it('protects a reused turn id even when a single run matches', async () => {
+    const run = await seedTurn()
+    await appendTurn({ id: 'other-anchor', role: 'user', content: 'other', conversationId: run.turnId })
+    const response = await app.inject({ method: 'DELETE', url: `/conversation/turns/${run.turnId}?sessionId=${sessionId}&expectedUserMessageId=${run.userMessageId}` })
+    expect(response.statusCode).toBe(409)
+    expect(mocks.stop).not.toHaveBeenCalled()
+    expect(await history.getFullHistory(ctx)).toHaveLength(2)
+  })
   it('deletes compacted turn archives and child dispatches without touching another session with the same turn ID', async () => {
     const run = await seedTurn()
     await appendTurn({ id: 'archived-dispatch', role: 'assistant', content: '', conversationId: run.turnId,

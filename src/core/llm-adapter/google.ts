@@ -1,4 +1,6 @@
 import crypto from 'node:crypto'
+import { modelMessageContent } from '../utils/model-context.js'
+import { imageToolPayload } from '../utils/multimodal-context.js'
 import type { Message, Tool } from '../agent-context/index.js'
 import { readThoughtSignature, toolThoughtSignature } from './thought-signature.js'
 import type { LLMAdapter, LLMAdapterOptions, LLMResponse, LLMStreamChunk } from './types.js'
@@ -63,7 +65,16 @@ function sanitizeJsonSchemaForGoogle(schema: unknown): unknown {
   return next
 }
 
-function extractMessageParts(content: Message['content']): GooglePart[] {
+const visionDisabled = 'Image pixels were not sent: vision is disabled for the selected model.'
+
+function imagePart(url: string, supportsVision: boolean): GooglePart {
+  if (!supportsVision) return { text: visionDisabled }
+  const match = /^data:([^;]+);base64,(.+)$/is.exec(url)
+  return match ? { inlineData: { mimeType: match[1], data: match[2] } }
+    : { text: 'Image pixels were not sent: expected an inline image.' }
+}
+
+function extractMessageParts(content: Message['content'], supportsVision: boolean): GooglePart[] {
   if (typeof content === 'string') {
     return content ? [{ text: content }] : []
   }
@@ -76,12 +87,12 @@ function extractMessageParts(content: Message['content']): GooglePart[] {
       parts.push({ text: block.text })
     } else if (block.type === 'image_url' && block.image_url && typeof block.image_url === 'object') {
       const url = (block.image_url as Record<string, unknown>).url
-      if (typeof url === 'string') {
-        const match = /^data:([^;]+);base64,(.+)$/s.exec(url)
-        if (match) {
-          parts.push({ inlineData: { mimeType: match[1], data: match[2] } })
-        }
-      }
+      if (typeof url === 'string') parts.push(imagePart(url, supportsVision))
+    } else if (block.type === 'image') {
+      const source = block.source as Record<string, unknown> | undefined
+      parts.push(source?.type === 'base64' && typeof source.data === 'string' && supportsVision
+        ? { inlineData: { mimeType: String(source.media_type ?? 'image/png'), data: source.data } }
+        : { text: supportsVision ? 'Image pixels were not sent: expected an inline image.' : visionDisabled })
     }
   }
   return parts
@@ -89,6 +100,7 @@ function extractMessageParts(content: Message['content']): GooglePart[] {
 
 function convertMessagesToGoogle(
   messages: Message[],
+  supportsVision: boolean,
   systemPrompt?: string,
   requestContext?: string,
 ): { systemInstruction?: { parts: GooglePart[] }; contents: GoogleContent[] } {
@@ -114,22 +126,23 @@ function convertMessagesToGoogle(
   }
 
   for (const msg of messages) {
+    const content = modelMessageContent(msg)
     if (msg.role === 'system') {
-      const text = typeof msg.content === 'string'
-        ? msg.content
-        : extractMessageParts(msg.content).map(p => p.text ?? '').join('\n')
+      const text = typeof content === 'string'
+        ? content
+        : extractMessageParts(content, false).map(p => p.text ?? '').join('\n')
       if (text.trim()) systemTexts.push(text.trim())
       continue
     }
 
     if (msg.role === 'user') {
-      const parts = extractMessageParts(msg.content)
+      const parts = extractMessageParts(content, supportsVision)
       pushContent('user', parts.length ? parts : [{ text: ' ' }])
       continue
     }
 
     if (msg.role === 'assistant') {
-      const parts = extractMessageParts(msg.content)
+      const parts = extractMessageParts(content, supportsVision)
       if (msg.toolCall?.name) {
         const sig = toolThoughtSignature(msg)
         parts.push({
@@ -146,15 +159,33 @@ function convertMessagesToGoogle(
 
     if (msg.role === 'tool') {
       const name = msg.toolName || (msg.toolCallId ? toolNamesById.get(msg.toolCallId) : undefined) || 'tool'
-      const rawText = typeof msg.content === 'string'
-        ? msg.content
-        : JSON.stringify(msg.content ?? '')
+      if (Array.isArray(content) && content.some(part => part?.type === 'image_url' || part?.type === 'image')) {
+        const parts = extractMessageParts(content, supportsVision)
+        const result = parts.map(part => part.text).filter(Boolean).join('\n') || 'Image attached.'
+        pushContent('user', [{ functionResponse: { name, response: { result } } }, ...parts.filter(part => part.inlineData)])
+        continue
+      }
+      const image = typeof content === 'string' && content.includes('"dataUrl"') ? imageToolPayload(content) : undefined
+      if (image) {
+        // Keep pixels beside the function response, never inside its JSON text.
+        const { dataUrl, ...metadata } = image
+        const response = { ...metadata, result: supportsVision ? 'Image attached.' : visionDisabled }
+        const parts: GooglePart[] = [{ functionResponse: { name, response } }]
+        if (supportsVision) parts.push(imagePart(dataUrl, supportsVision))
+        pushContent('user', parts)
+        continue
+      }
+      const rawText = typeof content === 'string' ? content : JSON.stringify(content ?? '')
       let responseObj: Record<string, unknown>
       try {
         const parsed = JSON.parse(rawText)
-        responseObj = parsed && typeof parsed === 'object' && !Array.isArray(parsed)
-          ? parsed as Record<string, unknown>
-          : { result: parsed }
+        if (typeof parsed?.dataUrl === 'string' && /^data:image\//i.test(parsed.dataUrl)) {
+          responseObj = { result: 'Image pixels were not sent: the native image payload is invalid or exceeds the byte limit.' }
+        } else {
+          responseObj = parsed && typeof parsed === 'object' && !Array.isArray(parsed)
+            ? parsed as Record<string, unknown>
+            : { result: parsed }
+        }
       } catch {
         responseObj = { result: rawText }
       }
@@ -219,7 +250,7 @@ export class GoogleAdapter implements LLMAdapter {
   private readonly baseUrl: string
   private readonly extraHeaders?: Record<string, string>
 
-  constructor(model: string, apiKey?: string, baseUrl?: string, extraHeaders?: Record<string, string>) {
+  constructor(model: string, apiKey?: string, baseUrl?: string, extraHeaders?: Record<string, string>, private readonly supportsVision = true) {
     this.model = model
     this.apiKey = apiKey
     this.baseUrl = baseUrl || DEFAULT_GOOGLE_BASE_URL
@@ -240,6 +271,7 @@ export class GoogleAdapter implements LLMAdapter {
   private buildRequestBody(messages: Message[], options?: LLMAdapterOptions): Record<string, unknown> {
     const { systemInstruction, contents } = convertMessagesToGoogle(
       messages,
+      this.supportsVision,
       options?.systemPrompt,
       options?.requestContext,
     )

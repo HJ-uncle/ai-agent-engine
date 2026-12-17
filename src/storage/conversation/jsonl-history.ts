@@ -25,6 +25,8 @@ import { estimateTokens } from '../../core/utils/tokens.js'
 import { estimateModelHistoryTokens, estimateModelMessageTokens } from '../../core/utils/model-context.js'
 import { toolResultTextLength } from '../../core/utils/multimodal-context.js'
 import { CLEARED_TOOL_RESULT, CLEARED_TOOL_EVIDENCE_KEY, clearedToolEvidence, withoutToolEvidence } from '../../core/utils/tool-evidence.js'
+import { adaptiveImages } from '../../core/utils/image-policy.js'
+import { compactEvidenceText, storedVisualEvidence, withVisualEvidence } from '../../core/agent-loop/visual-evidence.js'
 import { compressionSplitIndex, type CompressionOptions } from './compression.js'
 import { addMessageUsage, emptyBillingUsage } from './usage.js'
 import { getDb, getDbEpoch, mainDatabaseFile, peekOpenDb } from '../sqlite/db.js'
@@ -35,8 +37,8 @@ import { registerJSONLHistory, canonicalJSONLMessage, jsonlHistoryEpoch, type JS
 import { readJSONLBytes } from './jsonl-byte-reader.js'
 import { normalizeProviderReasoning } from './model-input-content.js'
 import { HistoryBlobStore } from './history-blobs.js'
-import { displayTurn, displayUserIdentity, displayUserTurnIds, selectDisplayTurnIds, type DisplayUserIdentity } from './display-history.js'
-import type { ConversationDisplayHistory, ConversationDisplayOptions } from '../../core/agent-context/types.js'
+import { displayTurn, displayUserIdentity, displayUserTurnIds, selectDisplayTurnIds, type DisplayUserIdentity, type DisplayOptions } from './display-history.js'
+import type { ConversationDisplayHistory } from '../../core/agent-context/types.js'
 import { cacheJSONLPhysicalSnapshot, getJSONLPhysicalSnapshot, invalidateJSONLPhysicalSnapshot } from './jsonl-physical-cache.js'
 const invalidateJSONLDeliveries = async (_ledger: unknown, _ctx: unknown) => {}
 import { CollaborationError } from '../../core/collaboration/types.js'
@@ -70,6 +72,7 @@ interface JsonlRow {
   summary?: string
   leafUuid?: string
   leafSeq?: number
+  visualEvidence?: unknown
   /** Private maintenance keeps the original admitted input and pending dispatches physical. */
   retainedUuids?: string[]
   preTokens?: number
@@ -609,12 +612,14 @@ export class JSONLConversationHistory implements ConversationHistory {
 
     // summary 行转成一条 system 消息插到最前（与 SQLite 压缩后形态一致）
     if (lastSummary && lastSummaryOrdinal > clearOrdinal && lastSummary.summary) {
+      const visualEvidence = storedVisualEvidence(lastSummary.visualEvidence)
       const summaryMsg: Message = {
         id: lastSummary.uuid,
         role: 'system',
         content: `【历史上下文摘要】${lastSummary.summary}`,
         tokens: estimateTokens(lastSummary.summary),
-        metadata: { isCompactSummary: true, transcriptPath: lastSummary.transcriptPath, compactionLeafSeq: summaryFloor },
+        metadata: { isCompactSummary: true, transcriptPath: lastSummary.transcriptPath, compactionLeafSeq: summaryFloor,
+          ...(visualEvidence && { visualEvidence }) },
       }
       state.messages.unshift(summaryMsg)
       state.rawTokens += summaryMsg.tokens ?? 0
@@ -1014,6 +1019,7 @@ export class JSONLConversationHistory implements ConversationHistory {
             isSidechain,
             dbSeq: summarySeq,
             summary: summaryText,
+            visualEvidence: storedVisualEvidence(msg.metadata?.visualEvidence),
             leafSeq: summarySeq - 1,
             transcriptPath: file,
           }
@@ -1300,7 +1306,7 @@ export class JSONLConversationHistory implements ConversationHistory {
   }
 
   /** One frozen transcript read supplies both navigation and complete selected turns. */
-  async getDisplayHistory(ctx: Ctx, options: ConversationDisplayOptions = {}): Promise<ConversationDisplayHistory> {
+  async getDisplayHistory(ctx: Ctx, options: DisplayOptions = {}): Promise<ConversationDisplayHistory> {
     selectDisplayTurnIds([], { limit: options.limit })
     const file = this.filePath(ctx)
     let opened: Awaited<ReturnType<typeof fs.promises.open>> | undefined
@@ -1336,8 +1342,9 @@ export class JSONLConversationHistory implements ConversationHistory {
       const updates = new Map<string, JsonlRow>(), deleted = new Set<string>(), deletedTurns = new Set<string>()
       const truncations: Array<{ ordinal: number; afterSeq: number }> = []
       const users: Array<{ uuid: string; id: string; dbSeq: number; ordinal: number; conversationId?: string; identity: DisplayUserIdentity }> = []
-      let clearAfter = -1
+      let clearAfter = -1, groupSteers = options.groupSteers === true && !ctx.sessionId.startsWith('subagent-')
       for await (const { row, ordinal } of rows()) {
+        if (row.isSidechain) groupSteers = false
         if (row.type === 'user' && row.payload) {
           const id = typeof row.payload.id === 'string' ? row.payload.id : row.uuid
           users.push({ uuid: row.uuid, id, dbSeq: row.dbSeq, ordinal, conversationId: row.conversationId,
@@ -1360,8 +1367,8 @@ export class JSONLConversationHistory implements ConversationHistory {
       const userTurns = displayUserTurnIds(visibleUsers.map(user => {
         const metadata = updates.get(user.uuid)?.metadata
         return metadata === undefined ? user.identity : displayUserIdentity({ id: user.id, metadata, conversationId: user.identity.conversationId })
-      }), options.groupRootFollowups)
-      const loadedTurnIds = selectDisplayTurnIds(visibleUsers.filter(user => userTurns.get(user.id) === user.id).map(user => user.id), options)
+      }), options.groupRootFollowups, groupSteers)
+      const loadedTurnIds = selectDisplayTurnIds(visibleUsers.filter(user => userTurns.get(user.id) === user.id).map(user => user.id), options, userTurns)
       const selected = new Set(loadedTurnIds), messages: Message[] = [], turns: ConversationDisplayHistory['turns'] = []
       let currentUser: string | undefined, completeness: ConversationDisplayHistory['completeness'] = 'complete'
       for await (const { row, ordinal } of rows()) {
@@ -1814,7 +1821,8 @@ export class JSONLConversationHistory implements ConversationHistory {
     const precomputed = typeof keepRecentOrOpts === 'object' && typeof keepRecentOrOpts?.precomputedSummary === 'string' && keepRecentOrOpts.precomputedSummary.trim()
       ? keepRecentOrOpts.precomputedSummary.trim()
       : undefined
-    const summary = precomputed ?? await awaitCompressionSummary(() => summarizeFn(maintenanceSummaryEvidence(prepared.older, maintenance), { systemMessages: prepared.systemMessages }), ctx.signal)
+    const digestText = precomputed ?? await awaitCompressionSummary(() => summarizeFn(maintenanceSummaryEvidence(prepared.older, maintenance), { systemMessages: prepared.systemMessages }), ctx.signal)
+    const { summary, visualEvidence } = withVisualEvidence(digestText, prepared.older)
     return withHistoryLock(ctx.tenantId, async () => {
       assertCompressionContext(ctx)
       const postTokens = estimateModelHistoryTokens([{ role: 'system', content: `【历史上下文摘要】${summary}` }, ...prepared.recent])
@@ -1822,7 +1830,7 @@ export class JSONLConversationHistory implements ConversationHistory {
         uuid: crypto.randomUUID(), parentUuid: null, type: 'summary', timestamp: new Date().toISOString(),
         sessionId: ctx.sessionId, tenantId: ctx.tenantId,
         isSidechain: ctx.sessionId.startsWith('subagent-') || Boolean((ctx as Partial<AgentContext>).parentSessionId),
-        dbSeq: prepared.nextSeq, summary, leafUuid: prepared.leafUuid, leafSeq: prepared.leafSeq,
+        dbSeq: prepared.nextSeq, summary, visualEvidence, leafUuid: prepared.leafUuid, leafSeq: prepared.leafSeq,
         ...(prepared.retainedUuids.length ? { retainedUuids: prepared.retainedUuids } : {}),
         preTokens: prepared.preTokens, postTokens, transcriptPath: this.filePath(ctx),
       }, async () => {
@@ -1843,7 +1851,7 @@ export class JSONLConversationHistory implements ConversationHistory {
     if (messages.length === 0) return
     const text = messages
       .map((m) => {
-        const c = typeof m.content === 'string' ? m.content : JSON.stringify(m.content)
+        const c = adaptiveImages() ? compactEvidenceText(m) : typeof m.content === 'string' ? m.content : JSON.stringify(m.content)
         return `[${m.role}] ${c.slice(0, 200)}`
       })
       .join('\n')

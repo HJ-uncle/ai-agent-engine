@@ -84,8 +84,22 @@ describe('subagent_send & subagent_followup steer-queue routing', () => {
       clientMessageId: 'rk-1',
       message: 'hello child',
       senderParticipantId: 'root:root-run-1',
+      recipientParticipantId: 'child:child-session-1',
       source: 'subagent_send',
     })
+  })
+
+  it('routes child replies to the active root once, including retries after drain', async () => {
+    registerSteerSession('parent-session', 'root-run-1')
+    const child = makeCtx({ sessionId: 'child-session-1', parentSessionId: 'parent-session', runId: 'child-run-1' })
+    const args = { message: 'ready', requestKey: 'reply-1' }
+    expect((await subagentSendTool.execute(args, child)).success).toBe(true)
+    expect(drainPendingSteers('parent-session', 'root-run-1')).toMatchObject([{
+      clientMessageId: 'reply-1', source: 'subagent_send', senderParticipantId: 'child:child-session-1',
+      recipientParticipantId: 'root:root-run-1',
+    }])
+    expect((await subagentSendTool.execute(args, child)).success).toBe(true)
+    expect(drainPendingSteers('parent-session', 'root-run-1')).toEqual([])
   })
 
   it('subagent_followup queues directly when child is actively running', async () => {

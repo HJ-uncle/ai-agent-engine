@@ -1,5 +1,6 @@
 import { createHash } from 'node:crypto'
 import { browserOutputPresentation } from './browser-output.js'
+import { stableImages } from './image-policy.js'
 import { estimateTokens } from './tokens.js'
 
 type ImageIdentity = { url: string; mimeType?: string; lowDetail?: boolean }
@@ -21,7 +22,58 @@ export function imageDimensionsFromHeader(header: Buffer): ImageDimensions | und
   } else if (header.length >= 13 && /^GIF8[79]a$/.test(header.toString('ascii', 0, 6))) {
     width = header.readUInt16LE(6); height = header.readUInt16LE(8)
   }
-  return imageDimensions({ width, height })
+  if (width && height) return imageDimensions({ width, height })
+  if (header.length >= 4 && header[0] === 0xff && header[1] === 0xd8) {
+    let i = 2
+    while (i + 3 < header.length) {
+      if (header[i] !== 0xff) break
+      while (i < header.length && header[i] === 0xff) i++
+      if (i >= header.length) break
+      const marker = header[i++]
+      if (marker === 0xd8 || marker === 0x01) continue
+      if (marker === 0xd9 || marker === 0xda) break
+      if (i + 1 >= header.length) break
+      const segLen = header.readUInt16BE(i)
+      if (segLen < 2 || i + segLen > header.length) break
+      // SOF0..SOF3, SOF5..SOF7, SOF9..SOF11, SOF13..SOF15 carry image dimensions.
+      if (
+        (marker >= 0xc0 && marker <= 0xc3) ||
+        (marker >= 0xc5 && marker <= 0xc7) ||
+        (marker >= 0xc9 && marker <= 0xcb) ||
+        (marker >= 0xcd && marker <= 0xcf)
+      ) {
+        if (segLen >= 7) {
+          const height = header.readUInt16BE(i + 3)
+          const width = header.readUInt16BE(i + 5)
+          if (width > 0 && height > 0) return { width, height }
+        }
+        break
+      }
+      i += segLen
+    }
+  }
+  if (
+    header.length >= 25 &&
+    header.toString('ascii', 0, 4) === 'RIFF' &&
+    header.toString('ascii', 8, 12) === 'WEBP'
+  ) {
+    const chunk = header.toString('ascii', 12, 16)
+    if (chunk === 'VP8X' && header.length >= 30) {
+      const width = 1 + header[24] + (header[25] << 8) + (header[26] << 16)
+      const height = 1 + header[27] + (header[28] << 8) + (header[29] << 16)
+      if (width > 0 && height > 0) return { width, height }
+    } else if (chunk === 'VP8 ' && header.length >= 30 && header[23] === 0x9d && header[24] === 0x01 && header[25] === 0x2a) {
+      const width = header.readUInt16LE(26) & 0x3fff
+      const height = header.readUInt16LE(28) & 0x3fff
+      if (width > 0 && height > 0) return { width, height }
+    } else if (chunk === 'VP8L' && header.length >= 25 && header[20] === 0x2f) {
+      const bits = header.readUInt32LE(21)
+      const width = (bits & 0x3fff) + 1
+      const height = ((bits >> 14) & 0x3fff) + 1
+      if (width > 0 && height > 0) return { width, height }
+    }
+  }
+  return undefined
 }
 
 /** Keep only the bounded numeric pair through text and stream budgets. */
@@ -145,7 +197,11 @@ export function imageAllowance(image: ImageIdentity): number {
   const match = /^data:(image\/[a-z0-9.+-]+);base64,/i.exec(image.url)
   if (match) {
     // Header-only decoding never expands the complete image in memory.
-    const header = Buffer.from(image.url.slice(match[0].length, match[0].length + 64), 'base64')
+    const stable = stableImages()
+    // JPEG SOF often follows EXIF; bound the probe even for malformed streams.
+    const chars = stable && /^image\/jpe?g$/i.test(match[1]) ? 128 * 1024 : 64
+    const header = Buffer.from(image.url.slice(match[0].length, match[0].length + chars), 'base64')
+    if (!stable && (header[0] === 0xff || header[0] === 0x52)) return 8_192
     const dimensions = imageDimensionsFromHeader(header)
     if (dimensions) {
       // Conservative image-patch allowance, independent from encoded bytes.
@@ -154,7 +210,7 @@ export function imageAllowance(image: ImageIdentity): number {
       return Math.min(16_384, Math.max(512, Math.ceil(dimensions.width * dimensions.height / 256) + 512))
     }
   }
-  // JPEG/WebP/remote images have no cheap universal header/resize contract.
+  // Remote, unknown or truncated headers retain the conservative fallback.
   return 8_192
 }
 

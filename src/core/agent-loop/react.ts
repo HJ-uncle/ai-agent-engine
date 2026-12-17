@@ -1,6 +1,9 @@
 import { VisualContext } from './visual-context.js'
+import { explicit413, imagePrecision, ImageRetry } from './image-retry.js'
+import { adaptiveImages, stableImages } from '../utils/image-policy.js'
+import type { ImagePrecision } from '../utils/image-preparation.js'
 import { deliveredImageScope, deliverImageAfterTextInterruption, isInterruptedImageCloseout } from '../image-generation/interrupted-answer.js'
-import { appendRunHistory } from './append-run-history.js'
+import { appendRunHistory, runHistoryMessage } from './append-run-history.js'
 import { inspectionFailure } from '../llm-adapter/data-inspection.js'
 import { AnthropicStreamError } from '../llm-adapter/anthropic-stream-error.js'
 import { isThinkingDisabled } from '../llm-adapter/thinking.js'
@@ -29,6 +32,7 @@ import { publicHistoryMessage } from '../../api/http/history-projection.js'
 import { consumeEmptyOutputRecovery } from '../../storage/conversation/empty-output-recovery.js'
 import { resolveCapabilities } from '../model-capabilities/index.js'
 import { ToolProgressTracker, toolFailureLimit } from './tool-progress.js'
+import { isDeepStrictEqual } from 'node:util'
 import { ConsecutiveFailureGuard, DEFAULT_MAX_DURATION_MS, DEFAULT_MAX_ITERATIONS, ReadonlyLoopGuard, TurnBudgetReminder } from './loop-guard.js'
 import { compactReadFileOutputForModel, createTurnCodexGuards, type TurnCodexGuards } from './codex-guards.js'
 import { projectReadonlyHistory, readonlyHistoryNotice, type ReadonlyHistoryProjection } from './readonly-history.js'
@@ -103,6 +107,8 @@ export function truncateToolOutput(output: string, maxChars: number = getToolOut
             description: typeof record.description === 'string' ? record.description.slice(0, 1024) : undefined,
             size: typeof record.size === 'number' ? record.size : undefined,
             ...imageDimensions(record),
+            precision: imagePrecision(record.precision),
+            exact: typeof record.exact === 'boolean' ? record.exact : undefined,
             dataUrl: record.dataUrl,
             hasDataUrl: true,
             fileVersion: imageFileVersion(record.fileVersion),
@@ -265,7 +271,7 @@ export interface ReActOptions {
    * 与 input（LLM prompt）分离：LLM 看到文本化的 prompt，DB/UI 保留原始格式。
    */
   displayContent?: string | any[] | null
-  initialVisionImages?: Array<{ path: string; expectedHash: string }>
+  initialVisionImages?: Array<{ path: string; expectedHash: string; precision?: ImagePrecision; exact?: boolean }>
   /**
    * 业务元数据（可选）
    * 随 user 消息存入历史 DB。
@@ -327,7 +333,7 @@ function isPayloadTooLargeError(err: unknown): boolean {
   }
   const value = err as { status?: number; statusCode?: number; httpStatus?: number; message?: string }
   const status = value.status ?? value.statusCode ?? value.httpStatus
-  if (status === 413) return true
+  if (status === 413 || explicit413(err)) return true
   const message = typeof value.message === 'string' ? value.message : ''
   return /\brequest_too_large\b|request entity too large|payload too large|failed to buffer the request body:\s*length limit exceeded|body length limit exceeded/i.test(message)
 }
@@ -341,13 +347,37 @@ function formatPayloadTooLargeMessage(stats: RequestImageStats): string {
     const sizeInfo = stats.estimatedRawBytes > 0
       ? `，原图约 ${formatMiB(stats.estimatedRawBytes)}（base64 约 ${formatMiB(stats.totalBase64Chars)}）`
       : ''
-    return `本次请求携带了 ${stats.totalImages} 张无损原图${pathPreview}${sizeInfo}，超出当前模型网关的请求体大小上限（HTTP 413）；未对原图做压缩。后续续跑会自动卸载这批超限图像素以避免重复失败。建议单张分批查看、纯识字改用 OCR、跳过读图直接将路径传给 generate_image（referencePaths），或切换请求体上限更高的网关。`
+    return `本次请求携带了 ${stats.totalImages} 张图片${pathPreview}${sizeInfo}，超出当前模型网关的请求体大小上限（HTTP 413）；原文件未修改。后续续跑会自动卸载这批超限图像素以避免重复失败。建议单张分批查看、纯识字改用 OCR、跳过读图直接将路径传给 generate_image（referencePaths），或切换请求体上限更高的网关。`
   }
   return '当前对话请求体超出模型网关的大小上限（HTTP 413）。建议先压缩对话上下文、减少单次附带内容，或开启新会话后重试。'
 }
 
 /** Read the complete active history so backend windows cannot hide system constraints. */
-type VisualRun = AgentContext & { visual?: VisualContext }
+type VisualRun = AgentContext & { visual?: VisualContext; imageRetry?: ImageRetry; visualScope?: string; visualUserId?: string }
+
+function adaptiveVisualScope(ctx: AgentContext): string | undefined {
+  if (!adaptiveImages() || ctx.modelCaps?.vision !== true || ctx.runId || ctx.parentSessionId) return
+  const model = ctx.resolvedModel
+  if (!model) return
+  // workspaceDir is the session scratch directory, not necessarily the active project.
+  const roots = ctx.workspacePaths ?? []
+  const identity = [ctx.tenantId, ctx.sessionId, ctx.workspaceDir, ctx.projectRoot ?? roots[0] ?? ctx.workspaceDir,
+    model.provider, model.baseUrl, model.model]
+  if (![...identity, ...roots].every(value => typeof value === 'string' && value.trim())) return
+  return 'sha256:' + createHash('sha256').update(JSON.stringify([identity, roots, model.connectionId])).digest('hex')
+}
+
+function visualIntent(display: Message['content']): string {
+  // Only the original UI input is eligible, never attachment extraction or folded runtime context.
+  let text = typeof display === 'string' ? display : ''
+  if (Array.isArray(display)) for (const part of display) {
+    if (part?.type !== 'text' || typeof part.text !== 'string') continue
+    text += (text ? '\n' : '') + part.text.slice(0, 512)
+    if (text.length >= 512) break
+  }
+  return text.slice(0, 512).replace(/[\uD800-\uDBFF]$/, '').trim()
+}
+
 async function requestHistory(ctx: VisualRun, recoveryToolInRequest: boolean, projectCompletedWrites = false): Promise<ReadonlyHistoryProjection & { emptyRecoveryUsed: boolean }> {
   const sqlite = await readAuthenticatedSQLiteHistory(ctx.history, ctx) ?? await readAuthenticatedJSONLHistory(ctx.history, ctx)
   const all = sqlite ?? (typeof ctx.history.getFullHistory === 'function'
@@ -377,10 +407,19 @@ async function requestHistory(ctx: VisualRun, recoveryToolInRequest: boolean, pr
   if (writes.projectedCalls && !recoveryToolInRequest) ctx.tools.loadForModel?.(['search_history'])
   // Unload already-viewed image pixels before pairToolHistory reorders parallel
   // tool results, so the active tool batch stays fully visible on the next call.
+  const anchor = ctx.visualScope && ctx.visualUserId
+    ? writes.messages.find(message => message.role === 'user' && message.id === ctx.visualUserId) : undefined
   const modelMessages = projectHistoricalImages(
-    writes.messages.map(message => projectModelMessage(message, searchHistoryAvailable)),
+    writes.messages.map(message => {
+      const projected = projectModelMessage(message, searchHistoryAvailable)
+      return ctx.imageRetry?.apply(projected) ?? projected
+    }),
     {
       visual: ctx.visual,
+      stable: stableImages() && ctx.modelCaps?.vision === true,
+      adaptiveScope: ctx.inheritContext !== false && anchor?.metadata?.visualScope === ctx.visualScope ? ctx.visualScope : undefined,
+      currentUserMissing: Boolean(ctx.visualScope && ctx.visualUserId && !anchor),
+      currentTurnId: ctx.turnId,
       retentionWindow: ctx.modelCaps?.vision === true ? effectiveContextWindow(ctx.modelCaps.contextWindow, ctx.tokenBudget) : 0,
       forceUnloadToolCallIds: rejectedAnchors.toolCallIds,
       forceUnloadMessageIds: rejectedAnchors.messageIds,
@@ -451,6 +490,11 @@ export function clearFoldedTurnContextCacheForTests(): void {
   foldedTurnContextCache.clear()
 }
 
+function denialMessage(name: string, result: ToolResult): string {
+  const reason = String(result.output ?? '').trim() || result.error || '当前策略不允许此操作'
+  return `${name}：${reason.slice(0, 1024)}`
+}
+
 export class ReActStrategy implements LoopStrategy {
   private turnCodexGuards: TurnCodexGuards = createTurnCodexGuards()
   constructor(
@@ -507,7 +551,7 @@ export class ReActStrategy implements LoopStrategy {
     pendingList: Pending[]
     deferredToolCalls: DeferredToolCall[]
     failedToPersist: boolean
-    blocked: boolean
+    blocked?: string
     tokens: number
     inputCheckError?: unknown
   }> {
@@ -520,6 +564,15 @@ export class ReActStrategy implements LoopStrategy {
     let failedToPersist = false
     if (pendingList.length) {
       try {
+        // A legacy single-request commit cannot persist the deferred queue.
+        // Pair those calls now rather than leaving orphaned waiting rows.
+        if (ctx.commitPending && !ctx.commitPendingBatch && !ctx.onPendingBatch) {
+          for (const item of deferredToolCalls) {
+            batch.results[item.batchIndex] = { success: false, status: 'interrupted', durationMs: 0,
+              output: '同批操作需要确认，当前步骤未执行', metadata: { notExecuted: true } }
+          }
+          deferredToolCalls = []
+        }
         if (ctx.onPendingBatch) await ctx.onPendingBatch(pendingList, deferredToolCalls)
         else if (ctx.onPending) for (const pending of pendingList) await ctx.onPending(pending)
       } catch (error) {
@@ -541,7 +594,7 @@ export class ReActStrategy implements LoopStrategy {
         failedToPersist = true
       }
     }
-    let blocked = false
+    let blocked: string | undefined
     let tokens = 0
     const settledFrames: string[] = []
     for (let index = 0; index < registered.length; index++) {
@@ -554,7 +607,11 @@ export class ReActStrategy implements LoopStrategy {
       }
       failedToPersist ||= step.value.failedToPersist
       tokens += step.value.tokens
-      blocked ||= Boolean(result.metadata?.blocked)
+      // Ordinary denials are paired tool failures, not a request for approval.
+      if (result.metadata?.blocked && (result.metadata.code === 'SUBAGENT_DISABLED'
+        || result.metadata.code === 'PLUGIN_CONTINUATION_NOT_AVAILABLE')) {
+        blocked ??= denialMessage(registered[index].call.name, result)
+      }
     }
     // A consumer can disconnect after any frame. Started receipts must all be durable first.
     for (const frame of settledFrames) yield frame
@@ -598,6 +655,10 @@ export class ReActStrategy implements LoopStrategy {
         result = { ...result, success: false, status: 'failed', output: message, error: message }
       }
     }
+    const denied = result.status === 'failed' && result.metadata?.blocked === true
+    const denial = denied ? denialMessage(call.name, result) : undefined
+    if (denial) result = { ...result, error: denial, output: result.output || denial,
+      metadata: { ...result.metadata, code: result.metadata?.code ?? 'TOOL_NOT_ALLOWED' } }
     const output = String(result.output)
     const fileChanges = [...(result.change ? [{ ...result.change, toolCallId: call.id }] : []),
       ...(result.changes ?? []).map(change => ({ ...change,
@@ -650,7 +711,7 @@ export class ReActStrategy implements LoopStrategy {
         const evidence = captureFileBatchEvidence(result, { id: resultMessageId, toolCallId: call.id })
         if (evidence) metadata[TOOL_FILE_BATCH_EVIDENCE_KEY] = evidence
       }
-      if (result.success && modelImage && vision) ctx.visual?.recordRead(resultMessageId, modelImage.fileVersion)
+      if (result.success && modelImage && vision) ctx.visual?.recordRead(resultMessageId, modelImage.fileVersion, imagePrecision(modelImage.precision))
       if (ctx.tools.supportsScreenshotEvidence?.(call.name) === true) {
         const evidence = captureScreenshotEvidence(result, { id: resultMessageId, toolCallId: call.id })
         if (evidence) metadata[TOOL_SCREENSHOT_EVIDENCE_KEY] = evidence
@@ -672,7 +733,7 @@ export class ReActStrategy implements LoopStrategy {
       try {
         await ctx.runObserver?.onToolEnd?.({ toolCallId: call.id, name: call.name,
           success: result.success, output: truncated, durationMs: result.durationMs,
-          error: result.error ? { code: result.status === 'cancelled' ? 'CANCELLED' : 'TOOL_ERROR', message: result.error, retryable: false } : undefined })
+          error: result.error ? { code: denied ? 'TOOL_NOT_ALLOWED' : result.status === 'cancelled' ? 'CANCELLED' : 'TOOL_ERROR', message: result.error, retryable: false } : undefined })
       } catch (error) {
         failedToPersist = true
         ctx.logger.error({ err: error, toolCallId: call.id }, 'Failed to persist tool observer outcome')
@@ -747,7 +808,8 @@ export class ReActStrategy implements LoopStrategy {
     let outcome: RunOutcome | undefined
     const observer = ctx.runObserver
     const visual = new VisualContext()
-    const runCtx: VisualRun = { ...ctx, visual, runObserver: {
+    const imageRetry = stableImages() && ctx.modelCaps?.vision === true ? new ImageRetry() : undefined
+    const runCtx: VisualRun = { ...ctx, visual, imageRetry, visualScope: adaptiveVisualScope(ctx), visualUserId: ctx.userMessageId, runObserver: {
       ...observer,
       onOutcome: async (value) => { outcome = value; await observer?.onOutcome?.(value) },
     } }
@@ -822,7 +884,9 @@ export class ReActStrategy implements LoopStrategy {
       pendingPreCompact = undefined
     }
     const readonlyLoopGuard = new ReadonlyLoopGuard()
-    const consecutiveFailureGuard = new ConsecutiveFailureGuard()
+    const consecutiveFailureGuard = new ConsecutiveFailureGuard(
+      process.env.MAX_CONSECUTIVE_FAILURES?.trim() === '0' ? { breakThreshold: Infinity } : {}
+    )
     let budgetReminder = new TurnBudgetReminder()
     let pendingReadonlyLoopWarning: string | undefined
     let pendingReadonlyLoopBreakMessage: string | undefined
@@ -841,6 +905,14 @@ export class ReActStrategy implements LoopStrategy {
     const historyContent = (this.options.displayContent ?? input) as string | any[]
     let currentTurnUserMessageId: string | undefined
     if (input !== null && input !== '') {
+      const metadata = { ...this.options.metadata }
+      // Client metadata must not opt in on behalf of another task or supply matching text.
+      delete metadata.visualScope
+      delete metadata.visualIntent
+      if (ctx.visualScope) {
+        metadata.visualScope = ctx.visualScope
+        metadata.visualIntent = visualIntent(historyContent)
+      }
       const userMessage: Message & { conversationId?: string } = {
         id: ctx.userMessageId ?? uuidv4(),
         role: 'user',
@@ -849,11 +921,12 @@ export class ReActStrategy implements LoopStrategy {
         createdAt: Date.now(),
         tokens: Array.isArray(input) ? estimateModelMessageTokens({ role: 'user', content: input }) : estimateTokens(input),
         ...(conversationId ? { conversationId } : {}),
-        metadata: { ...this.options.metadata, rootRunId: ctx.rootRunId, turnId: ctx.turnId,
-          ...(this.options.initialVisionImages?.length ? { initialVisionInput: true } : {}) },
+        metadata: { ...metadata, rootRunId: ctx.rootRunId, turnId: ctx.turnId,
+          ...(this.options.initialVisionImages?.length ? { initialVisionInput: true, initialVisionImages: this.options.initialVisionImages } : {}) },
       }
       const savedUserMsgId = await appendRunHistory(userMessage, ctx) ?? userMessage.id
       currentTurnUserMessageId = savedUserMsgId
+      ctx.visualUserId = savedUserMsgId
       if (savedUserMsgId && this.options.initialVisionImages?.length) {
         ctx.visual?.registerInitial(savedUserMsgId, this.options.initialVisionImages)
       }
@@ -915,7 +988,14 @@ export class ReActStrategy implements LoopStrategy {
       : ctx.resumeToolCall
         ? [ctx.resumeToolCall]
         : []
+    // Reject conflicting replay data before performing any side effect.
+    const decisions = new Map<string, typeof resumedCalls[number]>()
     for (const resume of resumedCalls) {
+      const previous = decisions.get(resume.toolCall.id)
+      if (previous && !isDeepStrictEqual(previous, resume)) throw new Error('Conflicting approval decisions')
+      decisions.set(resume.toolCall.id, resume)
+    }
+    for (const resume of decisions.values()) {
       const item: RegisteredToolCall = { call: resume.toolCall, messageId: resume.messageId ?? uuidv4() }
       const result: ToolResult = ctx.signal?.aborted
         ? { success: false, status: 'cancelled', output: 'Tool execution cancelled before start', error: 'Cancelled', durationMs: 0 }
@@ -929,7 +1009,7 @@ export class ReActStrategy implements LoopStrategy {
             ? { success: true, status: 'succeeded', output: resume.output ?? '', durationMs: 0 }
             : { success: false, status: 'interrupted', output: '用户拒绝此操作，未执行', durationMs: 0 }
       // A claimed approval cannot become a second pending approval for this ID.
-      const settled = yield* this.settleTool(item, result.needsConfirmation
+      const settled = yield* this.settleTool(item, result.needsConfirmation || result.status === 'waiting'
         ? { ...result, needsConfirmation: false, status: 'failed', success: false, output: '审批后策略仍未允许执行：' + result.output }
         : result, ctx)
       if (settled.failedToPersist) throw new Error('Approved tool result could not be persisted; execution will not be repeated automatically')
@@ -959,6 +1039,11 @@ export class ReActStrategy implements LoopStrategy {
       for (const frame of deferredStartFrames) yield frame
       const settled = yield* this.settleToolBatch(registered, batch, ctx)
       if (settled.pendingList.length > 0 || ctx.signal?.aborted) return
+      if (ctx.runId && settled.blocked) {
+        await ctx.runObserver?.onOutcome?.({ status: 'blocked', stopReason: 'permission',
+          error: { code: 'TOOL_NOT_ALLOWED', message: settled.blocked, retryable: false } })
+        return
+      }
     }
 
     yield* this.launchDelegations(this.options.delegatedTools ?? [], ctx)
@@ -1071,7 +1156,7 @@ export class ReActStrategy implements LoopStrategy {
       // Keep transient loop/visual warnings out of baseSystemPrompt so the
       // static system prefix stays invariant for KV prefix caching; deliver them
       // via steeringExtras in the trailing requestContext message instead.
-      const loopWarnings = [pendingReadonlyLoopWarning, pendingFailureLoopWarning, ctx.visual?.reminder()].filter(Boolean)
+      const loopWarnings = [pendingReadonlyLoopWarning, pendingFailureLoopWarning, stableImages() ? undefined : ctx.visual?.reminder()].filter(Boolean)
       pendingReadonlyLoopWarning = undefined
       pendingFailureLoopWarning = undefined
       const injectedPlanPrompt = planEnabled && !this.options.systemPrompt?.includes(TASK_PLAN_EXECUTION_PROMPT)
@@ -1433,8 +1518,12 @@ export class ReActStrategy implements LoopStrategy {
       const pendingSteers = ctx.sessionId ? drainPendingSteers(ctx.sessionId, steerRunId) : []
       if (pendingSteers.length > 0) {
         if (savedImage) hasOtherWork = true
+        // A child's local input identifies its delegated task, not the root user message.
+        const rootUserMessageId = !ctx.parentSessionId && ctx.rootRunId && ctx.turnId
+          ? ctx.userMessageId ?? currentTurnUserMessageId : undefined
         for (const item of pendingSteers) {
-          const steerMessage: Message = {
+          const steerMessage: Message & { conversationId?: string } = {
+            ...(conversationId ? { conversationId } : {}),
             id: uuidv4(),
             role: 'user',
             content: item.message,
@@ -1443,13 +1532,18 @@ export class ReActStrategy implements LoopStrategy {
             metadata: {
               clientMessageId: item.clientMessageId,
               steer: true,
-              ...(item.source ? { steerSource: item.source } : {}),
+              steerSource: item.source ?? 'user',
+              ...(ctx.rootRunId ? { rootRunId: ctx.rootRunId } : {}),
+              ...(ctx.turnId ? { turnId: ctx.turnId } : {}),
+              ...(rootUserMessageId ? { rootUserMessageId } : {}),
+              ...(item.recipientParticipantId ? { recipientParticipantId: item.recipientParticipantId } : {}),
               ...(item.senderParticipantId ? { senderParticipantId: item.senderParticipantId } : {}),
               ...(item.attachments?.length ? { attachments: item.attachments } : {}),
             },
           }
-          await appendRunHistory(steerMessage, ctx)
-          yield '\x00__user_message__' + JSON.stringify(publicHistoryMessage(steerMessage))
+          const saved = runHistoryMessage(steerMessage, ctx)
+          const id = await ctx.history.append(saved, ctx) ?? saved.id
+          yield '\x00__user_message__' + JSON.stringify(publicHistoryMessage({ ...saved, id }))
         }
       }
       messages = await readCurrentModelHistory()
@@ -1771,11 +1865,19 @@ export class ReActStrategy implements LoopStrategy {
             systemPromptSha256: systemPrompt ? createHash('sha256').update(systemPrompt).digest('hex') : undefined } },
           'Readonly recovery request dispatch')
         }
-        assertOwnedDispatch(ctx.executionOwner)
-        const stream = this.llm.stream(messages, {
-          ...llmOptions,
-          ...(ctx.signal ? { signal: ctx.signal } : {}),
-        } as LLMAdapterOptions & { signal?: AbortSignal })
+        const dispatch = (input: Message[]) => {
+          assertOwnedDispatch(ctx.executionOwner)
+          if (input !== messages) {
+            messages = input
+            requestInputTokenEstimate = estimateRequestInput(messages, systemPrompt, effectiveTools, requestContext)
+            ctx.logger.warn({ iteration, requestInputTokenEstimate }, 'HTTP 413: retrying once with smaller analysis images')
+          }
+          return this.llm.stream(messages, {
+            ...llmOptions, requestInputTokenEstimate,
+            ...(ctx.signal ? { signal: ctx.signal } : {}),
+          } as LLMAdapterOptions & { signal?: AbortSignal })
+        }
+        const stream = ctx.imageRetry ? ctx.imageRetry.stream(messages, dispatch, ctx.signal) : dispatch(messages)
 
         for await (const chunk of stream) {
           // Backoff is not output or usage and must not count as partial completion.
@@ -1910,7 +2012,7 @@ export class ReActStrategy implements LoopStrategy {
           lastObservedPromptTokens = response.promptTokens
         }
       } catch (err: any) {
-        if ((err?.code === 'CONTEXT_WINDOW_EXCEEDED' || isContextOverflowError(err)) && streamChunkCount === 0 && !ctx.signal?.aborted
+        if (!explicit413(err) && (err?.code === 'CONTEXT_WINDOW_EXCEEDED' || isContextOverflowError(err)) && streamChunkCount === 0 && !ctx.signal?.aborted
           && contextWindowRecoveryAttempts < MAX_CONTEXT_RECOVERY_ATTEMPTS
           && (typeof ctx.history.microCompactToolResults === 'function' || typeof ctx.history.compress === 'function')) {
           contextWindowRecoveryAttempts++
@@ -1927,7 +2029,7 @@ export class ReActStrategy implements LoopStrategy {
         }
         const hasPartialOrAnnouncedToolCall = toolCallsMap.size > 0 || (response.toolCalls?.length ?? 0) > 0
         if (!ctx.signal?.aborted && err?.name !== 'AbortError' && streamChunkCount > 0 && !hasPartialOrAnnouncedToolCall
-          && isRetryable(err) && !isContextOverflowError(err)
+          && !explicit413(err) && isRetryable(err) && !isContextOverflowError(err)
           && streamInterruptRecoveryAttempts < MAX_STREAM_INTERRUPT_RECOVERY_ATTEMPTS) {
           await persistInterruptedPartial()
           if (!partialPersistenceFailed) {
@@ -2469,14 +2571,16 @@ export class ReActStrategy implements LoopStrategy {
           if (reason) blockedIndices.set(index, reason)
           else runnable.push(item)
         })
-        const executedBatch = runnable.length > 0
+        const executedBatch: BatchExecution = runnable.length > 0
           ? await executeToolBatch(runnable, ctx,
               ctx.tools.listForRequest || deliveryCloseout.phase ? new Set(effectiveTools.map(tool => tool.name)) : undefined,
               hasPendingInterrupt)
           : { results: [], yieldedForUserInput: false }
         let runCursor = 0
         const batch: BatchExecution = {
-          yieldedForUserInput: executedBatch.yieldedForUserInput,
+          ...executedBatch,
+          deferredToolCalls: executedBatch.deferredToolCalls?.map(item => ({ ...item,
+            batchIndex: registered.indexOf(runnable[item.batchIndex]) })),
           results: registered.map((_item, index) => {
             const blockedReason = blockedIndices.get(index)
             if (blockedReason) {
@@ -2487,6 +2591,7 @@ export class ReActStrategy implements LoopStrategy {
         }
         const settled = yield* this.settleToolBatch(registered, batch, ctx, emittedOutput || undefined)
         if (ctx.signal?.aborted) return
+        if (settled.pendingList.length) return
         const { pendingList, failedToPersist, blocked } = settled
         hasOtherWork ||= registered.some(item => item.call.name !== 'generate_image') || Boolean(pendingList.length || batch.yieldedForUserInput)
         if (!failedToPersist) for (const [i, result] of batch.results.entries()) {
@@ -2504,7 +2609,6 @@ export class ReActStrategy implements LoopStrategy {
             error: { code: 'DELIVERY_CLOSEOUT_UNRESOLVED', message: 'Final delivery closeout requires a final answer; no further tools were executed.', retryable: false } })
           return
         }
-        if (pendingList.length) return
         if (ctx.parentSessionId && ctx.runId) {
           const questionResult = batch.results.find((result, index) => {
             const question = result.metadata?.subagentQuestion
@@ -2525,7 +2629,7 @@ export class ReActStrategy implements LoopStrategy {
         }
         if (ctx.runId && blocked) {
           await ctx.runObserver?.onOutcome?.({ status: 'blocked', stopReason: 'permission',
-            error: { code: 'TOOL_NOT_ALLOWED', message: 'Tool execution was blocked', retryable: false } })
+            error: { code: 'TOOL_NOT_ALLOWED', message: blocked, retryable: false } })
           return
         }
         // Steering defers only unstarted work. A started tool's approval,
