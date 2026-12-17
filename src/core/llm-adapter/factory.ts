@@ -1,6 +1,7 @@
 import { OpenAIAdapter } from './openai.js'
 import { OpenAIResponsesAdapter } from './openai-responses.js'
 import { AnthropicAdapter } from './anthropic.js'
+import { GoogleAdapter } from './google.js'
 import { OllamaAdapter } from './ollama.js'
 import { DeepSeekAdapter, type DeepSeekAdapterOptions } from './deepseek.js'
 import { QwenAdapter, type QwenAdapterOptions } from './qwen.js'
@@ -58,6 +59,9 @@ function shouldUseQwen(provider: string, model: string, baseUrl?: string): boole
  */
 function createBaseAdapter(provider: string, model: string, options?: CreateAdapterOptions): LLMAdapter {
   const eh = options?.extraHeaders
+  if (options?.apiFormat === 'google') {
+    return new GoogleAdapter(model, options.apiKey, options.baseUrl, eh)
+  }
   if (options?.apiFormat === 'openai-responses') {
     return new OpenAIResponsesAdapter(model, options.apiKey, options.baseUrl, options.capabilities?.vision, eh)
   }
@@ -92,6 +96,8 @@ function createBaseAdapter(provider: string, model: string, options?: CreateAdap
       return new OpenAIAdapter(model, options?.apiKey, options?.baseUrl, options?.capabilities?.vision, eh)
     case 'anthropic':
       return new AnthropicAdapter(model, options?.apiKey, options?.baseUrl, eh, options?.capabilities?.vision)
+    case 'google':
+      return new GoogleAdapter(model, options?.apiKey, options?.baseUrl, eh)
     case 'ollama':
       return new OllamaAdapter(model, options?.baseUrl)
     case 'custom':

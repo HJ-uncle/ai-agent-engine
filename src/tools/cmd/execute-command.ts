@@ -15,7 +15,7 @@ import { isSourceChangeProtectionEnabled } from '../../security/source-change-po
 import { getSourceChangeWaitStatus, SOURCE_CHANGE_WAIT_DEFAULTS } from '../../runtime/source-change-wait.js'
 
 export interface CMDToolOptions { timeoutMs?: number; allowedCommands?: string[] }
-interface CommandArgs { command: string; args?: string[]; cwd?: string; timeoutMs?: number; background?: boolean }
+interface CommandArgs { command: string; args?: string[]; cwd?: string; timeoutMs?: number; background?: boolean; interactive?: boolean }
 
 function isBuildInvocation(command: string, args: readonly string[]): boolean {
   const name = path.basename(command).toLowerCase().replace(/\.cmd$|\.exe$/i, '')
@@ -59,8 +59,9 @@ export async function preflightCommand(rawArgs: unknown, ctx: AgentContext): Pro
     (args.args !== undefined && (!Array.isArray(args.args) || args.args.some(value => typeof value !== 'string' || value.includes('\0')))) ||
     (args.cwd !== undefined && (typeof args.cwd !== 'string' || !args.cwd || args.cwd.includes('\0'))) ||
     (args.background !== undefined && typeof args.background !== 'boolean') ||
+    (args.interactive !== undefined && typeof args.interactive !== 'boolean') ||
     (args.timeoutMs !== undefined && (typeof args.timeoutMs !== 'number' || !Number.isFinite(args.timeoutMs) || args.timeoutMs <= 0))) {
-    return { success: false, output: '命令参数无效：command/cwd 必须为字符串，args 为字符串数组，background 为布尔值，timeoutMs 为正数', error: 'COMMAND_INVALID_ARGUMENTS' }
+    return { success: false, output: '命令参数无效：command/cwd 必须为字符串，args 为字符串数组，background/interactive 为布尔值，timeoutMs 为正数', error: 'COMMAND_INVALID_ARGUMENTS' }
   }
   const cwd = path.resolve(workspaceManager.getWorkingDirectory(ctx), args.cwd ?? '.')
   if (commandLooksLikeShellLine(args.command, cwd)) {
@@ -103,6 +104,7 @@ export const cmdTool: Tool = {
       cwd: { type: 'string', description: '工作目录，受工作区策略限制' },
       timeoutMs: { type: 'number', description: '可选正数毫秒；省略则直到退出或取消' },
       background: { type: 'boolean', description: '默认false（构建/测试等有限命令保持false前台直等）；仅watch/常驻服务设true启动后返回jobId' },
+      interactive: { type: 'boolean', description: '默认false（关闭stdin，零额外开销）；仅需向运行中的后台进程写入stdin时设为true，随后用write_command_stdin发送输入' },
     }, required: ['command'],
   },
   async execute(rawArgs: unknown, ctx: AgentContext): Promise<ToolResult> {
@@ -115,7 +117,7 @@ export const cmdTool: Tool = {
       output: 'Command not started. Retry execute_cmd alone with an output allowance of at least 1024 characters.'.slice(0, maxChars) }
     const blocked = await preflightCommand(rawArgs, ctx)
     if (blocked) return blocked
-    const { command, args = [], cwd: cwdArg, timeoutMs, background = false } = rawArgs as CommandArgs
+    const { command, args = [], cwd: cwdArg, timeoutMs, background = false, interactive = false } = rawArgs as CommandArgs
     const mode = getSecurityMode(ctx.tenantId, ctx.rootSessionId ?? ctx.sessionId)
     workspaceManager.init(ctx)
     const cwd = fs.realpathSync(workspaceManager.resolveSafePath(ctx, cwdArg ?? workspaceManager.getWorkingDirectory(ctx)))
@@ -136,7 +138,7 @@ export const cmdTool: Tool = {
     const scope = commandJobScope(ctx)
     const launched = await commandJobs.start({ ...scope, ownerSessionId: ctx.sessionId,
       runId: ctx.rootRunId, ownerRunId: ctx.runId, turnId: ctx.turnId ?? ctx.parentConversationId ?? ctx.conversationId, toolCallId: ctx.currentToolCallId,
-      command, args, cwd, background, timeoutMs: timeout, signal: ctx.signal,
+      command, args, cwd, background, interactive, timeoutMs: timeout, signal: ctx.signal,
       workspacePaths: ctx.workspacePaths,
       observeChanges: job => createCommandChangeObserver(ctx, cwd, job),
       env: createCommandEnvironment(mode, cwd),

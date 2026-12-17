@@ -5,6 +5,14 @@ export interface ParsedToolCall extends ToolCall {
   _parseError?: string
   _rawArgs?: string
   _providerId?: string
+  _messageId?: string
+}
+
+export interface PreLaunchedToolCall {
+  rawArgs: string
+  messageId: string
+  preflight: Promise<ToolResult | undefined>
+  execute: Promise<ToolResult | undefined>
 }
 
 export interface RegisteredToolCall {
@@ -96,7 +104,7 @@ export async function executeRegisteredTool(item: RegisteredToolCall, ctx: Agent
 
 /** All decisions precede side effects; only explicitly classified groups overlap. */
 export async function executeToolBatch(items: RegisteredToolCall[], ctx: AgentContext, offeredTools?: ReadonlySet<string>,
-  hasPendingUserInput?: () => Promise<boolean>): Promise<BatchExecution> {
+  hasPendingUserInput?: () => Promise<boolean>, preLaunched?: ReadonlyMap<string, PreLaunchedToolCall>): Promise<BatchExecution> {
   const results: Array<ToolResult | undefined> = new Array(items.length)
   const started = new Set<number>()
   const deferUnstarted = async (): Promise<BatchExecution | undefined> => {
@@ -150,7 +158,10 @@ export async function executeToolBatch(items: RegisteredToolCall[], ctx: AgentCo
       continue
     }
     try {
-      const decision = await ctx.tools.preflight?.(item.call.name, item.call.args, invocationContext(ctx, item))
+      const pre = preLaunched?.get(item.call.id)
+      const decision = pre && pre.rawArgs === item.call._rawArgs
+        ? await pre.preflight
+        : await ctx.tools.preflight?.(item.call.name, item.call.args, invocationContext(ctx, item))
       if (decision) results[index] = normalizeToolResult(decision)
       else if (item.call.name === 'ask_user') results[index] = { ...statusResult('waiting', '等待用户回答'), needsConfirmation: true }
     } catch (error) {
@@ -192,7 +203,17 @@ export async function executeToolBatch(items: RegisteredToolCall[], ctx: AgentCo
           && items[index].call.name !== 'deliver_files') indexes.push(index++)
       }
       // Each wrapper captures execution errors; every launched sibling finishes.
-      await Promise.all(indexes.map(async i => { started.add(i); results[i] = await executeRegisteredTool(items[i], ctx) }))
+      await Promise.all(indexes.map(async i => {
+        started.add(i)
+        const item = items[i]
+        const pre = preLaunched?.get(item.call.id)
+        if (pre && pre.rawArgs === item.call._rawArgs) {
+          await ctx.runObserver?.onToolStart?.({ toolCallId: item.call.id, name: item.call.name, args: item.call.args })
+          results[i] = (await pre.execute) ?? statusResult('cancelled', 'Tool execution cancelled before start', 'Cancelled')
+        } else {
+          results[i] = await executeRegisteredTool(item, ctx)
+        }
+      }))
       for (const i of indexes) if (!ctx.parentSessionId && ctx.rootRunId && ctx.turnId && items[i].call.name === 'deliver_files'
         && results[i]?.success && Array.isArray(items[i].call.args.items)) {
         deliveryStaged = (items[i].call.args.items as unknown[]).length > 0

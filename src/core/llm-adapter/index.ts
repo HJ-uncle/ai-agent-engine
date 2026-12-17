@@ -1,6 +1,7 @@
 export type { LLMAdapter, LLMResponse, LLMStreamChunk, LLMAdapterOptions, RetryOptions, FallbackConfig } from './types.js'
 export { OpenAIAdapter } from './openai.js'
 export { AnthropicAdapter } from './anthropic.js'
+export { GoogleAdapter } from './google.js'
 export { OllamaAdapter } from './ollama.js'
 export { DeepSeekAdapter } from './deepseek.js'
 export type { DeepSeekAdapterOptions } from './deepseek.js'

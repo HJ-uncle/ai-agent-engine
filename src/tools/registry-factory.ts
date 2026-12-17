@@ -229,7 +229,7 @@ export async function createToolRegistry(opts: RegistryFactoryOptions = {}): Pro
     // accidentally restore optional legacy/service tools to ordinary runs.
     if (defaultExposure && !isDefaultTool(tool.name) && !toolkitNames.has(tool.name)) return false
     return profile === 'code'
-      ? (isCodeProfileTool(tool as Tool & { source?: string }) || (memoryEnabled && memoryImplementations.has(tool))) &&
+      ? (isCodeProfileTool(tool as Tool & { source?: string }) || commandJobTools.includes(tool) || (memoryEnabled && memoryImplementations.has(tool))) &&
         (explicitAllowedTools === undefined || explicitAllowedTools.includes(tool.name))
       : explicitAllowedTools === undefined || explicitAllowedTools.includes(normalizeToolName(tool.name))
   })

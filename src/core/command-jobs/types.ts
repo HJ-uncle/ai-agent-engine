@@ -19,6 +19,7 @@ export interface CommandJobSnapshot {
   workspaceRoot?: string
   workspaceBindingEpoch?: string
   background: boolean
+  interactive?: boolean
   createdAt: number
   updatedAt: number
   finishedAt?: number
@@ -116,6 +117,8 @@ export interface CommandJobLaunch {
   /** Additional bound workspace roots allowed in safe mode. */
   workspacePaths?: string[]
   background: boolean
+  /** Optional interactive stdin pipe. Default false keeps stdio[0]='ignore' with zero overhead. */
+  interactive?: boolean
   /** Optional deadline. Omit for a command that runs until it exits or is cancelled. */
   timeoutMs?: number
   env: NodeJS.ProcessEnv
@@ -124,6 +127,18 @@ export interface CommandJobLaunch {
   observeChanges?: (job: CommandJobSnapshot) => Promise<CommandChangeObserver>
 }
 
+export interface CommandStdinWriteOptions {
+  /** Close stdin after writing input so the child observes EOF. */
+  closeStdin?: boolean
+}
+
+export interface CommandStdinWriteResult {
+  job: CommandJobSnapshot
+  bytesWritten: number
+  stdinClosed: boolean
+}
+
 export const COMMAND_OUTPUT_BYTES = 256 * 1024
 export const COMMAND_PAGE_BYTES = 64 * 1024
+export const COMMAND_STDIN_MAX_BYTES = 64 * 1024
 export const commandJobIsTerminal = (status: CommandJobStatus): boolean => status !== 'running' && status !== 'cancelling'

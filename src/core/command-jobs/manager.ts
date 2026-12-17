@@ -10,8 +10,8 @@ import { createCommandLaunchPlan } from './launch-plan.js'
 import { getCommandOutputFiles, type CommandOutputReader } from './output-files.js'
 import { workspaceManager } from '../../workspace/index.js'
 import type { WorkspaceBindingGuard, WorkspaceBindingSnapshot } from '../../workspace/manager.js'
-import { COMMAND_OUTPUT_BYTES, COMMAND_PAGE_BYTES, commandJobIsTerminal,
-  type CommandJobLaunch, type CommandJobOutput, type CommandJobScope, type CommandJobSnapshot, type CommandOutputEntry, type CommandOutputOptions, type CommandScopeCapture, type CommandChangeObserver } from './types.js'
+import { COMMAND_OUTPUT_BYTES, COMMAND_PAGE_BYTES, COMMAND_STDIN_MAX_BYTES, commandJobIsTerminal,
+  type CommandJobLaunch, type CommandJobOutput, type CommandJobScope, type CommandJobSnapshot, type CommandOutputEntry, type CommandOutputOptions, type CommandScopeCapture, type CommandChangeObserver, type CommandStdinWriteOptions, type CommandStdinWriteResult } from './types.js'
 
 const schemas = new WeakMap<Client, Promise<void>>()
 const writeGates = new WeakMap<Client, Promise<void>>()
@@ -46,6 +46,8 @@ interface LiveJob extends StoredJob {
   wasSpawned?: boolean
   binding: WorkspaceBindingSnapshot
   launchErrorCode?: string
+  interactive: boolean
+  stdinClosed: boolean
 }
 
 export interface CommandJobManagerOptions {
@@ -558,12 +560,15 @@ export class CommandJobManager {
       runId: input.runId, ownerRunId: input.ownerRunId, turnId: input.turnId, toolCallId: input.toolCallId,
       version: 1, status: 'running', command: input.command, args: [...input.args], cwd: input.cwd,
       workspaceRoot: binding.root, workspaceBindingEpoch: binding.epoch,
-      background: input.background, createdAt: now, updatedAt: now, exitCode: null, signal: null, cursor: 0, earliestCursor: 0,
+      background: input.background, ...(input.interactive === true ? { interactive: true } : {}),
+      createdAt: now, updatedAt: now, exitCode: null, signal: null, cursor: 0, earliestCursor: 0,
     }
     let resolve!: (value: CommandJobSnapshot) => void
     const completion = new Promise<CommandJobSnapshot>(done => { resolve = done })
+    const interactive = input.interactive === true
     const live: LiveJob = { db: admission.db, tenantId: input.tenantId, job, entries: [], outputStorageVersion: 1, retainedBytes: 0, completion, resolve, persistedVersion: 0,
-      closed: false, cleanupSignal: () => {}, writes: Promise.resolve(), pendingOutput: [], pendingOutputBytes: 0, outputPaused: false, binding, bindingGuard }
+      closed: false, cleanupSignal: () => {}, writes: Promise.resolve(), pendingOutput: [], pendingOutputBytes: 0, outputPaused: false, binding, bindingGuard,
+      interactive, stdinClosed: !interactive }
     admission.live = live
     try {
       await this.persist(live)
@@ -589,8 +594,12 @@ export class CommandJobManager {
       const plan = createCommandLaunchPlan(input.command, input.args, input.cwd, input.env)
       const child = spawn(plan.command, plan.args,
         { cwd: input.cwd, shell: false, windowsHide: true, windowsVerbatimArguments: plan.windowsVerbatimArguments,
-          detached: !windows, env: input.env, stdio: ['ignore', 'pipe', 'pipe'] })
+          detached: !windows, env: input.env, stdio: [interactive ? 'pipe' : 'ignore', 'pipe', 'pipe'] })
       live.child = child
+      if (interactive && child.stdin) {
+        child.stdin.on('error', () => { live.stdinClosed = true })
+        child.stdin.once('close', () => { live.stdinClosed = true })
+      }
       const stdout = new StringDecoder('utf8')
       const stderr = new StringDecoder('utf8')
       child.stdout!.on('data', (data: Buffer) => this.append(live, 'stdout', stdout.write(data)))
@@ -990,6 +999,80 @@ export class CommandJobManager {
     await this.collectOutputFiles(this.db, jobId)
     this.assertBindingCurrent(stored)
     return true
+  }
+
+  async writeStdin(
+    scope: CommandJobScope,
+    jobId: string,
+    input: string,
+    options: CommandStdinWriteOptions = {},
+  ): Promise<CommandStdinWriteResult | null> {
+    if (typeof input !== 'string') {
+      throw Object.assign(new Error('Command stdin input must be a string'), { statusCode: 400, code: 'COMMAND_STDIN_INVALID_INPUT' })
+    }
+    const bytesWritten = Buffer.byteLength(input, 'utf8')
+    if (bytesWritten > COMMAND_STDIN_MAX_BYTES) {
+      throw Object.assign(new Error(`Command stdin input exceeds maximum of ${COMMAND_STDIN_MAX_BYTES} bytes`), {
+        statusCode: 400,
+        code: 'COMMAND_STDIN_TOO_LARGE',
+      })
+    }
+    const stored = await this.lookup(scope, jobId, false)
+    if (!stored) return null
+    this.assertBindingCurrent(stored)
+    const live = this.active.get(jobId)
+    if (!live || live.closed || live.job.status !== 'running') {
+      throw Object.assign(new Error('Command job is not running'), { statusCode: 409, code: 'COMMAND_JOB_NOT_RUNNING' })
+    }
+    if (!live.interactive) {
+      throw Object.assign(new Error('Command job was not started with interactive=true'), { statusCode: 409, code: 'COMMAND_STDIN_NOT_INTERACTIVE' })
+    }
+    const stdin = live.child?.stdin
+    if (!stdin || live.stdinClosed || stdin.destroyed || stdin.writableEnded) {
+      live.stdinClosed = true
+      throw Object.assign(new Error('Command job stdin is already closed'), { statusCode: 409, code: 'COMMAND_STDIN_CLOSED' })
+    }
+    const closeStdin = options.closeStdin === true
+    await new Promise<void>((resolve, reject) => {
+      const cleanup = () => {
+        stdin.off('error', onError)
+        stdin.off('close', onClose)
+      }
+      let settled = false
+      const done = (error?: Error | null) => {
+        if (settled) return
+        settled = true
+        cleanup()
+        if (error) {
+          live.stdinClosed = true
+          reject(Object.assign(new Error(`Failed to write command stdin: ${error.message}`), { statusCode: 409, code: 'COMMAND_STDIN_WRITE_FAILED' }))
+        } else {
+          if (closeStdin) live.stdinClosed = true
+          resolve()
+        }
+      }
+      const onError = (error: Error) => done(error)
+      const onClose = () => {
+        if (closeStdin) done()
+        else done(new Error('stdin closed before write completed'))
+      }
+      stdin.once('error', onError)
+      stdin.once('close', onClose)
+      try {
+        if (closeStdin) {
+          if (bytesWritten > 0) stdin.end(input, 'utf8', () => done())
+          else stdin.end(() => done())
+        } else if (bytesWritten > 0) {
+          stdin.write(input, 'utf8', error => done(error))
+        } else {
+          done()
+        }
+      } catch (error) {
+        done(error instanceof Error ? error : new Error(String(error)))
+      }
+    })
+    this.assertBindingCurrent(stored)
+    return { job: clone(live.job), bytesWritten, stdinClosed: live.stdinClosed }
   }
 
   async cancel(scope: CommandJobScope, jobId: string, reason = 'Stopped by user'): Promise<CommandJobSnapshot | null> {

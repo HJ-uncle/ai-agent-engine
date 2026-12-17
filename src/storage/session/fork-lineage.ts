@@ -10,6 +10,8 @@ export interface SessionForkOrigin {
   mappedTurnId?: string
   mappedRunId?: string
   mappedAssistantMessageId?: string
+  inheritedSeqWatermark?: number
+  inheritedTurnCount?: number
   forkedAt: number
 }
 
@@ -45,9 +47,17 @@ function ensureForkLineageSchema(db: Client): Promise<void> {
         mapped_turn_id              TEXT,
         mapped_run_id               TEXT,
         mapped_assistant_message_id TEXT,
+        inherited_seq_watermark     INTEGER,
+        inherited_turn_count        INTEGER,
         forked_at                   INTEGER NOT NULL,
         PRIMARY KEY (tenant_id, session_id)
       )`)
+      for (const col of [
+        'ALTER TABLE conversation_forks ADD COLUMN inherited_seq_watermark INTEGER',
+        'ALTER TABLE conversation_forks ADD COLUMN inherited_turn_count INTEGER',
+      ]) {
+        try { await db.execute(col) } catch { /* column already exists */ }
+      }
       await db.execute(`CREATE INDEX IF NOT EXISTS idx_conversation_forks_source
         ON conversation_forks (tenant_id, source_session_id, forked_at DESC)`)
     })().catch(error => {
@@ -65,6 +75,12 @@ function optionalString(value: unknown): string | undefined {
   return trimmed ? trimmed : undefined
 }
 
+function optionalNonNegativeInt(value: unknown): number | undefined {
+  if (value === null || value === undefined) return undefined
+  const num = Number(value)
+  return Number.isInteger(num) && num >= 0 ? num : undefined
+}
+
 function rowToOrigin(row: Record<string, unknown>): SessionForkOrigin {
   const sourceTitle = optionalString(row['source_title'])
   const sourceTurnId = optionalString(row['source_turn_id'])
@@ -73,6 +89,8 @@ function rowToOrigin(row: Record<string, unknown>): SessionForkOrigin {
   const mappedTurnId = optionalString(row['mapped_turn_id'])
   const mappedRunId = optionalString(row['mapped_run_id'])
   const mappedAssistantMessageId = optionalString(row['mapped_assistant_message_id'])
+  const inheritedSeqWatermark = optionalNonNegativeInt(row['inherited_seq_watermark'])
+  const inheritedTurnCount = optionalNonNegativeInt(row['inherited_turn_count'])
   return {
     sourceSessionId: String(row['source_session_id']),
     ...(sourceTitle ? { sourceTitle } : {}),
@@ -82,6 +100,8 @@ function rowToOrigin(row: Record<string, unknown>): SessionForkOrigin {
     ...(mappedTurnId ? { mappedTurnId } : {}),
     ...(mappedRunId ? { mappedRunId } : {}),
     ...(mappedAssistantMessageId ? { mappedAssistantMessageId } : {}),
+    ...(inheritedSeqWatermark !== undefined ? { inheritedSeqWatermark } : {}),
+    ...(inheritedTurnCount !== undefined ? { inheritedTurnCount } : {}),
     forkedAt: Number(row['forked_at']) || 0,
   }
 }
@@ -118,8 +138,9 @@ export class ForkLineageStore {
         tenant_id, session_id, source_session_id, source_title,
         source_turn_id, source_run_id, source_assistant_message_id,
         mapped_turn_id, mapped_run_id, mapped_assistant_message_id,
+        inherited_seq_watermark, inherited_turn_count,
         forked_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       args: [
         tenantId,
         entry.sessionId,
@@ -131,6 +152,8 @@ export class ForkLineageStore {
         entry.mappedTurnId ?? null,
         entry.mappedRunId ?? null,
         entry.mappedAssistantMessageId ?? null,
+        entry.inheritedSeqWatermark ?? null,
+        entry.inheritedTurnCount ?? null,
         entry.forkedAt,
       ],
     })
@@ -142,7 +165,7 @@ export class ForkLineageStore {
     const result = await db.execute({
       sql: `SELECT source_session_id, source_title, source_turn_id, source_run_id,
                    source_assistant_message_id, mapped_turn_id, mapped_run_id,
-                   mapped_assistant_message_id, forked_at
+                   mapped_assistant_message_id, inherited_seq_watermark, inherited_turn_count, forked_at
             FROM conversation_forks
             WHERE tenant_id = ? AND session_id = ?
             LIMIT 1`,
@@ -175,7 +198,7 @@ export class ForkLineageStore {
     const result = await db.execute({
       sql: `SELECT session_id, source_session_id, source_title, source_turn_id, source_run_id,
                    source_assistant_message_id, mapped_turn_id, mapped_run_id,
-                   mapped_assistant_message_id, forked_at
+                   mapped_assistant_message_id, inherited_seq_watermark, inherited_turn_count, forked_at
             FROM conversation_forks
             WHERE tenant_id = ?
             ORDER BY forked_at DESC, session_id ASC`,

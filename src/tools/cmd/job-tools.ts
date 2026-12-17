@@ -43,4 +43,45 @@ export const cancelCommandTool: Tool = {
   },
 }
 
-export const commandJobTools: Tool[] = [commandOutputTool, cancelCommandTool]
+export const writeCommandStdinTool: Tool = {
+  name: 'write_command_stdin', displayName: '写入命令标准输入',
+  description: '向当前会话中以 interactive=true 启动且仍在运行的命令写入标准输入（单次上限64KB）；可选 closeStdin=true 写入后关闭stdin触发EOF。使用后台execute_cmd返回的jobId。',
+  parameters: {
+    ...parameters,
+    properties: {
+      ...parameters.properties,
+      input: { type: 'string', description: '写入到子进程 stdin 的 UTF-8 文本（如需换行请显式包含 \\n）；单次上限 64KB。' },
+      closeStdin: { type: 'boolean', description: '默认 false；设为 true 时在写入完成后关闭 stdin 以触发 EOF。' },
+    },
+    required: ['jobId', 'input'],
+  },
+  async execute(rawArgs: unknown, ctx: AgentContext): Promise<ToolResult> {
+    const args = rawArgs as { jobId?: unknown; input?: unknown; closeStdin?: unknown }
+    if (!args || typeof args.jobId !== 'string' || !args.jobId || typeof args.input !== 'string' ||
+      (args.closeStdin !== undefined && typeof args.closeStdin !== 'boolean')) {
+      return { success: false, output: 'Expected jobId, string input, and optional boolean closeStdin.', error: 'COMMAND_INVALID_ARGUMENTS' }
+    }
+    try {
+      const written = await commandJobs.writeStdin(commandJobScope(ctx), args.jobId, args.input, { closeStdin: args.closeStdin === true })
+      if (!written) return missing()
+      return {
+        success: true,
+        output: JSON.stringify({
+          type: 'command_stdin_result',
+          version: 1,
+          jobId: written.job.jobId,
+          status: written.job.status,
+          bytesWritten: written.bytesWritten,
+          stdinClosed: written.stdinClosed,
+        }),
+        metadata: { commandJob: written.job, bytesWritten: written.bytesWritten, stdinClosed: written.stdinClosed },
+      }
+    } catch (error) {
+      const code = error && typeof error === 'object' && 'code' in error && typeof error.code === 'string'
+        ? error.code : 'COMMAND_STDIN_WRITE_FAILED'
+      return { success: false, output: error instanceof Error ? error.message : String(error), error: code }
+    }
+  },
+}
+
+export const commandJobTools: Tool[] = [commandOutputTool, cancelCommandTool, writeCommandStdinTool]

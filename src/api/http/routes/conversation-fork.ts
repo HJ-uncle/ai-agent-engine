@@ -51,6 +51,8 @@ export interface ConversationForkResult {
   }
   copiedMessages: number
   copiedRuns: number
+  inheritedSeqWatermark?: number
+  inheritedTurnCount?: number
   compacted: boolean
   forkedAt: number
   workspaceRoot?: string
@@ -122,6 +124,43 @@ function hasUnclosedToolCalls(messages: HistoryMessage[]): boolean {
     }
   }
   return open.size > 0
+}
+
+/**
+ * Extract a turn-atomic immutable prefix up to the anchor:
+ * - Preserves compaction summaries and system rows
+ * - Strips orphan assistant/tool rows that appear before any user message at the
+ *   start of the transcript or immediately after a compaction summary boundary
+ * - Counts complete user turns included in the inherited prefix
+ */
+function extractCompleteTurnPrefix(
+  messages: HistoryMessage[],
+  anchorId?: string,
+): { messages: HistoryMessage[]; turnCount: number } {
+  const result: HistoryMessage[] = []
+  let seenUserSinceBoundary = false
+  let turnCount = 0
+  for (const msg of messages) {
+    if (isCompactSummaryMessage(msg)) {
+      result.push(msg)
+      seenUserSinceBoundary = false
+      continue
+    }
+    if (msg.role === 'system') {
+      result.push(msg)
+      continue
+    }
+    if (msg.role === 'user') {
+      seenUserSinceBoundary = true
+      turnCount += 1
+      result.push(msg)
+      continue
+    }
+    if (seenUserSinceBoundary || (anchorId && msg.id === anchorId)) {
+      result.push(msg)
+    }
+  }
+  return { messages: result, turnCount }
 }
 
 function buildRequestFingerprint(body: ConversationForkRequest): string {
@@ -533,8 +572,13 @@ export async function registerConversationForkRoute(
           throw new ForkHttpError(409, 40902, '不能从工具调用中间消息创建分支，请选择已完成的助手回复', { code: 'ANCHOR_NOT_COMPLETED' })
         }
 
-        // Include messages up through the resolved anchor message.
-        const prefixMessages = sourceHistory.slice(0, anchorMsgIndex + 1)
+        // Extract turn-atomic immutable prefix up through the resolved anchor message.
+        const extractedPrefix = extractCompleteTurnPrefix(
+          sourceHistory.slice(0, anchorMsgIndex + 1),
+          anchorMsg.id,
+        )
+        const prefixMessages = extractedPrefix.messages
+        const inheritedTurnCount = extractedPrefix.turnCount
         const compacted = prefixMessages.some(isCompactSummaryMessage)
         if (hasUnclosedToolCalls(prefixMessages)) {
           throw new ForkHttpError(409, 40902, '锚点轮次存在未闭合的工具调用，无法创建分支', { code: 'ANCHOR_UNCLOSED_TOOL_CALL' })
@@ -905,6 +949,8 @@ export async function registerConversationForkRoute(
           const mappedAssistantMessageId = mapMessageId(anchorOriginalId)
           const rawSourceTitle = typeof body.sourceTitle === 'string' ? body.sourceTitle.trim().replace(/\s+/g, ' ').slice(0, 120) : ''
 
+          const inheritedSeqWatermark = remappedMessages.length
+
           await forkLineageStore.record(tenantId, {
             sessionId: targetSessionId,
             sourceSessionId,
@@ -915,6 +961,8 @@ export async function registerConversationForkRoute(
             ...(mappedTurnId ? { mappedTurnId } : {}),
             ...(mappedRunId ? { mappedRunId } : {}),
             ...(mappedAssistantMessageId ? { mappedAssistantMessageId } : {}),
+            inheritedSeqWatermark,
+            inheritedTurnCount,
             forkedAt,
           })
           lineageWritten = true
@@ -932,6 +980,8 @@ export async function registerConversationForkRoute(
             },
             copiedMessages: remappedMessages.length,
             copiedRuns: remappedRuns.length,
+            inheritedSeqWatermark,
+            inheritedTurnCount,
             compacted,
             forkedAt,
             ...(workspaceRoot ? { workspaceRoot } : {}),

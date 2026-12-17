@@ -1002,20 +1002,23 @@ export class JSONLConversationHistory implements ConversationHistory {
         if (isCompactSummary) {
           const rawContent = typeof msg.content === 'string' ? msg.content : JSON.stringify(msg.content)
           const summaryText = rawContent.replace(/^【历史上下文摘要】/, '')
+          const summaryUuid = msg.id || crypto.randomUUID()
+          const summarySeq = seq++
           const summaryRow: JsonlRow = {
-            uuid: msg.id || crypto.randomUUID(),
-            parentUuid: null,
+            uuid: summaryUuid,
+            parentUuid,
             type: 'summary',
             timestamp: new Date(msg.createdAt ?? Date.now()).toISOString(),
             sessionId: ctx.sessionId,
             tenantId: ctx.tenantId,
             isSidechain,
-            dbSeq: seq++,
+            dbSeq: summarySeq,
             summary: summaryText,
-            leafSeq: 0,
+            leafSeq: summarySeq - 1,
             transcriptPath: file,
           }
           lines.push(JSON.stringify(summaryRow))
+          parentUuid = summaryUuid
           continue
         }
         const uuid = msg.id || crypto.randomUUID()
