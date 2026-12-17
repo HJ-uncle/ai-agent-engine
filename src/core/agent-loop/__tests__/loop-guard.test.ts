@@ -4,9 +4,9 @@ import type { ToolResult } from '../../agent-context/types.js'
 import { sanitizeGeminiMessages } from '../../llm-adapter/openai.js'
 
 describe('ReadonlyLoopGuard & turn budget defaults', () => {
-  it('provides sensible default turn limits', () => {
-    expect(DEFAULT_MAX_ITERATIONS).toBe(120)
-    expect(DEFAULT_MAX_DURATION_MS).toBe(30 * 60 * 1000)
+  it('provides unbounded default turn limits for 7x24 execution', () => {
+    expect(DEFAULT_MAX_ITERATIONS).toBe(Number.POSITIVE_INFINITY)
+    expect(DEFAULT_MAX_DURATION_MS).toBe(Number.POSITIVE_INFINITY)
   })
 
   it('warns and then breaks when repeatedly reading the same files without progress', () => {

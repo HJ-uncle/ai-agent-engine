@@ -30,6 +30,7 @@ import { consumeEmptyOutputRecovery } from '../../storage/conversation/empty-out
 import { resolveCapabilities } from '../model-capabilities/index.js'
 import { ToolProgressTracker, toolFailureLimit } from './tool-progress.js'
 import { ConsecutiveFailureGuard, DEFAULT_MAX_DURATION_MS, DEFAULT_MAX_ITERATIONS, ReadonlyLoopGuard, TurnBudgetReminder } from './loop-guard.js'
+import { compactReadFileOutputForModel, createTurnCodexGuards, type TurnCodexGuards } from './codex-guards.js'
 import { projectReadonlyHistory, readonlyHistoryNotice, type ReadonlyHistoryProjection } from './readonly-history.js'
 import {
   collectRejectedImageAnchors,
@@ -451,6 +452,7 @@ export function clearFoldedTurnContextCacheForTests(): void {
 }
 
 export class ReActStrategy implements LoopStrategy {
+  private turnCodexGuards: TurnCodexGuards = createTurnCodexGuards()
   constructor(
     private readonly llm: LLMAdapter,
     private readonly options: ReActOptions = {},
@@ -629,8 +631,12 @@ export class ReActStrategy implements LoopStrategy {
     const vision = resolveCapabilities({ model: ctx.modelName, overrides: ctx.modelCaps ?? ctx.resolvedModel?.capabilities }).vision === true
     const commandPresentation = commandOutputPresentation(call.name, output, outputLimit)
     const presentation = commandPresentation === undefined ? browserOutputPresentation(stripSubagentMeta(output), outputLimit, vision) : undefined
-    const truncated = commandPresentation ?? presentation?.displayOutput ?? truncateToolOutput(stripSubagentMeta(output), outputLimit)
-    const modelInputContent = (vision ? presentation?.modelVisionContent : undefined) ?? presentation?.modelInputContent
+    const rawTruncated = commandPresentation ?? presentation?.displayOutput ?? truncateToolOutput(stripSubagentMeta(output), outputLimit)
+    const reminder = this.turnCodexGuards.observeResult(call.name, call.args, { success: result.success, output: rawTruncated, error: result.error })
+    const compactedForModel = compactReadFileOutputForModel(call.name, rawTruncated)
+    const truncated = reminder ? `${compactedForModel}${reminder}` : compactedForModel
+    const baseModelInputContent = (vision ? presentation?.modelVisionContent : undefined) ?? presentation?.modelInputContent
+    const modelInputContent = baseModelInputContent !== undefined && reminder ? `${baseModelInputContent}${reminder}` : baseModelInputContent
     const outputWasTruncated = truncated.length < output.length
     if (outputWasTruncated) (metadata as Record<string, unknown>).outputTruncated = true
     const nativeImage = imageToolPayload(truncated)
@@ -979,6 +985,7 @@ export class ReActStrategy implements LoopStrategy {
     let cumulativeMcpToolsTokens = 0
     let cumulativeUserInputTokens = 0
     let cumulativeMessagesTokens = 0
+    this.turnCodexGuards = createTurnCodexGuards()
     let cumulativeToolResultsTokensTotal = 0
 
     let askUserCount = 0
@@ -2455,9 +2462,29 @@ export class ReActStrategy implements LoopStrategy {
           throw error
         }
 
-        const batch = await executeToolBatch(registered, ctx,
-          ctx.tools.listForRequest || deliveryCloseout.phase ? new Set(effectiveTools.map(tool => tool.name)) : undefined,
-          hasPendingInterrupt)
+        const blockedIndices = new Map<number, string>()
+        const runnable: RegisteredToolCall[] = []
+        registered.forEach((item, index) => {
+          const reason = this.turnCodexGuards.checkDeterministicBlock(item.call.name, item.call.args)
+          if (reason) blockedIndices.set(index, reason)
+          else runnable.push(item)
+        })
+        const executedBatch = runnable.length > 0
+          ? await executeToolBatch(runnable, ctx,
+              ctx.tools.listForRequest || deliveryCloseout.phase ? new Set(effectiveTools.map(tool => tool.name)) : undefined,
+              hasPendingInterrupt)
+          : { results: [], yieldedForUserInput: false }
+        let runCursor = 0
+        const batch: BatchExecution = {
+          yieldedForUserInput: executedBatch.yieldedForUserInput,
+          results: registered.map((_item, index) => {
+            const blockedReason = blockedIndices.get(index)
+            if (blockedReason) {
+              return { success: false, status: 'failed', output: blockedReason, error: blockedReason, durationMs: 0 }
+            }
+            return executedBatch.results[runCursor++]
+          }),
+        }
         const settled = yield* this.settleToolBatch(registered, batch, ctx, emittedOutput || undefined)
         if (ctx.signal?.aborted) return
         const { pendingList, failedToPersist, blocked } = settled

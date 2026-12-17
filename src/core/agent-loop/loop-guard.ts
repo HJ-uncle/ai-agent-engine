@@ -11,8 +11,8 @@ import type { ToolResult } from '../agent-context/types.js'
 import { isTaskPlanControl } from '../task-plan/control.js'
 import { isTransientToolFailure } from './tool-progress.js'
 
-export const DEFAULT_MAX_ITERATIONS = 120
-export const DEFAULT_MAX_DURATION_MS = 30 * 60 * 1000 // 30 minutes
+export const DEFAULT_MAX_ITERATIONS = Number.POSITIVE_INFINITY
+export const DEFAULT_MAX_DURATION_MS = Number.POSITIVE_INFINITY
 export const DEFAULT_CONSECUTIVE_FAILURE_WARNING_THRESHOLD = 4
 export const DEFAULT_CONSECUTIVE_FAILURE_BREAK_THRESHOLD = 8
 export const DEFAULT_GLOBAL_CONSECUTIVE_FAILURE_BREAK_THRESHOLD = 15
