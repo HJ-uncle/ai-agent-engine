@@ -37,7 +37,7 @@ export interface SubagentContinuationProfile {
   /** Plugin-owned per-call model controls; omitted fields inherit on continuation. */
   pluginAgentParameters?: {
     thinking?: boolean
-    reasoningEffort?: 'low' | 'medium' | 'high'
+    reasoningEffort?: string
     temperature?: number
     maxTokens?: number
   }
@@ -53,7 +53,7 @@ export interface SubagentContinuationProfile {
     systemPrompt?: string
     developerInstructions?: string
     model?: string
-    reasoningEffort?: 'low' | 'medium' | 'high'
+    reasoningEffort?: string
     temperature?: number
     skills: string[]
     mcpServers: string[]
@@ -275,7 +275,8 @@ export interface CompactionState {
 export interface RunObserver {
   onOutput?(text: string): void | Promise<void>
   onCompaction?(state: CompactionState): void | Promise<void>
-  onOutcome(outcome: RunOutcome): void | Promise<void>
+  /** Durable observers return the actual winner when storage overrides the proposed outcome. */
+  onOutcome(outcome: RunOutcome): void | Promise<void | RunOutcome>
   onToolStart(tool: RunToolStart): void | Promise<void>
   onToolEnd(tool: RunToolEnd): void | Promise<void>
   onUsage(usage: RunInvocationUsage): void | Promise<void>

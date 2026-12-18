@@ -223,14 +223,19 @@ function buildThinkingConfig(options?: LLMAdapterOptions): Record<string, unknow
     return raw.thinkingConfig as Record<string, unknown>
   }
   if (options?.thinkingEnabled === true || options?.reasoningEffort) {
-    const budgetByEffort: Record<'low' | 'medium' | 'high', number> = {
+    const budgetByEffort: Record<string, number> = {
+      minimal: 1024,
       low: 2048,
       medium: 8192,
       high: 24576,
+      xhigh: 32768,
+      max: 32768,
     }
+    const effortKey = options.reasoningEffort?.trim().toLowerCase()
+    const mappedBudget = effortKey ? budgetByEffort[effortKey] : undefined
     return {
       includeThoughts: true,
-      ...(options.reasoningEffort ? { thinkingBudget: budgetByEffort[options.reasoningEffort] } : {}),
+      ...(mappedBudget !== undefined ? { thinkingBudget: mappedBudget } : {}),
     }
   }
   return undefined

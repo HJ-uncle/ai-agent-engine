@@ -14,7 +14,7 @@ export interface ResolvedModelConfig extends CreateAdapterOptions {
   readonly connectionId?: string
   readonly provider: string
   readonly capabilities: ModelCapabilities
-  readonly reasoningEffort?: 'low' | 'medium' | 'high'
+  readonly reasoningEffort?: string
   readonly thinkingEnabled?: boolean
   readonly thinkingConfig?: Record<string, unknown> | null
   readonly responseThinkingField?: string | null
@@ -25,7 +25,7 @@ export interface ResolveModelOptions {
   model?: string
   parent?: ResolvedModelConfig
   overrides?: CreateAdapterOptions & {
-    reasoningEffort?: 'low' | 'medium' | 'high'
+    reasoningEffort?: string
     thinkingEnabled?: boolean
     thinkingConfig?: Record<string, unknown> | null
     responseThinkingField?: string | null

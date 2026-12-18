@@ -5,13 +5,12 @@ import path from 'node:path'
 import Fastify, { type FastifyInstance } from 'fastify'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import * as database from '../../../../storage/sqlite/db.js'
-import { LocalSqliteProcessClient } from '../../../../storage/sqlite/local-process-client.js'
 import { ModelsStore } from '../../../../storage/sqlite/models.js'
 import { activeStreams } from '../../../../core/stream-pipeline/stream-bus.js'
 import { chatRoutes } from '../chat.js'
 
 vi.hoisted(() => { process.env.ENCRYPTION_KEY = 'd3'.repeat(32) })
-let directory: string, app: FastifyInstance, db: LocalSqliteProcessClient
+let directory: string, app: FastifyInstance, db: ReturnType<typeof database.getDb>
 let requests: Record<string, unknown>[]
 const endpoint = 'https://fixture.aliyuncs.invalid/apps/anthropic'
 beforeEach(async () => {
@@ -22,9 +21,10 @@ beforeEach(async () => {
     MEMORY_DB_PATH: path.join(directory, 'memory.db'), AETHER_GLOBAL_DIR: path.join(directory, 'global'), SKILLS_ROOT: path.join(directory, 'skills'),
     ENABLE_LONG_TERM_MEMORY: 'false', OSM_MODE: 'off', LOG_LEVEL: 'silent', QA_LOG_ENABLED: 'false',
     LLM_FALLBACK_MODEL: '', LLM_SUMMARIZE_MODEL: '', HISTORY_BACKEND: 'jsonl' })) vi.stubEnv(name, value)
-  db = new LocalSqliteProcessClient({ url: 'file:' + path.join(directory, 'fixture.db').replaceAll('\\', '/') })
-  vi.spyOn(database, 'getDb').mockImplementation(() => db)
+  // Use the same isolated client for migrations and the HTTP routes.
+  vi.stubEnv('AETHER_ASSOCIATED_DB', path.join(directory, 'fixture.db'))
   await database.initDb()
+  db = database.getDb()
   requests = []
   vi.stubGlobal('fetch', vi.fn(async (_input, init: RequestInit) => {
     const body = JSON.parse(String(init.body)) as Record<string, unknown>
@@ -58,7 +58,7 @@ afterEach(async () => {
   }
   await app.close()
   await database.closeDb()
-  expect((await db.closeWithReceipt()).healthy).toBe(true)
+  expect(db.closed).toBe(true)
   await (await import('../../../../storage/memory/db.js')).closeMemoryDb()
   vi.restoreAllMocks(); vi.unstubAllEnvs(); vi.unstubAllGlobals()
   if (path.dirname(directory) !== path.resolve('.e2e-tmp') || !path.basename(directory).startsWith('chat-thinking-family-')) throw new Error('Unsafe fixture cleanup')
@@ -88,8 +88,8 @@ it('sends the bound developer role in the upstream system message on first and l
       ? (system as Array<{ text?: string }>).map(block => block.text ?? '').join('\n') : ''
   }
 
-  const developerSections = ['一、先分清用户要什么', '二、按风险决定查多深', '三、按实际能力使用工具', '四、按证据交付']
-  const developerGuidance = ['只读取证，不改文件', '低风险：', '中风险：', '高风险：', '停止扩查', '工具被拒绝，不换入口绕过', '命令已启动不等于执行结束']
+  const developerSections = ['自主工作', '工程判断与关联影响', '持续推进', '验证与交付']
+  const developerGuidance = ['只读取证，不改文件', '小问题直接解决', '主要调用方', '拒绝与失败恢复', '停止扩查', '工具被拒绝，不换入口绕过', '命令已启动不等于执行结束', '一并修复并验证', '继续独立工作', '不混入无关优化']
   const ordinary = await send('ordinary-role', '你是谁？')
   expect(ordinary.includes(defaultIdentity), 'tenant default identity').toBe(true)
   expect(ordinary.includes(developerIdentity), 'developer identity absent from the default session').toBe(false)
@@ -189,7 +189,10 @@ describe('chat thinking family on an Aliyun Anthropic endpoint', () => {
     }
   })
 
-  it('forwards model maxOutputTokens, defaultTemperature, defaultReasoningEffort, toolCalling=false, and extraParams on /chat', async () => {
+  it.each([
+    { thinkingMode: undefined, expectedEffort: 'low' },
+    { thinkingMode: 'xhigh', expectedEffort: 'xhigh' },
+  ])('forwards model parameters and effective effort $expectedEffort on /chat', async ({ thinkingMode, expectedEffort }) => {
     const responsesRequests: Record<string, unknown>[] = []
     const server = http.createServer((req, res) => {
       const chunks: Buffer[] = []
@@ -223,6 +226,7 @@ describe('chat thinking family on an Aliyun Anthropic endpoint', () => {
           maxOutputTokens: 128_000,
           defaultTemperature: 0.35,
           defaultReasoningEffort: 'low',
+          supportedReasoningEfforts: ['low', 'xhigh'],
           extraParams: { top_p: 0.88 },
         },
       })
@@ -232,6 +236,7 @@ describe('chat thinking family on an Aliyun Anthropic endpoint', () => {
         headers: { 'x-aether-tool-profile': 'code', 'x-aether-run-lifetime': 'durable' },
         payload: {
           sessionId: 'responses-configured-params-session',
+          thinkingMode,
           message: 'Hello.',
           model: 'claude-custom-responses',
           workspacePaths: [directory],
@@ -248,7 +253,7 @@ describe('chat thinking family on an Aliyun Anthropic endpoint', () => {
       expect(rootRequest).toMatchObject({
         max_output_tokens: 128_000,
         temperature: 0.35,
-        reasoning: { effort: 'low' },
+        reasoning: { effort: expectedEffort },
         top_p: 0.88,
       })
       expect(rootRequest).not.toHaveProperty('tools')

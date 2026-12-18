@@ -10,6 +10,7 @@ import { up as up37 } from './migrations/037_add_agent_runtime_fields.js'
 import { up as up38 } from './migrations/038_account_default_child_quota.js'
 import { up as up43 } from './migrations/043_multimodal_models.js'
 import { up as up44 } from './migrations/044_conversation_search_fts.js'
+import { up as up45 } from './migrations/045_agent_reasoning_effort.js'
 import { up as up42 } from './migrations/042_model_image_headers.js'
 import { up as up41 } from './migrations/041_image_host_model.js'
 import { up as up40 } from './migrations/040_model_kind.js'
@@ -48,6 +49,23 @@ import { up as up23 } from './migrations/023_account_access_tokens.js'
 import { up as up24 } from './migrations/024_account_identity_profiles.js'
 import { up as up26 } from './migrations/026_cron_thinking_mode.js'
 import { up as up25 } from './migrations/025_conversation_usage_archive.js'
+
+// Index + 1 is the numbered migration ID. Use the actual execution order, not
+// SQLite's DDL counter or an assumed version from the current environment.
+const migrations = [
+  up, up2, up3, up4, up5, up6, up7, up8, up9, up10,
+  up11, up12, up13, up14, up15, up16, up17, up18, up19, up20,
+  up21, up22, up23, up24, up25, up26, up27, up28, up29, up30,
+  up31, up32, up33, up34, up35, up36, up37, up38, up39, up40,
+  up41, up42, up43, up44, up45,
+] as const
+type AppliedSchema = Readonly<{ engineSchema: number; engineProfile: 'full' | 'coordination-only' }>
+let applied: { epoch: number; schema: AppliedSchema } | undefined
+
+/** A receipt is valid only for the exact open SQLite process that completed initDb. */
+export function peekAppliedSchema(db: Client): AppliedSchema | null {
+  return applied && db === peekOpenDb() && getDbEpoch(db) === applied.epoch ? applied.schema : null
+}
 
 let client: LocalSqliteProcessClient | null = null
 let initialization: Promise<void> | null = null
@@ -124,7 +142,12 @@ export async function getDbStats(): Promise<Record<string, string | number>> {
 export function initDb(): Promise<void> {
   const db = getDb()
   if (initialization) return initialization
-  const pending = initializeSchema(db).catch(error => {
+  const epoch = getDbEpoch(db)
+  const pending = initializeSchema(db).then(schema => {
+    if (epoch !== undefined && peekOpenDb() === db && getDbEpoch(db) === epoch && schema.engineSchema > 0) {
+      applied = { epoch, schema: Object.freeze(schema) }
+    }
+  }).catch(error => {
     if (initialization === pending) initialization = null
     throw error
   })
@@ -132,7 +155,7 @@ export function initDb(): Promise<void> {
   return pending
 }
 
-async function initializeSchema(db: Client): Promise<void> {
+async function initializeSchema(db: Client): Promise<AppliedSchema> {
   // cli-lite starts with an empty coordination database. Conversation/model/
   // settings bodies live in file backends, while root admission, collaboration,
   // command jobs and subagent stores create only their own transactional tables
@@ -166,55 +189,13 @@ async function initializeSchema(db: Client): Promise<void> {
     await up34(db)
     await up35(db)
     await up36(db)
-    await up38(db)
-    return
+    const last = up38
+    await last(db)
+    return { engineProfile: 'coordination-only', engineSchema: migrations.indexOf(last) + 1 }
   }
   // 运行完整迁移（所有 CREATE TABLE IF NOT EXISTS，幂等）
   await repairLegacyCronTimeoutSchema(db)
-  await up(db)
-  await up2(db)
-  await up3(db)
-  await up4(db)
-  await up5(db)
-  await up6(db)
-  await up7(db)
-  await up8(db)
-  await up9(db)
-  await up10(db)
-  await up11(db)
-  await up12(db)
-  await up13(db)
-  await up14(db)
-  await up15(db)
-  await up16(db)
-  await up17(db)
-  await up18(db)
-  await up19(db)
-  await up20(db)
-  await up21(db)
-  await up22(db)
-  await up23(db)
-  await up24(db)
-  await up25(db)
-  await up26(db)
-    await up27(db)
-  await up28(db)
-  await up29(db)
-  await up30(db)
-  await up31(db)
-  await up32(db)
-  await up33(db)
-  await up34(db)
-  await up35(db)
-  await up36(db)
-  await up37(db)
-  await up38(db)
-  await up39(db)
-  await up40(db)
-  await up41(db)
-  await up42(db)
-  await up43(db)
-  await up44(db)
+  for (const migrate of migrations) await migrate(db)
   // 兼容旧数据库：补充新列
   // 必须串行执行并单独捕获异常。SQLite 不支持 ALTER TABLE ADD COLUMN IF NOT EXISTS，
   // 若使用 batch 批量执行，当遇到已存在的列时会抛出异常，导致事务回滚并中断后续的列补充，引发严重的数据不一致隐患。
@@ -230,6 +211,7 @@ async function initializeSchema(db: Client): Promise<void> {
   await db.execute(
     'CREATE INDEX IF NOT EXISTS idx_conversations_conv_id ON conversations(conversation_id)',
   ).catch(() => {})
+  return { engineProfile: 'full', engineSchema: migrations.length }
 }
 
 export function closeDb(): Promise<SqliteDatabaseCloseReceipt | null> {

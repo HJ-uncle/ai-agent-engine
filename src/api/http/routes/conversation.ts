@@ -1,5 +1,5 @@
 import type { FastifyInstance, FastifyRequest } from 'fastify'
-import { createConversationHistory } from '../../../storage/conversation/factory.js'
+import { createConversationHistory, routeConversationHistory } from '../../../storage/conversation/factory.js'
 import { forkLineageStore } from '../../../storage/session/fork-lineage.js'
 import { SessionStore } from '../../../storage/session/index.js'
 import { effectiveContextWindow } from '../../../core/context-budget.js'
@@ -16,6 +16,8 @@ import { withHistoryLock, invalidateSessionHistory, withSessionHistoryMutation, 
 import type { Message } from '../../../core/agent-context/types.js'
 import { commandJobs } from '../../../core/command-jobs/index.js'
 import { mediaJobs } from '../../../core/media-jobs/index.js'
+import { hasUnfinishedRun, publicDisplayPage } from '../initial-display.js'
+import { activeStreams } from '../../../core/stream-pipeline/stream-bus.js'
 import { publicSessionHistoryMessages } from '../history-projection.js'
 import { createAdapterFromResolved, resolveModelConfig, type ResolvedModelConfig } from '../../../core/llm-adapter/resolve-model.js'
 import type { CreateAdapterOptions } from '../../../core/llm-adapter/factory.js'
@@ -101,7 +103,7 @@ export async function autoCompactSession(tenantId: string, sessionId: string, lo
 }
 
 export async function conversationRoutes(fastify: FastifyInstance) {
-  const history = createConversationHistory()
+  const history = routeConversationHistory(fastify.server)
   fastify.get<{ Querystring: { sessionId?: string; runId?: string; assetId?: string } }>('/conversation/result-asset', async (request, reply) => {
     const { sessionId, runId, assetId } = request.query
     if (!sessionId || !runId || !assetId) return reply.code(200).send(fail(40001, 'sessionId, runId and assetId are required'))
@@ -236,32 +238,39 @@ export async function conversationRoutes(fastify: FastifyInstance) {
     return reply.code(200).send(response)
   })
 
+  fastify.get<{ Querystring: { sessionId?: string; messageId?: string } }>('/conversation/message-body', async (request, reply) => {
+    const { sessionId, messageId } = request.query
+    if (typeof sessionId !== 'string' || !sessionId || typeof messageId !== 'string' || !messageId)
+      return reply.code(400).send(fail(40001, 'sessionId and messageId are required'))
+    const tenantId = getTenantId(request)
+    const message = await history.getMessageById(messageId, tenantId, sessionId)
+    const [visible] = message?.role === 'tool' && message.id === messageId
+      ? await publicSessionHistoryMessages(tenantId, [message], sessionId) : []
+    if (!visible) return reply.code(404).send(fail(40400, 'Message not found'))
+    return reply.send(success(visible))
+  })
+
   // Display history is independent of the compact model projection, including during a live run.
-  fastify.get<{ Querystring: { sessionId?: string; anchorMessageId?: string; limit?: string; groupRootFollowups?: string; groupSteers?: string } }>('/conversation/display', async (request, reply) => {
+  fastify.get<{ Querystring: { sessionId?: string; anchorMessageId?: string; limit?: string; groupRootFollowups?: string; groupSteers?: string; initialDisplay?: string } }>('/conversation/display', async (request, reply) => {
     const { sessionId, anchorMessageId } = request.query
     const limit = request.query.limit === undefined ? 2 : Number(request.query.limit)
     if (!sessionId || !Number.isSafeInteger(limit) || limit < 1 || limit > 10 || anchorMessageId === '')
       return reply.code(400).send(fail(40001, 'sessionId 不能为空，limit 必须是 1 到 10 的整数'))
-    if (request.query.groupRootFollowups !== undefined && !['true', 'false'].includes(request.query.groupRootFollowups))
+    const flagValues = request.query.initialDisplay === '1' ? ['true', 'false', '1'] : ['true', 'false']
+    if (request.query.groupRootFollowups !== undefined && !flagValues.includes(request.query.groupRootFollowups))
       return reply.code(400).send(fail(40001, 'groupRootFollowups 必须是 true 或 false'))
-    if (request.query.groupSteers !== undefined && !['true', 'false'].includes(request.query.groupSteers))
+    if (request.query.groupSteers !== undefined && !flagValues.includes(request.query.groupSteers))
       return reply.code(400).send(fail(40001, 'groupSteers 必须是 true 或 false'))
     if (!history.getDisplayHistory) return reply.code(501).send(fail(50101, '当前历史后端不支持完整对话展示'))
     const tenantId = getTenantId(request)
     try {
       await projectPendingSubagents(history, tenantId)
       const display = await history.getDisplayHistory({ tenantId, sessionId }, { anchorMessageId, limit,
-        ...(request.query.groupRootFollowups === 'true' ? { groupRootFollowups: true,
-          ...(request.query.groupSteers === 'true' ? { groupSteers: true } : {}) } : {}) })
-      const subagentRuns = await getSubagentStore().listRunsForParent(tenantId, sessionId)
-      const jobs = await commandJobs.list({ tenantId, sessionId })
-      for (const message of display.messages) {
-        const run = subagentRuns.find(item => item.parentToolCallId === message.toolCallId)
-        if (run) message.metadata = { ...message.metadata, subagent: run, success: run.status === 'succeeded', error: run.error?.message }
-        const job = jobs.find(item => item.toolCallId && item.toolCallId === message.toolCallId && item.ownerSessionId === sessionId)
-        if (job) message.metadata = { ...message.metadata, commandJob: job }
-      }
-      return reply.send(success({ ...display, messages: await publicSessionHistoryMessages(tenantId, display.messages, sessionId) }))
+        ...(request.query.groupRootFollowups === 'true' || request.query.groupRootFollowups === '1' ? { groupRootFollowups: true,
+          ...(request.query.groupSteers === 'true' || request.query.groupSteers === '1' ? { groupSteers: true } : {}) } : {}) })
+      const lightweight = request.query.initialDisplay === '1' && !activeStreams.has(`${tenantId}:${sessionId}`)
+        && !hasUnfinishedRun(await rootRunStore.list(tenantId, sessionId))
+      return reply.send(success(await publicDisplayPage(tenantId, sessionId, display, lightweight)))
     } catch (error) {
       if (error instanceof DisplayHistoryAnchorNotFoundError) return reply.code(404).send(fail(40400, error.message))
       throw error

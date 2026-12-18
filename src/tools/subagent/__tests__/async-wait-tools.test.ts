@@ -9,6 +9,7 @@ const fixture = vi.hoisted(() => ({
   projection: vi.fn(), assertProducer: vi.fn(),
   executionInvocations: vi.fn(), getRunHeader: vi.fn(), send: vi.fn(), receipt: vi.fn(),
 }))
+vi.mock('../../../core/agent-loop/steer-queue.js', () => ({ admitInput: fixture.send }))
 vi.mock('../../../core/subagent/runner.js', () => ({ getSubagentRunner: () => ({
   waitOwned: fixture.wait, waitManyOwned: fixture.waitMany, waitAllOwned: fixture.waitAll,
   cancelOwned: fixture.cancel, cancelManyOwned: fixture.cancelMany, cancelAllOwned: fixture.cancelAll,
@@ -18,7 +19,7 @@ vi.mock('../../../core/collaboration/execution-owner.js', () => ({ serviceForOwn
   db: {}, producerForExecution: () => ({}), collaboration: {
     executionBinding: () => ({ tenantId: 'tenant', sessionId: 'parent', rootSessionId: 'parent', rootRunId: 'root', turnId: 'turn', kind: 'root' }),
     store: { assertProducer: fixture.assertProducer, executionInvocations: fixture.executionInvocations },
-    send: fixture.send, receipt: fixture.receipt,
+    receipt: fixture.receipt,
   },
 }) }))
 const ctx = { tenantId: 'tenant', sessionId: 'parent', rootRunId: 'root', turnId: 'turn', currentToolCallId: 'tool-call-1', executionOwner: {} } as AgentContext
@@ -135,17 +136,22 @@ describe('subagent wait, cancel and send tool contracts', () => {
     expect((await subagentSendTool.execute({ message: 'hi' }, ctx)).success).toBe(false)
     expect((await subagentSendTool.execute({ recipientParticipantId: 'child:c1', runId: 'r1', message: 'hi' }, ctx)).success).toBe(false)
 
-    fixture.executionInvocations.mockResolvedValueOnce([{ runId: 'r-done', seq: 2, terminal: true }])
+    fixture.getRunHeader.mockResolvedValueOnce({ runId: 'foreign', rootSessionId: 'other', status: 'running' })
+    expect((await subagentSendTool.execute({ runId: 'foreign', message: 'hi' }, ctx)).success).toBe(false)
+    fixture.getRunHeader.mockResolvedValueOnce({ runId: 'r-done', rootSessionId: 'parent', status: 'succeeded' })
     const terminal = await subagentSendTool.execute({ runId: 'r-done', message: 'update' }, ctx)
     expect(terminal.success).toBe(false)
     expect(terminal.output).toContain('subagent_followup')
     expect(fixture.send).not.toHaveBeenCalled()
 
-    fixture.executionInvocations.mockResolvedValueOnce([{ runId: 'r-live', seq: 1, terminal: false }])
     fixture.getRunHeader.mockResolvedValueOnce({ runId: 'r-live', childSessionId: 'child-live', rootSessionId: 'parent', status: 'running' })
-    fixture.send.mockResolvedValueOnce({ messageId: 'm1', recipientParticipantId: 'child:child-live', state: 'queued' })
+    fixture.send.mockResolvedValueOnce({ ok: true, state: 'queued' })
     const sent = await subagentSendTool.execute({ runId: 'r-live', message: 'focus on API' }, ctx)
     expect(sent.success).toBe(true)
-    expect(fixture.send).toHaveBeenCalledWith({}, { recipientParticipantId: 'child:child-live', message: 'focus on API', requestKey: 'tool-call-1' })
+    expect(fixture.send).toHaveBeenCalledTimes(1)
+    expect(fixture.send).toHaveBeenCalledWith('child-live', {
+      recipientParticipantId: 'child:child-live', senderParticipantId: 'root:root', message: 'focus on API',
+      clientMessageId: 'tool-call-1', source: 'subagent_send', collaborationKind: 'progress', enqueuedAt: expect.any(Number),
+    }, 'r-live')
   })
 })

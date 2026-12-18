@@ -263,6 +263,15 @@ function stripCachedRejectedParams(
  */
 function detectUnsupportedParam(message: string, params: Record<string, unknown>): string | null {
   if (!message) return null
+  if (typeof params.reasoning_effort === 'string' && params.reasoning_effort.trim()) {
+    const isUnknownParamError = /\b(?:unknown|unrecognized)\s+(?:parameter|field|request argument)\b/i.test(message)
+    const isEffortValueError =
+      /\b(?:unsupported|invalid)\s+value\b|must be one of|supported values|valid values|expected one of|not a valid\b/i.test(message)
+      || (message.toLowerCase().includes(params.reasoning_effort.toLowerCase()) && /\b(?:reasoning_effort|effort|reasoning)\b/i.test(message))
+    if (!isUnknownParamError && isEffortValueError && /\b(?:reasoning_effort|effort|reasoning)\b/i.test(message)) {
+      return null
+    }
+  }
   const resolveParamKey = (candidate: string | undefined): string | null => {
     if (!candidate) return null
     if (Object.prototype.hasOwnProperty.call(params, candidate)) return candidate
@@ -1053,7 +1062,7 @@ export class OpenAIAdapter implements LLMAdapter {
       ...buildSamplingParams(options?.model ?? this.model, options?.temperature, options?.maxTokens),
     }
 
-    if (options?.reasoningEffort && /^(o1|o3)/i.test(options?.model ?? this.model)) {
+    if (options?.reasoningEffort && /(?:^|[\/_-])(o1|o3|o4|gpt-5|gpt-6)(?:[.\-]|$)|-codex(?:[.\-]|$)/i.test(options?.model ?? this.model)) {
       params.reasoning_effort = options.reasoningEffort
     }
 
@@ -1163,7 +1172,7 @@ export class OpenAIAdapter implements LLMAdapter {
       ...buildSamplingParams(options?.model ?? this.model, options?.temperature, options?.maxTokens),
     }
 
-    if (options?.reasoningEffort && /^(o1|o3)/i.test(options?.model ?? this.model)) {
+    if (options?.reasoningEffort && /(?:^|[\/_-])(o1|o3|o4|gpt-5|gpt-6)(?:[.\-]|$)|-codex(?:[.\-]|$)/i.test(options?.model ?? this.model)) {
       params.reasoning_effort = options.reasoningEffort
     }
 

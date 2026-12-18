@@ -9,6 +9,7 @@
  *   - 异步执行，调用方立即返回；进度通过 getIndexRunState() 轮询
  *   - 只读查询（codegraph 工具的查询 action）不受影响，索引期间可正常查旧数据
  */
+import { suspendGraph } from './codegraph-sync-manager.js'
 import { loadCodeGraph } from './codegraph-module.js'
 
 export interface IndexRunState {
@@ -65,6 +66,7 @@ export async function startIndexing(root: string, options?: StartIndexOptions): 
   } catch (e: any) {
     return { started: false, error: e?.message ?? String(e) }
   }
+  if (isIndexRunning()) return { started: false, alreadyRunning: true }
   options?.assertCurrent?.()
   // rebuild 仅对已初始化的项目生效：未初始化时退回首次建索引（recreate 会因未初始化抛错）
   let effectiveRebuild = false
@@ -78,13 +80,16 @@ export async function startIndexing(root: string, options?: StartIndexOptions): 
   }
 
   current = { root, mode: effectiveRebuild ? 'rebuild' : 'create', phase: 'preparing', progress: null, startedAt: Date.now() }
-  void run(CodeGraph, root, effectiveRebuild).catch(() => { /* run 内部已兜底，此处防御 */ })
+  void run(CodeGraph, root, effectiveRebuild, options?.assertCurrent).catch(() => { /* run 内部已兜底，此处防御 */ })
   return { started: true }
 }
 
-async function run(CodeGraph: Awaited<ReturnType<typeof loadCodeGraph>>, root: string, rebuild: boolean): Promise<void> {
+async function run(CodeGraph: Awaited<ReturnType<typeof loadCodeGraph>>, root: string, rebuild: boolean, assertCurrent?: () => void): Promise<void> {
   const state = current!
+  let resume: (() => void) | undefined
   try {
+    resume = await suspendGraph(root)
+    assertCurrent?.()
     state.phase = 'indexing'
     const onProgress = (p: { phase: string; current: number; total: number; currentFile?: string }) => {
       if (!current || current.root !== root) return
@@ -93,19 +98,18 @@ async function run(CodeGraph: Awaited<ReturnType<typeof loadCodeGraph>>, root: s
     // create：init({index:true}) 一步建库+索引；rebuild：recreate 删库得空实例后再 indexAll
     // 注意 indexAll 在文件锁被占时不抛异常而是返回 success:false，需显式判定
     const cg = rebuild
-      ? await CodeGraph.recreate(root).then(async (instance) => {
-          const result = await instance.indexAll({ onProgress })
-          if (result && result.success === false) {
-            throw new Error(result.errors?.[0]?.message ?? '重新索引失败')
-          }
-          return instance
-        })
+      ? await CodeGraph.recreate(root)
       : await CodeGraph.init(root, { index: true, onProgress })
     let filesIndexed: number | undefined
     try {
-      filesIndexed = cg.getStats().fileCount
-    } catch { /* 统计失败不影响索引完成 */ }
-    try { cg.close() } catch { /* 忽略关闭异常 */ }
+      if (rebuild) {
+        const result = await cg.indexAll({ onProgress })
+        if (result?.success === false) throw new Error(result.errors?.[0]?.message ?? '重新索引失败')
+      }
+      try { filesIndexed = cg.getStats().fileCount } catch { /* 统计可选 */ }
+    } finally {
+      cg.close()
+    }
     current = {
       ...state,
       phase: 'complete',
@@ -122,5 +126,7 @@ async function run(CodeGraph: Awaited<ReturnType<typeof loadCodeGraph>>, root: s
       finishedAt: Date.now(),
       error: e?.message ?? String(e),
     }
+  } finally {
+    resume?.()
   }
 }

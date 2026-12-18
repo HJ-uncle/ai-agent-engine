@@ -105,7 +105,7 @@ export async function readOldSnapshot(absPath: string): Promise<ChangeSnapshot> 
 }
 
 export class ChangeRecordingError extends Error {
-  constructor(cause: unknown) {
+  constructor(cause: unknown, readonly receipt?: FileWriteReceipt) {
     super(`文件已变更，但改动记录保存失败，无法从改动面板撤回: ${cause instanceof Error ? cause.message : String(cause)}`)
     this.name = 'ChangeRecordingError'
   }
@@ -132,6 +132,7 @@ export async function commitWriteChangeWithReceipt(
 async function recordWriteChange(
   ctx: AgentContext, displayPath: string, absPath: string, snapshot: ChangeSnapshot, includeReceipt: boolean,
 ): Promise<{ change: Record<string, unknown>; receipt?: FileWriteReceipt }> {
+  let receipt: FileWriteReceipt | undefined
   let afterSnapshotRef: string | undefined
   try {
     // Snapshot, hash and receipt must refer to exactly the same observed bytes.
@@ -139,7 +140,7 @@ async function recordWriteChange(
     const observed = await readFileVersion(absPath)
     const after = snapshotFromBytes(absPath, observed.content)
     afterSnapshotRef = after.snapshotRef
-    const receipt = includeReceipt ? describeFileBytes(absPath, observed,
+    receipt = includeReceipt ? describeFileBytes(absPath, observed,
       observed.content === null ? null : decodeEditableText(absPath, observed.content)) : undefined
     const change = await changeStore.record(ctx.tenantId, {
       sessionId: ctx.rootSessionId ?? ctx.sessionId, path: absPath, kind: 'write',
@@ -156,7 +157,7 @@ async function recordWriteChange(
     discardSnapshot(snapshot.snapshotRef)
     discardSnapshot(afterSnapshotRef)
     ctx.logger.warn({ err: error }, '[change-recorder] 文件已写入，但记录失败')
-    throw new ChangeRecordingError(error)
+    throw new ChangeRecordingError(error, receipt)
   }
 }
 

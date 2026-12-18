@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest'
-import { buildOfficeExecutionPrompt } from '../office-prompt.js'
+import { DEFAULT_MARKDOWN_ARTIFACT_RULE } from '../artifact-format-prompt.js'
+import { buildOfficeExecutionPrompt, needsOfficeHistory } from '../office-prompt.js'
 
 describe('office prompt capability evidence', () => {
   const registry = (...names: string[]) => ({ has: (name: string) => names.includes(name) })
@@ -22,10 +23,8 @@ describe('office prompt capability evidence', () => {
   })
   it('requires an internal draft only when file writing is available and closes delivery only when admitted', () => {
     const prompt = buildOfficeExecutionPrompt('general', registry('office_document', 'write_file', 'deliver_files'), [])
-    expect(prompt).toContain('用户未明确指定 Word/DOCX')
-    expect(prompt).toContain('默认用 UTF-8 Markdown 文件（`.md`）')
-    expect(prompt).toContain('表格默认使用 Markdown 表格')
-    expect(prompt).toContain('不要把“文档/报告/方案/说明”这些词单独当成 Office 格式要求')
+    expect(prompt).not.toContain(DEFAULT_MARKDOWN_ARTIFACT_RULE)
+    expect(prompt).not.toContain('office_inspect')
     expect(prompt).toContain('draft.md')
     expect(prompt).toContain('草稿→生成→必要校验/修正→登记交付→收敛计划→最终答复')
     expect(prompt).toContain('不重复列同文件下载链接')
@@ -38,9 +37,39 @@ describe('office prompt capability evidence', () => {
     expect(limited).toContain('已有共享草稿就直接复用')
   })
 
-  it('keeps ordinary document requests on the Markdown path instead of silently entering Office', () => {
-    const prompt = buildOfficeExecutionPrompt('general', registry('office_document', 'write_file'), [])
-    expect(prompt).toContain('普通项目文档、调研、报告和说明未指定办公格式时直接以 Markdown 正文或 `.md` 文件完成')
-    expect(prompt).toContain('只有明确指定办公格式时，才按对应参考处理')
+  const full = registry('office_document', 'office_inspect', 'write_file', 'deliver_files')
+  it.each(['你好', '写一份项目报告', '做个表格', '保存成 overview.md', 'fix word wrap', 'PDF 是什么', '不要生成 Word，给我 Markdown', ''])('skips Office for %s', text => {
+    expect(needsOfficeHistory(text)).toBe(false)
+    expect(buildOfficeExecutionPrompt('general', full, [], { text, attachments: [{ name: 'test.csv' }] })).toBe('')
+  })
+  it.each(['导出为 Word', '生成报告.pdf', '做个演示文稿', '打印版', '电子表格文件', '可编辑办公文件', 'Create an XLSX'])('preserves delivery for %s', text => {
+    const prompt = buildOfficeExecutionPrompt('general', full, [], { text })
+    expect(prompt).toContain('Office delivery')
+    expect(prompt).toContain('office_inspect({files:')
+    expect(prompt).not.toContain(DEFAULT_MARKDOWN_ARTIFACT_RULE)
+    expect(buildOfficeExecutionPrompt('code', full, [], { text })).not.toContain('Office delivery')
+  })
+  it.each(['分析这份 PDF', '给 PDF 做个总结', '读一下项目.docx', 'extract notes from deck.pptx'])('uses inspection only for %s', text => {
+    const prompt = buildOfficeExecutionPrompt('general', full, [], { text })
+    expect(prompt).toContain('Office reading')
+    expect(prompt).not.toContain('office_document')
+    expect(buildOfficeExecutionPrompt('general', registry('office_document'), [], { text })).toBe('')
+  })
+  it.each([{ name: 'a.XLSX' }, { name: 'upload', type: 'application/pdf' }])('uses attachment metadata for inspection and edits', attachment => {
+    const attachments = [attachment]
+    expect(buildOfficeExecutionPrompt('general', full, [], { text: '总结', attachments })).toContain('Office reading')
+    expect(buildOfficeExecutionPrompt('general', full, [], { text: '改一下标题', attachments })).toContain('Office delivery')
+  })
+  it('inherits only a contiguous user task, including a regeneration with no new query', () => {
+    const history = [{ role: 'user' as const, content: [{ type: 'text', text: '做一份PPT' }] }]
+    expect(needsOfficeHistory('继续修改第2页')).toBe(true)
+    for (const text of ['', '继续修改第2页', '做这个项目的']) {
+      expect(buildOfficeExecutionPrompt('general', full, [], { text, history })).toContain('Office delivery')
+    }
+    expect(buildOfficeExecutionPrompt('general', full, [], { text: '解释这段代码', history })).toBe('')
+    expect(buildOfficeExecutionPrompt('general', full, [], { text: '继续', history: [...history,
+      { role: 'user', content: '解释代码' }, { role: 'tool', content: 'a.xlsx' }] })).toBe('')
+    expect(buildOfficeExecutionPrompt('general', full, [], { text: '', history: [
+      { role: 'user', content: '总结', metadata: { attachments: [{ name: '原文.pdf' }] } }] })).toContain('Office reading')
   })
 })

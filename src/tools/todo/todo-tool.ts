@@ -64,12 +64,15 @@ async function planFailure(error: unknown, ctx: AgentContext): Promise<ToolResul
   let savedPlan: TaskPlan | undefined
   let snapshotStatus: SnapshotStatus = 'available'
   try {
-    // An identity rejection carries the snapshot validated in its rolled-back transaction;
-    // schema rejection opens only a scoped read, never an attempted correction write.
-    savedPlan = error instanceof TaskPlanIdentityError || error instanceof TaskPlanRevisionError ? error.savedPlan : await store.getPlan(ctx.tenantId, ctx.sessionId)
+    // A competing writer may have committed again since the rejected transaction.
+    // Refresh in this session only; never rebase a full replacement or repeat its hooks.
+    savedPlan = error instanceof TaskPlanIdentityError ? error.savedPlan : await store.getPlan(ctx.tenantId, ctx.sessionId)
   } catch { snapshotStatus = 'unavailable' }
   const code = error instanceof TaskPlanIdentityError || error instanceof TaskPlanRevisionError ? error.code : 'PLAN_INPUT_INVALID'
-  return fitPlanFailure(original.output, code, savedPlan, snapshotStatus, ctx)
+  const message = error instanceof TaskPlanRevisionError
+    ? '计划版本冲突，未写入。核对最新完整计划与同批执行回执，只协调仍需变更的计划项；不要重放已执行的操作。'
+    : original.output
+  return fitPlanFailure(message, code, savedPlan, snapshotStatus, ctx)
 }
 
 /** This transport entry controls only session-local plan state; it is not a user-selected business capability. */
@@ -103,7 +106,7 @@ export const planTool: Tool = {
   async execute(rawArgs: unknown, ctx: AgentContext): Promise<ToolResult> {
     try {
       const plan = await store.updatePlan(ctx.tenantId, ctx.sessionId, rawArgs, ctx)
-      return { success: true, output: JSON.stringify(plan), metadata: { internalControl: 'plan' } }
+      return { success: true, output: JSON.stringify(plan), metadata: { internalControl: 'plan', planRevision: plan.revision } }
     } catch (error) { return planFailure(error, ctx) }
   },
 }

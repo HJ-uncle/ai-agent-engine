@@ -1,7 +1,9 @@
 import { z } from 'zod'
 import type { JSONSchema } from '../core/agent-context/types.js'
+import { REASONING_EFFORT_MAX_LENGTH, REASONING_EFFORT_PATTERN } from '../core/model-capabilities/overrides.js'
 
 const text = z.string().min(1).max(4096)
+const reasoningEffortSchema = z.string().trim().min(1).max(REASONING_EFFORT_MAX_LENGTH).regex(REASONING_EFFORT_PATTERN)
 const MAX_PLUGIN_IMAGE_URL_CHARS = 12 * 1024 * 1024 + 256
 const MAX_PLUGIN_IMAGE_TOTAL_CHARS = 16 * 1024 * 1024
 
@@ -58,7 +60,7 @@ export const pluginAgentRunArgsSchema = pluginAgentConfigurationSchema.extend({
   modelId: z.string().min(1).max(256), task: z.string().trim().min(1),
   description: z.string().trim().min(1).optional(), resumeRunId: z.string().uuid().optional(),
   thinking: z.boolean().optional().describe('仅控制本次 Agent 调用是否启用模型思考；续跑省略时继承原调用。'),
-  reasoningEffort: z.enum(['low', 'medium', 'high']).optional().describe('本次 Agent 调用的推理力度；模型不支持时按适配器兼容策略处理。'),
+  reasoningEffort: reasoningEffortSchema.optional().describe('本次 Agent 调用的推理力度；模型不支持时按适配器兼容策略处理。'),
   temperature: z.number().finite().min(0).max(2).optional().describe('本次 Agent 调用的采样温度，范围 0–2。'),
   maxTokens: z.number().int().positive().max(1_000_000).optional().describe('本次 Agent 调用的最大输出 token 数；实际值仍受模型上下文与任务预算限制。'),
 }).strict()
@@ -76,7 +78,7 @@ export const PLUGIN_AGENT_CAPABILITY_METHODS = {
       systemPrompt: z.string().optional(),
       maxTokens: z.number().int().positive().optional(),
       thinking: z.boolean().optional().describe('仅控制本次调用是否启用模型思考；省略时继承模型配置。'),
-      reasoningEffort: z.enum(['low', 'medium', 'high']).optional().describe('本次调用的推理力度；模型不支持时由适配器按兼容策略处理。'),
+      reasoningEffort: reasoningEffortSchema.optional().describe('本次调用的推理力度；模型不支持时由适配器按兼容策略处理。'),
       temperature: z.number().finite().min(0).max(2).optional().describe('采样温度，范围 0–2；模型不支持时由适配器按兼容策略处理。'),
       responseFormat: z.enum(['text', 'json']).optional().describe('请求模型返回普通文本或 JSON 对象；返回值仍是 text 字符串。'),
     }).strict().describe('单次 AI 分析，不执行工具；返回 text、model、usage。thinking、推理力度和采样参数只对本次调用生效。'),

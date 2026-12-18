@@ -6,7 +6,7 @@ describe('PPT visual review capability routing', () => {
   const registry = (...names: string[]) => ({ has: (name: string) => names.includes(name) })
 
   it('requires actual per-page rendering with a consistent file version when available', () => {
-    const prompt = buildOfficeExecutionPrompt('general', registry('office_document', 'workbench_render'), [])
+    const prompt = buildOfficeExecutionPrompt('general', registry('office_document', 'workbench_render'), [], { text: '制作 PPT' })
     expect(prompt).toContain('workbench_render')
     expect(prompt).toContain('pageCount')
     expect(prompt).toContain('同一expectedHash')
@@ -16,7 +16,7 @@ describe('PPT visual review capability routing', () => {
   })
 
   it('reports incomplete visual review without advertising an unavailable renderer', () => {
-    const prompt = buildOfficeExecutionPrompt('general', registry('office_document'), [])
+    const prompt = buildOfficeExecutionPrompt('general', registry('office_document'), [], { text: '修改 deck.pptx' })
     expect(prompt).not.toContain('workbench_render')
     expect(prompt).toContain('视觉验收需明确标记未完成')
     expect(prompt).toContain('内容或结构通过不能代替逐页实际检查')
@@ -54,14 +54,16 @@ describe('PPT visual review capability routing', () => {
   it('loads one content-driven design guide with contextual assets and composition review', () => {
     const guide = readFileSync(new URL('../../skills/builtin/aether-office/references/presentations-pdf.md', import.meta.url), 'utf8')
     expect(guide).toContain('不增加固定模板')
-    expect(guide).toContain('优先展示具体画面')
-    expect(guide).toContain('不强迫每份演示使用图片')
-    expect(guide).toContain('不为找配图升级成全项目扫描、测试或启动服务')
+    expect(guide).toContain('封面优先用一张有代表性的真实项目图')
+    expect(guide).toContain('用户指定纯文字封面或项目没有适合主视觉时不硬塞配图')
+    expect(guide).toContain('先复用当前页面或已有相关截图')
+    expect(guide).toContain('按 README/现有启动配置运行一次')
+    expect(guide).toContain('足够即结束取材，不为备选页面扩成全项目测试')
     expect(guide).toContain('不能仅因无溢出而通过')
     expect(guide).toContain('用户明确要求的极简留白可以保留')
     expect(guide).toContain('不按填满画面或固定图文比例判定')
-    expect(guide).toContain('再连看全篇')
-    expect(guide).toContain('可见标题需文本元素')
+    expect(guide).toContain('同时判断单页与全篇节奏')
+    expect(guide).toContain('可见标题需原生文本元素')
     expect(guide).toContain('主题字段必须放在 `presentation.theme` 内')
     expect(guide).toContain('辅助标注也须遵守 schema 最低 12pt')
     expect(guide).toContain('正文 18–24pt')

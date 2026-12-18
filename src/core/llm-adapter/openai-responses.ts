@@ -448,6 +448,9 @@ function redactResponsesFailure(error: unknown, apiKey?: string): unknown {
 const MAX_REJECTED_RESPONSES_ROUTES = 256
 const SYSTEM_IN_INPUT_FALLBACK = '__system_in_input__'
 const REASONING_IN_INPUT_FALLBACK = '__reasoning_in_input__'
+const REASONING_SUMMARY_FALLBACK = '__reasoning_summary__'
+const REASONING_OFF_FALLBACK = '__reasoning_off__'
+const REASONING_INCLUDE_FALLBACK = '__reasoning_include__'
 const rejectedResponsesParamsByRoute = new Map<string, Set<string>>()
 
 export function clearRejectedResponsesParamsForTests(): void {
@@ -517,10 +520,21 @@ function detectUnsupportedResponsesParam(
       return SYSTEM_IN_INPUT_FALLBACK
     }
   }
+  const hasReasoningInclude = Array.isArray(params.include)
+    && params.include.includes('reasoning.encrypted_content')
+  if (hasReasoningInclude) {
+    const explicitInclude = explicitParam !== undefined && /^include(?:\[|\.)|^include$/i.test(explicitParam)
+    const rejectsInclude = explicitInclude
+      || (/\binclude\b/i.test(message) && /(?:not supported|not allowed|unsupported|invalid|unknown|unrecognized|disallowed)/i.test(message))
+      || (!hasReasoningInInput && /\bencrypted_content\b/i.test(message) && /(?:not supported|not allowed|unsupported|invalid|unknown|unrecognized|disallowed)/i.test(message))
+    if (rejectsInclude) {
+      return REASONING_INCLUDE_FALLBACK
+    }
+  }
   if (hasReasoningInInput) {
     const topLevelReasoningExplicit = explicitParam !== undefined
-      && /^reasoning(?:\.|$)/i.test(explicitParam)
-      && Object.prototype.hasOwnProperty.call(params, 'reasoning')
+      && (/^reasoning(?:\.|$)/i.test(explicitParam) || /^include(?:\[|\.|$)/i.test(explicitParam))
+      && (Object.prototype.hasOwnProperty.call(params, 'reasoning') || Object.prototype.hasOwnProperty.call(params, 'include'))
     if (!topLevelReasoningExplicit) {
       const explicitInputReasoning = explicitParam !== undefined && (
         /\bencrypted_content\b/i.test(explicitParam)
@@ -539,9 +553,49 @@ function detectUnsupportedResponsesParam(
       }
     }
   }
+  const reasoningObj = params.reasoning && typeof params.reasoning === 'object' && !Array.isArray(params.reasoning)
+    ? params.reasoning as Record<string, unknown>
+    : undefined
+  if (reasoningObj && Object.prototype.hasOwnProperty.call(reasoningObj, 'summary')) {
+    const rejectsReasoningSummary = explicitParam === 'reasoning.summary'
+      || /\breasoning\.summary\b/i.test(message)
+      || (/\breasoning\b/i.test(message) && /\bsummar(?:y|ies)\b/i.test(message))
+      || (/\bsummary\b/i.test(message) && /(?:not supported|not allowed|unsupported|invalid|unknown|unrecognized|disallowed|verified)/i.test(message))
+    if (rejectsReasoningSummary) {
+      return REASONING_SUMMARY_FALLBACK
+    }
+  }
+  if (reasoningObj && reasoningObj.effort === 'none') {
+    const rejectsNoneEffort = (
+      (explicitParam === 'reasoning.effort' || explicitParam === 'reasoning')
+      && /(?:unsupported|invalid|not supported|not allowed|must be|supported values|expected)/i.test(message)
+    ) || (
+      /\bnone\b/i.test(message)
+      && /(?:unsupported|invalid|not supported|not allowed|must be|supported values|expected)/i.test(message)
+      && /\b(?:effort|reasoning|value)\b/i.test(message)
+    )
+    if (rejectsNoneEffort) {
+      return REASONING_OFF_FALLBACK
+    }
+  }
+  if (reasoningObj && typeof reasoningObj.effort === 'string' && reasoningObj.effort !== 'none') {
+    // Rejecting a specific reasoning.effort value (e.g. 'xhigh' or a custom tier)
+    // must NOT strip/blacklist top-level 'reasoning' for the entire route.
+    const isUnknownParamError = /\b(?:unknown|unrecognized)\s+(?:parameter|field|request argument)\b/i.test(message)
+    const isEffortValueError =
+      /\b(?:unsupported|invalid)\s+value\b|must be one of|supported values|valid values|expected one of|not a valid\b/i.test(message)
+      || (message.toLowerCase().includes(reasoningObj.effort.toLowerCase()) && /\b(?:effort|reasoning)\b/i.test(message))
+    if (
+      (explicitParam === 'reasoning.effort' && !isUnknownParamError)
+      || (isEffortValueError && /\b(?:reasoning\.effort|reasoning|effort)\b/i.test(message))
+    ) {
+      return null
+    }
+  }
   const resolveKey = (candidate: string | undefined): string | null => {
     if (!candidate) return null
     if (candidate === 'model' || candidate === 'input' || candidate === 'stream') return null
+    if (candidate === 'reasoning.effort') return null
     if (Object.prototype.hasOwnProperty.call(params, candidate)) return candidate
     const root = candidate.split('.')[0]
     if (root && root !== 'model' && root !== 'input' && root !== 'stream' && Object.prototype.hasOwnProperty.call(params, root)) {
@@ -640,6 +694,15 @@ export class OpenAIResponsesAdapter implements LLMAdapter {
     const replayReasoning = !(
       cachedRejected?.has(REASONING_IN_INPUT_FALLBACK) || droppedParams?.has(REASONING_IN_INPUT_FALLBACK)
     )
+    const dropReasoningSummary = Boolean(
+      cachedRejected?.has(REASONING_SUMMARY_FALLBACK) || droppedParams?.has(REASONING_SUMMARY_FALLBACK),
+    )
+    const dropReasoningOff = Boolean(
+      cachedRejected?.has(REASONING_OFF_FALLBACK) || droppedParams?.has(REASONING_OFF_FALLBACK),
+    )
+    const dropReasoningInclude = Boolean(
+      cachedRejected?.has(REASONING_INCLUDE_FALLBACK) || droppedParams?.has(REASONING_INCLUDE_FALLBACK),
+    )
     // Placing systemPrompt as input[0] (role: 'system') enables KV prefix caching
     // of the system prompt on Responses gateways that do not cache top-level
     // `instructions`. Gateways requiring `instructions` or rejecting input system
@@ -653,6 +716,14 @@ export class OpenAIResponsesAdapter implements LLMAdapter {
       { replayRoute, replayReasoning },
     )
     const reasoningInInput = inputItems.some(item => (item as { type?: unknown })?.type === 'reasoning')
+    const reasoningParam = options?.reasoningEffort
+      ? {
+          effort: options.reasoningEffort,
+          ...(dropReasoningSummary ? {} : { summary: 'auto' as const }),
+        }
+      : options?.thinkingEnabled === false && !dropReasoningOff
+        ? { effort: 'none' as const }
+        : undefined
     const params: Record<string, unknown> & {
       model: string
       input: ResponseInputItem[]
@@ -665,13 +736,28 @@ export class OpenAIResponsesAdapter implements LLMAdapter {
       stream,
       ...(explicitMaxOutputTokens !== undefined ? { max_output_tokens: explicitMaxOutputTokens } : {}),
       ...(options?.temperature !== undefined && !rejectsTemperature ? { temperature: options.temperature } : {}),
-      ...(options?.reasoningEffort ? { reasoning: { effort: options.reasoningEffort } } : {}),
+      ...(reasoningParam ? { reasoning: reasoningParam } : {}),
+      ...(options?.reasoningEffort && !dropReasoningInclude ? { include: ['reasoning.encrypted_content'] } : {}),
       ...(options?.tools?.length ? { tools: options.tools.map(tool => ({ type: 'function' as const, name: tool.name, description: tool.description, parameters: tool.parameters, strict: false })), tool_choice: 'auto' as const } : {}),
     }
     applyChatExtraParams(params, options?.extraParams)
     if (params.prompt_cache_key === undefined) {
       const cacheKey = deriveResponsesPromptCacheKey(options)
       if (cacheKey) params.prompt_cache_key = cacheKey
+    }
+    if (dropReasoningSummary && params.reasoning && typeof params.reasoning === 'object' && !Array.isArray(params.reasoning)) {
+      const { summary: _omitted, ...rest } = params.reasoning as Record<string, unknown>
+      if (Object.keys(rest).length) params.reasoning = rest
+      else delete params.reasoning
+    }
+    if (dropReasoningOff && params.reasoning && typeof params.reasoning === 'object' && !Array.isArray(params.reasoning)
+      && (params.reasoning as { effort?: unknown }).effort === 'none') {
+      delete params.reasoning
+    }
+    if (dropReasoningInclude && Array.isArray(params.include)) {
+      const filtered = params.include.filter(item => item !== 'reasoning.encrypted_content')
+      if (filtered.length) params.include = filtered
+      else delete params.include
     }
     if (cachedRejected?.size) {
       for (const name of cachedRejected) {
@@ -696,7 +782,7 @@ export class OpenAIResponsesAdapter implements LLMAdapter {
     let outputTokenLimitOverride: number | undefined
     const droppedParams = new Set<string>()
     let clampedOutputTokens = false
-    for (let attempt = 0; attempt < 6; attempt++) {
+    for (let attempt = 0; attempt < 8; attempt++) {
       const { params, requestContext, systemInInput, reasoningInInput, replayRoute } = this.request(messages, options, false, outputTokenLimitOverride, droppedParams)
       let rawResponse: ResponsesResponse | undefined
       try {
@@ -750,7 +836,7 @@ export class OpenAIResponsesAdapter implements LLMAdapter {
     let outputTokenLimitOverride: number | undefined
     const droppedParams = new Set<string>()
     let clampedOutputTokens = false
-    for (let attempt = 0; attempt < 6; attempt++) {
+    for (let attempt = 0; attempt < 8; attempt++) {
       const { params, requestContext, systemInInput, reasoningInInput, replayRoute } = this.request(messages, options, true, outputTokenLimitOverride, droppedParams)
       let emitted = false
       try {

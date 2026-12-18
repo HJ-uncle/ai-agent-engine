@@ -26,7 +26,12 @@ export async function retainDelegatedInput(history: ConversationHistory, store: 
   const messages = typeof history.getFullHistory === 'function'
     ? await history.getFullHistory(scope)
     : await history.getHistory(scope)
-  const input = messages.filter(message => message.role === 'user').at(-1)
+  // Only the newest user message may establish the anchor, even if it fails validation.
+  let input: Message | undefined
+  for (let i = messages.length - 1; i >= 0; i--) {
+    const message = messages[i]
+    if (message.role === 'user') { input = message; break }
+  }
   const existing = await store.delegatedInputAnchor(run.tenantId, run.runId)
   const expectedRun = existing?.inputRunId ?? run.runId, expectedTurn = existing?.turnId ?? run.parentConversationId
   if (!input?.id || input.content !== run.task || input.metadata?.subagentRunId !== expectedRun

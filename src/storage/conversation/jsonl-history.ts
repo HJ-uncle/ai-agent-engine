@@ -18,7 +18,7 @@
 import fs from 'node:fs'
 import path from 'node:path'
 import crypto from 'node:crypto'
-import { assertCompressionContext, withHistoryLock, withSessionHistoryCompression, awaitCompressionSummary } from './serialization.js'
+import { assertCompressionContext, withSessionHistoryLock, withSessionHistoryCompression, awaitCompressionSummary } from './serialization.js'
 import { createInterface } from 'node:readline'
 import type { AgentContext, CompactionArchiveEvidence, ConversationArchive, ConversationConditionalAppend, ConversationHistory, ConversationToolCallAnchor, HistorySearchOptions, HistorySearchResult, Message } from '../../core/agent-context/types.js'
 import { estimateTokens } from '../../core/utils/tokens.js'
@@ -37,6 +37,9 @@ import { registerJSONLHistory, canonicalJSONLMessage, jsonlHistoryEpoch, type JS
 import { readJSONLBytes } from './jsonl-byte-reader.js'
 import { normalizeProviderReasoning } from './model-input-content.js'
 import { HistoryBlobStore } from './history-blobs.js'
+import type { VisualReceipt } from '../../core/agent-loop/visual-receipt.js'
+import { advanceVisualStatements, assertLive, visualEpoch, visualGeneration, visualStale, withVisualGuard, type VisualGuard } from './visual-epoch.js'
+import { VISUAL_LIMIT, type VisualWrite, joinVisualWrite, appendJSONLVisual, clearJSONLVisual, readJSONLVisual, visualKey, visualLine, visualScope } from './visual-log.js'
 import { displayTurn, displayUserIdentity, displayUserTurnIds, selectDisplayTurnIds, type DisplayUserIdentity, type DisplayOptions } from './display-history.js'
 import type { ConversationDisplayHistory } from '../../core/agent-context/types.js'
 import { cacheJSONLPhysicalSnapshot, getJSONLPhysicalSnapshot, invalidateJSONLPhysicalSnapshot } from './jsonl-physical-cache.js'
@@ -120,6 +123,45 @@ interface SessionState {
   cacheBytes: number
 }
 
+// Billing is inline even for blob-backed messages. Summary rows hide model
+// context, never retained provider charges; only deletion markers remove them.
+class BillingFold {
+  private readonly calls: Array<Pick<JsonlRow, 'uuid' | 'dbSeq' | 'conversationId'> & {
+    ordinal: number; turn?: string; usage: Message['usage']
+  }> = []
+  private readonly deleted = new Set<string>()
+  private readonly turns = new Set<string>()
+  private readonly cuts: Array<{ ordinal: number; afterSeq: number }> = []
+  private ordinal = 0
+
+  accept(row: JsonlRow): void {
+    const ordinal = this.ordinal++
+    if (row.type === 'tombstone') {
+      if (row.scope === 'clear') this.calls.length = 0
+      if (row.scope === 'truncate' && typeof row.afterSeq === 'number') this.cuts.push({ ordinal, afterSeq: row.afterSeq })
+      if (row.scope === 'message' && row.targetUuid) this.deleted.add(row.targetUuid)
+      if (row.scope === 'conversation' && row.conversationId) this.turns.add(row.conversationId)
+    } else if (row.payload?.usage && ['user', 'assistant', 'system', 'tool', 'usage'].includes(row.type)) {
+      this.calls.push({ ordinal, uuid: row.uuid, dbSeq: row.dbSeq, conversationId: row.conversationId,
+        turn: row.payload.conversationId as string | undefined, usage: row.payload.usage as Message['usage'] })
+    }
+  }
+
+  totals() {
+    const truncated = truncateFilter(this.cuts), session = emptyBillingUsage(), turns = new Map<string, Record<string, number>>()
+    for (const call of this.calls) {
+      if (truncated(call.dbSeq, call.ordinal) || this.deleted.has(call.uuid) || call.conversationId && this.turns.has(call.conversationId)) continue
+      const message: Message = { role: 'assistant', content: '', usage: call.usage }
+      addMessageUsage(session, message)
+      if (call.turn === undefined) continue
+      const usage = turns.get(call.turn) ?? emptyBillingUsage()
+      addMessageUsage(usage, message)
+      turns.set(call.turn, usage)
+    }
+    return { session, turns }
+  }
+}
+
 function collectUpdate(updates: Map<string, JsonlRow>, row: JsonlRow): void {
   const prior = updates.get(row.targetUuid!)
   // Legacy micro-compaction wrote an ordinary update without an archive
@@ -188,8 +230,8 @@ function scopedJsonlRow(line: string, ctx: Ctx): JsonlRow | undefined {
   } catch { return undefined }
 }
 
-async function* forwardScopedRows(handle: Awaited<ReturnType<typeof fs.promises.open>>, size: number, ctx: Ctx) {
-  let suffix: Buffer[] = [], offset = 0, position = 0
+async function* forwardScopedRows(handle: Awaited<ReturnType<typeof fs.promises.open>>, size: number, ctx: Ctx, startOffset = 0) {
+  let suffix: Buffer[] = [], offset = startOffset, position = startOffset
   while (position < size) {
       const buffer = Buffer.allocUnsafe(Math.min(64 * 1024, size - position))
       let bytesRead = 0
@@ -208,13 +250,13 @@ async function* forwardScopedRows(handle: Awaited<ReturnType<typeof fs.promises.
         const row = scopedJsonlRow(line.toString('utf8'), ctx), lineStart = offset
         offset += line.length + 1
         suffix = []
-        if (row) yield { row, offset: lineStart }
+        if (row) yield { row, offset: lineStart, end: offset }
         start = newline + 1
       }
   }
   if (suffix.length) {
       const row = scopedJsonlRow(Buffer.concat(suffix).toString('utf8'), ctx)
-      if (row) yield { row, offset }
+      if (row) yield { row, offset, end: size }
   }
 }
 
@@ -258,13 +300,27 @@ export class JSONLConversationHistory implements ConversationHistory {
   private readonly maxTokens?: number
   private readonly states = new Map<string, SessionState>()
   private readonly physicalCacheOwner = {}
-  private readonly usageCache = new Map<string, {
-    sessionKey: string; conversationId?: string; revision: string; usage: Record<string, number>
-  }>()
+  private readonly usageCache = new Map<string, ReturnType<BillingFold['totals']> & { revision: string }>()
+  private cacheBilling(key: string, revision: string, totals: ReturnType<BillingFold['totals']>): void {
+    this.usageCache.delete(key)
+    if (totals.turns.size > 4096) return
+    this.usageCache.set(key, { ...totals, revision })
+    let count = 0
+    for (const entry of this.usageCache.values()) count += entry.turns.size
+    while (count > 8192 || this.usageCache.size > this.maxCachedSessions) {
+      const oldest = this.usageCache.keys().next().value!
+      count -= this.usageCache.get(oldest)!.turns.size
+      this.usageCache.delete(oldest)
+    }
+  }
   private cachedBytes = 0
   private readonly maxCachedSessions = 64
   private readonly maxCachedBytes = 64 * 1024 * 1024
   private readonly writeQueues = sessionWriteQueues
+  // Tail identity is the fence: a read, clear, truncate or other queued operation
+  // installs a different tail. Never join a batch across one of those barriers.
+  private readonly visualBatches = new WeakMap<Promise<void>, { scope: string; items: VisualWrite[]; done: Promise<void> }>()
+  private readonly epochReads = new WeakMap<Promise<void>, { scope: string; result: Promise<number> }>()
   /** 进程内墓碑（对齐 SQLite 实现：clear 后短时间内拒绝写入，防流式回写复活） */
   private readonly tombstones = new Map<string, number>()
 
@@ -276,7 +332,7 @@ export class JSONLConversationHistory implements ConversationHistory {
     this.rootDir = path.join(path.dirname(this.dataPath), 'sessions')
     registerJSONLHistory(this, {
       db: () => this.projectionDb(),
-      withLease: (scope, action) => withHistoryLock(scope.tenantId, () => this.enqueue(this.sessionKey(scope), action)),
+      withLease: (scope, action) => withSessionHistoryLock(scope.tenantId, scope.sessionId, () => this.enqueue(this.sessionKey(scope), action)),
       inspect: async scope => { await this.recoverCollaborationMaintenance(scope); return this.inspectCollaborationArchive(scope) },
       assertRevision: async (scope, snapshot) => {
         const stat = await fs.promises.stat(this.filePath(scope))
@@ -522,6 +578,7 @@ export class JSONLConversationHistory implements ConversationHistory {
     const summaries: JsonlRow[] = []
     let lastSummary: JsonlRow | null = null
     let lastSummaryOrdinal = -1
+    const billing = new BillingFold()
     let rawOrdinal = 0
     let maxSeq = 0
 
@@ -537,6 +594,7 @@ export class JSONLConversationHistory implements ConversationHistory {
         continue
       }
       if (!row || row.tenantId !== ctx.tenantId || row.sessionId !== ctx.sessionId) continue
+      billing.accept(row)
       const currentOrdinal = rawOrdinal++
       rowOrdinals.set(row, currentOrdinal)
       if (typeof row.dbSeq === 'number' && row.dbSeq > maxSeq) maxSeq = row.dbSeq
@@ -626,6 +684,7 @@ export class JSONLConversationHistory implements ConversationHistory {
     }
 
     state.lastUuid = lastUuid
+    if (stat.size) this.cacheBilling(key, this.fileRevision(stat), billing.totals())
     this.cacheState(key, state)
     return state
   }
@@ -822,19 +881,24 @@ export class JSONLConversationHistory implements ConversationHistory {
       this.cacheState(key, state, state.cacheBytes + addedBytes)
       // Normal append can advance cached billing incrementally. Maintenance
       // and external writes instead force a revision-checked archive rescan.
-      for (const entry of this.usageCache.values()) {
-        if (entry.sessionKey !== key || entry.revision !== precedingRevision) continue
-        if (visibleMessage && (entry.conversationId === undefined || entry.conversationId === row.conversationId)) {
-          addMessageUsage(entry.usage, visibleMessage)
+      const entry = this.usageCache.get(key)
+      if (entry?.revision === precedingRevision) {
+        if (visibleMessage?.usage) {
+          addMessageUsage(entry.session, visibleMessage)
+          if (row.conversationId !== undefined) {
+            const turn = entry.turns.get(row.conversationId) ?? emptyBillingUsage()
+            addMessageUsage(turn, visibleMessage)
+            entry.turns.set(row.conversationId, turn)
+          }
         }
-        entry.revision = this.fileRevision(stat)
+        this.cacheBilling(key, this.fileRevision(stat), entry)
       }
       return uuid
     })
   }
 
   async appendAdmissionUser(message: Message, ctx: Ctx, anchor: AdmissionMessageAnchor): Promise<string> {
-    return withHistoryLock(ctx.tenantId, async () => {
+    return withSessionHistoryLock(ctx.tenantId, ctx.sessionId, async () => {
       const db = this.projectionDb(), seed = await readAdmissionSeed(db, ctx, anchor.rootRunId)
       validateAdmissionUser(message, seed, anchor)
       // Ordinary append owns its own file queue. Nesting enqueue here would
@@ -973,6 +1037,55 @@ export class JSONLConversationHistory implements ConversationHistory {
       if (lastUserIdx >= 0) messages = messages.slice(lastUserIdx)
     }
     return this.applyTokenWindow(messages)
+  }
+
+  async visualEpoch(ctx: Ctx): Promise<number> {
+    const scope = visualScope(ctx), key = this.sessionKey(ctx), queue = `${this.rootDir}\0${key}`
+    const tail = this.writeQueues.get(queue)
+    const pending = tail && this.epochReads.get(tail)
+    if (pending?.scope === scope) return pending.result
+    const result = this.enqueue(key, () => {
+      this.epochReads.delete(token)
+      return visualEpoch(this.projectionDb(), scope)
+    })
+    const token = this.writeQueues.get(queue)!
+    this.epochReads.set(token, { scope, result })
+    return result
+  }
+
+  async readVisual(ctx: Ctx, key: string, guard?: VisualGuard): Promise<VisualReceipt[]> {
+    const scope = visualScope(ctx), id = visualKey(key)
+    return this.enqueue(this.sessionKey(ctx), () => withVisualGuard(this.projectionDb(), ctx, scope, guard, async (_tx, address) => {
+      const result = await readJSONLVisual(this.dataPath, address, id)
+      assertLive(guard)
+      return result
+    }))
+  }
+
+  async appendVisual(ctx: Ctx, key: string, receipt: VisualReceipt, guard?: VisualGuard): Promise<void> {
+    const line = visualLine(key, receipt)
+    if (this.isTombstoned(ctx)) return guard ? visualStale() : undefined
+    const scope = visualScope(ctx), session = this.sessionKey(ctx), queue = `${this.rootDir}\0${session}`
+    const tail = this.writeQueues.get(queue)
+    let batch = tail && this.visualBatches.get(tail)
+    if (!batch || batch.scope !== scope || batch.items.length >= VISUAL_LIMIT) {
+      const owner = { tenantId: ctx.tenantId, sessionId: ctx.sessionId }
+      const items: VisualWrite[] = []
+      const done = this.enqueue(session, () => {
+        this.visualBatches.delete(token)
+        return appendJSONLVisual(this.dataPath, () => this.projectionDb(), owner, items)
+      })
+      const token = this.writeQueues.get(queue)!
+      batch = { scope, items, done }
+      this.visualBatches.set(token, batch)
+    }
+    await joinVisualWrite(batch, { line, guard })
+  }
+
+  private async retireVisual(ctx: Ctx): Promise<string> {
+    const scope = visualScope(ctx)
+    const [, result] = await this.projectionDb().batch(advanceVisualStatements(scope), 'write')
+    return visualGeneration(scope, Number(result.rows[0].retired))
   }
 
   async getFullHistory(ctx: Ctx): Promise<Message[]> {
@@ -1305,6 +1418,24 @@ export class JSONLConversationHistory implements ConversationHistory {
     } finally { await handle.close() }
   }
 
+  // Keep navigation and byte ranges only. Never cache hydrated edits or tool bodies.
+  private readonly displayIndexes = new Map<string, {
+    revision: string; mutationRevision: string; turns: ConversationDisplayHistory['turns']
+    completeness: ConversationDisplayHistory['completeness']; userTurns: Map<string, string>
+    edits: Map<string, Array<{ start: number; end: number }>>
+    ranges: Map<string, Array<{ start: number; end: number }>>; bytes: number
+  }>()
+
+  // Display reads are pinned to a descriptor and bounded by the initial size. Unlike
+  // collaboration commits, they may finish on a retired file or across an append.
+  // A shorter file or in-place rewrite can invalidate offsets within that prefix.
+  private async assertDisplayPrefix(handle: Awaited<ReturnType<typeof fs.promises.open>>, before: fs.Stats) {
+    const after = await handle.stat()
+    if (this.collaborationFileIdentity(after) !== this.collaborationFileIdentity(before)
+      || after.size < before.size || (after.size === before.size && after.mtimeMs !== before.mtimeMs))
+      throw new CollaborationError('conflict', 'JSONL display prefix changed while reading')
+  }
+
   /** One frozen transcript read supplies both navigation and complete selected turns. */
   async getDisplayHistory(ctx: Ctx, options: DisplayOptions = {}): Promise<ConversationDisplayHistory> {
     selectDisplayTurnIds([], { limit: options.limit })
@@ -1325,25 +1456,57 @@ export class JSONLConversationHistory implements ConversationHistory {
       const stat = await handle.stat(), size = stat.size
       const identity = this.collaborationFileIdentity(stat)
       const revision = crypto.createHash('sha256').update(`${identity}:${this.fileRevision(stat)}`).digest('hex')
+      const key = JSON.stringify([ctx.tenantId, ctx.sessionId, !!options.groupRootFollowups, !!options.groupSteers])
+      const cached = this.displayIndexes.get(key)
+      if (cached?.revision === revision) {
+        const loadedTurnIds = selectDisplayTurnIds(cached.turns.map(turn => turn.userMessageId), options, cached.userTurns)
+        const messages: Message[] = []
+        for (const id of loadedTurnIds) {
+          for (const range of cached.ranges.get(id) ?? []) {
+            for await (const { row } of forwardScopedRows(handle, range.end, ctx, range.start)) {
+              const message = this.rowToMessage(row)
+              const edits = cached.edits.get(row.uuid)
+              if (edits) {
+                const overrides = new Map<string, JsonlRow>()
+                for (const edit of edits) {
+                  for await (const item of forwardScopedRows(handle, edit.end, ctx, edit.start)) {
+                    collectUpdate(overrides, this.blobs.hydrate(item.row))
+                  }
+                }
+                const update = overrides.get(row.uuid)
+                if (!update) throw new Error('Display history update no longer matches its message')
+                applyUpdate(message, update, true)
+              }
+              messages.push(message)
+            }
+          }
+        }
+        await this.assertDisplayPrefix(handle, stat)
+        if (new Set(messages.map(message => message.id)).size !== messages.length || messages.some(message => !message.id))
+          throw new Error('Display history contains invalid message identities')
+        this.displayIndexes.delete(key); this.displayIndexes.set(key, cached)
+        return { schemaVersion: 1, ...(options.groupRootFollowups ? { grouping: 'root' as const } : {}),
+          turns: structuredClone(cached.turns), messages, loadedTurnIds, revision, mutationRevision: cached.mutationRevision,
+          backend: 'jsonl', completeness: cached.completeness }
+      }
       const mutation = crypto.createHash('sha256').update(identity)
       const rows = async function* () {
-        if (!size) return
-        const input = fs.createReadStream(file, { fd: handle.fd, autoClose: false, start: 0, end: size - 1, encoding: 'utf8' })
-        const lines = createInterface({ input, crlfDelay: Infinity })
         let ordinal = 0
-        try {
-          for await (const line of lines) {
-            if (!line.trim()) continue
-            const row = scopedJsonlRow(line, ctx)
-            if (row) yield { row, ordinal: ordinal++ }
-          }
-        } finally { lines.close() }
+        for await (const item of forwardScopedRows(handle, size, ctx)) yield { ...item, ordinal: ordinal++ }
       }
       const updates = new Map<string, JsonlRow>(), deleted = new Set<string>(), deletedTurns = new Set<string>()
       const truncations: Array<{ ordinal: number; afterSeq: number }> = []
       const users: Array<{ uuid: string; id: string; dbSeq: number; ordinal: number; conversationId?: string; identity: DisplayUserIdentity }> = []
       let clearAfter = -1, groupSteers = options.groupSteers === true && !ctx.sessionId.startsWith('subagent-')
-      for await (const { row, ordinal } of rows()) {
+      const edits = new Map<string, Array<{ start: number; end: number }>>()
+      let editCount = 0
+      for await (const { row, ordinal, offset, end } of rows()) {
+        if (row.type === 'update' && row.targetUuid) {
+          const spans = edits.get(row.targetUuid) ?? []
+          spans.push({ start: offset, end })
+          edits.set(row.targetUuid, spans)
+          editCount++
+        }
         if (row.isSidechain) groupSteers = false
         if (row.type === 'user' && row.payload) {
           const id = typeof row.payload.id === 'string' ? row.payload.id : row.uuid
@@ -1371,28 +1534,52 @@ export class JSONLConversationHistory implements ConversationHistory {
       const loadedTurnIds = selectDisplayTurnIds(visibleUsers.filter(user => userTurns.get(user.id) === user.id).map(user => user.id), options, userTurns)
       const selected = new Set(loadedTurnIds), messages: Message[] = [], turns: ConversationDisplayHistory['turns'] = []
       let currentUser: string | undefined, completeness: ConversationDisplayHistory['completeness'] = 'complete'
-      for await (const { row, ordinal } of rows()) {
+      const ranges = new Map<string, Array<{ start: number; end: number }>>()
+      let rangeCount = 0
+      for await (const { row, ordinal, offset, end } of rows()) {
         if (row.type === 'user' && !visible(row, ordinal)) currentUser = undefined
         if (!row.payload || !['user', 'assistant', 'tool', 'system'].includes(row.type) || !visible(row, ordinal)) continue
         // Bodies outside the window stay on disk, including large blob-backed tool output.
-        if (row.type !== 'user' && row.type !== 'system' && !selected.has(currentUser ?? '')) continue
-        const message = this.rowToMessage(row), update = updates.get(row.uuid)
-        if (update) applyUpdate(message, update, true)
-        if (message.role === 'system' && message.metadata?.isCompactSummary) {
-          // A legacy SQLite import can already be missing originals before it reaches JSONL.
+        if (row.type !== 'user' && row.type !== 'system' && !currentUser) continue
+        const needsBody = row.type === 'user' || row.type === 'system' || selected.has(currentUser ?? '')
+        const message = needsBody ? this.rowToMessage(row) : undefined, update = updates.get(row.uuid)
+        if (message && update) applyUpdate(message, update, true)
+        if (message?.role === 'system' && message.metadata?.isCompactSummary) {
           completeness = 'sqlite_compacted'
           continue
         }
-        if (message.role === 'user') {
+        if (message?.role === 'user') {
           currentUser = userTurns.get(message.id!)
           if (currentUser === message.id) turns.push(displayTurn(message))
         }
-        if (selected.has(currentUser ?? '')) messages.push(message)
+        if (!currentUser) continue
+        const spans = ranges.get(currentUser) ?? []
+        const last = spans.at(-1)
+        if (last?.end === offset) last.end = end
+        else { spans.push({ start: offset, end }); rangeCount++ }
+        ranges.set(currentUser, spans)
+        if (message && selected.has(currentUser)) messages.push(message)
       }
+      await this.assertDisplayPrefix(handle, stat)
+      const mutationRevision = mutation.digest('hex')
       if (new Set(messages.map(message => message.id)).size !== messages.length || messages.some(message => !message.id))
         throw new Error('Display history contains invalid message identities')
+      // Edited transcripts require applying archive overrides, including compacted tool evidence.
+      // Store their physical update ranges and replay them on demand, not the hydrated bodies.
+      if (userTurns.size <= 20000 && rangeCount + editCount <= 40000) {
+        const bytes = 512 + JSON.stringify(turns).length * 2 + rangeCount * 128 + editCount * 320 + userTurns.size * 256
+        this.displayIndexes.delete(key)
+        this.displayIndexes.set(key, { revision, mutationRevision, turns: structuredClone(turns), completeness, userTurns, ranges, edits, bytes })
+        let total = 0
+        for (const index of this.displayIndexes.values()) total += index.bytes
+        while (this.displayIndexes.size > 32 || total > 8 * 1024 * 1024) {
+          const oldest = this.displayIndexes.keys().next().value!
+          total -= this.displayIndexes.get(oldest)!.bytes
+          this.displayIndexes.delete(oldest)
+        }
+      }
       return { schemaVersion: 1, ...(options.groupRootFollowups ? { grouping: 'root' as const } : {}),
-        turns, messages, loadedTurnIds, revision, mutationRevision: mutation.digest('hex'), backend: 'jsonl', completeness }
+        turns, messages, loadedTurnIds, revision, mutationRevision, backend: 'jsonl', completeness }
     } finally { await handle.close() }
   }
 
@@ -1484,6 +1671,7 @@ export class JSONLConversationHistory implements ConversationHistory {
     if (options?.tombstone === false) this.tombstones.delete(key)
     else this.tombstones.set(key, Date.now())
     await this.enqueue(key, async () => {
+      const retired = await this.retireVisual(ctx)
       // This fence survives rename and a failing clear fallback. A pending
       // projection can never resume into a recreated archive with the same IDs.
       await advanceProjectionEpoch(this.projectionDb(), ctx)
@@ -1514,6 +1702,7 @@ export class JSONLConversationHistory implements ConversationHistory {
       // it must not resurrect a deliberately cleared session on restart.
       await fs.promises.mkdir(path.dirname(this.migratedPath(ctx)), { recursive: true })
       await fs.promises.writeFile(this.migratedPath(ctx), 'cleared')
+      await clearJSONLVisual(this.dataPath, retired)
     })
     const cached = this.states.get(key)
     if (cached) this.cachedBytes -= cached.cacheBytes
@@ -1540,17 +1729,22 @@ export class JSONLConversationHistory implements ConversationHistory {
 
   async deleteMessagesAfterId(dbId: number, sessionId: string, tenantId: string): Promise<void> {
     const ctx: Ctx = { tenantId, sessionId }
-    await this.appendRow(ctx, {
-      uuid: crypto.randomUUID(),
-      parentUuid: null,
-      type: 'tombstone',
-      timestamp: new Date().toISOString(),
-      sessionId,
-      tenantId,
-      isSidechain: ctx.sessionId.startsWith('subagent-') || Boolean((ctx as Partial<AgentContext>).parentSessionId),
-      dbSeq: 0,
-      scope: 'truncate',
-      afterSeq: dbId,
+    this.filePath(ctx)
+    await this.enqueue(this.sessionKey(ctx), async () => {
+      const retired = await this.retireVisual(ctx)
+      await this.appendRowWithinLease(ctx, {
+        uuid: crypto.randomUUID(),
+        parentUuid: null,
+        type: 'tombstone',
+        timestamp: new Date().toISOString(),
+        sessionId,
+        tenantId,
+        isSidechain: ctx.sessionId.startsWith('subagent-') || Boolean((ctx as Partial<AgentContext>).parentSessionId),
+        dbSeq: 0,
+        scope: 'truncate',
+        afterSeq: dbId,
+      })
+      await clearJSONLVisual(this.dataPath, retired)
     })
     this.invalidate(ctx)
   }
@@ -1752,37 +1946,30 @@ export class JSONLConversationHistory implements ConversationHistory {
   private async readUsageTotals(ctx: Ctx, conversationId?: string): Promise<{
     sessionUsage: Record<string, number>; turnUsage: Record<string, number>
   }> {
-    const sessionKey = this.sessionKey(ctx), sessionCacheKey = `${sessionKey}\0session`
-    const turnCacheKey = `${sessionKey}\0turn:${conversationId}`
-    const revision = await this.usageRevision(ctx)
-    const cachedSession = this.usageCache.get(sessionCacheKey), cachedTurn = this.usageCache.get(turnCacheKey)
-    if (revision !== undefined && cachedSession?.revision === revision
-      && (conversationId === undefined || cachedTurn?.revision === revision)) {
-      this.usageCache.delete(sessionCacheKey); this.usageCache.set(sessionCacheKey, cachedSession)
-      if (conversationId !== undefined && cachedTurn) {
-        this.usageCache.delete(turnCacheKey); this.usageCache.set(turnCacheKey, cachedTurn)
-      }
-      return { sessionUsage: { ...cachedSession.usage }, turnUsage: cachedTurn ? { ...cachedTurn.usage } : emptyBillingUsage() }
+    const key = this.sessionKey(ctx), file = this.filePath(ctx)
+    let revision = await this.usageRevision(ctx)
+    if (revision === undefined) {
+      await this.migrateFromSqlite(ctx)
+      revision = await this.usageRevision(ctx)
+      if (revision === undefined) return { sessionUsage: emptyBillingUsage(), turnUsage: emptyBillingUsage() }
     }
-    const usage = emptyBillingUsage(), turnUsage = emptyBillingUsage()
-    // Billing comes from every retained provider call, including rows covered
-    // by summaries. Do not load the full transcript or count content estimates
-    // as provider usage. Tombstones and edits use the same archive fold rules.
-    await this.scanArchive(ctx, { limit: 0 }, message => {
-      addMessageUsage(usage, message)
-      if (conversationId !== undefined && (message as Message & { conversationId?: string }).conversationId === conversationId) addMessageUsage(turnUsage, message)
-    }, true)
-    const latestRevision = await this.usageRevision(ctx)
-    if (revision !== undefined && revision === latestRevision) {
-      this.usageCache.delete(sessionCacheKey)
-      this.usageCache.set(sessionCacheKey, { sessionKey, revision, usage: { ...usage } })
-      if (conversationId !== undefined) {
-        this.usageCache.delete(turnCacheKey)
-        this.usageCache.set(turnCacheKey, { sessionKey, conversationId, revision, usage: { ...turnUsage } })
-      }
-      while (this.usageCache.size > this.maxCachedSessions) this.usageCache.delete(this.usageCache.keys().next().value!)
+    let totals = this.usageCache.get(key)
+    if (totals?.revision !== revision) {
+      const fold = new BillingFold()
+      const input = fs.createReadStream(file, { encoding: 'utf8' })
+      const lines = createInterface({ input, crlfDelay: Infinity })
+      try {
+        for await (const line of lines) {
+          const row = scopedJsonlRow(line, ctx)
+          if (row) fold.accept(row)
+        }
+      } finally { lines.close(); input.destroy() }
+      if (revision !== await this.usageRevision(ctx)) throw new Error('History changed while reading billing totals')
+      totals = { revision, ...fold.totals() }
+      this.cacheBilling(key, revision, totals)
     }
-    return { sessionUsage: usage, turnUsage }
+    const turn = conversationId === undefined ? undefined : totals.turns.get(conversationId)
+    return { sessionUsage: { ...totals.session }, turnUsage: turn ? { ...turn } : emptyBillingUsage() }
   }
 
   async compress(
@@ -1792,7 +1979,7 @@ export class JSONLConversationHistory implements ConversationHistory {
   ): Promise<{ preTokens: number; postTokens: number }> {
     return withSessionHistoryCompression(ctx, async signal => {
     ctx = { ...ctx, signal }
-    const prepared = await withHistoryLock(ctx.tenantId, async () => {
+    const prepared = await withSessionHistoryLock(ctx.tenantId, ctx.sessionId, async () => {
       assertCompressionContext(ctx)
       const state = await this.loadSession(ctx)
       const all = structuredClone(state.messages)
@@ -1823,7 +2010,7 @@ export class JSONLConversationHistory implements ConversationHistory {
       : undefined
     const digestText = precomputed ?? await awaitCompressionSummary(() => summarizeFn(maintenanceSummaryEvidence(prepared.older, maintenance), { systemMessages: prepared.systemMessages }), ctx.signal)
     const { summary, visualEvidence } = withVisualEvidence(digestText, prepared.older)
-    return withHistoryLock(ctx.tenantId, async () => {
+    return withSessionHistoryLock(ctx.tenantId, ctx.sessionId, async () => {
       assertCompressionContext(ctx)
       const postTokens = estimateModelHistoryTokens([{ role: 'system', content: `【历史上下文摘要】${summary}` }, ...prepared.recent])
       await this.appendRow(ctx, {

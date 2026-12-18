@@ -242,15 +242,22 @@ export function parseOutputTokenLimitError(error: unknown, sentLimit?: number): 
 export function anthropicUsage(value: unknown, previous?: RequestAttemptUsage): RequestAttemptUsage | undefined {
   if (!value || typeof value !== 'object') return previous
   const u = value as Record<string, unknown>
-  const n = (x: unknown) => typeof x === 'number' && Number.isFinite(x) ? x : undefined
+  const n = (x: unknown) => typeof x === 'number' && Number.isFinite(x) && x >= 0 ? x : undefined
   const input = n(u.input_tokens)
   const cacheHitTokens = n(u.cache_read_input_tokens) ?? previous?.cacheHitTokens
-  const cacheMissTokens = n(u.cache_creation_input_tokens) ?? previous?.cacheMissTokens
+  const cacheWriteTokens = n(u.cache_creation_input_tokens) ?? previous?.cacheWriteTokens
+  const hasCacheCounters = cacheHitTokens !== undefined || cacheWriteTokens !== undefined
+  const cacheMissTokens = input !== undefined && hasCacheCounters
+    ? input + (cacheWriteTokens ?? 0)
+    : input === undefined ? previous?.cacheMissTokens : undefined
   return {
     // Anthropic input_tokens excludes its cache read/creation tokens, unlike OpenAI prompt_tokens.
-    promptTokens: input !== undefined ? input + (cacheHitTokens ?? 0) + (cacheMissTokens ?? 0) : previous?.promptTokens ?? 0,
+    // Uncached input (cacheMissTokens) covers both ordinary input_tokens and cache_creation_input_tokens.
+    promptTokens: input !== undefined ? input + (cacheHitTokens ?? 0) + (cacheWriteTokens ?? 0) : previous?.promptTokens ?? 0,
     completionTokens: n(u.output_tokens) ?? previous?.completionTokens ?? 0,
-    ...(cacheHitTokens !== undefined ? {cacheHitTokens} : {}), ...(cacheMissTokens !== undefined ? {cacheMissTokens, cacheWriteTokens: cacheMissTokens} : {}),
+    ...(cacheHitTokens !== undefined ? { cacheHitTokens } : {}),
+    ...(cacheWriteTokens !== undefined ? { cacheWriteTokens } : {}),
+    ...(cacheMissTokens !== undefined ? { cacheMissTokens } : {}),
   }
 }
 
@@ -280,11 +287,18 @@ export function anthropicUsageSnapshot(value: unknown, previous?: AnthropicUsage
 export function anthropicUsageFromSnapshot(snapshot: AnthropicUsageSnapshot | undefined): RequestAttemptUsage | undefined {
   if (!snapshot) return undefined
   const cacheHitTokens = snapshot.cache_read_input_tokens
-  const cacheMissTokens = snapshot.cache_creation_input_tokens
+  const cacheWriteTokens = snapshot.cache_creation_input_tokens
+  const hasCacheCounters = cacheHitTokens !== undefined || cacheWriteTokens !== undefined
+  // Uncached input includes both ordinary input_tokens and cache_creation_input_tokens;
+  // keep cacheWriteTokens separate for write-specific billing and diagnostics.
+  const cacheMissTokens = snapshot.input_tokens !== undefined && hasCacheCounters
+    ? snapshot.input_tokens + (cacheWriteTokens ?? 0)
+    : undefined
   return {
-    promptTokens: (snapshot.input_tokens ?? 0) + (cacheHitTokens ?? 0) + (cacheMissTokens ?? 0),
+    promptTokens: (snapshot.input_tokens ?? 0) + (cacheHitTokens ?? 0) + (cacheWriteTokens ?? 0),
     completionTokens: snapshot.output_tokens ?? 0,
     ...(cacheHitTokens !== undefined ? { cacheHitTokens } : {}),
-    ...(cacheMissTokens !== undefined ? { cacheMissTokens, cacheWriteTokens: cacheMissTokens } : {}),
+    ...(cacheWriteTokens !== undefined ? { cacheWriteTokens } : {}),
+    ...(cacheMissTokens !== undefined ? { cacheMissTokens } : {}),
     ...(snapshot.input_tokens === undefined || snapshot.output_tokens === undefined ? { unknown: true } : {}) }
 }

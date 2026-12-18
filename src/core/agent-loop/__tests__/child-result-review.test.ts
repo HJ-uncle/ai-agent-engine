@@ -8,15 +8,23 @@ vi.mock('../../subagent/dependency-hooks.js', () => ({
   readHookSnapshot: async () => ({ revision: 0, hooks: [], hasHooks: false, activeHookCount: 0, managedRunIds: [], suppressedRunIds: [] }),
   takeDependencyWait: () => false,
 }))
+import { createClient } from '@libsql/client'
+import { afterAll } from 'vitest'
 import { ReActStrategy } from '../react.js'
 
+let db: ReturnType<typeof createClient>
+beforeEach(() => {
+  db?.close()
+  db = createClient({ url: ':memory:' })
+})
+afterAll(() => db.close())
 const fixture = vi.hoisted(() => ({ rows: vi.fn(), wait: vi.fn(), assert: vi.fn(), binding: {
   kind: 'root', tenantId: 'tenant', sessionId: 'parent', rootRunId: 'root', turnId: 'turn',
 } }))
 vi.mock('../../collaboration/execution-owner.js', async importOriginal => ({
   ...await importOriginal<typeof import('../../collaboration/execution-owner.js')>(),
   assertOwnedDispatch: vi.fn(),
-  serviceForOwner: () => ({ db: {}, producerForExecution: () => ({}), collaboration: {
+  serviceForOwner: () => ({ db, producerForExecution: () => ({}), collaboration: {
     executionBinding: () => fixture.binding, store: { assertProducer: fixture.assert, executionInvocations: fixture.rows },
   } }),
 }))
@@ -151,7 +159,7 @@ describe('parent child-result review', () => {
         requests.push([...history])
         yield { done: true, content: requests.length === 1 ? '任务已安排。' : '已验收子代理结果，乘积为 667。', promptTokens: 100, completionTokens: 10 }
       } } as unknown as LLMAdapter
-    for await (const _frame of new ReActStrategy(llm, { maxIterations: 4 }).run('委派计算并汇总。', ctx)) { /* consume */ }
+    for await (const _frame of new ReActStrategy(llm, { maxIterations: 4 }).run('委派计算并汇总。', ctx)) { expect(_frame).not.toContain('[Error:') }
     expect(requests).toHaveLength(2)
     expect(requests[1].some(message => String(message.content).includes('667'))).toBe(true)
     expect(messages.filter(message => message.usage)).toHaveLength(2)

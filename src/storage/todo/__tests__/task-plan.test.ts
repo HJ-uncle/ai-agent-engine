@@ -4,7 +4,8 @@ import os from 'node:os'
 import path from 'node:path'
 import { pino } from 'pino'
 import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest'
-import type { AgentContext } from '../../../core/agent-context/types.js'
+import type { AgentContext, ToolResult } from '../../../core/agent-context/types.js'
+import { executeToolBatch } from '../../../core/agent-loop/tool-batch.js'
 import { ToolRegistry } from '../../../core/tool-registry/index.js'
 import { SQLiteConversationHistory } from '../../conversation/history.js'
 import { closeDb, getDb, initDb } from '../../sqlite/db.js'
@@ -37,6 +38,8 @@ function connect(): LocalSqliteProcessClient {
 }
 beforeAll(async () => {
   fixture = fs.mkdtempSync(path.join(os.tmpdir(), 'aether-task-plan-'))
+  // Reopen coverage requires a file even when the host defaults to memory mode.
+  vi.stubEnv('AETHER_SQLITE_MODE', undefined)
   vi.stubEnv('DATA_DIR', path.join(fixture, 'agent.db'))
   closeDb()
   connect()
@@ -59,6 +62,49 @@ afterAll(async () => {
 })
 
 describe('built-in plan persistence', () => {
+  it.each(['success', 'explicit', 'concurrent', 'failed'] as const)('guards chained replacements across a %s operation', async scenario => {
+    const ctx = context()
+    const plan = [{ step: 'write', status: 'in_progress' }]
+    const calls = [
+      { id: 'start', name: 'plan_update', args: { plan } },
+      { id: 'write', name: 'write_file', args: {} },
+      { id: 'finish', name: 'plan_update', args: { plan: [{ step: 'write', status: 'completed' }], ...(scenario === 'explicit' ? { expectedRevision: 0 } : {}) } },
+    ]
+    const execute = vi.fn(async (name: string, args: Record<string, unknown>): Promise<ToolResult> => {
+      if (name === 'plan_update') return planTool.execute(args, ctx)
+      if (scenario === 'concurrent') await store.updatePlan(tenant, session, { plan, explanation: 'external', expectedRevision: 1 })
+      return { success: scenario !== 'failed', output: scenario }
+    })
+    ctx.tools = { execute, has: () => true } as unknown as AgentContext['tools']
+    const batch = await executeToolBatch(calls.map(call => ({ call, messageId: call.id })), ctx, undefined, undefined, undefined, 0)
+    const saved = await store.getPlan(tenant, session)
+    expect(execute.mock.calls.filter(([name]) => name === 'write_file')).toHaveLength(1)
+    expect(saved.plan[0].status).toBe(scenario === 'success' ? 'completed' : 'in_progress')
+    if (scenario === 'success') expect(batch.results[2].metadata?.planRevision).toBe(2)
+    else if (scenario === 'failed') expect(batch.results[2].metadata?.code).toBe('PLAN_COMPLETION_UNVERIFIED')
+    else expect(batch.results[2].metadata?.code).toBe('PLAN_REVISION_CONFLICT')
+    if (scenario === 'concurrent') expect(saved.explanation).toBe('external')
+  })
+
+  it('refreshes a revision conflict within the same session without replaying the replacement', async () => {
+    const before = await store.updatePlan(tenant, session, { plan: steps })
+    const newer = await store.updatePlan(tenant, session, { plan: before.plan, explanation: 'another writer' })
+    const read = vi.spyOn(TodoStore.prototype, 'getPlan')
+    const write = vi.spyOn(TodoStore.prototype, 'updatePlan')
+    try {
+      const rejected = await planTool.execute({ plan: [], expectedRevision: before.revision }, context())
+      expect(rejected).toMatchObject({ success: false, metadata: { code: 'PLAN_REVISION_CONFLICT' } })
+      expect(JSON.parse(rejected.output).savedPlan).toEqual(newer)
+      expect(read).toHaveBeenCalledWith(tenant, session)
+      expect(write).toHaveBeenCalledTimes(1)
+      read.mockRejectedValueOnce(new Error('snapshot unavailable'))
+      const failedRead = await planTool.execute({ plan: [], expectedRevision: before.revision }, context())
+      expect(JSON.parse(failedRead.output)).toMatchObject({ snapshotStatus: 'unavailable' })
+      expect(JSON.parse(failedRead.output)).not.toHaveProperty('savedPlan')
+      expect(await store.getPlan(tenant, session)).toEqual(newer)
+    } finally { read.mockRestore(); write.mockRestore() }
+  })
+
   it('writes one ordered plan, maps completed into the existing Todo contract and preserves explanation', async () => {
     const result = await store.updatePlan(tenant, session, { plan: steps, explanation: '已确认范围' })
     expect(result.revision).toBe(1)

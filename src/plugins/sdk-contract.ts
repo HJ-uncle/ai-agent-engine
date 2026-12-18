@@ -45,7 +45,7 @@ type AetherPluginAIContentPart =
 type AetherPluginAIMessage = {role:'user'|'assistant';content:string|AetherPluginAIContentPart[]};
 interface AetherPluginAIInput {
  modelId:string; prompt?:string; messages?:AetherPluginAIMessage[]; systemPrompt?:string; maxTokens?:number;
- thinking?:boolean; reasoningEffort?:'low'|'medium'|'high'; temperature?:number; responseFormat?:'text'|'json';
+ thinking?:boolean; reasoningEffort?:string; temperature?:number; responseFormat?:'text'|'json';
 }
 interface AetherPluginAIResult {
  text:string; model:string; usage:{inputTokens?:number;outputTokens?:number};
@@ -59,7 +59,7 @@ interface AetherPluginAgentTool {
  enabled:boolean; available:boolean; reason?:string;
 }
 interface AetherPluginAgentInput extends AetherPluginAgentConfiguration {
- modelId:string; task:string; description?:string; resumeRunId?:string; thinking?:boolean; reasoningEffort?:'low'|'medium'|'high'; temperature?:number; maxTokens?:number;
+ modelId:string; task:string; description?:string; resumeRunId?:string; thinking?:boolean; reasoningEffort?:string; temperature?:number; maxTokens?:number;
 }
 type AetherPluginStreamEvent<R=unknown> =
  | {type:'started';runId?:string;childSessionId?:string;model?:string}

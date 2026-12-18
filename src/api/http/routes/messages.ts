@@ -7,7 +7,7 @@ import { createAdapterFromResolved, resolveModelConfig } from '../../../core/llm
 import type { ApiFormat } from '../../../core/llm-adapter/protocol.js'
 import { createRequestLogger } from '../../../observability/index.js'
 import { buildSkillsSystemPrompt } from '../../../skills/index.js'
-import { buildOfficeExecutionPrompt } from '../../../core/office-prompt.js'
+import { buildOfficeExecutionPrompt, needsOfficeHistory } from '../../../core/office-prompt.js'
 import type { ToolProfile } from '../../../tools/tool-profile.js'
 import { getRequestToolProfile } from '../tool-profile.js'
 import { createToolRegistry } from '../../../tools/registry-factory.js'
@@ -27,13 +27,24 @@ import { CODE_AGENT_EXECUTION_PROMPT } from '../../../core/code-agent-prompt.js'
 import { buildMemoryRequestContext, MEMORY_REFERENCE_GUIDANCE } from '../../../core/memory-request-context.js'
 import { createMemoryUsageObserver } from '../../../middleware/memory/usage.js'
 import { workspaceManager } from '../../../workspace/index.js'
+import {
+  isDisableReasoningEffort,
+  normalizeReasoningEffort,
+  REASONING_EFFORT_MAX_LENGTH,
+  REASONING_EFFORT_PATTERN,
+} from '../../../core/model-capabilities/overrides.js'
+
+const ThinkingModeSchema = z.union([
+  z.boolean(),
+  z.string().trim().min(1).max(REASONING_EFFORT_MAX_LENGTH).regex(REASONING_EFFORT_PATTERN),
+])
 
 // ── Validation Schemas ──────────────────────────────────────────────────────
 const UpdateMessageSchema = z.object({
   content: z.string().min(1, '内容不能为空'),
   systemPrompt: z.string().optional(),
   maxAskUserCount: z.number().optional(),
-  thinkingMode: z.boolean().optional(),
+  thinkingMode: ThinkingModeSchema.optional(),
   memoryScope: z.enum(['off', 'global', 'session']).optional(),
   metadata: z.any().optional(),
   workspaceRoot: z.string().optional(),
@@ -43,7 +54,7 @@ const UpdateMessageSchema = z.object({
 const RegenerateSchema = z.object({
   systemPrompt: z.string().optional(),
   maxAskUserCount: z.number().optional(),
-  thinkingMode: z.boolean().optional(),
+  thinkingMode: ThinkingModeSchema.optional(),
   memoryScope: z.enum(['off', 'global', 'session']).optional(),
   metadata: z.any().optional(),
   workspaceRoot: z.string().optional(),
@@ -134,7 +145,7 @@ export async function messagesRoutes(fastify: FastifyInstance) {
     reply: any,
     maxAskUserCount: number | undefined,
     newMessageContent?: string,
-    thinkingMode?: boolean,
+    thinkingMode?: boolean | string,
     effectiveModel?: string,
     metadata?: any,
     toolProfile: ToolProfile = 'general',
@@ -253,7 +264,18 @@ export async function messagesRoutes(fastify: FastifyInstance) {
       modelApiFormat = modelInfo.apiFormat
     }
 
-    if (thinkingMode && whitelistInfo && whitelistInfo.thinkingMode) {
+    const normalizedEffort = typeof thinkingMode === 'string'
+      ? normalizeReasoningEffort(thinkingMode)
+      : undefined
+    const explicitDisableEffort = normalizedEffort !== undefined && isDisableReasoningEffort(normalizedEffort)
+    const requestedEffort = normalizedEffort && !explicitDisableEffort ? normalizedEffort : undefined
+    const thinkingEnabled = thinkingMode === false || explicitDisableEffort
+      ? false
+      : thinkingMode === true || requestedEffort !== undefined
+        ? true
+        : undefined
+
+    if (thinkingEnabled === true && whitelistInfo && whitelistInfo.thinkingMode) {
       finalThinkingConfig = whitelistInfo.thinkingConfig
       finalResponseThinkingField = whitelistInfo.responseThinkingField
     }
@@ -261,9 +283,11 @@ export async function messagesRoutes(fastify: FastifyInstance) {
     // Legacy edit/regenerate requests use the same persisted memory boundary as
     // /chat. Regeneration keeps the original user message rather than appending
     // a new one, but still needs that message as the scoped retrieval query.
+    const officeHistory = newMessageContent === undefined || needsOfficeHistory(newMessageContent)
+      ? await history.getHistory(ctx) : undefined
     let memoryQuery = newMessageContent
-    if (effectiveMemoryScopes.length > 0 && memoryQuery === undefined) {
-      const lastUser = [...await history.getHistory(ctx)].reverse().find(message => message.role === 'user')
+    if (effectiveMemoryScopes.length > 0 && memoryQuery === undefined && officeHistory) {
+      const lastUser = [...officeHistory].reverse().find(message => message.role === 'user')
       const content = lastUser ? modelMessageContent(lastUser) : undefined
       memoryQuery = typeof content === 'string' ? content : Array.isArray(content)
         ? content.filter(part => part.type === 'text' && typeof part.text === 'string').map(part => part.text).join('\n') : undefined
@@ -279,7 +303,9 @@ export async function messagesRoutes(fastify: FastifyInstance) {
       }, { sessionId, scopes: effectiveMemoryScopes })
     }
 
-    const officeExecutionPrompt = buildOfficeExecutionPrompt(toolProfile, registry, externalSkills)
+    const officeExecutionPrompt = buildOfficeExecutionPrompt(toolProfile, registry, externalSkills, {
+      text: newMessageContent ?? '', attachments: metadata?.attachments, history: officeHistory,
+    })
     const codeExecutionPrompt = toolProfile === 'code' ? `\n\n${CODE_AGENT_EXECUTION_PROMPT}` : ''
     const pureSystemPromptForMessages = finalSystemPrompt + '\n\n' + MEMORY_REFERENCE_GUIDANCE + codeExecutionPrompt + officeExecutionPrompt + `
 ---
@@ -335,9 +361,22 @@ export async function messagesRoutes(fastify: FastifyInstance) {
       try {
         ctx.resolvedModel = await resolveModelConfig({ tenantId, model: effectiveModel, overrides: {
           apiKey: modelApiKey, baseUrl: modelBaseUrl, provider: modelProvider, apiFormat: modelApiFormat,
-          thinkingEnabled: thinkingMode, thinkingConfig: finalThinkingConfig,
+          thinkingEnabled, reasoningEffort: requestedEffort, thinkingConfig: finalThinkingConfig,
           responseThinkingField: finalResponseThinkingField,
         } })
+        const defaultModelEffort = normalizeReasoningEffort(ctx.resolvedModel.capabilities.defaultReasoningEffort)
+        const defaultModelEffortDisabled = defaultModelEffort !== undefined && isDisableReasoningEffort(defaultModelEffort)
+        const effectiveThinkingEnabled =
+          thinkingEnabled === false || (thinkingEnabled === undefined && defaultModelEffortDisabled)
+            ? false
+            : thinkingEnabled
+        const effectiveReasoningEffort =
+          effectiveThinkingEnabled === false || !ctx.resolvedModel.capabilities.thinking
+            ? undefined
+            : requestedEffort
+              ?? (!defaultModelEffortDisabled ? defaultModelEffort : undefined)
+              ?? normalizeReasoningEffort(process.env.REASONING_EFFORT)
+              ?? ctx.resolvedModel.reasoningEffort
         const llm = createAdapterFromResolved(ctx.resolvedModel)
         const strategy = new ReActStrategy(llm, {
           systemPrompt: fullSystemPrompt || undefined,
@@ -349,8 +388,8 @@ export async function messagesRoutes(fastify: FastifyInstance) {
           unboundedCode: toolProfile === 'code',
           conversationId,
           promptBreakdown: { systemPromptTokens, systemToolsTokens, skillTokens, ragTokens, builtinToolsTokens, mcpToolsTokens },
-          thinkingEnabled: thinkingMode,
-          reasoningEffort: ctx.resolvedModel.reasoningEffort,
+          thinkingEnabled: effectiveThinkingEnabled,
+          reasoningEffort: effectiveReasoningEffort,
           thinkingConfig: finalThinkingConfig,
           responseThinkingField: finalResponseThinkingField,
           metadata: metadata,

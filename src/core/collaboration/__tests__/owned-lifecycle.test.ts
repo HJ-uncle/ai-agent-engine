@@ -80,6 +80,49 @@ describe('owned execution lifecycle', () => {
     expect(() => service.reserveChild(owner)).toThrow('revoked')
     expect((await db.execute('SELECT phase FROM collaboration_roots')).rows[0].phase).toBe('closed')
   })
+  it('retries only an exact uncommitted root and reconciles a lost second ACK', async () => {
+    const settle = roots.settleOwned.bind(roots)
+    const writes = vi.spyOn(roots, 'settleOwned').mockRejectedValueOnce(new Error('before transaction'))
+      .mockImplementationOnce(async (...args) => { await settle(...args); throw new Error('second ACK lost') })
+    const [a, b] = await Promise.all([roots.finishOwned(owner, { status: 'succeeded' }), roots.finishOwned(owner, { status: 'failed' })])
+    expect(a).toEqual(b)
+    expect(a.status).toBe('succeeded')
+    expect(writes).toHaveBeenCalledTimes(2)
+    expect((await roots.get(tenant, root.runId))?.version).toBe(a.version)
+  })
+
+  it('does not retry a root when the exact receipt cannot be read', async () => {
+    const writes = vi.spyOn(roots, 'settleOwned').mockRejectedValue(new Error('storage unavailable'))
+    const execute = db.execute.bind(db)
+    vi.spyOn(db, 'execute').mockImplementation(async (statement: import('@libsql/client').InStatement) => {
+      if (typeof statement !== 'string' && statement.sql.includes('SELECT r.seq,r.state,c.phase')) throw new Error('receipt unavailable')
+      return execute(statement)
+    })
+    await expect(roots.finishOwned(owner, { status: 'succeeded' })).rejects.toThrow('ROOT_SETTLEMENT_ACK_UNKNOWN')
+    expect(writes).toHaveBeenCalledTimes(1)
+    expect((await roots.get(tenant, root.runId))?.status).toBe('running')
+  })
+
+  it('acknowledges a child only after durable settlement and joins duplicate outcomes without another event', async () => {
+    const value = input('durable-child'); await seed(value)
+    const append = agents.appendHeader.bind(agents)
+    const keys: string[] = []
+    vi.spyOn(agents, 'appendHeader').mockImplementation(async (...args) => {
+      if (args[2] !== 'finished') return append(...args)
+      keys.push(args[4]!.finishRequestKey!)
+      if (keys.length === 1) throw new Error('before transaction')
+      await append(...args); throw new Error('ACK lost')
+    })
+    let durable: string | undefined
+    const child = await runner.run(value, parent, async ({ observer, snapshot }) => {
+      await Promise.all([observer.onOutcome({ status: 'succeeded', output: 'once' }), observer.onOutcome({ status: 'failed' })])
+      durable = (await agents.getRunHeader(tenant, snapshot.runId))?.status
+    })
+    expect(durable).toBe('succeeded')
+    expect(keys).toEqual([`terminal:${child.runId}`, `terminal:${child.runId}`])
+    expect((await agents.listEvents(tenant, child.runId)).filter(event => event.kind === 'finished')).toHaveLength(1)
+  })
+
   it('a second physical SQLite client cannot admit a child through the root terminal transaction', async () => {
     const other = new LocalSqliteProcessClient({ url: 'file:' + path.join(dir, 'agent.db').replaceAll('\\', '/') })
     try {
@@ -132,7 +175,10 @@ describe('owned execution lifecycle', () => {
     expect((await parking).status).toBe('cancelled')
     expect((await stopping).status).toBe('cancelled')
     expect((await roots.get(tenant, root.runId))?.status).toBe('cancelled')
-    await expect(roots.answer(tenant, root.sessionId, root.runId, pending.requestId, pending.toolCallId, pending.toolName, 'A')).rejects.toThrow('no longer waiting')
+    // A cancelled pending batch is recoverable, but cannot resume until this owner is released.
+    await expect(roots.answer(tenant, root.sessionId, root.runId, pending.requestId, pending.toolCallId, pending.toolName, 'A'))
+      .rejects.toMatchObject({ message: 'CONTINUATION_OWNER_NOT_DRAINED', statusCode: 409 })
+    expect((await roots.get(tenant, root.runId))?.status).toBe('cancelled')
     expect(service.record(owner).phase).toBe('closed')
   })
   it('joins a held root admission/open ACK during shutdown and never issues a dispatchable late owner', async () => {

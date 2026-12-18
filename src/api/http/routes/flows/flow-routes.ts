@@ -22,6 +22,8 @@ import type { AuthContext } from '../../../../auth/types.js'
 const activeFlows = new Map<string, { bus: FlowEventBus; abortController: AbortController; tenantId: string }>()
 const getTenantId = (request: FastifyRequest) => (request as FastifyRequest & { authContext?: AuthContext }).authContext?.tenantId ?? 'default'
 
+export function hasActiveFlows(): boolean { return activeFlows.size > 0 }
+
 export async function flowRoutes(fastify: FastifyInstance): Promise<void> {
   // ── POST /flows/run ────────────────────────────────────────────────
   fastify.post<{ Body: RunFlowOptions }>('/flows/run', {

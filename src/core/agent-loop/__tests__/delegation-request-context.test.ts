@@ -63,8 +63,8 @@ describe('delegation decisions at the shared ReAct request boundary', () => {
     expect(context).toContain(header)
     expect(context).toContain(start)
     expect(context).toContain('builtinRole=research')
-    expect(context).toContain('description 不含路径')
-    expect(context).toContain('这些完整信息留在 task')
+    expect(context).toContain('并行收益超过上下文与协调成本')
+    expect(context).not.toContain('先分派独立模块')
     expect(context).toContain('无需常规查询 subagent_directory')
     expect(context).not.toContain('先用 subagent_directory 查可复用实例')
     const trackedContext = buildDelegationRequestContext({ list: f.tools.listForRequest }, [

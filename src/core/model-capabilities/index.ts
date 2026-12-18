@@ -60,8 +60,10 @@ export interface ModelCapabilities {
   maxOutputTokens?: number
   /** 模型默认采样温度（0–2）；未声明时沿用上游默认，显式 Agent 温度优先。 */
   defaultTemperature?: number
-  /** 模型默认推理强度（low | medium | high）；显式请求档位优先，关闭 thinking 时忽略。 */
-  defaultReasoningEffort?: 'low' | 'medium' | 'high'
+  /** 模型默认推理强度（如 low / medium / high / xhigh 或自定义档位）；显式请求档位优先，关闭 thinking 时忽略。 */
+  defaultReasoningEffort?: string
+  /** 模型可选推理档位列表（如 Codex 导入的 supported_reasoning_levels 或用户扩展档位）。 */
+  supportedReasoningEfforts?: string[]
   /** 透传给对话协议请求体的额外自定义 JSON 参数（受保留字段和体积白名单校验）。 */
   extraParams?: Record<string, unknown>
 }
@@ -105,13 +107,18 @@ const DEFAULT_RULES: CapabilityRule[] = [
   // ── OpenAI 系列 ─────────────────────────────────────────────────────────
   {
     id: 'openai:gpt-4o',
-    match: { model: [/gpt-4o/i, /gpt-4-turbo/i, /gpt-4v/i, /gpt-4-vision/i, /gpt-5/i, /gpt-6/i, /o1/i, /o3/i, /o4/i] },
+    match: { model: [/gpt-4o/i, /gpt-4-turbo/i, /gpt-4v/i, /gpt-4-vision/i, /gpt-5/i, /gpt-6/i, /codex/i, /o1/i, /o3/i, /o4/i] },
     caps: { vision: true, toolCalling: true, jsonMode: true, parallelTools: true, streamUsage: true, caching: true, contextWindow: 128_000 },
   },
   {
     id: 'openai:o-series-thinking',
     match: { model: [/^o1/i, /^o3/i, /^o4/i] },
     caps: { thinking: true, contextWindow: 200_000 },
+  },
+  {
+    id: 'openai:gpt5-codex-thinking',
+    match: { model: [/(?:^|[\/_-])gpt-5(?:[.\-]|$)/i, /(?:^|[\/_-])gpt-6(?:[.\-]|$)/i, /(?:^|[\/_-])codex(?:[.\-]|$)/i, /-codex(?:[.\-]|$)/i] },
+    caps: { thinking: true },
   },
   {
     id: 'openai:gpt-3.5',

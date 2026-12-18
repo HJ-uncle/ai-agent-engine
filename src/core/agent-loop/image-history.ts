@@ -5,6 +5,7 @@ import { chooseImages, admitHistory, type Candidate } from './image-budget.js'
 import type { VisualContext } from './visual-context.js'
 import type { Message } from '../agent-context/types.js'
 import { browserSnapshotImageText } from '../utils/browser-output.js'
+import { attachmentOrdinals } from './visual-receipt.js'
 import { modelMessageContent } from '../utils/model-context.js'
 import {
   imageDimensions,
@@ -260,6 +261,8 @@ export function projectHistoricalImages(
   options?: ProjectHistoricalImagesOptions,
 ): HistoricalImageProjection {
   const visual = options?.visual
+  const rejected = visual?.restoredRejections()
+  if (rejected?.size) options = { ...options, forceUnloadMessageIds: new Set([...options?.forceUnloadMessageIds ?? [], ...rejected]) }
   visual?.beginProjection(options?.retentionWindow)
   const candidates: Array<{ id: string; url: string; index: number }> = []
   let lastAssistantIndex = -1
@@ -381,6 +384,7 @@ export function projectHistoricalImages(
       let ordinal = 0, replaced = false
       const files = message.metadata?.initialVisionImages
       const kept: unknown[] = []
+      const ordinals: number[] = []
       const parts = (modelMessageContent(message) as any[]).map(part => {
         if (!inlineImageIdentity(part)) return part
         const n = ordinal++
@@ -389,6 +393,7 @@ export function projectHistoricalImages(
         if (decision === 'live') {
           visual?.project(visual.initialId(message.id, n), 'live', base64PayloadLength(item.url))
           kept.push(files?.[n])
+          ordinals.push(n)
           return part
         }
         replaced = changed = true
@@ -402,7 +407,7 @@ export function projectHistoricalImages(
       })
       if (!replaced) return message
       const next: Message = { ...message, content: parts }
-      if (files) next.metadata = { ...message.metadata, initialVisionImages: kept }
+      if (files) next.metadata = { ...message.metadata, initialVisionImages: kept, [attachmentOrdinals]: ordinals }
       delete next.modelInputContent
       return next
     }
@@ -474,6 +479,7 @@ export function projectHistoricalImages(
             type: 'text',
             text: rejectedBy413
               ? `[Inline image pixels unloaded after HTTP 413 payload limit (mime=${identity.mime}, sha256=${identity.sha256}...). Original file remains intact.]`
+              : id && visual?.state(id) === 'loaded' ? '[Image delivery not confirmed. Do not infer details.]'
               : `[Historical image pixels unloaded from this request (mime=${identity.mime}, sha256=${identity.sha256}...). Reuse established observations. Reinspect only for missing details, changes or explicit verification.]`,
           }
         })

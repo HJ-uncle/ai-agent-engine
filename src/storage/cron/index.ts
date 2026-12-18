@@ -3,14 +3,15 @@ import { getDb } from '../sqlite/db.js'
 import { withCronWrite } from './runs.js'
 import { throwIfAborted } from '../../core/utils/abort.js'
 import { CronValidationError, localCronTimeZone, normalizeCronConfiguration, nextOccurrence, type CronConfigurationV2 } from '../../scheduler/cron-schedule.js'
+import { isValidReasoningEffort } from '../../core/model-capabilities/overrides.js'
 
 export const DEFAULT_CRON_TIMEOUT_SECONDS = 0
 export function validCronTimeoutSeconds(value: unknown): value is number | null | undefined {
   return value == null || (typeof value === 'number' && Number.isSafeInteger(value) && value >= 0)
 }
-export type CronThinkingMode = boolean | 'low' | 'medium' | 'high' | null
+export type CronThinkingMode = boolean | string | null
 export function validCronThinkingMode(value: unknown): value is CronThinkingMode | undefined {
-  return value === undefined || value === null || typeof value === 'boolean' || value === 'low' || value === 'medium' || value === 'high'
+  return value === undefined || value === null || typeof value === 'boolean' || isValidReasoningEffort(value)
 }
 export interface CronJob {
   id: string; tenantId: string; name: string; description?: string

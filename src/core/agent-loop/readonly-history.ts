@@ -2,6 +2,7 @@ import { createHash } from 'node:crypto'
 import type { Message, ToolCall, ToolExecutionMode } from '../agent-context/types.js'
 import { isTaskPlanControl } from '../task-plan/control.js'
 import { modelMessageContent } from '../utils/model-context.js'
+import { estimateTokens } from '../utils/tokens.js'
 import { waitingOnActiveWork } from './tool-progress.js'
 
 export interface ReadonlyHistoryProjection {
@@ -34,7 +35,7 @@ function carriesImagePayload(output: string): boolean {
 /** Counts and static bookkeeping cannot turn untrusted tool data into system instructions. */
 export function readonlyHistoryNotice(collapsedPairs: number): string | undefined {
   return collapsedPairs > 0
-    ? `Request context bookkeeping: ${collapsedPairs} later redundant successful read-only call/result pairs were omitted from this request only. The earliest identical observation for each repeated query remains in place to preserve conversation history. The full transcript remains stored and searchable. Changed observations and all user instructions were retained. This notice does not change the task or grant permissions.`
+    ? `Request context bookkeeping: ${collapsedPairs} later redundant successful read-only call/result pairs omitted only here. Earlier identical observations retained; full history searchable.`
     : undefined
 }
 
@@ -43,9 +44,22 @@ export function readonlyHistoryNotice(collapsedPairs: number): string | undefine
  * can act on correction advice. Project only proven redundant complete exchanges;
  * durable history, audit, replay and each actual execution stay untouched.
  */
-export function projectReadonlyHistory(messages: Message[], executionMode: (call: Query) => ToolExecutionMode | undefined): ReadonlyHistoryProjection {
+export function projectReadonlyHistory(messages: Message[], executionMode: (call: Query) => ToolExecutionMode | undefined, recoveryAvailable = false): ReadonlyHistoryProjection {
+  const previews = new Map<number, Message>()
+  const ids = new Map<string, number>()
+  let completedBefore = 0
+  if (recoveryAvailable) {
+    for (const [i, message] of messages.entries()) {
+      if (message.id) ids.set(message.id, (ids.get(message.id) ?? 0) + 1)
+      const prior = messages[i - 1]
+      if (message.role === 'user' && prior?.role === 'assistant' && !prior.toolCall
+        && typeof prior.content === 'string' && prior.content.trim() && !prior.metadata?.error
+        && !message.metadata?.steer && !message.metadata?.synthetic) completedBefore = i
+    }
+  }
   const removed = new Set<number>()
-  const recent = new Map<string, { outcome: string; assistant: number; result: number }>()
+  // Compare existing immutable strings directly rather than serializing and hashing large results.
+  const recent = new Map<string, string>()
   let collapsedPairs = 0
   for (let index = 0; index < messages.length;) {
     const first = messages[index]
@@ -78,23 +92,38 @@ export function projectReadonlyHistory(messages: Message[], executionMode: (call
       const result = messages[resultAt], metadata = result.metadata
       const output = modelMessageContent(result)
       if (typeof output !== 'string' || carriesImagePayload(output) || metadata?.status !== 'succeeded' || metadata?.success !== true
-        || metadata?.error || metadata?.change || metadata?.outputTruncated || metadata?.__aetherMicroCompactArchive) return false
+        || metadata?.error !== undefined || metadata?.change || metadata?.outputTruncated || metadata?.__aetherMicroCompactArchive) return false
+      // Polls may advance cursors or job state even when the visible text repeats.
+      if (metadata.commandJob || call.name === 'task_status') return false
       return !waitingOnActiveWork(call, { success: true, status: 'succeeded', output, metadata })
     })
     if (!safeBatch || assistants.some(at => messages[at].toolCall?.thoughtSignature || messages[at].providerReasoning?.items?.length)) {
       recent.clear()
       continue
     }
+    if (index <= completedBefore) {
+      for (const at of assistants) {
+        const call = messages[at].toolCall!
+        const resultAt = resultsById.get(call.id)!
+        const result = messages[resultAt], id = result.id, output = result.content
+        if (!['read_file', 'grep', 'glob', 'list_files', 'codegraph'].includes(call.name)
+          || result.toolName !== call.name || !id?.trim() || ids.get(id) !== 1 || id.length > 256
+          || typeof output !== 'string' || output.length < 8192 || modelMessageContent(result) !== output) continue
+        const content = `[Past ${call.name}: ${output.length} chars; partial preview. Recover via search_history ${JSON.stringify({ messageId: id, contentOffset: 0 })}]\n`
+          + output.slice(0, 1024).replace(/[\uD800-\uDBFF]$/, '') + '\n[…]\n' + output.slice(-512).replace(/^[\uDC00-\uDFFF]/, '')
+        previews.set(resultAt, { ...result, content, modelInputContent: content, tokens: estimateTokens(content) })
+      }
+    }
     const observations = assistants.map(at => {
       const call = messages[at].toolCall!
       const resultAt = resultsById.get(call.id)!
       const result = messages[resultAt]
       return { at, resultAt, query: fingerprint({ name: call.name, args: canonical(call.args) }),
-        outcome: fingerprint({ status: result.metadata.status, error: result.metadata.error, output: modelMessageContent(result) }) }
+        outcome: modelMessageContent(result) as string }
     })
     const batchOutcomes = new Map<string, string>()
     const changed = observations.some(({ query, outcome }) => {
-      const previous = batchOutcomes.get(query) ?? recent.get(query)?.outcome
+      const previous = batchOutcomes.get(query) ?? recent.get(query)
       batchOutcomes.set(query, outcome)
       return previous !== undefined && previous !== outcome
     })
@@ -106,7 +135,7 @@ export function projectReadonlyHistory(messages: Message[], executionMode: (call
     }
     for (const { at, resultAt, query, outcome } of observations) {
       const previous = recent.get(query)
-      if (previous?.outcome === outcome) {
+      if (previous === outcome) {
         // Omit the newer duplicate instead of rewriting earlier history so the
         // prompt prefix stays byte-stable for KV cache reuse.
         removed.add(at)
@@ -118,10 +147,11 @@ export function projectReadonlyHistory(messages: Message[], executionMode: (call
         // Only the latest distinct outcome for this query is comparable.
         // v1 -> v2 -> v1 remains three meaningful observations.
         recent.delete(query)
-        recent.set(query, { outcome, assistant: at, result: resultAt })
+        recent.set(query, outcome)
       }
       if (recent.size > RECENT_QUERIES) recent.delete(recent.keys().next().value!)
     }
   }
-  return { messages: removed.size ? messages.filter((_message, index) => !removed.has(index)) : messages, collapsedPairs }
+  const projected = previews.size ? messages.map((message, i) => previews.get(i) ?? message) : messages
+  return { messages: removed.size ? projected.filter((_message, index) => !removed.has(index)) : projected, collapsedPairs }
 }

@@ -60,8 +60,8 @@ export interface DeepSeekAdapterOptions {
   vision?: boolean
   /** 自动给推理模型注入 reasoning_effort（默认 true） */
   autoThinking?: boolean
-  /** 思考力度：medium / high / max（默认 medium） */
-  thinkingEffort?: 'minimal' | 'low' | 'medium' | 'high' | 'max'
+  /** 思考力度：支持标准与扩展档位（默认 medium） */
+  thinkingEffort?: string
   /** 全局默认开启 JSON Mode（默认 false） */
   defaultJsonMode?: boolean
   /** stream 时附带 include_usage（默认 true） */
@@ -145,7 +145,7 @@ export class DeepSeekAdapter extends OpenAIAdapter {
       const baseThinking = (options?.thinkingConfig as Record<string, unknown> | null) ?? {}
       wrapped.thinkingConfig = {
         ...baseThinking,
-        reasoning_effort: (baseThinking as any).reasoning_effort ?? this.dsOptions.thinkingEffort,
+        reasoning_effort: (baseThinking as any).reasoning_effort ?? options?.reasoningEffort ?? this.dsOptions.thinkingEffort,
       }
     }
 

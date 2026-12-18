@@ -17,6 +17,8 @@ const transport = { toolProfile: 'general', runLifetime: 'durable', subagentProt
 beforeEach(async () => {
   await closeDb()
   fs.mkdirSync('.e2e-tmp', { recursive: true }); directory = fs.mkdtempSync(path.resolve('.e2e-tmp/root-continuation-'))
+  // Reconnect must reopen this fixture, not an inherited in-memory or associated store.
+  for (const key of ['AETHER_ASSOCIATED_DB', 'AETHER_SQLITE_MODE', 'AETHER_SQLITE_SCHEMA', 'AETHER_SQLITE_INSPECT_ONLY']) vi.stubEnv(key, undefined)
   vi.stubEnv('DATA_DIR', path.join(directory, 'fixture.db')); vi.stubEnv('AETHER_GLOBAL_DIR', path.join(directory, 'global')); vi.stubEnv('LOG_LEVEL', 'silent')
   db = getDb() as LocalSqliteProcessClient; await initDb(); roots = new RootRunStore(); await roots.initialize()
 })

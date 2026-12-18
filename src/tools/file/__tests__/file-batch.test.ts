@@ -282,6 +282,16 @@ describe('explicit write_file files batch', () => {
     expect(fs.readFileSync(old.path, 'utf8')).toBe('old')
   })
 
+  it('verifies exact bytes after a late error without repeating the write', async () => {
+    const writer = vi.spyOn(handlerRegistry.getHandler('late.txt'), 'write').mockImplementationOnce(async target => {
+      fs.writeFileSync(target, 'exact')
+      throw new Error('late failure')
+    })
+    const result = await writeFileTool.execute({ files: [{ path: 'late.txt', data: 'exact' }] }, ctx)
+    expect(writer).toHaveBeenCalledTimes(1)
+    expect(decode(result).files[0]).toMatchObject({ success: true, output: { verifiedAfterError: true, expectedHash: hashFileContent('exact') } })
+  })
+
   it('records a partial format failure instead of losing the changed file', async () => {
     const handler = handlerRegistry.getHandler('partial.txt')
     const original = handler.write.bind(handler)

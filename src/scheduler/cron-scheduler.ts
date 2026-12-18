@@ -1,3 +1,4 @@
+import { updateFrozen } from '../runtime/update-gate.js'
 import { CronStore } from '../storage/cron/index.js'
 import { CronRunStore, type CronAutomationRun } from '../storage/cron/runs.js'
 import { nextOccurrence } from './cron-schedule.js'
@@ -65,7 +66,9 @@ export class CronScheduler {
     void stopped.then(()=>{if(this.stopPromise===stopped)this.stopPromise=null},()=>undefined)
     return stopped
   }
+  hasActivity(): boolean { return !!this.tick || !!this.activeJobs.size || !!this.failures.length || this.stopping }
   async checkAndRun():Promise<void> {
+    if (updateFrozen()) return
     if(this.stopping)return this.stopPromise ?? Promise.resolve()
     if(this.tick)return this.tick
     const generation=this.generation

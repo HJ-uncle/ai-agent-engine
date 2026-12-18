@@ -664,20 +664,19 @@ export class AnthropicAdapter implements LLMAdapter {
       }
     }
 
-    const cacheHitTokens = response.usage.cache_read_input_tokens
-    const cacheMissTokens = response.usage.cache_creation_input_tokens
+    const usage = anthropicUsage(response.usage)
 
     return {
       content,
       reasoningContent: reasoningContent || undefined,
       toolCalls: toolCalls.length > 0 ? toolCalls : undefined,
-      promptTokens: anthropicUsage(response.usage)!.promptTokens,
-      completionTokens: response.usage.output_tokens,
+      promptTokens: usage?.promptTokens ?? 0,
+      completionTokens: usage?.completionTokens ?? response.usage.output_tokens,
       finishReason: response.stop_reason === 'tool_use' ? 'tool_calls' :
                     response.stop_reason === 'max_tokens' ? 'length' : 'stop',
       model: (response as any).model,
-      ...(cacheHitTokens != null ? { cacheHitTokens } : {}),
-      ...(cacheMissTokens != null ? { cacheMissTokens } : {}),
+      ...(usage?.cacheHitTokens !== undefined ? { cacheHitTokens: usage.cacheHitTokens } : {}),
+      ...(usage?.cacheMissTokens !== undefined ? { cacheMissTokens: usage.cacheMissTokens } : {}),
     }
   }
 

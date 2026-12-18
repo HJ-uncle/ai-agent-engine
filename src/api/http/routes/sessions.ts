@@ -5,7 +5,7 @@ import { resolveMainAgent } from '../../../core/builtin-agents.js'
 import { recommendedAgentTools } from '../../../core/agent-management.js'
 import { success, fail } from '../response.js'
 import { getSessionToolkits } from '../../../storage/session/toolkits.js'
-import { enqueueSteer, type SteerAttachment } from '../../../core/agent-loop/steer-queue.js'
+import { admitInput, type SteerAttachment } from '../../../core/agent-loop/steer-queue.js'
 
 // ── Helpers ──────────────────────────────────────────────────────────────────
 const getTenantId = (req: FastifyRequest) => (req as any).authContext?.tenantId ?? 'default'
@@ -92,7 +92,7 @@ export async function sessionRoutes(fastify: FastifyInstance) {
     }
 
     const clientMessageId = body.clientMessageId.trim()
-    const result = enqueueSteer(
+    const result = await admitInput(
       sessionId,
       {
         clientMessageId,

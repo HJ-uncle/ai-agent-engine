@@ -1,4 +1,5 @@
 import { createHash, randomUUID } from 'node:crypto'
+import { collectFinishedChildGovernance, removeDeletedGovernance } from '../agent-loop/governance-lifecycle.js'
 import type { Client, Transaction } from '@libsql/client'
 import { getDb } from '../../storage/sqlite/db.js'
 import { getSubagentPayloadFiles } from './payload-files.js'
@@ -611,6 +612,7 @@ export class SubagentStore {
     }
     await tx.execute({ sql: 'INSERT INTO subagent_events(tenant_id,run_id,seq,kind,event) VALUES (?,?,?,?,?)', args: [next.tenantId, next.runId, next.lastSeq, kind, JSON.stringify(await this.payloads.encodeEvent(next.tenantId, event))] })
     if (kind === 'finished' && isTerminalRun(next.status)) {
+      await collectFinishedChildGovernance(tx, next)
       const checkpoint: SubagentWireEvent = { schemaVersion: 2, kind: 'snapshot', runId: next.runId, seq: next.lastSeq, view }
       await tx.execute({ sql: 'INSERT INTO subagent_outbox(id,tenant_id,run_id,seq,event) VALUES (?,?,?,?,?)', args: [`${next.tenantId}:${next.runId}:${next.lastSeq}`, next.tenantId, next.runId, next.lastSeq, JSON.stringify(await this.payloads.encodeEvent(next.tenantId, checkpoint))] })
     }
@@ -775,6 +777,7 @@ export class SubagentStore {
     // Only terminal results are projected into the parent transcript. Queuing every
     // growing progress snapshot duplicates the archive and can exhaust memory on restart.
     if (kind === 'finished' && isTerminalRun(run.status)) {
+      await collectFinishedChildGovernance(tx, run)
       await tx.execute({
         sql: 'INSERT INTO subagent_outbox (id,tenant_id,run_id,seq,event) VALUES (?,?,?,?,?)',
         args: [`${run.tenantId}:${run.runId}:${run.lastSeq}`, run.tenantId, run.runId, run.lastSeq, encoded],
@@ -1011,6 +1014,7 @@ export class SubagentStore {
   async deleteRunsForParent(tenantId: string, parentSessionId: string): Promise<void> {
     await this.write(async (tx) => {
       // The caller cancels and joins active runners first, so no late terminal write can resurrect this tree.
+      await removeDeletedGovernance(tx, tenantId, { kind: 'child', parentSessionId })
       for (const table of ['subagent_usage_invocations', 'subagent_outbox', 'subagent_events', 'subagent_tool_versions', 'subagent_tools', 'subagent_checkpoints', 'subagent_delegated_inputs', 'subagent_records']) {
         await tx.execute({ sql: `DELETE FROM ${table} WHERE tenant_id=? AND run_id IN (SELECT run_id FROM subagent_runs WHERE tenant_id=? AND parent_session_id=?)`, args: [tenantId, tenantId, parentSessionId] })
       }
@@ -1028,6 +1032,7 @@ export class SubagentStore {
   async deleteRuns(tenantId: string, runIds: string[]): Promise<void> {
     if (runIds.length === 0) return
     await this.write(async (tx) => {
+      await removeDeletedGovernance(tx, tenantId, { kind: 'child', runIds })
       const affectedParents = new Set<string>()
       const hasChildArtifacts = (await tx.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='child_artifact_manifests'")).rows.length > 0
       for (const runId of new Set(runIds)) {

@@ -1,6 +1,7 @@
 import { createHash, createHmac, randomUUID, timingSafeEqual } from 'node:crypto'
 import type { Client, Transaction } from '@libsql/client'
 import type { CreateSubagentRun, SubagentRunHeader } from '../subagent/types.js'
+import { pendingInterrupt, subscribeInterrupt } from '../agent-loop/steer-queue.js'
 import { ensureCollaborationSchema } from './schema.js'
 import { CollaborationError, type CollaborationBinding, type CollaborationPage, type CollaborationParticipant,
   type CollaborationPhase, type CollaborationReceipt, type CollaborationRootScope } from './types.js'
@@ -215,12 +216,12 @@ export class CollaborationStore {
   /** Notify only after a successful commit; consumers still verify its durable receipt. */
   notifyInput(scope: CollaborationRootScope, participantId: string): void { notifyInbox(this.db, scope, participantId) }
 
-  private async hasPendingInput(_q: Query, _binding: CollaborationBinding): Promise<boolean> {
-    return false
+  private async hasPendingInput(_q: Query, binding: CollaborationBinding): Promise<boolean> {
+    return this.hasPendingControllerInput(binding)
   }
 
-  async hasPendingControllerInput(_binding: CollaborationBinding): Promise<boolean> {
-    return false
+  async hasPendingControllerInput(binding: CollaborationBinding): Promise<boolean> {
+    return Boolean(pendingInterrupt(binding.sessionId, binding.kind === 'root' ? binding.rootRunId : binding.invocationRunId))
   }
 
   async waitForInput(binding: CollaborationBinding, signal: AbortSignal): Promise<void> {
@@ -252,7 +253,9 @@ export class CollaborationStore {
       }
       // Subscribe before the first durable read: a commit cannot fall into the
       // gap between checking an empty inbox and installing its notification.
-      const unsubscribe = subscribeInbox(this.db, binding, binding.participantId, () => { void check() })
+      const offMailbox = subscribeInbox(this.db, binding, binding.participantId, () => { void check() })
+      const offInterrupt = subscribeInterrupt(binding.sessionId, binding.kind === 'root' ? binding.rootRunId : binding.invocationRunId, () => { void check() })
+      const unsubscribe = () => { offMailbox(); offInterrupt() }
       signal.addEventListener('abort', abort, { once: true })
       if (signal.aborted) abort(); else void check()
     })

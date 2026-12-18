@@ -33,10 +33,11 @@ import { browserBridge } from '../../../tools/browser/browser-bridge.js'
 import { v4 as uuidv4 } from 'uuid'
 import { ReActStrategy } from '../../../core/agent-loop/index.js'
 import { effectiveContextWindow } from '../../../core/context-budget.js'
+import { isDisableReasoningEffort, normalizeReasoningEffort } from '../../../core/model-capabilities/overrides.js'
 import { createPipeline, sseStream } from '../../../core/stream-pipeline/index.js'
 import { createAgentContext, Message } from '../../../core/agent-context/index.js'
 import { SQLiteConversationHistory } from '../../../storage/conversation/index.js'
-import { createConversationHistory } from '../../../storage/conversation/factory.js'
+import { createConversationHistory, routeConversationHistory } from '../../../storage/conversation/factory.js'
 import { createLLMAdapterWithDbConfig } from '../../../core/llm-adapter/index.js'
 import { resolveModelConfig, createAdapterFromResolved } from '../../../core/llm-adapter/resolve-model.js'
 import { ModelCredentialError } from '../../../utils/encryption.js'
@@ -45,7 +46,7 @@ import { RequestBudget } from '../../../core/subagent/budget.js'
 import { logRequestDispatch } from '../../../core/llm-adapter/dispatch-diagnostics.js'
 import { createRequestLogger, QALogger, type QALogEntry } from '../../../observability/index.js'
 import { buildSkillsSystemPrompt } from '../../../skills/index.js'
-import { buildOfficeExecutionPrompt } from '../../../core/office-prompt.js'
+import { buildOfficeExecutionPrompt, needsOfficeHistory } from '../../../core/office-prompt.js'
 import { buildWorkspaceDownloadPrompt } from '../../../core/workspace-download-prompt.js'
 import { getRequestToolProfile, getRequestRunLifetime } from '../tool-profile.js'
 import { createToolRegistry } from '../../../tools/registry-factory.js'
@@ -72,6 +73,7 @@ import { ChangeStore } from '../../../storage/changes/index.js'
 import { commandJobs, type CommandScopeCapture } from '../../../core/command-jobs/index.js'
 import { CODE_AGENT_EXECUTION_PROMPT } from '../../../core/code-agent-prompt.js'
 import { normalizeClientCapabilities, type ClientCapabilityManifest } from '../../../core/client-capabilities.js'
+import { deferChangeContent, hasUnfinishedRun, lightweightMessages, publicDisplayPage } from '../initial-display.js'
 import { publicSessionHistoryMessages } from '../history-projection.js'
 import { getExecutionOwners, serviceForOwner, type ExecutionOwner } from '../../../core/collaboration/execution-owner.js'
 import { prepareUserAdmission, type UserAdmissionSelector } from '../../../storage/root-admission/index.js'
@@ -127,11 +129,11 @@ interface ChatBody {
   maxAskUserCount?: number
   /**
    * 思考模式控制：
-   *  - boolean：false=强制关闭；true=强制开启（按模型族选高/中 effort）
-   *  - 字符串档位：'low' | 'medium' | 'high' = 强制开启并指定推理 effort
-   *  - 不传：由引擎按模型能力决定（支持则开，中等 effort）
+   *  - boolean：false=强制关闭；true=强制开启（优先沿用模型默认档位，否则走 high）
+   *  - 字符串档位：任意合法推理档位（如 minimal / low / medium / high / xhigh 或自定义字符串）；'none'/'disabled' 等价于关闭
+   *  - 不传：由引擎按模型能力与默认档位决定（支持则开，缺省 medium）
    */
-  thinkingMode?: boolean | 'low' | 'medium' | 'high'
+  thinkingMode?: boolean | string
   inheritContext?: boolean
   workspacePaths?: string[]
   /** Canonical session binding returned by /workspace/bind. */
@@ -340,6 +342,11 @@ const ownedRootPreparations = new Map<string, { sessionId: string; controller: A
 const requestPreparationRoots = new WeakMap<Promise<void>, Map<string, string>>()
 const preparationRootKey = (tenantId: string, runId: string) => JSON.stringify([tenantId, runId])
 registerWorkspaceRebindChatState(pendingAdmissions, preparingChatAborters)
+
+export function hasChatActivity(): boolean {
+  return !!(pendingAdmissions.size || preparingChatAborters.size || activeChatAborters.size || ownedRootPreparations.size
+    || getExecutionOwners().unreleasedRoots().length)
+}
 
 /**
  * Wait until a previous tool batch has durably settled before accepting a
@@ -559,7 +566,7 @@ export async function chatRoutes(fastify: FastifyInstance, options: ChatRouteOpt
   await rootRunStore.initialize()
   fastify.addHook('preClose', async () => { cancelSourceChangeContinuations(fastify) })
   // Reuse bounded revision caches across frequent snapshot refreshes.
-  const snapshotHistory = createConversationHistory()
+  const snapshotHistory = routeConversationHistory(fastify.server)
   await registerUserAdmissionRoutes(fastify, rootRunStore, snapshotHistory)
   const modernChildren = options.liveChildRecovery === true && options.newStreamPublication === true
   const durableChildren = modernChildren && options.durableChildRecovery === true
@@ -649,7 +656,12 @@ export async function chatRoutes(fastify: FastifyInstance, options: ChatRouteOpt
           }, additionalProperties: false } },
           systemPrompt: { type: 'string' },
           maxAskUserCount: { type: 'number' },
-          thinkingMode: { type: ['boolean', 'string'], enum: [true, false, 'low', 'medium', 'high'] },
+          thinkingMode: {
+            anyOf: [
+              { type: 'boolean' },
+              { type: 'string', minLength: 1, maxLength: 64, pattern: '^[a-zA-Z0-9][a-zA-Z0-9._:-]{0,63}$' },
+            ],
+          },
           inheritContext: { type: 'boolean' },
           workspacePaths: { type: 'array', items: { type: 'string' } },
           workspaceRoot: { type: 'string' },
@@ -1629,30 +1641,39 @@ export async function chatRoutes(fastify: FastifyInstance, options: ChatRouteOpt
       : `\n当前模型不具备视觉能力，附件像素不会进入你的上下文。如有提取的文字或描述，只依据实际提供的内容作答，不要猜测画面或自行解码图片。`
 
     // ── Thinking Mode 注入：根据能力 + 模型族 决定具体 thinking 参数 ────────
-    // thinkingMode 支持布尔与档位字符串两种形态：
-    //   true / 'low' | 'medium' | 'high' → 强制开启（字符串档位同时指定 effort）
-    //   false → 强制关闭；不传 → 模型声明支持则开
-    const effortTier =
-      thinkingMode === 'low' || thinkingMode === 'medium' || thinkingMode === 'high'
-        ? thinkingMode
-        : undefined
-    const thinkingEnabled = thinkingMode === false ? false
-      : thinkingMode === true || effortTier !== undefined ? true : undefined
+    // thinkingMode 支持布尔与可扩展档位字符串两种形态：
+    //   true / 合法 effort 字符串 → 强制开启（字符串档位同时指定 effort；'none'/'disabled' 等价于关闭）
+    //   false → 强制关闭；不传 → 遵循模型默认档位（若默认档位为 none/disabled 则关闭，否则模型声明支持即开）
+    const normalizedThinkingEffort = typeof thinkingMode === 'string'
+      ? normalizeReasoningEffort(thinkingMode)
+      : undefined
+    const explicitDisableEffort = normalizedThinkingEffort !== undefined
+      && isDisableReasoningEffort(normalizedThinkingEffort)
+    const effortTier = normalizedThinkingEffort && !explicitDisableEffort
+      ? normalizedThinkingEffort
+      : undefined
+    const defaultModelEffort = normalizeReasoningEffort(modelCaps.defaultReasoningEffort)
+    const defaultModelEffortDisabled = defaultModelEffort !== undefined
+      && isDisableReasoningEffort(defaultModelEffort)
+    const thinkingEnabled =
+      thinkingMode === false || explicitDisableEffort || (thinkingMode === undefined && defaultModelEffortDisabled)
+        ? false
+        : thinkingMode === true || effortTier !== undefined
+          ? true
+          : undefined
     const wantThinking =
       thinkingMode === true ||
       effortTier !== undefined ||
-      (thinkingMode !== false && modelCaps.thinking === true)
-    // 请求级 effort 优先；未指定时强制开启走 high，否则优先模型默认推理强度、env 配置，缺省 medium
-    const effectiveReasoningEffort: 'low' | 'medium' | 'high' | undefined =
+      (thinkingEnabled !== false && modelCaps.thinking === true)
+    const envReasoningEffort = normalizeReasoningEffort(process.env.REASONING_EFFORT)
+    // 请求级 effort 优先；未指定时优先遵循模型默认档位，其次 env 配置，最后缺省 high（强制开启）/ medium（自动）
+    const effectiveReasoningEffort: string | undefined =
       thinkingEnabled === false || !modelCaps.thinking
         ? undefined
-        : effortTier ?? (
-          thinkingMode === true
-            ? 'high'
-            : modelCaps.defaultReasoningEffort
-              ?? (process.env.REASONING_EFFORT as 'low' | 'medium' | 'high' | undefined)
-              ?? 'medium'
-        )
+        : effortTier
+          ?? (!defaultModelEffortDisabled ? defaultModelEffort : undefined)
+          ?? envReasoningEffort
+          ?? (thinkingMode === true ? 'high' : 'medium')
     if (wantThinking && modelCaps.thinking) {
       if (isQwenModel) {
         finalThinkingConfig = { enable_thinking: true }
@@ -1666,6 +1687,8 @@ export async function chatRoutes(fastify: FastifyInstance, options: ChatRouteOpt
         finalThinkingConfig = whitelistInfo.thinkingConfig
         finalResponseThinkingField = whitelistInfo.responseThinkingField
         reqLogger.info({ model: currentModelName, thinkingConfig: finalThinkingConfig }, 'Thinking mode enabled via whitelist')
+      } else if (effectiveReasoningEffort) {
+        reqLogger.info({ model: currentModelName, apiFormat: modelApiFormat, effort: effectiveReasoningEffort }, '思考模式启用')
       } else {
         reqLogger.warn({ model: currentModelName }, 'Thinking mode requested 但当前模型族未实现具体注入逻辑，跳过')
       }
@@ -1719,7 +1742,10 @@ export async function chatRoutes(fastify: FastifyInstance, options: ChatRouteOpt
       ragPrompt = `\n\n---\n# Relevant Knowledge Base Context\n\nUse the following retrieved context to answer the user's question:\n\n${context}\n---`
     }
 
-    const officeExecutionPrompt = buildOfficeExecutionPrompt(toolProfile, registry, externalSkills)
+    const officeExecutionPrompt = buildOfficeExecutionPrompt(toolProfile, registry, externalSkills, {
+      text: plainTextQuery, attachments,
+      history: resumeRecord || needsOfficeHistory(plainTextQuery) ? await ctx.history.getHistory(ctx) : undefined,
+    })
     const editNote = (imageEditing || (deferVisionImageInlining && hasGenerateImage)) && attachments?.some(isSupportedImageAttachment)
       ? '\n用户要求编辑或合成图片时，直接调用 generate_image；它会读取、校验当前图片附件，无需先识图。若后续轮次或连续多帧需继续固定引用某张角色/三视图或工作区原图，请在 generate_image 的 referencePaths 中传入其工作区路径。' : ''
     const baseNote = imageEditBase && registry.has('generate_image')
@@ -1773,7 +1799,8 @@ export async function chatRoutes(fastify: FastifyInstance, options: ChatRouteOpt
     const systemToolsTokens = builtinToolsTokens + mcpToolsTokens
 
     let rootRun!: RootRun
-    const terminalPersistenceErrors: unknown[] = []
+    let terminalAttempt: Promise<RootRun> | undefined
+    let publishedSettlementVersion: number | undefined
     let attemptId = ''
     let executionOwner: ExecutionOwner | undefined
     let admittedInputContent: import('../../../core/agent-context/types.js').Message['content'] | undefined
@@ -1781,7 +1808,8 @@ export async function chatRoutes(fastify: FastifyInstance, options: ChatRouteOpt
     let deferredCandidates: DeferredToolCall[] = []
     const finishRoot = (change: Partial<Pick<RootRun, 'status' | 'error' | 'stopReason'>>, pending?: Omit<RootPending, 'status'> | Array<Omit<RootPending, 'status'>>, deferredToolCalls?: DeferredToolCall[]): Promise<RootRun> => {
       if (!executionOwner) throw new Error('ROOT_EXECUTION_OWNER_MISSING')
-      return rootRunStore.finishOwned(executionOwner, change, pending, deferredToolCalls)
+      // All producer error paths join the same attempt. Only the store may reconcile a lost ACK.
+      return terminalAttempt ??= rootRunStore.finishOwned(executionOwner, change, pending, deferredToolCalls)
     }
     let conversationId = ''
     let precedingTurnUsage: Record<string, number> = {}
@@ -1791,6 +1819,10 @@ export async function chatRoutes(fastify: FastifyInstance, options: ChatRouteOpt
       // Execution state advances from its durable receipt even if the viewer
       // has already entered recovery and cannot accept the matching frame.
       rootRun = run
+      if (run.status !== 'running') {
+        if (publishedSettlementVersion === run.version) return
+        publishedSettlementVersion = run.version
+      }
       publishRootAgentEvent(tenantId, run)
       await publishObserved(() => streamBus.publish('\x00__run__' + JSON.stringify(run)))
     }
@@ -1949,11 +1981,13 @@ export async function chatRoutes(fastify: FastifyInstance, options: ChatRouteOpt
           onOutcome: async outcome => {
             const waiting = outcome.status === 'blocked' && rootRun.pending.some(item => item.status === 'pending')
             try {
-              await publishRun(await finishRoot({ status: waiting ? 'waiting' : outcome.stopReason === 'incomplete' ? 'interrupted' : outcome.status === 'blocked' ? 'failed' : outcome.status,
-                error: outcome.error, stopReason: outcome.stopReason }))
+              const receipt = await finishRoot({ status: waiting ? 'waiting' : outcome.stopReason === 'incomplete' ? 'interrupted' : outcome.status === 'blocked' ? 'failed' : outcome.status,
+                error: outcome.error, stopReason: outcome.stopReason })
+              await publishRun(receipt)
+              if (receipt.status === 'cancelled') return { status: 'cancelled' as const, stopReason: 'cancelled', partialOutput: outcome.partialOutput }
+              if (outcome.status === 'succeeded' && receipt.status !== 'succeeded') throw new Error('ROOT_OUTCOME_NOT_CONFIRMED')
             } catch (persistenceError) {
-              terminalPersistenceErrors.push(persistenceError)
-              reqLogger.error({ persistenceError, outcome, runId: rootRun.runId }, 'Chat outcome could not be persisted')
+              reqLogger.error({ persistenceError, status: outcome.status, runId: rootRun.runId }, 'Chat outcome could not be persisted')
               throw persistenceError
             }
           },
@@ -2383,7 +2417,7 @@ export async function chatRoutes(fastify: FastifyInstance, options: ChatRouteOpt
           // Producer cleanup cannot depend on a successful disk write. Preserve
           // both failures and close the live stream even when recovery also fails.
           reqLogger.error({ err, persistenceError, runId: rootRun.runId }, 'Chat terminal state could not be persisted')
-          failure = new AggregateError([...terminalPersistenceErrors, err, persistenceError], 'Chat terminal state could not be persisted')
+          failure = new AggregateError([err, persistenceError], 'Chat terminal state could not be persisted')
         } finally {
           await publishObserved(() => streamBus.errorOrdered(failure))
         }
@@ -2435,7 +2469,7 @@ export async function chatRoutes(fastify: FastifyInstance, options: ChatRouteOpt
     }
   })
 
-  fastify.get<{ Querystring: { sessionId: string; childRecoveryProtocol?: string } }>('/chat/snapshot', async (request, reply) => {
+  fastify.get<{ Querystring: { sessionId: string; childRecoveryProtocol?: string; initialDisplay?: string } }>('/chat/snapshot', async (request, reply) => {
     const subagentProtocol = getRequestSubagentProtocol(request)
     const { sessionId } = request.query
     if (!sessionId) return reply.code(400).send(fail(40001, 'sessionId is required'))
@@ -2618,10 +2652,22 @@ export async function chatRoutes(fastify: FastifyInstance, options: ChatRouteOpt
               sessionSubagentUsage: sessionSubagentUsage(subagentRuns, { tenantId, sessionId }), subagentRuns }
           }
         }
+        let initialDisplay
+        if (request.query.initialDisplay === '1' && !bus && !hasUnfinishedRun(runs) && snapshotHistory.getDisplayHistory) {
+          try {
+            const options = { limit: 10, groupRootFollowups: true, groupSteers: true }
+            const page = await snapshotHistory.getDisplayHistory({ tenantId, sessionId }, options)
+            const displayHistory = await publicDisplayPage(tenantId, sessionId, page, true, history, jobs)
+            initialDisplay = { displayHistory, history: lightweightMessages(history, sessionId), changes: deferChangeContent(changes) }
+          } catch (error) {
+            // The optional display read can touch older archive rows not needed by snapshot recovery.
+            request.log.warn({ err: error, sessionId }, 'Initial display unavailable; returning original snapshot')
+          }
+        }
         return { schemaVersion: 1, source: 'persisted', sessionId, eventId: null, finished: true,
           projection: [], run: runs.at(-1), runs, history, historyCompacted, ...(forkOrigin ? { forkOrigin } : {}), todos, changes, commandJobs: jobs,
           sessionUsage: totals.sessionUsage, sessionSubagentUsage: sessionSubagentUsage(childRuns, { tenantId, sessionId }),
-          subagentRuns: publishedSubagentRuns(childRuns, [], { tenantId, sessionId }, subagentProtocol) }
+          subagentRuns: publishedSubagentRuns(childRuns, [], { tenantId, sessionId }, subagentProtocol), ...initialDisplay }
       })
       if (result) return reply.send(success(result))
     }

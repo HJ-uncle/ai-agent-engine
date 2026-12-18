@@ -64,6 +64,7 @@ export async function executePluginAgentRoot(input: {
   if (parentSignal?.aborted) abort()
   parentSignal?.addEventListener('abort', abort, { once: true })
   let owner: ExecutionOwner | undefined, unbind: (() => void) | undefined, parked = false, settled = false
+  let committing = false
   let resolveCompletion!: () => void, rejectCompletion!: (error: unknown) => void
   const completion = new Promise<void>((resolve, reject) => { resolveCompletion = resolve; rejectCompletion = reject })
   void completion.catch(() => undefined)
@@ -137,6 +138,7 @@ export async function executePluginAgentRoot(input: {
         ids.add(item.toolCall.id)
         if (!ctx.tools.has(normalizeToolName(item.toolCall.name))) throw new Error('DEFERRED_TOOL_UNAVAILABLE')
       }
+      committing = true
       const value = await rootRunStore.finishOwned(owner!, { status: 'waiting' }, candidates, deferredToolCalls)
       parked = value.status === 'waiting'; settled = true
       if (!parked) throw new Error('PENDING_EXECUTION_CANCELLED')
@@ -147,16 +149,24 @@ export async function executePluginAgentRoot(input: {
     const observer = ctx.runObserver
     ctx.runObserver = { ...observer, onOutcome: async outcome => {
       if (!settled) {
-        await rootRunStore.finishOwned(owner!, { status: outcome.stopReason === 'incomplete' ? 'interrupted' : outcome.status === 'blocked' ? 'failed' : outcome.status,
+        committing = true
+        const receipt = await rootRunStore.finishOwned(owner!, { status: outcome.stopReason === 'incomplete' ? 'interrupted' : outcome.status === 'blocked' ? 'failed' : outcome.status,
           error: outcome.error, stopReason: outcome.stopReason })
         settled = true
+        if (receipt.status === 'cancelled') outcome = { status: 'cancelled', stopReason: 'cancelled', partialOutput: outcome.partialOutput }
+        else if (outcome.status === 'succeeded' && receipt.status !== 'succeeded') throw new Error('ROOT_OUTCOME_NOT_CONFIRMED')
       }
-      await observer?.onOutcome?.(outcome)
+      return await observer?.onOutcome?.(outcome) ?? outcome
     } }
     await input.run(ctx)
-    if (!settled) { await rootRunStore.finishOwned(owner, { status: 'succeeded' }); settled = true }
+    if (!settled) {
+      committing = true
+      await rootRunStore.finishOwned(owner, { status: 'interrupted', stopReason: 'missing_outcome' })
+      settled = true
+      throw new Error('PLUGIN_ROOT_MISSING_OUTCOME')
+    }
   } catch (error) {
-    if (owner && !settled) { await rootRunStore.finishOwned(owner, { status: controller.signal.aborted ? 'cancelled' : 'failed', stopReason: 'plugin_execution_failed' }); settled = true }
+    if (owner && !settled && !committing) { await rootRunStore.finishOwned(owner, { status: controller.signal.aborted ? 'cancelled' : 'failed', stopReason: 'plugin_execution_failed' }); settled = true }
     else if (owner && parked && controller.signal.aborted) { await rootRunStore.cancelParked(owner, 'plugin_cancelled_while_waiting'); parked = false }
     throw error
   } finally {

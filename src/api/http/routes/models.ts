@@ -245,7 +245,7 @@ export async function modelsRoutes(fastify: FastifyInstance) {
         const patchKeys = patch ? Object.keys(patch) : []
         if (!patch || !patchKeys.length || Object.keys(data).some(key => key !== 'capabilities' && key !== 'capabilityOverrides')
           || patchKeys.some(key => !GATEWAY_CHAT_CAPABILITY_OVERRIDE_KEYS.has(key as keyof ModelCapabilities))) {
-          return reply.code(400).send(fail(40001, '网关模型仅支持更新对话能力与推理参数（上下文窗口、最大输出、能力开关、默认温度、默认推理强度与额外参数）；地址和凭据由所属网关管理。', { reason: 'MODEL_GATEWAY_UNSUPPORTED' }))
+          return reply.code(400).send(fail(40001, '网关模型仅支持更新对话能力与推理参数（上下文窗口、最大输出、能力开关、默认温度、默认推理强度、可选推理档位与额外参数）；地址和凭据由所属网关管理。', { reason: 'MODEL_GATEWAY_UNSUPPORTED' }))
         }
         try {
           const updated = await gatewayStore.updateCapabilities(id, tenantId, patch)

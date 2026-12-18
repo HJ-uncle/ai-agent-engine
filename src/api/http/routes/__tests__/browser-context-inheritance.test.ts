@@ -68,9 +68,16 @@ beforeAll(async () => {
   vi.spyOn(resolver, 'createAdapterFromResolved').mockImplementation(config => {
     const adapter: LLMAdapter = { model: config.model, provider: 'fixture', countTokens: text => Math.ceil(text.length / 4),
       complete: async () => { throw new Error('No external model transport is allowed in this fixture') },
-      async *stream(messages) {
+      async *stream(messages, options) {
         const lastUser = messages.map(message => message.role).lastIndexOf('user')
         const current = messages.slice(lastUser)
+        // The root can start with a deferred browser schema. Follow the advertised loading protocol.
+        if (!options?.tools?.some(tool => tool.name === 'browser_tabs') && options?.tools?.some(tool => tool.name === 'load_tools')
+          && !current.some(message => message.role === 'tool' && message.toolName === 'load_tools')) {
+          yield { done: true, finishReason: 'tool_calls', promptTokens: 11, completionTokens: 4,
+            toolCalls: [{ id: 'load-browser-tabs', name: 'load_tools', args: JSON.stringify({ names: ['browser_tabs'] }), index: 0 }] }
+          return
+        }
         if (!current.some(message => message.role === 'tool' && message.toolName === 'browser_tabs')) {
           yield { done: true, finishReason: 'tool_calls', promptTokens: 11, completionTokens: 4,
             toolCalls: [{ id: 'actual-browser-tabs', name: 'browser_tabs', args: '{}', index: 0 }] }
@@ -392,7 +399,8 @@ describe('trusted browser context from actual chat and actual child production',
       expect((await rootRunStore.list(tenantId, healthySession))[0].status).toBe('succeeded')
       expect(failed.status).toBe(200); expect(failed.body).toContain('Chat terminal state could not be persisted')
       expect(failed.body).toContain('event: done')
-      expect(failures.length).toBeGreaterThanOrEqual(3)
+      // The observer and both producer catch paths must join one failed attempt.
+      expect(failures).toHaveLength(1)
       const brokenRun = (await rootRunStore.list(tenantId, failedSession))[0]
       // The failed persistence remains visible; cleanup must not invent a durable terminal row.
       expect(brokenRun.status).toBe('running')

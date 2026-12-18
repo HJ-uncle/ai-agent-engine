@@ -9,7 +9,7 @@ import { TOOL_FILE_EVIDENCE_KEY, CLEARED_TOOL_EVIDENCE_KEY } from '../../utils/t
 import { ToolRegistry } from '../../tool-registry/registry.js'
 import { trustBuiltinTool } from '../../../security/tool-policy.js'
 
-vi.mock('../../../storage/todo/index.js', () => ({ TodoStore: class { async list() { return [] } } }))
+vi.mock('../../../storage/todo/index.js', () => ({ TodoStore: class { async list() { return [] } async getPlan() { return { plan: [], revision: 2, updatedAt: 1 } } } }))
 afterEach(() => { vi.unstubAllEnvs() })
 
 function fixture(calls: ToolCall[]) {
@@ -446,6 +446,45 @@ describe('D3 batch side effects and terminal evidence', () => {
       'cmd-1', 'ask-1', 'cmd-2', 'cmd-3',
     ])
     expect(f.outcomes.at(-1)).toMatchObject({ status: 'succeeded' })
+  })
+
+  it.each(['success', 'failed', 'waiting', 'cancelled', 'explicit'] as const)('checks actual approval outcome before completing a parked plan: %s', async scenario => {
+    const update = (id: string, status: string): ToolCall => ({ id, name: 'plan_update', args: {
+      plan: [{ step: 'apply change', status }], ...(id === 'end' && scenario === 'explicit' ? { expectedRevision: 2 } : {}),
+    } })
+    const cmd = call('authorized', 'execute_cmd')
+    const f = fixture([update('start', 'in_progress'), cmd, update('end', 'completed')])
+    f.ctx.tools.list = () => [{ name: 'plan_update', description: 'Plan', parameters: { type: 'object', properties: {} } }]
+    f.ctx.tools.preflight = vi.fn(async name => name === 'execute_cmd'
+      ? { success: false, output: 'approve', needsConfirmation: true } : undefined)
+    f.ctx.onPendingBatch = vi.fn(async (pending, deferred) => {
+      f.ctx.resumeDeferredToolCalls = JSON.parse(JSON.stringify(deferred))
+      f.ctx.resumeToolCalls = [{ toolCall: cmd, messageId: pending[0].messageId, decision: 'approved' }]
+    })
+    f.ctx.commitPendingBatch = vi.fn(async () => {})
+    await f.run()
+    expect(f.ctx.resumeDeferredToolCalls).toHaveLength(2)
+    expect(f.ctx.tools.execute).not.toHaveBeenCalled()
+    const executed: string[] = []
+    const versions: unknown[] = []
+    const approvals: Array<string | undefined> = []
+    const controller = new AbortController()
+    f.ctx.signal = controller.signal
+    f.ctx.tools.execute = vi.fn(async (name, args, invocation) => {
+      executed.push(invocation.currentToolCallId!)
+      approvals.push(invocation.approvedToolCallId)
+      if (name === 'execute_cmd') {
+        if (scenario === 'cancelled') controller.abort()
+        return { success: scenario === 'success' || scenario === 'explicit', output: scenario, needsConfirmation: scenario === 'waiting' }
+      }
+      versions.push(args.expectedRevision)
+      return { success: true, output: '{"revision":3}' }
+    })
+    await f.run(null)
+    expect(executed).toEqual(scenario === 'cancelled' ? ['authorized'] : ['authorized', 'start', ...(['success', 'explicit'].includes(scenario) ? ['end'] : [])])
+    expect(approvals).toEqual(executed.map(id => id === cmd.id ? cmd.id : undefined))
+    expect(versions).toEqual(scenario === 'cancelled' ? [] : scenario === 'success' ? [2, 3] : scenario === 'explicit' ? [2, 2] : [2])
+    if (scenario === 'failed' || scenario === 'waiting') expect(f.history.filter(m => m.toolCallId === 'end').at(-1)?.metadata?.success).toBe(false)
   })
 
   it('resumes deferred calls by original id after an answer and reruns live preflight without inherited approval', async () => {

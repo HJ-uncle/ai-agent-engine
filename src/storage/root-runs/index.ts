@@ -1,4 +1,5 @@
 import { createHash, randomUUID } from 'node:crypto'
+import { removeDeletedGovernance } from '../../core/agent-loop/governance-lifecycle.js'
 import type { ConfirmedImageInput, ImageBatchProgress, ImageFramePlan, ImageFrameState } from '../../core/image-generation/batch-plan.js'
 
 import type { Client } from '@libsql/client'
@@ -7,6 +8,7 @@ import { withHistoryLock, isSessionHistoryMutating, isSessionHistoryCompressing,
 import type { CompactionState } from '../../core/subagent/types.js'
 import type { PendingAction, DeferredToolCall, Message } from '../../core/agent-context/types.js'
 import { createConversationHistory } from '../conversation/factory.js'
+import { normalizeReasoningEffort } from '../../core/model-capabilities/overrides.js'
 import { ensureCronRunSchema, withCronWrite, validateAutomationAdmission, bindAutomationRoot, projectAutomationRoot, type AutomationAdmission } from '../cron/runs.js'
 import { getExecutionOwners, serviceForOwner, type DrainEvidence, type ExecutionOwner } from '../../core/collaboration/execution-owner.js'
 import type { CollaborationBinding } from '../../core/collaboration/types.js'
@@ -76,7 +78,7 @@ export interface RootRunRequestConfig {
   cronJobId?: string
   cronTimeoutSeconds?: number
   agentId?: string
-  thinkingMode?: boolean | 'low' | 'medium' | 'high'
+  thinkingMode?: boolean | string
   subagentModel?: string
   utilityModel?: string
   imageGenerationModelRef?: string
@@ -186,7 +188,11 @@ export function publicRequestConfig(request: Record<string, unknown>): RootRunRe
   const timeout = request.cronTimeoutSeconds
   if (typeof timeout === 'number' && Number.isSafeInteger(timeout) && timeout > 0) config.cronTimeoutSeconds = timeout
   const thinking = request.thinkingMode
-  if (typeof thinking === 'boolean' || thinking === 'low' || thinking === 'medium' || thinking === 'high') config.thinkingMode = thinking
+  if (typeof thinking === 'boolean') config.thinkingMode = thinking
+  else {
+    const normalizedThinking = normalizeReasoningEffort(thinking)
+    if (normalizedThinking) config.thinkingMode = normalizedThinking
+  }
   const scope = request.memoryScope
   if (scope === 'off' || scope === 'global' || scope === 'session') config.memoryScope = scope
   return config
@@ -731,19 +737,31 @@ export class RootRunStore {
     const hasPending = Array.isArray(pending) ? pending.length > 0 : Boolean(pending)
     const intent = hasPending ? 'park' : change.status === 'succeeded' ? 'finish' : 'cancel'
     return service.settle(owner, intent, async proof => {
-      try { return await this.settleOwned(binding.tenantId, binding.rootRunId, owner, proof, change, pending, deferredToolCalls) }
-      catch (error) {
-        // The second exact query/transaction only reconciles the committed
-        // attempt; it never recreates execution or emits another side effect.
+      // The durable key is the tenant/run/attempt plus the collaboration generation.
+      // Only an exact, still-draining attempt permits one more write. A lost ACK
+      // on that write also gets a read, never a third write or a new outcome.
+      const failures: unknown[] = []
+      for (let attempt = 0; attempt < 2; attempt++) {
         try { return await this.settleOwned(binding.tenantId, binding.rootRunId, owner, proof, change, pending, deferredToolCalls) }
-        catch (reconcileError) { throw new AggregateError([error, reconcileError], 'ROOT_SETTLEMENT_ACK_UNKNOWN') }
+        catch (error) { failures.push(error) }
+        try {
+          const receipt = await this.settlementReceipt(binding, service.db, service.record(owner).epoch)
+          if (receipt) return receipt
+        } catch (error) { failures.push(error); break }
       }
+      throw new AggregateError(failures, 'ROOT_SETTLEMENT_ACK_UNKNOWN')
     }).then(async run => run.status === 'waiting' && service.record(owner).cancellationRequested
       ? this.cancelParked(owner, change.stopReason ?? 'Cancelled during park commit') : run)
   }
 
   /** A released capability cannot dispatch again; its exact committed close may still acknowledge an earlier stop. */
   async terminalReceipt(binding: CollaborationBinding, db: Client, epoch: number): Promise<RootRun> {
+    const receipt = await this.settlementReceipt(binding, db, epoch)
+    if (!receipt || receipt.status === 'waiting') throw new Error('ROOT_TERMINAL_RECEIPT_UNKNOWN')
+    return receipt
+  }
+
+  private async settlementReceipt(binding: CollaborationBinding, db: Client, epoch: number): Promise<RootRun | null> {
     if (getDb() !== db || db.closed || getDbEpoch(db) !== epoch) throw new Error('ROOT_RECEIPT_DATASOURCE_MISMATCH')
     const result = await db.execute({
       sql: `SELECT r.seq,r.state,c.phase,c.generation FROM root_runs r JOIN collaboration_roots c
@@ -754,8 +772,10 @@ export class RootRunStore {
     const row = result.rows[0]
     if (!row) throw new Error('ROOT_TERMINAL_RECEIPT_MISSING')
     const run: StoredRun = { ...JSON.parse(String(row.state)), seq: Number(row.seq) }
-    if (run.sessionId !== binding.rootSessionId || run.attemptId !== binding.rootAttemptId || row.generation !== binding.generation
-      || row.phase !== 'closed' || ['running','waiting'].includes(run.status)) throw new Error('ROOT_TERMINAL_RECEIPT_UNKNOWN')
+    if (run.runId !== binding.rootRunId || run.turnId !== binding.turnId || run.sessionId !== binding.rootSessionId
+      || run.attemptId !== binding.rootAttemptId || row.generation !== binding.generation) throw new Error('ROOT_TERMINAL_RECEIPT_UNKNOWN')
+    if (row.phase === 'draining' && run.status === 'running') return null
+    if (row.phase !== 'closed' || run.status === 'running') throw new Error('ROOT_TERMINAL_RECEIPT_UNKNOWN')
     return this.public(run)
   }
 
@@ -898,8 +918,11 @@ export class RootRunStore {
   async deleteTurns(tenantId: string, sessionId: string, turnIds?: string[]): Promise<void> {
     const db = await this.ready()
     if (turnIds?.length === 0) return
-    await db.execute({ sql: `DELETE FROM root_runs WHERE tenant_id=? AND session_id=?${turnIds ? ` AND turn_id IN (${turnIds.map(() => '?').join(',')})` : ''}`,
-      args: [tenantId, sessionId, ...(turnIds ?? [])] })
+    await withCronWrite(db, async tx => {
+      await removeDeletedGovernance(tx, tenantId, { kind: 'root', sessionId, turnIds })
+      await tx.execute({ sql: `DELETE FROM root_runs WHERE tenant_id=? AND session_id=?${turnIds ? ` AND turn_id IN (${turnIds.map(() => '?').join(',')})` : ''}`,
+        args: [tenantId, sessionId, ...(turnIds ?? [])] })
+    })
   }
 }
 /** Store private resumable invocations separately from the public run projection. */

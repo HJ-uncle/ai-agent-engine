@@ -15,6 +15,28 @@ export { runSkillScriptTool } from './run-skill-script.js'
 
 export type SkillTool = Tool & { source: 'skill' }
 
+// Only suggest a unique spelling variant or a single typo; never resolve it implicitly.
+function suggestName(input: string, names: string[]): string | undefined {
+  const normalize = (value: string) => value.toLowerCase().replace(/[-_\s]+/g, '')
+  const key = normalize(input)
+  if (!key) return undefined
+  const variants = names.filter(name => normalize(name) === key)
+  if (variants.length) return variants.length === 1 ? variants[0] : undefined
+  const prefixes = names.filter(name => input.startsWith(name) && /^[-_\s]+\S/.test(input.slice(name.length)))
+  if (prefixes.length) return prefixes.length === 1 ? prefixes[0] : undefined
+  if (key.length < 5) return undefined
+  const near = names.filter(name => {
+    const other = normalize(name)
+    if (Math.abs(key.length - other.length) > 1) return false
+    let i = 0
+    while (i < key.length && key[i] === other[i]) i++
+    if (key.length !== other.length) return key.slice(i + Number(key.length > other.length)) === other.slice(i + Number(other.length > key.length))
+    return key.slice(i + 1) === other.slice(i + 1) ||
+      (key[i] === other[i + 1] && key[i + 1] === other[i] && key.slice(i + 2) === other.slice(i + 2))
+  })
+  return near.length === 1 ? near[0] : undefined
+}
+
 /** OSM 模式上下文：用于在工具输出中说明被隐藏的方法论技能 */
 export interface SkillToolOsmContext {
   /** 当前 OSM 档位（off | balanced | methodology | max） */
@@ -53,6 +75,7 @@ export function createSkillTools(skills: ExternalSkill[], osm: SkillToolOsmConte
     },
   }
 
+  const names = [...new Set(skills.map(skill => skill.name))]
   const getSkill: SkillTool = {
     name: 'get_skill',
     displayName: '获取技能说明',
@@ -64,6 +87,7 @@ export function createSkillTools(skills: ExternalSkill[], osm: SkillToolOsmConte
       properties: {
         name: {
           type: 'string',
+          ...(names.length ? { enum: names } : {}),
           description: '想要查看的技能名称（须与 list_skills 中列出的名称一致）',
         },
         resource: {
@@ -74,27 +98,23 @@ export function createSkillTools(skills: ExternalSkill[], osm: SkillToolOsmConte
       required: ['name'],
     },
     async execute(input, _ctx) {
-      const { name, resource } = input as { name: string; resource?: string | null }
-      if (typeof name !== 'string' || (resource !== undefined && resource !== null && typeof resource !== 'string')) return { success: false, output: 'A skill name and optional Markdown resource path are required.' }
+      const { name, resource } = (input ?? {}) as { name?: unknown; resource?: unknown }
+      const skill = skills.find(candidate => candidate.name === name)
+      if (!skill) {
+        const hidden = typeof name === 'string' && osm.hiddenSkills?.includes(name)
+        const suggestion = !hidden && typeof name === 'string' ? suggestName(name, names) : undefined
+        const hint = hidden ? `Skill hidden under the current OSM mode "${osm.osmMode}".`
+          : suggestion ? `Retry get_skill with ${JSON.stringify({ name: suggestion })}.`
+          : 'Use list_skills to check the exact skill name.'
+        return { success: false, output: `INVALID_SKILL_NAME: ${suggestion ?? '?'}\n${hint}` }
+      }
+      if (resource != null && typeof resource !== 'string') return { success: false, output: 'Expected a Markdown resource path.' }
       const trimmedResource = typeof resource === 'string' ? resource.trim() : ''
       if (trimmedResource !== '' && !/^(?:\.[\\/])?skill\.md$/i.test(trimmedResource)) {
-        return readSkillResource(skills, name, trimmedResource)
+        return readSkillResource([skill], skill.name, trimmedResource)
       }
-      const content = getSkillContent(skills, name)
-      if (!content) {
-        // 区分"被 OSM 模式隐藏"与"真的不存在"，避免误导 Agent
-        if (osm.hiddenSkills?.includes(name)) {
-          return {
-            success: false,
-            output: `Skill "${name}" exists but is hidden under the current OSM mode "${osm.osmMode}". Methodology skills (os-*) are only available in methodology/max mode. This is NOT a data inconsistency.`,
-          }
-        }
-        const available = skills.map((s) => s.name).join(', ')
-        return {
-          success: false,
-          output: `Skill "${name}" not found. Available skills: ${available}${hiddenNote}`,
-        }
-      }
+      const content = getSkillContent([skill], skill.name)
+      if (!content) return { success: false, output: `Cannot read SKILL.md for ${skill.name}.` }
       return { success: true, output: content }
     },
   }

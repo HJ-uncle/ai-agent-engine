@@ -32,6 +32,9 @@ export interface CgEdge {
 }
 
 export interface CgInstance {
+  sync(options: { paths?: string[] }): Promise<{
+    filesChecked: number; filesAdded: number; filesModified: number; filesRemoved: number; durationMs: number
+  }>
   searchNodes(query: string, options?: { limit?: number }): Array<{ node: CgNode; score: number }>
   getCallers(nodeId: string, maxDepth?: number): Array<{ node: CgNode; edge: CgEdge }>
   getCallees(nodeId: string, maxDepth?: number): Array<{ node: CgNode; edge: CgEdge }>
@@ -152,9 +155,13 @@ function projectStorageAdapter(sdk: CgStatic): CgStatic {
 }
 
 /** Load lazily: an unavailable optional component must not prevent engine startup. */
-export async function loadCodeGraph(): Promise<CgStatic> {
+export async function loadCodeGraphSdk() {
   // SDK 只接受单级目录名；保留源码根目录，使用其官方配置将数据库、锁和缓存集中到 .ae。
   // 索引器同时自动排除此目录。所有调用共享固定配置，避免异步索引中途切换存储位置。
   process.env.CODEGRAPH_DIR = PROJECT_DATA_DIRECTORY
-  return projectStorageAdapter(resolveCodeGraphModule(await import('@colbymchenry/codegraph')))
+  return import('@colbymchenry/codegraph')
+}
+
+export async function loadCodeGraph(): Promise<CgStatic> {
+  return projectStorageAdapter(resolveCodeGraphModule(await loadCodeGraphSdk()))
 }

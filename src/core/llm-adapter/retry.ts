@@ -7,15 +7,29 @@ import { enrichEmptyBodyHttpError } from './empty-http-error.js'
 import { APIConnectionError as AnthropicConnectionError } from '@anthropic-ai/sdk'
 import { APIConnectionError as OpenAIConnectionError } from 'openai'
 
+// Azure proxies can wrap a stream error in a generic HTTP 500 or a nested SDK error.
+// This classifies the interruption only; delivery and tool state govern replay separately.
+function azureChunkKind(value: { message?: unknown; error?: { message?: unknown } }): 'capacity' | 'transient' | 'terminal' | undefined {
+  for (const message of [value.message, value.error?.message]) {
+    if (typeof message !== 'string') continue
+    const code = /\bazureai_error_chunk\s+code:\s*([\w.-]+)/i.exec(message)?.[1]?.toLowerCase()
+    if (!code) continue
+    if (code === 'capacity_exceeded' || code === 'no_capacity') return 'capacity'
+    return /^(?:server_error|internal_error|internal_server_error|service_unavailable|timeout|timeout_error|rate_limit_exceeded|upstream_stream_error|model_overloaded)$/.test(code) ? 'transient' : 'terminal'
+  }
+}
+
 export function isRetryable(error: unknown): boolean {
   if (isAbortError(error)) return false
   if (!error || typeof error !== 'object') return false
   const value = error as { status?: number; statusCode?: number; httpStatus?: number; retryable?: boolean; code?: string; message?: string }
   if (value.retryable === false) return false
+  const kind = azureChunkKind(value)
+  if (kind === 'terminal') return false
   if (error instanceof AnthropicConnectionError || error instanceof OpenAIConnectionError) return true
   const status = value.status ?? value.statusCode ?? value.httpStatus
   if (status !== undefined) return status === 408 || status === 429 || status >= 500 && status <= 599
-  return value.retryable === true || /^(ECONNRESET|ECONNREFUSED|ETIMEDOUT|EPIPE|UND_ERR_SOCKET|ERR_STREAM_PREMATURE_CLOSE)$/.test(value.code ?? '') || /timeout|network|fetch failed|socket hang up|other side closed|terminated|rate limit|overload|upstream[_ ]stream[_ ]error|error decoding response body/i.test(value.message ?? '')
+  return kind !== undefined || value.retryable === true || /^(ECONNRESET|ECONNREFUSED|ETIMEDOUT|EPIPE|UND_ERR_SOCKET|ERR_STREAM_PREMATURE_CLOSE)$/.test(value.code ?? '') || /timeout|network|fetch failed|socket hang up|other side closed|terminated|rate limit|overload|upstream[_ ]stream[_ ]error|error decoding response body/i.test(value.message ?? '')
 }
 
 /**
@@ -156,6 +170,8 @@ function isCapacityError(error: unknown): boolean {
   if (!error || typeof error !== 'object' || isAbortError(error)) return false
   const value = error as { retryable?: boolean; code?: unknown; providerErrorCode?: unknown; message?: unknown; error?: { code?: unknown; message?: unknown } }
   if (value.retryable === false) return false
+  const kind = azureChunkKind(value)
+  if (kind) return kind === 'capacity'
   return [value.code, value.providerErrorCode, value.error?.code].some(code => typeof code === 'string' && /^(?:capacity_exceeded|no_capacity)$/i.test(code))
     || [value.message, value.error?.message].some(text => typeof text === 'string' && /\b(?:capacity_exceeded|no_capacity|model capacity is unavailable)\b/i.test(text))
 }
@@ -165,8 +181,9 @@ function nextRetry(error: unknown, state: RetryTrackState, options: DualTrackRet
   const retryAfterMs = extractRetryAfterMs(error, Date.now(), maxRetryAfterMs)
 
   if (isCapacityError(error)) {
-    const retry = capacityRetries[state.generalAttempts]
-    if (retry && state.generalAttempts < options.maxRetries) {
+    const used = state.generalAttempts + state.connectionAttempts
+    const retry = capacityRetries[used]
+    if (retry && used < options.maxRetries) {
       state.generalAttempts++
       const delay = retryAfterMs !== undefined ? Math.min(maxRetryAfterMs, Math.max(retry.delay, retryAfterMs)) : retry.delay
       return { attempt: retry.attempt, delay }

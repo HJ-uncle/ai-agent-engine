@@ -1,3 +1,6 @@
+import { fileURLToPath } from 'node:url'
+import { createSkillTools } from '../../../tools/skill/index.js'
+import type { AgentContext } from '../../agent-context/index.js'
 import { describe, expect, it } from 'vitest'
 import { ConsecutiveFailureGuard, DEFAULT_MAX_DURATION_MS, DEFAULT_MAX_ITERATIONS, normalizeErrorFingerprint, ReadonlyLoopGuard, TurnBudgetReminder } from '../loop-guard.js'
 import type { ToolResult } from '../../agent-context/types.js'
@@ -9,8 +12,8 @@ describe('ReadonlyLoopGuard & turn budget defaults', () => {
     expect(DEFAULT_MAX_DURATION_MS).toBe(Number.POSITIVE_INFINITY)
   })
 
-  it('warns and then breaks when repeatedly reading the same files without progress', () => {
-    const guard = new ReadonlyLoopGuard({ warningThreshold: 4, breakThreshold: 6 })
+  it('warns once when repeatedly reading the same files without progress', () => {
+    const guard = new ReadonlyLoopGuard({ warningThreshold: 4 })
     // First read establishes baseline; next 3 identical reads reach stagnantStreak = 3.
     for (let i = 0; i < 4; i++) {
       expect(guard.recordIteration([{ name: 'read_file', args: { path: 'src/Composer.tsx' } }]).action).toBe('ok')
@@ -19,11 +22,11 @@ describe('ReadonlyLoopGuard & turn budget defaults', () => {
     expect(warn.action).toBe('warn')
     expect(guard.recordIteration([{ name: 'read_file', args: { path: 'src/Composer.tsx' } }]).action).toBe('ok')
     const broken = guard.recordIteration([{ name: 'read_file', args: { path: 'src/Composer.tsx' } }])
-    expect(broken.action).toBe('break')
+    expect(broken.action).toBe('ok')
   })
 
   it('does not false-positive when deep readonly exploration revisits a file alongside new targets', () => {
-    const guard = new ReadonlyLoopGuard({ warningThreshold: 4, breakThreshold: 6 })
+    const guard = new ReadonlyLoopGuard({ warningThreshold: 4 })
     for (let i = 0; i < 20; i++) {
       const status = guard.recordIteration([
         { name: 'read_file', args: { files: [{ path: 'src/shared.ts' }, { path: `src/module-${i}.ts` }] } },
@@ -33,7 +36,7 @@ describe('ReadonlyLoopGuard & turn budget defaults', () => {
   })
 
   it('resets streak when a mutating or execution tool runs', () => {
-    const guard = new ReadonlyLoopGuard({ warningThreshold: 4, breakThreshold: 6 })
+    const guard = new ReadonlyLoopGuard({ warningThreshold: 4 })
     for (let i = 0; i < 3; i++) {
       guard.recordIteration([{ name: 'read_file', args: { path: 'src/Composer.tsx' } }])
     }
@@ -44,24 +47,24 @@ describe('ReadonlyLoopGuard & turn budget defaults', () => {
   })
 
   it('does not trigger on normal exploration of distinct files', () => {
-    const guard = new ReadonlyLoopGuard({ warningThreshold: 4, breakThreshold: 6 })
+    const guard = new ReadonlyLoopGuard({ warningThreshold: 4 })
     for (let i = 0; i < 10; i++) {
       expect(guard.recordIteration([{ name: 'read_file', args: { path: `src/file-${i}.ts` } }]).action).toBe('ok')
     }
   })
 
   it('monitors get_skill and list_skills as read-only exploration tools', () => {
-    const guard = new ReadonlyLoopGuard({ warningThreshold: 3, breakThreshold: 5 })
+    const guard = new ReadonlyLoopGuard({ warningThreshold: 3 })
     expect(guard.recordIteration([{ name: 'get_skill', args: { name: 'ui-ux-pro-max', resource: '' } }]).action).toBe('ok')
     expect(guard.recordIteration([{ name: 'get_skill', args: { name: 'ui-ux-pro-max', resource: '' } }]).action).toBe('ok')
     expect(guard.recordIteration([{ name: 'get_skill', args: { name: 'ui-ux-pro-max', resource: '' } }]).action).toBe('ok')
     expect(guard.recordIteration([{ name: 'get_skill', args: { name: 'ui-ux-pro-max', resource: '' } }]).action).toBe('warn')
     expect(guard.recordIteration([{ name: 'get_skill', args: { name: 'ui-ux-pro-max', resource: '' } }]).action).toBe('ok')
-    expect(guard.recordIteration([{ name: 'get_skill', args: { name: 'ui-ux-pro-max', resource: '' } }]).action).toBe('break')
+    expect(guard.recordIteration([{ name: 'get_skill', args: { name: 'ui-ux-pro-max', resource: '' } }]).action).toBe('ok')
   })
 
   it('does not count distinct line ranges of the same file as repeats', () => {
-    const guard = new ReadonlyLoopGuard({ warningThreshold: 4, breakThreshold: 6 })
+    const guard = new ReadonlyLoopGuard({ warningThreshold: 4 })
     for (let i = 0; i < 15; i++) {
       const start = i * 100 + 1
       const end = start + 99
@@ -75,7 +78,7 @@ describe('ReadonlyLoopGuard & turn budget defaults', () => {
   })
 
   it('resets repeat count when the same read target returns changed content', () => {
-    const guard = new ReadonlyLoopGuard({ warningThreshold: 3, breakThreshold: 5 })
+    const guard = new ReadonlyLoopGuard({ warningThreshold: 3 })
     for (let i = 0; i < 8; i++) {
       expect(
         guard.recordIteration(
@@ -86,8 +89,8 @@ describe('ReadonlyLoopGuard & turn budget defaults', () => {
     }
   })
 
-  it('still warns and breaks when the exact same range returns identical output repeatedly', () => {
-    const guard = new ReadonlyLoopGuard({ warningThreshold: 3, breakThreshold: 5 })
+  it('still warns once when the exact same range returns identical output repeatedly', () => {
+    const guard = new ReadonlyLoopGuard({ warningThreshold: 3 })
     const call = [{ name: 'read_file', args: { path: 'src/Composer.tsx', start_line: 1, end_line: 100 } }]
     const same = [makeResult('succeeded', 'unchanged-body')]
     expect(guard.recordIteration(call, same).action).toBe('ok')
@@ -95,7 +98,45 @@ describe('ReadonlyLoopGuard & turn budget defaults', () => {
     expect(guard.recordIteration(call, same).action).toBe('ok')
     expect(guard.recordIteration(call, same).action).toBe('warn')
     expect(guard.recordIteration(call, same).action).toBe('ok')
-    expect(guard.recordIteration(call, same).action).toBe('break')
+    expect(guard.recordIteration(call, same).action).toBe('ok')
+  })
+})
+
+describe('invalid skill retry guard', () => {
+  const fail = (guard: ConsecutiveFailureGuard, name: string, candidate = 'aether-office') =>
+    guard.recordBatch([{ name: 'get_skill', args: { name } }], [{
+      ...makeResult('failed', `bad argument ${name}`), output: `INVALID_SKILL_NAME: ${candidate}\n${name}`,
+    }]).action
+
+  it('groups real get_skill variants and accepts the exact name after three misses', async () => {
+    const guard = new ConsecutiveFailureGuard()
+    const exact = 'ui-ux-pro-max'
+    const [, tool] = createSkillTools([{ name: exact, description: 'fixture', enabled: true, order: 0,
+      skillMdPath: fileURLToPath(new URL('../../../../AGENTS.md', import.meta.url)) }])
+    const run = async (name: string) => {
+      const result = await tool.execute({ name }, {} as AgentContext)
+      expect(result.success).toBe(name === exact)
+      if (!result.success) expect(result.output.split('\n')[0]).toBe(`INVALID_SKILL_NAME: ${exact}`)
+      return guard.recordBatch([{ name: tool.name, args: { name } }], [{
+        ...result, status: result.success ? 'succeeded' : 'failed', durationMs: 1,
+      }])
+    }
+    expect((await run('ui-ux-pro-max independent')).action).toBe('ok')
+    expect(await run('ui-ux-pro-max under')).toMatchObject({ action: 'warn', streak: 2 })
+    expect(await run('ui-ux-pro-max-ui')).toMatchObject({ action: 'warn', streak: 3 })
+    expect((await run(exact)).action).toBe('ok')
+    expect((await run('ui-ux-pro-max-ui')).action).toBe('ok')
+  })
+
+  it('allows correction, unrelated progress and another candidate', () => {
+    const guard = new ConsecutiveFailureGuard()
+    for (const name of ['get_skill', 'read_file']) {
+      expect(fail(guard, 'bad')).toBe('ok')
+      expect(fail(guard, 'bad2')).toBe('warn')
+      expect(guard.recordBatch([{ name, args: { name: 'aether-office' } }], [makeResult('succeeded')]).action).toBe('ok')
+    }
+    expect(fail(guard, 'bad3')).toBe('ok')
+    expect(fail(guard, 'bad4', '?')).toBe('ok')
   })
 })
 
@@ -110,7 +151,7 @@ function makeResult(status: 'succeeded' | 'failed', error?: string): ToolResult 
 }
 
 describe('ConsecutiveFailureGuard', () => {
-  it('warns at 4 consecutive deterministic failures and breaks at 8 even when arguments vary', () => {
+  it('warns at 4 consecutive deterministic failures without stopping at 8 even when arguments vary', () => {
     const guard = new ConsecutiveFailureGuard()
     for (let i = 1; i <= 3; i++) {
       const status = guard.recordBatch(
@@ -136,7 +177,7 @@ describe('ConsecutiveFailureGuard', () => {
       [{ name: 'get_skill', args: { name: 'ui-ux-pro-max', resource: 'references/guess-8.md' } }],
       [makeResult('failed', 'SKILL_RESOURCE_UNAVAILABLE')],
     )
-    expect(brk.action).toBe('break')
+    expect(brk.action).toBe('ok')
   })
 
   it('keeps per-tool failure streak across unrelated successful tool calls and resets when the same tool succeeds', () => {
@@ -215,7 +256,7 @@ describe('normalizeErrorFingerprint & fingerprint-aware ConsecutiveFailureGuard'
     expect(fileA).not.toBe(fileB)
   })
 
-  it('does not trip early when exploring different files/errors, but breaks at 6 on same-fingerprint spinning and 15 globally', () => {
+  it('does not trip early when exploring different files/errors, and never stops on repeated failures', () => {
     const guard = new ConsecutiveFailureGuard()
     // 10 different file reads failing with ENOENT -> normal exploration, should not break
     for (let i = 1; i <= 10; i++) {
@@ -225,14 +266,14 @@ describe('normalizeErrorFingerprint & fingerprint-aware ConsecutiveFailureGuard'
       )
       expect(status.action).not.toBe('break')
     }
-    // 5 more different failures reach global fallback threshold 15 -> break
+    // 5 more different failures remain advisory
     let lastStatus = guard.recordBatch([{ name: 'read_file', args: { path: 'src/f11.ts' } }], [fail('ENOENT')])
     for (let i = 12; i <= 15; i++) {
       lastStatus = guard.recordBatch([{ name: 'read_file', args: { path: `src/f${i}.ts` } }], [fail('ENOENT')])
     }
-    expect(lastStatus.action).toBe('break')
+    expect(lastStatus.action).toBe('ok')
 
-    // Same tool + same fingerprint: warns at 4, breaks at 8
+    // Same tool + same fingerprint: warns at 4, continues at 8
     guard.reset()
     for (let i = 1; i <= 3; i++) {
       expect(guard.recordBatch([{ name: 'subagent_send' }], [fail('Provide recipientParticipantId')]).action).toBe('ok')
@@ -241,6 +282,6 @@ describe('normalizeErrorFingerprint & fingerprint-aware ConsecutiveFailureGuard'
     for (let i = 5; i <= 7; i++) {
       expect(guard.recordBatch([{ name: 'subagent_send' }], [fail('Provide recipientParticipantId')]).action).toBe('ok')
     }
-    expect(guard.recordBatch([{ name: 'subagent_send' }], [fail('Provide recipientParticipantId')]).action).toBe('break')
+    expect(guard.recordBatch([{ name: 'subagent_send' }], [fail('Provide recipientParticipantId')]).action).toBe('ok')
   })
 })

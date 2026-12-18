@@ -533,6 +533,8 @@ export class CommandJobManager {
     }
   }
 
+  hasActivity(): boolean { return !!(this.active.size || this.starting || this.admissions.size || this.retrying.size || this.stopping) }
+
   async start(input: CommandJobLaunch): Promise<CommandJobSnapshot> {
     // Ownership and launch data belong to this admission, not a caller's mutable object.
     input = { ...input, args: [...input.args], env: { ...input.env } }

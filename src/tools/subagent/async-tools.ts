@@ -5,7 +5,7 @@ import { getSubagentRunner, type SubagentRunner, type SubagentWait, type Subagen
 import { isTerminalRun } from '../../core/subagent/types.js'
 import { getToolOutputLimit } from '../../core/agent-loop/tool-output-limit.js'
 import { fitResultPage, SUBAGENT_RESULT_PAGE_BYTES } from '../../core/subagent/result.js'
-import { enqueueSteer, peekPendingSteers } from '../../core/agent-loop/steer-queue.js'
+import { admitInput, peekPendingSteers } from '../../core/agent-loop/steer-queue.js'
 
 function argsOnly(raw: unknown, allowed: string[]): Record<string, unknown> {
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) throw new Error('Arguments must be an object')
@@ -122,7 +122,10 @@ export const subagentSendTool: Tool = {
     message: { type: 'string' },
     requestKey: { type: 'string' },
   }, required: ['message'], additionalProperties: false },
-  execute: guarded(async (raw, ctx) => {
+  execute: guarded((raw, ctx) => sendAgentMessage(raw, ctx, 'progress')),
+}
+
+export async function sendAgentMessage(raw: unknown, ctx: AgentContext, collaborationKind: 'progress' | 'final'): Promise<ToolResult> {
     ctx.signal?.throwIfAborted()
     const args = argsOnly(raw, ['recipientParticipantId', 'runId', 'message', 'requestKey'])
     const hasParticipant = typeof args.recipientParticipantId === 'string' ? args.recipientParticipantId.trim().length > 0 : args.recipientParticipantId !== undefined
@@ -184,7 +187,7 @@ export const subagentSendTool: Tool = {
       expectedRunId = targetRunId
     }
 
-    const enqueued = enqueueSteer(
+    const enqueued = await admitInput(
       targetSessionId,
       {
         clientMessageId: requestKey,
@@ -192,7 +195,7 @@ export const subagentSendTool: Tool = {
         enqueuedAt: Date.now(),
         senderParticipantId,
         recipientParticipantId,
-        source: 'subagent_send',
+        source: 'subagent_send', collaborationKind,
       },
       expectedRunId,
     )
@@ -209,7 +212,6 @@ export const subagentSendTool: Tool = {
       runId: enqueued.runId,
     }
     return { success: true, output: JSON.stringify(receipt), metadata: { collaborationReceipt: receipt } }
-  }),
 }
 export const subagentWaitTool: Tool = {
   name: 'subagent_wait', displayName: '等待子代理',

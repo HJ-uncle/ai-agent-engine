@@ -31,6 +31,8 @@ function rowToRecord(row: Row): JobRecord {
   }
 }
 
+import { trackProducer, updateFrozen } from '../../runtime/update-gate.js'
+
 export class SQLiteTaskQueue implements TaskQueue {
   private handlers = new Map<string, JobHandler>()
   private timer: NodeJS.Timeout | null = null
@@ -47,7 +49,9 @@ export class SQLiteTaskQueue implements TaskQueue {
     // needs an authoritative owner/lease, so construction must never alter jobs.
   }
 
-  async enqueue(job: Job): Promise<string> {
+  enqueue(job: Job): Promise<string> { return trackProducer(() => this.insert(job)) }
+
+  private async insert(job: Job): Promise<string> {
     if (!this.handlers.has(job.type)) throw new Error(`Unsupported background task type: ${job.type}`)
     const id = randomUUID()
     const db = getDb()
@@ -130,10 +134,10 @@ export class SQLiteTaskQueue implements TaskQueue {
   }
 
   private async processPending(): Promise<void> {
-    if (!this.running || this.processing || !this.handlers.size) return
+    if (updateFrozen() || !this.running || this.processing || !this.handlers.size) return
     const generation = this.generation, controller = new AbortController()
     this.controller = controller
-    const task = this.processOne(generation, controller.signal)
+    const task = trackProducer(() => this.processOne(generation, controller.signal))
     this.processing = task
     try { await task } finally {
       if (this.processing === task) { this.processing = null; this.controller = null }

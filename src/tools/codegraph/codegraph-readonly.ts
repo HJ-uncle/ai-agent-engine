@@ -250,6 +250,7 @@ export async function openReadonlyCodegraphSnapshot(root: string, sdk: CgStatic,
       getIndexState: () => invoke(() => instance.getIndexState()),
       isIndexStale: () => invoke(() => instance.isIndexStale()),
       getLastIndexedAt: () => invoke(() => instance.getLastIndexedAt()),
+      sync: async () => { throw new CodegraphReadonlyUnavailable('只读查询不能创建或更新索引') },
       indexAll: async () => { throw new CodegraphReadonlyUnavailable('只读查询不能创建或更新索引') },
       close,
     }

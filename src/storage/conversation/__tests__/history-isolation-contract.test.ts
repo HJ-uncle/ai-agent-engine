@@ -30,6 +30,8 @@ beforeEach(async()=>{
   // fixture represents a separate tenant so clear cannot suppress the next seed.
   tenantId=path.basename(fixture);ctx={tenantId,sessionId}
   vi.stubEnv('DATA_DIR',path.join(fixture,'agent.db'));vi.stubEnv('HISTORY_BACKEND','jsonl')
+  // seed() switches backends after initialization; provision both schemas first.
+  vi.stubEnv('AETHER_SQLITE_SCHEMA','full')
   db=getDb() as LocalSqliteProcessClient;await initDb()
 })
 afterEach(async()=>{

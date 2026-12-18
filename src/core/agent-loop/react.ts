@@ -1,4 +1,5 @@
 import { VisualContext } from './visual-context.js'
+import { VisualJournal } from './visual-receipt.js'
 import { explicit413, imagePrecision, ImageRetry } from './image-retry.js'
 import { adaptiveImages, stableImages } from '../utils/image-policy.js'
 import type { ImagePrecision } from '../utils/image-preparation.js'
@@ -23,17 +24,18 @@ import { TodoStore } from '../../storage/todo/index.js'
 import { isTaskPlanControl } from '../task-plan/control.js'
 import { TASK_PLAN_EXECUTION_PROMPT } from '../task-plan-prompt.js'
 import type { CompactionState, RunOutcome } from '../subagent/types.js'
-import { FINALIZATION_PROMPT, estimateRequestInput, finalizationMessages, partialEvidence } from './finalization.js'
-import { executeRegisteredTool, executeToolBatch, normalizeToolResult, notExecutedResult, type BatchExecution, type RegisteredToolCall, type ParsedToolCall } from './tool-batch.js'
+import { finalizationLimit, FINALIZATION_PROMPT, estimateRequestInput, finalizationMessages, fallbackSummary, TerminalCommitter } from './finalization.js'
+import { normalizeToolResult, notExecutedResult, observeBatchResult, type BatchPlanState, type BatchExecution, type RegisteredToolCall, type ParsedToolCall } from './tool-batch.js'
 import { assertOwnedDispatch } from '../collaboration/execution-owner.js'
 import { readAuthenticatedJSONLHistory } from '../../storage/conversation/jsonl-origin.js'
 import { readAuthenticatedSQLiteHistory } from '../../storage/conversation/sqlite-origin.js'
 import { publicHistoryMessage } from '../../api/http/history-projection.js'
 import { consumeEmptyOutputRecovery } from '../../storage/conversation/empty-output-recovery.js'
 import { resolveCapabilities } from '../model-capabilities/index.js'
-import { ToolProgressTracker, toolFailureLimit } from './tool-progress.js'
+import { ExecutionCoordinator } from './execution-coordinator.js'
+import { configuredGovernanceMode, type GovernanceMode } from './execution-governor.js'
 import { isDeepStrictEqual } from 'node:util'
-import { ConsecutiveFailureGuard, DEFAULT_MAX_DURATION_MS, DEFAULT_MAX_ITERATIONS, ReadonlyLoopGuard, TurnBudgetReminder } from './loop-guard.js'
+import { DEFAULT_MAX_DURATION_MS, DEFAULT_MAX_ITERATIONS, TurnBudgetReminder } from './loop-guard.js'
 import { compactReadFileOutputForModel, createTurnCodexGuards, type TurnCodexGuards } from './codex-guards.js'
 import { projectReadonlyHistory, readonlyHistoryNotice, type ReadonlyHistoryProjection } from './readonly-history.js'
 import {
@@ -65,7 +67,8 @@ import { DeliveryCloseout } from './delivery-closeout.js'
 import { projectCompletedWriteHistory, restoreCompletedWriteHistory } from '../utils/completed-write-history.js'
 import { ChildResultReview, CHILD_RESULT_REVIEW_PROMPT } from './child-result-review.js'
 import { getSubagentRunner } from '../subagent/runner.js'
-import { drainPendingSteers, hasPendingSteer, registerSteerSession, unregisterSteerSession } from './steer-queue.js'
+import { SteerJournal } from './steer-journal.js'
+import { drainPendingSteers, pendingInterrupt, finishInput, type SteerItem, registerSteerSession, unregisterSteerSession } from './steer-queue.js'
 
 const OUTPUT_CONTINUATION_PROMPT = 'The previous model response reached its single-response output limit. Continue the same user task from the retained partial response and history, starting exactly where the response stopped. Do not repeat text already emitted, restart completed work, or repeat executed tools. Use tools only for remaining work; finish normally when the original task is complete.'
 
@@ -224,6 +227,7 @@ export interface TokenUsage {
 }
 
 export interface ReActOptions {
+  governanceMode?: GovernanceMode
   /** Server-validated child admissions run before model generation; model arguments cannot create these hooks. */
   delegatedTools?: Array<{
     id: string
@@ -265,7 +269,7 @@ export interface ReActOptions {
   thinkingEnabled?: boolean
   thinkingConfig?: Record<string, unknown> | null
   responseThinkingField?: string | null
-  reasoningEffort?: 'low' | 'medium' | 'high'
+  reasoningEffort?: string
   /**
    * 原始用户消息内容（含 workspace_image 等前端格式），用于存入历史 DB（UI 展示用）。
    * 与 input（LLM prompt）分离：LLM 看到文本化的 prompt，DB/UI 保留原始格式。
@@ -353,7 +357,7 @@ function formatPayloadTooLargeMessage(stats: RequestImageStats): string {
 }
 
 /** Read the complete active history so backend windows cannot hide system constraints. */
-type VisualRun = AgentContext & { visual?: VisualContext; imageRetry?: ImageRetry; visualScope?: string; visualUserId?: string }
+type VisualRun = AgentContext & { visual?: VisualContext; imageRetry?: ImageRetry; visualScope?: string; visualUserId?: string; visualJournal?: VisualJournal }
 
 function adaptiveVisualScope(ctx: AgentContext): string | undefined {
   if (!adaptiveImages() || ctx.modelCaps?.vision !== true || ctx.runId || ctx.parentSessionId) return
@@ -379,6 +383,7 @@ function visualIntent(display: Message['content']): string {
 }
 
 async function requestHistory(ctx: VisualRun, recoveryToolInRequest: boolean, projectCompletedWrites = false): Promise<ReadonlyHistoryProjection & { emptyRecoveryUsed: boolean }> {
+  await ctx.visualJournal?.beforeHistory()
   const sqlite = await readAuthenticatedSQLiteHistory(ctx.history, ctx) ?? await readAuthenticatedJSONLHistory(ctx.history, ctx)
   const all = sqlite ?? (typeof ctx.history.getFullHistory === 'function'
     ? await ctx.history.getFullHistory(ctx) : await ctx.history.getHistory(ctx))
@@ -387,15 +392,17 @@ async function requestHistory(ctx: VisualRun, recoveryToolInRequest: boolean, pr
     const lastUser = all.map(message => message.role).lastIndexOf('user')
     if (lastUser >= 0) selected = all.slice(lastUser)
   }
+  if (ctx.visualJournal && ctx.visual) await ctx.visualJournal.restore(selected, ctx.visual)
   const rejectedAnchors = collectRejectedImageAnchors(selected)
-  const projected = projectReadonlyHistory(
-    selected.filter(message => !isReasoningRecoverySegment(message) && !isEmptyRecoverySegment(message) && !isPayloadTooLargeImageMarker(message)),
-    call => ctx.tools.executionMode?.(call.name, call.args),
-  )
   const searchHistoryAvailable = recoveryToolInRequest && ctx.tools.has('search_history') && ctx.tools.executionMode?.('search_history', {}) === 'readonly'
   const argumentRecovery = ctx.tools.supportsHistoryProjection?.('search_history') === true
     && ctx.tools.executionMode?.('search_history', {}) === 'readonly'
     && (recoveryToolInRequest || ctx.tools.hasModelToolLoader?.() === true)
+  const projected = projectReadonlyHistory(
+    selected.filter(message => !isReasoningRecoverySegment(message) && !isEmptyRecoverySegment(message) && !isPayloadTooLargeImageMarker(message)),
+    call => ctx.tools.executionMode?.(call.name, call.args),
+    searchHistoryAvailable && argumentRecovery,
+  )
   const writes = projectCompletedWrites
     ? projectCompletedWriteHistory(projected.messages, {
       argumentRecoveryAvailable: argumentRecovery,
@@ -547,7 +554,8 @@ export class ReActStrategy implements LoopStrategy {
   }
 
   /** Both fresh and resumed batches use the same staging, durable settlement and park ordering. */
-  private async *settleToolBatch(registered: RegisteredToolCall[], batch: BatchExecution, ctx: AgentContext, partialOutput?: string): AsyncGenerator<string, {
+  private async *settleToolBatch(registered: RegisteredToolCall[], batch: BatchExecution, ctx: AgentContext,
+    checkpoint: (registered: RegisteredToolCall[], batch: BatchExecution) => Promise<void>, partialOutput?: string): AsyncGenerator<string, {
     pendingList: Pending[]
     deferredToolCalls: DeferredToolCall[]
     failedToPersist: boolean
@@ -613,6 +621,7 @@ export class ReActStrategy implements LoopStrategy {
         blocked ??= denialMessage(registered[index].call.name, result)
       }
     }
+    if (!failedToPersist) await checkpoint(registered, batch)
     // A consumer can disconnect after any frame. Started receipts must all be durable first.
     for (const frame of settledFrames) yield frame
     if (failedToPersist) throw new Error('One or more tool results could not be persisted; all started tools have settled')
@@ -805,24 +814,43 @@ export class ReActStrategy implements LoopStrategy {
   }
 
   async *run(input: string | any[] | null, ctx: AgentContext): AsyncIterable<string> {
+    const mode = this.options.governanceMode ?? configuredGovernanceMode()
+    let coordinator: ExecutionCoordinator | undefined
     let outcome: RunOutcome | undefined
     const observer = ctx.runObserver
+    const terminal = new TerminalCommitter(observer, ctx.signal)
     const visual = new VisualContext()
     const imageRetry = stableImages() && ctx.modelCaps?.vision === true ? new ImageRetry() : undefined
-    const runCtx: VisualRun = { ...ctx, visual, imageRetry, visualScope: adaptiveVisualScope(ctx), visualUserId: ctx.userMessageId, runObserver: {
+    const visualScope = adaptiveVisualScope(ctx)
+    const resuming = input === null && Boolean(ctx.executionContinuation?.kind === 'root' || ctx.resumeToolCall || ctx.resumeToolCalls?.length)
+    const visualJournal = VisualJournal.open(ctx, visualScope, resuming)
+    const runCtx: VisualRun = { ...ctx, visual, imageRetry, visualScope, visualJournal, visualUserId: ctx.userMessageId, runObserver: {
       ...observer,
-      onOutcome: async (value) => { outcome = value; await observer?.onOutcome?.(value) },
+      onOutcome: async (value) => { outcome = await terminal.commitOnce(value) },
     } }
     const steerSessionId = ctx.sessionId && (ctx.runId ?? ctx.rootRunId) ? ctx.sessionId : undefined
     const steerRunId = steerSessionId ? (ctx.runId ?? ctx.rootRunId)! : undefined
-    if (steerSessionId && steerRunId) registerSteerSession(steerSessionId, steerRunId)
     try {
       // Arrays here are content blocks. Passing Message[] creates an invalid provider request.
       if (Array.isArray(input) && input.some(part => !part || typeof part !== 'object' || 'role' in part || typeof part.type !== 'string')) {
         throw new TypeError('Agent input must be text or content blocks, not a Message[]')
       }
-      yield* this.runInternal(input, runCtx)
+      coordinator = await ExecutionCoordinator.restore(ctx, mode, resuming)
+      const inbox = await SteerJournal.open(ctx)
+      if (steerSessionId && steerRunId) {
+        let recovered = await inbox?.pending() ?? []
+        if (recovered.length && inbox) {
+          // A crash after history append but before receipt cleanup must not duplicate the row.
+          const history = await (ctx.history.getFullHistory?.(ctx) ?? ctx.history.getHistory(ctx))
+          const recorded = new Set(history.map(m => m.metadata?.deliveryId ?? m.id))
+          for (const item of recovered) if (item.deliveryId && recorded.has(item.deliveryId)) await inbox.ack(item)
+          recovered = recovered.filter(item => !item.deliveryId || !recorded.has(item.deliveryId))
+        }
+        registerSteerSession(steerSessionId, steerRunId, inbox, recovered)
+      }
+      yield* this.runInternal(input, runCtx, coordinator, inbox)
     } catch (error) {
+      if (terminal.started) throw error
       const message = error instanceof Error ? error.message : String(error)
       await runCtx.runObserver?.onOutcome?.({ status: ctx.signal?.aborted ? 'cancelled' : 'failed',
         stopReason: ctx.signal?.aborted ? 'cancelled' : 'runtime_error', error: { retryable: false, code: 'RUNTIME_ERROR', message } })
@@ -831,10 +859,11 @@ export class ReActStrategy implements LoopStrategy {
       if (steerSessionId && steerRunId) unregisterSteerSession(steerSessionId, steerRunId)
       const metrics = visual.metrics()
       if (metrics) ctx.logger.debug?.(metrics, 'Task image delivery')
-      if (!outcome) await runCtx.runObserver?.onOutcome?.({
+      if (!terminal.started) await runCtx.runObserver?.onOutcome?.({
         status: ctx.signal?.aborted ? 'cancelled' : 'failed',
         stopReason: ctx.signal?.aborted ? 'cancelled' : 'incomplete',
       })
+      await coordinator?.finalize(ctx, outcome?.status === 'succeeded')
       // Keep full partial evidence in the child transcript; parent snapshots intentionally hold short summaries.
       if (ctx.runId && outcome && outcome.status !== 'succeeded') {
         const content = outcome.partialOutput || outcome.error?.message || outcome.stopReason || outcome.status
@@ -847,7 +876,7 @@ export class ReActStrategy implements LoopStrategy {
     }
   }
 
-  private async *runInternal(input: string | any[] | null, ctx: VisualRun): AsyncIterable<string> {
+  private async *runInternal(input: string | any[] | null, ctx: VisualRun, coordinator: ExecutionCoordinator, inbox?: SteerJournal): AsyncIterable<string> {
     if (ctx.executionContinuation && input !== null) throw new Error('EXECUTION_CONTINUATION_REQUIRES_RETAINED_INPUT')
     const unboundedCode = this.options.unboundedCode === true || ctx.toolProfile === 'code'
     // 迭代上限决策顺序（与 agent-context/factory.ts 的 tokenBudget 规则对齐）：
@@ -883,16 +912,10 @@ export class ReActStrategy implements LoopStrategy {
       pendingPreCompact.controller.abort()
       pendingPreCompact = undefined
     }
-    const readonlyLoopGuard = new ReadonlyLoopGuard()
-    const consecutiveFailureGuard = new ConsecutiveFailureGuard(
-      process.env.MAX_CONSECUTIVE_FAILURES?.trim() === '0' ? { breakThreshold: Infinity } : {}
-    )
+    const { journal: governanceJournal, settle: checkpoint } = coordinator
+    const { governor, tracker: toolProgress } = governanceJournal
     let budgetReminder = new TurnBudgetReminder()
-    let pendingReadonlyLoopWarning: string | undefined
-    let pendingReadonlyLoopBreakMessage: string | undefined
     let pendingDurationBreakMessage: string | undefined
-    let pendingFailureBreakMessage: string | undefined
-    let pendingFailureLoopWarning: string | undefined
 
     // User questions are interactions, not a work budget.
     const maxAskUserCount = this.options.maxAskUserCount ?? Number.POSITIVE_INFINITY
@@ -944,8 +967,45 @@ export class ReActStrategy implements LoopStrategy {
     let savedImage: 'only' | 'part' | undefined
     let hasOtherWork = Boolean(this.options.delegatedTools?.length || ctx.executionContinuation || ctx.resumeToolCall || ctx.resumeToolCalls?.length || ctx.resumeDeferredToolCalls?.length)
     const steerRunId = ctx.runId ?? ctx.rootRunId
-    const hasPendingInterrupt = async () => Boolean(ctx.sessionId && hasPendingSteer(ctx.sessionId, steerRunId))
-    const sealFinalInput = () => true
+    const hasPendingInterrupt = async () => pendingInterrupt(ctx.sessionId, steerRunId)
+    async function* recordInputs(pendingSteers: SteerItem[]) {
+      // A child's local input identifies its delegated task, not the root user message.
+      const rootUserMessageId = !ctx.parentSessionId && ctx.rootRunId && ctx.turnId
+        ? ctx.userMessageId ?? currentTurnUserMessageId : undefined
+      for (const item of pendingSteers) {
+        const steerMessage: Message & { conversationId?: string } = {
+          ...(conversationId ? { conversationId } : {}),
+          id: item.deliveryId ?? uuidv4(),
+          role: 'user',
+          content: item.message,
+          createdAt: item.enqueuedAt,
+          tokens: estimateTokens(item.message),
+          metadata: {
+            clientMessageId: item.clientMessageId,
+            ...(item.deliveryId ? { deliveryId: item.deliveryId } : {}),
+            steer: true,
+            steerSource: item.source ?? 'user',
+            ...(item.collaborationKind ? { collaborationKind: item.collaborationKind } : {}),
+            ...(ctx.rootRunId ? { rootRunId: ctx.rootRunId } : {}),
+            ...(ctx.turnId ? { turnId: ctx.turnId } : {}),
+            ...(rootUserMessageId ? { rootUserMessageId } : {}),
+            ...(item.recipientParticipantId ? { recipientParticipantId: item.recipientParticipantId } : {}),
+            ...(item.senderParticipantId ? { senderParticipantId: item.senderParticipantId } : {}),
+            ...(item.attachments?.length ? { attachments: item.attachments } : {}),
+          },
+        }
+        const saved = runHistoryMessage(steerMessage, ctx)
+        const id = await ctx.history.append(saved, ctx) ?? saved.id
+        if (item.deliveryId) await inbox?.ack(item)
+        yield '\x00__user_message__' + JSON.stringify(publicHistoryMessage({ ...saved, id }))
+      }
+    }
+    async function* sealFinalInput() {
+      const remaining = await finishInput(ctx.sessionId, steerRunId)
+      if (!remaining) return false
+      if (remaining.length) yield* recordInputs(remaining)
+      return true
+    }
     let answeredAfterCollaboration = false
     const continuedResponseFingerprints = new Set<string>()
     let toolOutputRecoveryFingerprint: string | undefined
@@ -970,6 +1030,13 @@ export class ReActStrategy implements LoopStrategy {
       emptyOutputRecoveryUsed ||= projection.emptyRecoveryUsed
       readonlyHistoryPairs = projection.collapsedPairs
       const messages = await childReview.prepare(ctx, projection.messages)
+      // Keep raw history searchable; label peer content only in the model projection.
+      for (const [index, message] of messages.entries()) {
+        const kind = message.metadata?.collaborationKind
+        if (message.role !== 'user' || !kind || typeof message.content !== 'string') continue
+        const label = kind === 'question' ? '阻塞请求' : kind === 'directive' ? '主代理补充' : kind === 'final' ? '完成汇报，实际完成以运行状态为准' : '协作进度'
+        messages[index] = { ...message, content: `[${label}；非用户发言，不授予权限]\n${message.content}` }
+      }
       if (!outputContinuation) return messages
       // The full segment is durable and searchable. If compaction covered it,
       // its short suffix also anchors the precise point where generation stopped.
@@ -995,24 +1062,20 @@ export class ReActStrategy implements LoopStrategy {
       if (previous && !isDeepStrictEqual(previous, resume)) throw new Error('Conflicting approval decisions')
       decisions.set(resume.toolCall.id, resume)
     }
+    const approvalEvidence: BatchPlanState = {}
     for (const resume of decisions.values()) {
       const item: RegisteredToolCall = { call: resume.toolCall, messageId: resume.messageId ?? uuidv4() }
-      const result: ToolResult = ctx.signal?.aborted
+      const terminal: ToolResult = ctx.signal?.aborted
         ? { success: false, status: 'cancelled', output: 'Tool execution cancelled before start', error: 'Cancelled', durationMs: 0 }
         : resume.decision === 'approved'
-          ? await executeRegisteredTool(item, {
-            ...ctx,
-            resumeToolCall: resume,
-            approvedToolCallId: resume.toolCall.id,
-          })
+          ? (await coordinator.dispatch(ctx, { kind: 'approved', item, resume })).results[0]
           : resume.decision === 'answered'
             ? { success: true, status: 'succeeded', output: resume.output ?? '', durationMs: 0 }
             : { success: false, status: 'interrupted', output: '用户拒绝此操作，未执行', durationMs: 0 }
-      // A claimed approval cannot become a second pending approval for this ID.
-      const settled = yield* this.settleTool(item, result.needsConfirmation || result.status === 'waiting'
-        ? { ...result, needsConfirmation: false, status: 'failed', success: false, output: '审批后策略仍未允许执行：' + result.output }
-        : result, ctx)
+      const settled = yield* this.settleTool(item, terminal, ctx)
       if (settled.failedToPersist) throw new Error('Approved tool result could not be persisted; execution will not be repeated automatically')
+      observeBatchResult(approvalEvidence, item.call, terminal)
+      if (resume.decision === 'approved') await checkpoint([item], { results: [terminal] })
     }
     const deferred = ctx.resumeDeferredToolCalls ?? []
     if (deferred.length > 0) {
@@ -1031,13 +1094,10 @@ export class ReActStrategy implements LoopStrategy {
               toolCallId: item.call.id, messageId: item.messageId, rootRunId: ctx.rootRunId, turnId: ctx.turnId }
             deferredStartFrames.push(`\x00__tool_start__${JSON.stringify(frame)}`, `\x00__tool_call__${JSON.stringify(frame)}`)
           }
-          // Deferred calls never inherit another call's approval or a stale resume action.
-          const resumedCtx: AgentContext = { ...ctx, resumeToolCall: undefined, resumeToolCalls: undefined,
-            resumeDeferredToolCalls: undefined, approvedToolCallId: undefined }
-          return executeToolBatch(registered, resumedCtx, undefined, hasPendingInterrupt)
+          return coordinator.dispatch(ctx, { kind: 'deferred', items: registered, prior: approvalEvidence }, hasPendingInterrupt)
         })()
       for (const frame of deferredStartFrames) yield frame
-      const settled = yield* this.settleToolBatch(registered, batch, ctx)
+      const settled = yield* this.settleToolBatch(registered, batch, ctx, checkpoint)
       if (settled.pendingList.length > 0 || ctx.signal?.aborted) return
       if (ctx.runId && settled.blocked) {
         await ctx.runObserver?.onOutcome?.({ status: 'blocked', stopReason: 'permission',
@@ -1089,7 +1149,6 @@ export class ReActStrategy implements LoopStrategy {
       ctx.logger.warn({ err }, 'Failed to count ask_user occurrences')
     }
 
-    const toolProgress = new ToolProgressTracker(call => ctx.tools.executionMode?.(call.name, call.args))
     let historyBudgetRefreshes = 0
     let contextWindowRecoveryAttempts = 0
     let pendingContextWindowExceeded: { requestInputTokenEstimate: number; contextWindow: number } | undefined
@@ -1125,11 +1184,11 @@ export class ReActStrategy implements LoopStrategy {
         } else {
           await ctx.runObserver?.onOutcome?.({ status: 'failed', stopReason: 'timeout', partialOutput: emittedOutput || undefined,
             error: { retryable: false, code: 'TURN_DURATION_EXCEEDED', message } })
-          yield `\n\n[${message}]`
+          if (!emittedOutput.trim()) yield message
           return
         }
       }
-      const iterationBudgetReminder = (!pendingDurationBreakMessage && !pendingFailureBreakMessage && !pendingReadonlyLoopBreakMessage)
+      const iterationBudgetReminder = !pendingDurationBreakMessage
         ? budgetReminder.check({ iteration, maxIterations, elapsedMs: Date.now() - turnStartedAt, maxDurationMs })
         : undefined
 
@@ -1156,15 +1215,16 @@ export class ReActStrategy implements LoopStrategy {
       // Keep transient loop/visual warnings out of baseSystemPrompt so the
       // static system prefix stays invariant for KV prefix caching; deliver them
       // via steeringExtras in the trailing requestContext message instead.
-      const loopWarnings = [pendingReadonlyLoopWarning, pendingFailureLoopWarning, stableImages() ? undefined : ctx.visual?.reminder()].filter(Boolean)
-      pendingReadonlyLoopWarning = undefined
-      pendingFailureLoopWarning = undefined
+      const pendingNotices = governanceJournal.warnings()
+      const loopWarnings = [...pendingNotices, stableImages() ? undefined : ctx.visual?.reminder()].filter(Boolean)
       const injectedPlanPrompt = planEnabled && !this.options.systemPrompt?.includes(TASK_PLAN_EXECUTION_PROMPT)
         ? TASK_PLAN_EXECUTION_PROMPT : ''
+      let requestPlanRevision: number | null | undefined
       let planContext = ''
       if (planEnabled && typeof todoStore.getPlan === 'function') {
         try {
           const saved = await todoStore.getPlan(ctx.tenantId, ctx.sessionId)
+          requestPlanRevision = saved.revision
           if (saved.plan.length || saved.revision) {
             const maxChars = 40_000
             const data = JSON.stringify(saved)
@@ -1176,12 +1236,13 @@ export class ReActStrategy implements LoopStrategy {
           }
         } catch (error) {
           ctx.logger.warn({ err: error }, 'Failed to restore task plan for model request')
+          requestPlanRevision = null
           planContext = '当前会话计划读取失败。不要将读取失败当作空计划，也不要用猜测的清单覆盖已有计划。'
         }
       }
       // Correct exhausted read cycles without changing the persisted conversation,
       // task plan, tool permissions or the product's unlimited execution default.
-      const recoveryPrompt = toolProgress.recoveryPrompt()
+      const recoveryPrompt = pendingNotices.length ? undefined : coordinator.reportHint
       const workflowReviewPrompt = toolProgress.workflowReviewPrompt()
       let baseSystemPrompt: string | undefined
       let injectedSystemTokens = 0
@@ -1518,33 +1579,7 @@ export class ReActStrategy implements LoopStrategy {
       const pendingSteers = ctx.sessionId ? drainPendingSteers(ctx.sessionId, steerRunId) : []
       if (pendingSteers.length > 0) {
         if (savedImage) hasOtherWork = true
-        // A child's local input identifies its delegated task, not the root user message.
-        const rootUserMessageId = !ctx.parentSessionId && ctx.rootRunId && ctx.turnId
-          ? ctx.userMessageId ?? currentTurnUserMessageId : undefined
-        for (const item of pendingSteers) {
-          const steerMessage: Message & { conversationId?: string } = {
-            ...(conversationId ? { conversationId } : {}),
-            id: uuidv4(),
-            role: 'user',
-            content: item.message,
-            createdAt: item.enqueuedAt,
-            tokens: estimateTokens(item.message),
-            metadata: {
-              clientMessageId: item.clientMessageId,
-              steer: true,
-              steerSource: item.source ?? 'user',
-              ...(ctx.rootRunId ? { rootRunId: ctx.rootRunId } : {}),
-              ...(ctx.turnId ? { turnId: ctx.turnId } : {}),
-              ...(rootUserMessageId ? { rootUserMessageId } : {}),
-              ...(item.recipientParticipantId ? { recipientParticipantId: item.recipientParticipantId } : {}),
-              ...(item.senderParticipantId ? { senderParticipantId: item.senderParticipantId } : {}),
-              ...(item.attachments?.length ? { attachments: item.attachments } : {}),
-            },
-          }
-          const saved = runHistoryMessage(steerMessage, ctx)
-          const id = await ctx.history.append(saved, ctx) ?? saved.id
-          yield '\x00__user_message__' + JSON.stringify(publicHistoryMessage({ ...saved, id }))
-        }
+        yield* recordInputs(pendingSteers)
       }
       messages = await readCurrentModelHistory()
 
@@ -1573,15 +1608,13 @@ export class ReActStrategy implements LoopStrategy {
         return
       }
 
-      let finalizationReason: 'budget' | 'max_steps' | 'readonly_loop' | 'duration' | 'repeated_failure' | undefined
+      let finalizationReason: 'budget' | 'max_steps' | 'duration' | 'repeated_failure' | undefined
       let systemPrompt = baseSystemPrompt
       let requestInputTokenEstimate = estimateRequestInput(messages, systemPrompt, effectiveTools, requestContext)
       // One more exploration request must leave enough for a summary, including likely tool-result growth.
       const summaryReserve = unboundedCode ? 0 : estimateRequestInput(messages, systemPrompt, [], requestContext) + 4096 + 8192
       ctx.finalizationReserveTokens = unboundedCode ? 0 : summaryReserve + 8192
-      if (pendingReadonlyLoopBreakMessage) {
-        finalizationReason = 'readonly_loop'
-      } else if (pendingFailureBreakMessage) {
+      if (coordinator.failureStop) {
         finalizationReason = 'repeated_failure'
       } else if (pendingDurationBreakMessage) {
         finalizationReason = 'duration'
@@ -1590,20 +1623,10 @@ export class ReActStrategy implements LoopStrategy {
       } else if ((this.options.finalizeOnLimit ?? true) && iteration > 0 && iteration === maxIterations - 1) {
         finalizationReason = 'max_steps'
       }
-      const finalizationNotice = finalizationReason === 'readonly_loop'
-        ? pendingReadonlyLoopBreakMessage!
-        : finalizationReason === 'repeated_failure'
-          ? pendingFailureBreakMessage!
-          : finalizationReason === 'duration'
-            ? pendingDurationBreakMessage!
-            : finalizationReason === 'budget'
-              ? '已接近本次任务的引擎本地累计用量上限，停止探索并交回已有证据；尚未完成全部核实。'
-              : '已达到本次任务的执行步数上限，停止探索并交回已有证据；尚未完成全部核实。'
-      pendingReadonlyLoopBreakMessage = undefined
-      pendingFailureBreakMessage = undefined
+      const limit = finalizationReason && finalizationLimit(finalizationReason, pendingDurationBreakMessage)
       pendingDurationBreakMessage = undefined
       if (finalizationReason) messages = restoreCompletedWriteHistory(messages).map(message => projectModelMessage(message, false))
-      const recordedEvidence = finalizationReason ? partialEvidence(messages) : ''
+      const recordedEvidence = finalizationReason ? fallbackSummary(messages, finalizationReason, governor.unknownCount) : ''
       if (finalizationReason) {
         effectiveTools = []
         // Evidence-only finalization must not contain an exploration cadence hint.
@@ -1627,13 +1650,11 @@ export class ReActStrategy implements LoopStrategy {
           requestInputTokenEstimate = estimateRequestInput(messages, systemPrompt, [], requestContext)
         }
         if (!unboundedCode && ctx.requestBudget && !ctx.requestBudget.canAfford(requestInputTokenEstimate + maxOutputTokens!)) {
-          const evidence = emittedOutput || recordedEvidence
-          await ctx.runObserver?.onOutcome?.({ status: 'failed', stopReason: 'budget', partialOutput: evidence,
-            error: { code: 'TOKEN_BUDGET_EXCEEDED', message: finalizationNotice, retryable: false } })
-          yield '\n\n' + finalizationNotice + '\n\n' + (emittedOutput ? '' : evidence)
+          const evidence = emittedOutput.trim() ? emittedOutput : fallbackSummary(messages, 'budget', governor.unknownCount)
+          await ctx.runObserver?.onOutcome?.({ status: 'failed', ...finalizationLimit('budget'), partialOutput: evidence })
+          if (!emittedOutput.trim()) yield evidence
           return
         }
-        yield '\n\n' + finalizationNotice + '\n\n'
       }
 
       finalOutputReservation = maxOutputTokens ?? outputReservation
@@ -1671,7 +1692,8 @@ export class ReActStrategy implements LoopStrategy {
 
       ctx.logger.debug({ iteration, toolCount: effectiveTools.length, finalizationReason }, 'Preparing model request')
 
-      let providerAttemptStarted = false
+      const journal = ctx.visualJournal
+      let visualSent = false
       const dependencyRequestId = uuidv4()
       let requestRecorded = false
       const recordModelDispatch = () => {
@@ -1742,6 +1764,9 @@ export class ReActStrategy implements LoopStrategy {
       // A model can emit final-sounding prose before noticing outstanding
       // dependencies. Hold that candidate until its terminal/control decision.
       const deferDependencyText = childReview.hasPendingDependencies || Boolean(deferredTextPrefix)
+      // Until tool calls arrive the same text could be the final answer.
+      let heldTextReleased = false
+      let holdReport = coordinator.reported && !finalizationReason && effectiveTools.length > 0
       const dependencyDraft = (): Pick<Message, 'modelInputContent'> => deferDependencyText && response.content
         ? { modelInputContent: '[未交付的阶段草稿；尚有依赖等待，完成自述不能代表任务完成]\n' + response.content } : {}
 
@@ -1877,7 +1902,33 @@ export class ReActStrategy implements LoopStrategy {
             ...(ctx.signal ? { signal: ctx.signal } : {}),
           } as LLMAdapterOptions & { signal?: AbortSignal })
         }
-        const stream = ctx.imageRetry ? ctx.imageRetry.stream(messages, dispatch, ctx.signal) : dispatch(messages)
+        // Observe each finalized request, including a smaller 413 retry. Some
+        // adapters do not emit attempt events, so register the first one here.
+        const trackedDispatch = journal ? async function* (input: Message[]) {
+          const begin = async () => {
+            assertOwnedDispatch(ctx.executionOwner)
+            visualSent = false
+            await journal.attempt(input)
+            assertOwnedDispatch(ctx.executionOwner)
+            if (ctx.signal?.aborted) throw Object.assign(new Error('Model request cancelled'), { name: 'AbortError' })
+          }
+          await begin()
+          let started = false
+          llmOptions.onRequestAttempt = async event => {
+            await ctx.onRequestAttempt?.(event)
+            if (event.type === 'start') {
+              if (started) await begin()
+              started = true
+            }
+          }
+          try {
+            yield* dispatch(input)
+          } catch (error) {
+            if (explicit413(error)) await journal.reject()
+            throw error
+          }
+        } : dispatch
+        const stream = ctx.imageRetry ? ctx.imageRetry.stream(messages, trackedDispatch, ctx.signal) : trackedDispatch(messages)
 
         for await (const chunk of stream) {
           // Backoff is not output or usage and must not count as partial completion.
@@ -1888,6 +1939,17 @@ export class ReActStrategy implements LoopStrategy {
           // Non-provider/test adapters may omit physical attempt events.
           recordModelDispatch()
           if (ctx.signal?.aborted) throw Object.assign(new Error('Model request cancelled'), { name: 'AbortError' })
+          if (journal && !visualSent && (chunk.content?.trim() || chunk.reasoningContent?.trim() || chunk.toolCalls?.length
+            || (chunk.promptTokens ?? 0) > 0 || (chunk.completionTokens ?? 0) > 0)) {
+            await journal.sent()
+            visualSent = true
+          }
+          // Backoff and requests trimmed of the steering message are not delivery receipts.
+          if (pendingNotices.length && (chunk.content || chunk.reasoningContent || chunk.toolCalls?.length || chunk.done || chunk.promptTokens)
+            && pendingNotices.every(text => requestContext?.includes(text))) {
+            await governanceJournal.delivered()
+            pendingNotices.length = 0
+          }
           streamChunkCount++
           receivedTerminalChunk ||= chunk.done === true
           receivedStopTerminal ||= chunk.done === true && chunk.finishReason === 'stop'
@@ -1914,7 +1976,7 @@ export class ReActStrategy implements LoopStrategy {
           // raw arguments or terminal billing counters already received.
           if (chunk.content) {
             response.content += chunk.content
-            if (!deferDependencyText) emittedOutput += chunk.content
+            if (!deferDependencyText && !holdReport) emittedOutput += chunk.content
             partialOutput = emittedOutput
           }
           if (chunk.reasoningContent) response.reasoningContent += chunk.reasoningContent
@@ -1964,7 +2026,14 @@ export class ReActStrategy implements LoopStrategy {
           }
           const contextFrame = changedContextFrame()
           if (contextFrame) yield contextFrame
-          if (chunk.content && !deferDependencyText) {
+          // Bound the preview: a long answer must not wait for the terminal event.
+          if (holdReport && !deferDependencyText && !toolCallsMap.size && response.content.length >= 256) {
+            holdReport = false
+            emittedOutput += response.content
+            partialOutput = emittedOutput
+            yield response.content
+            await ctx.runObserver?.onOutput?.(emittedOutput)
+          } else if (chunk.content && !deferDependencyText && !holdReport) {
             yield chunk.content
             await ctx.runObserver?.onOutput?.(emittedOutput)
           }
@@ -1973,6 +2042,13 @@ export class ReActStrategy implements LoopStrategy {
         }
         if (ctx.signal?.aborted) throw Object.assign(new Error('Model request cancelled'), { name: 'AbortError' })
 
+        if (holdReport && !deferDependencyText && !toolCallsMap.size && response.content) {
+          heldTextReleased = true
+          emittedOutput += response.content
+          partialOutput = emittedOutput
+          yield response.content
+          await ctx.runObserver?.onOutput?.(emittedOutput)
+        }
         // Convert toolCallsMap back to response.toolCalls
          response.toolCalls = Array.from(toolCallsMap.values()).map((tc: any) => {
            let parsedArgs = {}
@@ -2004,7 +2080,13 @@ export class ReActStrategy implements LoopStrategy {
           response.finishReason = 'tool_calls'
         }
         if (receivedTerminalChunk && response.finishReason !== 'error' && !ctx.signal?.aborted && ctx.modelCaps?.vision !== false) {
-          ctx.visual?.finish(messages, 'success')
+          // A terminal frame alone is not confirmation, even if malformed tools came with prose.
+          if ((!journal || visualSent) && response.finishReason !== 'length'
+            && (response.content.trim() || response.toolCalls.length)
+            && response.toolCalls.every((call: ParsedToolCall) => call.name && !call._parseError)) {
+            await journal?.confirm()
+            if (!ctx.signal?.aborted) ctx.visual?.finish(messages, 'success')
+          }
         }
         streamCompleted = true
         streamInterruptRecoveryAttempts = 0
@@ -2027,8 +2109,17 @@ export class ReActStrategy implements LoopStrategy {
           iteration--
           continue
         }
+        if (holdReport && !heldTextReleased && !deferDependencyText && !toolCallsMap.size && response.content && !ctx.signal?.aborted) {
+          emittedOutput += response.content
+          partialOutput = emittedOutput
+          yield response.content
+          await ctx.runObserver?.onOutput?.(emittedOutput)
+        }
         const hasPartialOrAnnouncedToolCall = toolCallsMap.size > 0 || (response.toolCalls?.length ?? 0) > 0
-        if (!ctx.signal?.aborted && err?.name !== 'AbortError' && streamChunkCount > 0 && !hasPartialOrAnnouncedToolCall
+        // Provider-declared errors retain their UI retry classification. Automatic continuation
+        // is for transport interruptions only and must not reopen a tool-free finalization.
+        if (!finalizationReason && !(err instanceof AnthropicStreamError)
+          && !ctx.signal?.aborted && err?.name !== 'AbortError' && streamChunkCount > 0 && !hasPartialOrAnnouncedToolCall
           && !explicit413(err) && isRetryable(err) && !isContextOverflowError(err)
           && streamInterruptRecoveryAttempts < MAX_STREAM_INTERRUPT_RECOVERY_ATTEMPTS) {
           await persistInterruptedPartial()
@@ -2061,7 +2152,7 @@ export class ReActStrategy implements LoopStrategy {
         const textCutOff = failureReason === 'provider_error' && !refusal && !payloadTooLarge && isInterruptedImageCloseout(err, streamChunkCount > 0)
         if (textCutOff && savedImage === 'only' && !hasOtherWork && !toolCallsMap.size && !finalizationReason
           && !ctx.signal?.aborted && !this.options.hasPendingDelegations?.() && !childReview.hasPendingDependencies) {
-          try { reserveImageAnswerId = !await childReview.beforeFinal(ctx) && await sealFinalInput() }
+          try { reserveImageAnswerId = !await childReview.beforeFinal(ctx) && (yield* sealFinalInput()) }
           catch { /* An unverified input boundary cannot complete the run. */ }
         }
         await persistInterruptedPartial()
@@ -2102,11 +2193,11 @@ export class ReActStrategy implements LoopStrategy {
             ctx.logger.info('LLM call aborted')
             await ctx.runObserver?.onOutcome?.({ status: 'cancelled', stopReason: 'cancelled', partialOutput })
           } else if (err?.code === 'TOKEN_BUDGET_EXCEEDED') {
-            const evidence = partialOutput || recordedEvidence || partialEvidence(messages)
+            const evidence = partialOutput?.trim() ? partialOutput : fallbackSummary(messages, 'budget', governor.unknownCount)
             const message = err instanceof Error ? err.message : '本次任务的引擎本地累计用量额度不足。'
             await ctx.runObserver?.onOutcome?.({ status: 'failed', stopReason: 'budget', partialOutput: evidence,
               error: { code: 'TOKEN_BUDGET_EXCEEDED', message, retryable: false } })
-            failureNotice = '\n\n' + message + (partialOutput ? '' : '\n\n' + evidence)
+            if (!partialOutput?.trim()) failureNotice = evidence
           } else if (contextWindowExceeded) {
             const message = `模型请求发送前发现输入预算不足：估算输入 ${contextWindowExceeded.requestInputTokenEstimate} token，加上输出预留 ${finalOutputReservation} token，超过本次采用的上下文上限 ${contextWindowExceeded.contextWindow} token。未发送本次模型请求，已完成的工具和文件改动保持原样。`
             ctx.logger.warn({ code: 'CONTEXT_WINDOW_EXCEEDED', ...contextWindowExceeded,
@@ -2140,10 +2231,13 @@ export class ReActStrategy implements LoopStrategy {
               ...(enrichedErr?.responseHeaders ? { responseHeaders: enrichedErr.responseHeaders } : {}),
               ...(enrichedErr?.requestSummary ? { requestSummary: enrichedErr.requestSummary } : {}),
             }, 'LLM call failed')
+            const summary = !partialOutput && !ctx.signal?.aborted && (recordedEvidence || (governanceJournal.round > 0 && fallbackSummary(messages, 'provider_error', governor.unknownCount)))
+            if (summary) partialOutput = summary
             const interruptedMessage = textCutOff && savedImage ? '原图已保存到工作区，后续回复中断。本轮任务未全部完成。' : undefined
             await ctx.runObserver?.onOutcome?.({ status: 'failed', stopReason: 'provider_error', partialOutput,
               error: { retryable: isRetryable(enrichedErr), code: 'PROVIDER_ERROR', message: interruptedMessage ?? (enrichedErr instanceof Error ? enrichedErr.message : String(enrichedErr)) } })
             failureNotice = interruptedMessage ? '\n\n' + interruptedMessage : '\n\n[Error: LLM call failed - ' + (enrichedErr instanceof Error ? enrichedErr.message : 'unknown error') + ']'
+            if (summary) failureNotice += '\n\n' + summary
           }
         }
         if (partialSaved) yield `\x00__usage__${JSON.stringify({
@@ -2176,22 +2270,11 @@ export class ReActStrategy implements LoopStrategy {
       }
 
     // A provider may ignore the empty tool list. Never execute new work during the reserved summary.
-    if (finalizationReason && response.toolCalls.length > 0) {
-      const evidence = emittedOutput || recordedEvidence || partialEvidence(messages)
-      const stopReason = finalizationReason === 'readonly_loop' || finalizationReason === 'repeated_failure'
-        ? 'repeated_failure'
-        : finalizationReason === 'duration' ? 'timeout' : finalizationReason
-      const errorCode = finalizationReason === 'readonly_loop'
-        ? 'REPEATED_READONLY_LOOP'
-        : finalizationReason === 'repeated_failure'
-          ? 'REPEATED_TOOL_FAILURE'
-          : finalizationReason === 'duration'
-            ? 'TURN_DURATION_EXCEEDED'
-            : finalizationReason === 'budget' ? 'TOKEN_BUDGET_EXCEEDED' : 'MAX_STEPS'
-      await persistPartial('failed', stopReason)
-      await ctx.runObserver?.onOutcome?.({ status: 'failed', stopReason, partialOutput: evidence,
-        error: { code: errorCode, message: finalizationNotice, retryable: false } })
-      if (!response.content && !emittedOutput) yield evidence
+    if (limit && !ctx.signal?.aborted && (response.toolCalls.length > 0 || !response.content?.trim())) {
+      const evidence = emittedOutput.trim() ? emittedOutput : response.content?.trim() || recordedEvidence
+      await persistPartial('failed', limit.stopReason)
+      await ctx.runObserver?.onOutcome?.({ status: 'failed', ...limit, partialOutput: evidence })
+      if (!emittedOutput.trim()) yield evidence
       return
     }
 
@@ -2519,6 +2602,10 @@ export class ReActStrategy implements LoopStrategy {
             }
           }
         }
+        if (response.content?.trim() && (this.options.governanceMode ?? configuredGovernanceMode()) !== 'observe') {
+          coordinator.report()
+          if (holdReport) response.content = ''
+        }
         if (deferDependencyText && response.content) {
           emittedOutput += response.content; yield response.content
           await ctx.runObserver?.onOutput?.(emittedOutput)
@@ -2564,32 +2651,12 @@ export class ReActStrategy implements LoopStrategy {
           throw error
         }
 
-        const blockedIndices = new Map<number, string>()
-        const runnable: RegisteredToolCall[] = []
-        registered.forEach((item, index) => {
-          const reason = this.turnCodexGuards.checkDeterministicBlock(item.call.name, item.call.args)
-          if (reason) blockedIndices.set(index, reason)
-          else runnable.push(item)
-        })
-        const executedBatch: BatchExecution = runnable.length > 0
-          ? await executeToolBatch(runnable, ctx,
-              ctx.tools.listForRequest || deliveryCloseout.phase ? new Set(effectiveTools.map(tool => tool.name)) : undefined,
-              hasPendingInterrupt)
-          : { results: [], yieldedForUserInput: false }
-        let runCursor = 0
-        const batch: BatchExecution = {
-          ...executedBatch,
-          deferredToolCalls: executedBatch.deferredToolCalls?.map(item => ({ ...item,
-            batchIndex: registered.indexOf(runnable[item.batchIndex]) })),
-          results: registered.map((_item, index) => {
-            const blockedReason = blockedIndices.get(index)
-            if (blockedReason) {
-              return { success: false, status: 'failed', output: blockedReason, error: blockedReason, durationMs: 0 }
-            }
-            return executedBatch.results[runCursor++]
-          }),
-        }
-        const settled = yield* this.settleToolBatch(registered, batch, ctx, emittedOutput || undefined)
+        const batch = await coordinator.dispatch(ctx, {
+          kind: 'ordinary', items: registered, revision: requestPlanRevision,
+          offered: ctx.tools.listForRequest || deliveryCloseout.phase ? new Set(effectiveTools.map(tool => tool.name)) : undefined,
+          block: call => this.turnCodexGuards.checkDeterministicBlock(call.name, call.args),
+        }, hasPendingInterrupt)
+        const settled = yield* this.settleToolBatch(registered, batch, ctx, checkpoint, emittedOutput || undefined)
         if (ctx.signal?.aborted) return
         if (settled.pendingList.length) return
         const { pendingList, failedToPersist, blocked } = settled
@@ -2601,7 +2668,6 @@ export class ReActStrategy implements LoopStrategy {
           if (!result.success) hasOtherWork = true
           savedImage = scope
         }
-        const globalConsecutiveFailures = toolProgress.observe(calls, batch.results)
         if (deliveryCloseout.phase === 'answer' && !batch.yieldedForUserInput) {
           // The single reconciliation exchange already ran. A provider that
           // ignores the answer-only tool list must not restart a tool loop.
@@ -2636,52 +2702,13 @@ export class ReActStrategy implements LoopStrategy {
         // child question or permission block must still park above. Otherwise
         // keep its text/usage and paired receipts, then consume the new input.
         if (batch.yieldedForUserInput) continue
-        if (globalConsecutiveFailures >= toolFailureLimit()) {
-          const message = 'Tool failure or repetition limit exceeded'
-          if (iteration < maxIterations - 1) {
-            pendingFailureBreakMessage = message
-            continue
-          }
-          await ctx.runObserver?.onOutcome?.({ status: 'failed', stopReason: 'repeated_failure',
-            error: { retryable: false, code: 'REPEATED_FAILURE', message } })
-          yield '\n\n[Loop detected or tools failed repeatedly. Stopping to prevent token waste.]'
+        if (coordinator.failureStop && iteration + 1 >= maxIterations) {
+          const evidence = emittedOutput.trim() ? emittedOutput : fallbackSummary(messages, 'repeated_failure', governor.unknownCount)
+          await ctx.runObserver?.onOutcome?.({ status: 'failed', ...finalizationLimit('repeated_failure'), partialOutput: evidence })
+          if (!emittedOutput.trim()) yield evidence
           return
         }
-        const failureGuardStatus = consecutiveFailureGuard.recordBatch(calls, batch.results)
-        if (failureGuardStatus.action === 'warn') {
-          ctx.logger.warn({ iteration, toolName: failureGuardStatus.toolName, streak: failureGuardStatus.streak }, 'Consecutive tool failure warning injected')
-          pendingFailureLoopWarning = failureGuardStatus.prompt
-        } else if (failureGuardStatus.action === 'break') {
-          ctx.logger.warn({ iteration, toolName: failureGuardStatus.toolName, streak: failureGuardStatus.streak }, 'Consecutive tool failure circuit breaker triggered')
-          if (iteration < maxIterations - 1) {
-            pendingFailureBreakMessage = failureGuardStatus.message
-            continue
-          }
-          await ctx.runObserver?.onOutcome?.({ status: 'failed', stopReason: 'repeated_failure', partialOutput: emittedOutput || undefined,
-            error: { retryable: false, code: 'REPEATED_TOOL_FAILURE', message: failureGuardStatus.message } })
-          yield `\n\n[${failureGuardStatus.message}]`
-          return
-        }
-        const guardStatus = readonlyLoopGuard.recordIteration(calls.map(call => ({
-          name: call.name,
-          args: typeof call.args === 'string' ? (() => { try { return JSON.parse(call.args) } catch { return undefined } })() : (call.args as Record<string, unknown> | undefined),
-        })), batch.results)
-        if (guardStatus.action === 'warn') {
-          ctx.logger.warn({ iteration, streak: guardStatus.streak, repeatedTargets: guardStatus.repeatedTargets }, 'Readonly loop warning injected')
-          pendingReadonlyLoopWarning = guardStatus.prompt
-        } else if (guardStatus.action === 'break') {
-          ctx.logger.warn({ iteration, streak: guardStatus.streak, repeatedTargets: guardStatus.repeatedTargets }, 'Readonly loop circuit breaker triggered')
-          if (iteration < maxIterations - 1) {
-            // Soft-land into a tool-free finalization turn so gathered evidence
-            // is synthesized instead of discarded.
-            pendingReadonlyLoopBreakMessage = guardStatus.message
-            continue
-          }
-          await ctx.runObserver?.onOutcome?.({ status: 'failed', stopReason: 'repeated_failure', partialOutput: emittedOutput || undefined,
-            error: { retryable: false, code: 'REPEATED_READONLY_LOOP', message: guardStatus.message } })
-          yield `\n\n[${guardStatus.message}]`
-          return
-        }
+
         // A fully persisted executable exchange clears the request-local hint.
         // Reasoning recovery itself uses the normal loop constraints.
         if (toolProgress.hasCompletedProgress()) {
@@ -2755,8 +2782,7 @@ export class ReActStrategy implements LoopStrategy {
         let sealed: boolean
         try {
           const reviewRequired = pendingDelegations || await childReview.beforeFinal(ctx)
-          const hasSteer = Boolean(ctx.sessionId && hasPendingSteer(ctx.sessionId, steerRunId))
-          sealed = !reviewRequired && !hasSteer && await sealFinalInput()
+          sealed = !reviewRequired && (yield* sealFinalInput())
         } catch (error) {
           // The provider already completed and charged this response. Preserve
           // it exactly once even if cancellation/projection fails during join.
@@ -2795,7 +2821,7 @@ export class ReActStrategy implements LoopStrategy {
         await appendRunHistory({
           id: uuidv4(),
           role: 'assistant',
-          content: handoffContent || finalizationNotice,
+          content: handoffContent || recordedEvidence,
           reasoningContent: response.reasoningContent,
           ...(response.providerReasoning ? { providerReasoning: response.providerReasoning } : {}),
           createdAt: Date.now(),
@@ -2820,8 +2846,6 @@ export class ReActStrategy implements LoopStrategy {
         budgetReminder = new TurnBudgetReminder()
         lastObservedPromptTokens = undefined
         pendingDurationBreakMessage = undefined
-        pendingFailureBreakMessage = undefined
-        pendingReadonlyLoopBreakMessage = undefined
         finalTextPrefix = ''
         deferredTextPrefix = ''
         pendingWindowHandoffNotice = `已自动进入第 ${windowNumber + 1} 个执行窗口（共允许 ${maxAutoContinueWindows + 1} 个窗口）。请直接基于上一窗口的交接摘要继续执行未完成项，不要重复已完成的工作或已通过的验证。`
@@ -2846,19 +2870,19 @@ export class ReActStrategy implements LoopStrategy {
 
       // Yield token usage breakdown as a special __usage__ frame (includes conversationId)
       const messageId = ctx.assistantMessageId ?? uuidv4()
+      // Pending effects govern replay, not whether the assistant finished its response.
       const finalResult = !finalizationReason && !ctx.signal?.aborted
         ? await finalResults.prepare(ctx, finalTextPrefix + (response.content || ''), messageId) : undefined
       const finalMsg: Message & { conversationId?: string } = {
         id: messageId,
         role: 'assistant',
-        content: finalizationReason ? finalizationNotice + '\n\n' + finalPublicContent : finalPublicContent,
+        content: finalPublicContent,
         // The earlier draft already supplies this prefix to the model. Merge
         // it for public replay without duplicating it in subsequent requests.
-        ...(finalDeferredPrefix ? { modelInputContent: finalizationReason
-          ? finalizationNotice + '\n\n' + (response.content || '') : response.content || '' } : {}),
+        ...(finalDeferredPrefix ? { modelInputContent: response.content || '' } : {}),
         metadata: { rootRunId: ctx.rootRunId, turnId: ctx.turnId, usageEstimated, contextUsageEstimated: !promptUsageReported,
           contextUsageProvisional: promptUsageReported && !receivedTerminalChunk, requestInputTokenEstimate,
-          ...(finalizationReason ? { partial: true, stopReason: finalizationReason } : {}),
+          ...(limit ? { partial: true, status: 'failed', ...limit } : {}),
           ...(finalResult ? { finalResult } : {}) },
         reasoningContent: response.reasoningContent,
         ...(response.providerReasoning ? { providerReasoning: response.providerReasoning } : {}),
@@ -2871,24 +2895,7 @@ export class ReActStrategy implements LoopStrategy {
       await appendRunHistory(finalMsg, ctx)
       yield `\x00__assistant_msg_id__${messageId}`
       await ctx.runObserver?.onOutcome?.(ctx.signal?.aborted ? { status: 'cancelled', stopReason: 'cancelled' }
-        : finalizationReason ? {
-          status: 'failed',
-          stopReason: finalizationReason === 'readonly_loop' || finalizationReason === 'repeated_failure'
-            ? 'repeated_failure'
-            : finalizationReason === 'duration' ? 'timeout' : finalizationReason,
-          partialOutput: emittedOutput,
-          error: {
-            code: finalizationReason === 'readonly_loop'
-              ? 'REPEATED_READONLY_LOOP'
-              : finalizationReason === 'repeated_failure'
-                ? 'REPEATED_TOOL_FAILURE'
-                : finalizationReason === 'duration'
-                  ? 'TURN_DURATION_EXCEEDED'
-                  : finalizationReason === 'budget' ? 'TOKEN_BUDGET_EXCEEDED' : 'MAX_STEPS',
-            message: finalizationNotice,
-            retryable: false,
-          },
-        }
+        : limit ? { status: 'failed', ...limit, partialOutput: emittedOutput }
         : { status: 'succeeded', output: answeredAfterCollaboration ? finalTextPrefix + (response.content || '') : emittedOutput,
           finalOutput: finalTextPrefix + (response.content || ''), stopReason: 'completed' })
 
@@ -2911,8 +2918,8 @@ export class ReActStrategy implements LoopStrategy {
 
     // Max iterations exceeded
     ctx.logger.warn({ maxIterations }, 'Max iterations exceeded')
-    await ctx.runObserver?.onOutcome?.({ status: 'failed', stopReason: 'max_steps', partialOutput: emittedOutput || undefined,
-      error: { retryable: false, code: 'MAX_STEPS', message: 'Maximum iterations exceeded' } })
-    yield `\n\n[Max iterations (${maxIterations}) exceeded. The task may be too complex.]`
+    const evidence = emittedOutput.trim() ? emittedOutput : fallbackSummary(await ctx.history.getHistory(ctx), 'max_steps', governor.unknownCount)
+    await ctx.runObserver?.onOutcome?.({ status: 'failed', ...finalizationLimit('max_steps'), partialOutput: evidence })
+    if (!emittedOutput.trim()) yield evidence
   }
 }

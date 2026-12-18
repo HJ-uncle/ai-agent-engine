@@ -67,6 +67,31 @@ export class VisualContext {
     this.receipts.set(id, { version, state: 'loaded', duplicate, precision, path, repeats: 0 })
   }
 
+  private restoredTools = 0
+  private readonly rejectedMessages = new Set<string>()
+
+  // Recovered deliveries are neither new reads nor a fresh retention allowance.
+  restoreDelivery(messageId: string, ordinal: number | undefined, file: { path: string; expectedHash: string },
+    precision: ImagePrecision, state: Delivery): void {
+    const id = ordinal === undefined ? messageId : `attachment:${messageId}:${ordinal}`
+    if (this.receipts.has(id)) return
+    if (ordinal !== undefined) {
+      if (this.initialMessage && this.initialMessage !== messageId) return
+      this.initialMessage = messageId
+      this.initialIds[ordinal] = id
+    } else this.restoredTools++
+    const key = JSON.stringify([file.path, file.expectedHash])
+    const version = this.versions.get(key) ?? { reads: 0, presentations: 0, maxPrecision: precision }
+    version.reads++
+    if (PRECISION_RANK[precision] > PRECISION_RANK[version.maxPrecision]) version.maxPrecision = precision
+    if (state === 'presented') version.presentations++
+    if (state === 'rejected_413') this.rejectedMessages.add(messageId)
+    this.versions.set(key, version)
+    this.receipts.set(id, { version, precision, state, duplicate: false, repeats: 0 })
+  }
+
+  restoredRejections(): ReadonlySet<string> { return this.rejectedMessages }
+
   reminder(): string | undefined {
     if (!this.repeatPresented) return
     for (const receipt of this.receipts.values()) {
@@ -140,7 +165,7 @@ export class VisualContext {
     for (const message of messages) {
       if (!message.id) continue
       if (message.role === 'user' && message.id === this.initialMessage) {
-        for (const id of this.initialIds) this.settle(id, outcome, true)
+        for (const id of this.initialIds) if (id) this.settle(id, outcome, true)
       } else if (message.role === 'tool') this.settle(message.id, outcome, false)
     }
   }
@@ -172,7 +197,7 @@ export class VisualContext {
 
   metrics() {
     if (!this.receipts.size) return undefined
-    return { imageReads: this.receipts.size - this.initialIds.length, initialImageCount: this.initialPresented,
+    return { imageReads: this.receipts.size - this.initialIds.filter(Boolean).length - this.restoredTools, initialImageCount: this.initialPresented,
       analysisVariants: this.analysisVariants, precisionUpgrades: this.precisionUpgrades, uniqueImages: this.versions.size,
       duplicateReads: this.duplicateReads, rereadsAfterPresentation: this.repeatPresented,
       retainedImages: this.retainedCount, retainedBytes: this.retainedBytes,

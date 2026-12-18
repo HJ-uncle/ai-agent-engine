@@ -8,6 +8,7 @@ import type { AgentContext } from '../../../core/agent-context/index.js'
 import { clearSecurityMode, setSecurityMode } from '../../../security/policy-engine.js'
 import { hashFileContent } from '../../../shared/file-version.js'
 import { readFileTool } from '../super-file-tool.js'
+import { ToolProgressTracker } from '../../../core/agent-loop/tool-progress.js'
 
 let root: string, ctx: AgentContext
 function fixture(relative: string, value: string) {
@@ -38,7 +39,12 @@ describe('read_file keeps requested path identity in every read mode', () => {
     const requested = path.join(root, 'sales/evidence/v002/issues.json')
     const enumeration = vi.spyOn(fs, 'readdirSync')
     const result = await readFileTool.execute({path:requested,mode},ctx)
-    expect(result).toMatchObject({success:false,error:'FILE_NOT_FOUND',metadata:{requestedPath:requested}})
+    expect(result).toMatchObject({success:false,error:'FILE_NOT_FOUND',metadata:{requestedPath:requested,verifiedMissing:true}})
+    const observed = new ToolProgressTracker().observeBatch({ runId: 'r', decisionRoundId: 'd', batchId: 'b', revision: 1,
+      phase: 'settled', persistence: 'confirmed', calls: [{ id: 'read', name: 'read_file', args: { path: requested, mode } }],
+      results: [{ ...result, status: 'failed' }] })
+    expect(observed).toMatchObject({ kind: 'accepted', globalConsecutiveFailures: 1,
+      observation: { evidence: [{ verifiedMissing: true, afterVersion: 'missing', errorFingerprint: expect.any(String) }] } })
     expect(result.output).not.toMatch(/PEOPLE_PRIVATE|SALES_OLD/)
     expect(result.metadata).not.toHaveProperty('expectedHash')
     expect(enumeration).not.toHaveBeenCalled()
@@ -65,9 +71,36 @@ describe('read_file keeps requested path identity in every read mode', () => {
     const result=await readFileTool.execute({path:path.join(root,'..','outside','issues.json')},ctx)
     expect(result.success).toBe(false)
     expect(result.output).toContain('outside any bound workspace')
+    expect(result.metadata?.verifiedMissing).toBeUndefined()
     expect(result.output).not.toContain('WRONG_SUBSTITUTE')
     expect(enumeration).not.toHaveBeenCalled()
   })
+  it.each(['EACCES', 'EPERM', 'ENOTDIR'])('does not certify a target stat error %s as absence', async code => {
+    const target = fixture('private.txt', 'data')
+    const original = fs.statSync
+    vi.spyOn(fs, 'statSync').mockImplementation(((file, options) => {
+      if (file === target) throw Object.assign(new Error(code), { code })
+      return original(file, options)
+    }) as typeof fs.statSync)
+    const result = await readFileTool.execute({ path: target }, ctx)
+    expect(result.success).toBe(false)
+    expect(result.metadata?.verifiedMissing).toBeUndefined()
+  })
+
+  it('does not certify a later read ENOENT or a directory as absence', async () => {
+    const target = fixture('private.txt', 'data')
+    const original = fs.readFileSync
+    vi.spyOn(fs, 'readFileSync').mockImplementation(((file, options) => {
+      if (file === target) throw Object.assign(new Error('failed read'), { code: 'ENOENT' })
+      return original(file, options)
+    }) as typeof fs.readFileSync)
+    for (const file of [target, root]) {
+      const result = await readFileTool.execute({ path: file }, ctx)
+      expect(result.success).toBe(false)
+      expect(result.metadata?.verifiedMissing).toBeUndefined()
+    }
+  })
+
   it('does not search another bound workspace for a missing primary path', async () => {
     const first=path.join(root,'first'), second=path.join(root,'second')
     fs.mkdirSync(first)

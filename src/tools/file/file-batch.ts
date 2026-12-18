@@ -258,8 +258,13 @@ const pathKey = (file: string) => process.platform === 'win32' ? file.toLowerCas
 function writeRow(target: WriteTarget, result: ToolResult): BatchRow {
   const metadata = result.metadata ?? {}
   const receipt: Record<string, unknown> = {}
+  // A rejected condition is the caller's input, not the observed destination.
+  if (!result.success && metadata.fileMutationApplied === false && metadata.expectedHash !== undefined) {
+    receipt.requestedHash = metadata.expectedHash
+  }
   for (const key of ['expectedHash', 'sha256', 'byteLength', 'encoding', 'utf8Bom', 'trailingLineEnding', 'trailingNewlineCount',
-    'sourcePath', 'sourceExpectedHash', 'copyVerified', 'actualHash', 'fileMutationApplied', 'rollbackAvailable']) {
+    'sourcePath', 'sourceExpectedHash', 'copyVerified', 'verifiedAfterError', 'actualHash', 'fileMutationApplied', 'rollbackAvailable']) {
+    if (key === 'expectedHash' && receipt.requestedHash !== undefined) continue
     if (metadata[key] !== undefined) receipt[key] = metadata[key]
   }
   // A partial write can carry its measured version on the durable change even
@@ -281,7 +286,7 @@ function maximumWriteRow(target: WriteTarget): BatchRow {
     expectedHash: 'sha256:' + 'f'.repeat(64), sha256: 'f'.repeat(64), byteLength: Number.MAX_SAFE_INTEGER,
     encoding: 'binary-or-non-utf8', utf8Bom: false, trailingLineEnding: 'CRLF', trailingNewlineCount: Number.MAX_SAFE_INTEGER,
     ...(target.sourcePath ? { sourcePath: target.sourcePath, sourceExpectedHash: 'sha256:' + 'f'.repeat(64), copyVerified: false } : {}),
-    actualHash: 'sha256:' + 'f'.repeat(64), fileMutationApplied: false, rollbackAvailable: false, message: 'x'.repeat(200),
+    verifiedAfterError: true, actualHash: 'sha256:' + 'f'.repeat(64), fileMutationApplied: false, rollbackAvailable: false, message: 'x'.repeat(200),
     changeId: 'x'.repeat(64), textPreviewOmitted: true,
   } }
 }
@@ -385,6 +390,7 @@ export async function writeFileBatch(raw: unknown, ctx: AgentContext, single: To
   }
   return { success: results.every(result => result.success), output: envelope(rows),
     ...(changes.length ? { changes } : {}), metadata: { batch: true,
+      batchStatus: rows.every(row => row.success) ? 'all_succeeded' : rows.some(row => row.success) ? 'partial_success' : 'all_failed', succeededCount: rows.filter(row => row.success).length, failedCount: rows.filter(row => !row.success).length,
       fileMutationApplied: results.some(result => result.metadata?.fileMutationApplied === true || result.change || result.changes?.length),
-      files: results.map((result, index) => ({ path: prepared.targets[index].path, success: result.success, ...result.metadata })) } }
+      files: results.map((result, index) => ({ ...result.metadata, path: prepared.targets[index].path, success: result.success, error: rows[index].error, status: result.status })) } }
 }

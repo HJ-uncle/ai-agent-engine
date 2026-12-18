@@ -1,4 +1,9 @@
 import { createHash } from 'node:crypto'
+import { extname } from 'node:path'
+import { z } from 'zod'
+import { hashFileContent } from '../../shared/file-version.js'
+import { normalizeWriteFileArgs } from '../../shared/write-file-args.js'
+import type { FileReconciliation, ProgressEvidence, ProgressObservation } from './progress-types.js'
 import { isTaskPlanControl } from '../task-plan/control.js'
 import type { ToolCall, ToolExecutionMode, ToolResult } from '../agent-context/types.js'
 
@@ -101,10 +106,11 @@ function outcomeFingerprint(call: Pick<ToolCall, 'name' | 'args'>, result: ToolR
     status: result.status, output: evidenceOutput(call, result), error: result.error })).digest('hex')
 }
 
-export function waitingOnActiveWork(call: Pick<ToolCall, 'name'> & { args?: Record<string, unknown> }, result: ToolResult): boolean {
-  if (call.name === 'subagent_wait' && result.success && result.status !== 'failed') {
-    // Repeated zero-timeout busy-polls spend model turns without actually waiting.
-    if (call.args?.timeoutMs === 0) return false
+type PollCall = Pick<ToolCall, 'name'> & { args?: Record<string, unknown> }
+
+function activeWork(call: PollCall, result: ToolResult): boolean {
+  if (!result.success || (result.status && result.status !== 'succeeded')) return false
+  if (call.name === 'subagent_wait') {
     const observation = result.metadata?.subagentObservation as { state?: string } | undefined
     return observation?.state === 'pending'
   }
@@ -125,6 +131,18 @@ export function waitingOnActiveWork(call: Pick<ToolCall, 'name'> & { args?: Reco
   return false
 }
 
+export function waitingOnActiveWork(call: PollCall, result: ToolResult): boolean {
+  if (!['subagent_wait', 'wait_command', 'wait_commands'].includes(call.name)) return false
+  const duration = call.name === 'subagent_wait' ? call.args?.timeoutMs : call.args?.waitMs
+  return (duration === undefined || (typeof duration === 'number' && duration > 0)) && activeWork(call, result)
+}
+
+// Compatibility accounting also exempts status checks on a currently active job.
+// Unlike a blocking wait, these never freeze the new loop detector.
+function legacyActive(call: ObservedCall, result: ToolResult): boolean {
+  return ['command_output', 'task_status'].includes(call.name) ? activeWork(call, result) : waitingOnActiveWork(call, result)
+}
+
 const RECENT_READONLY_OUTCOMES = 64
 const RECENT_MUTATION_OUTCOMES = 128
 // Generic serial tools may be queries or remote operations with unknown effects.
@@ -143,14 +161,203 @@ const WORKFLOW_REVIEW_INTERVAL = 32
 const OFFICE_RESEARCH_REVIEW_INTERVAL = 6
 export const OFFICE_RESEARCH_REVIEW_PROMPT = '已读取多项资料，请回到当前已授权的办公交付。当前用户只要求项目文档时，不再为额外代码行数或测试项数做统计；马上以已知内容完成 draft 和成品，缺少实测就标注未重跑，必要内容缺口定点补齐。用户明确要求审计、实测或当前角色只读时，继续遵守原范围与权限。本提示不限制工具、不代表任务完成。'
 
-type ObservedCall = Pick<ToolCall, 'name' | 'args'>
+type ObservedCall = Pick<ToolCall, 'name' | 'args'> & Partial<Pick<ToolCall, 'id'>>
+type BatchInput = Omit<ProgressObservation, 'evidence'> & {
+  calls: readonly ObservedCall[]
+  results: readonly ToolResult[]
+  persistence: 'confirmed' | 'failed' | 'unknown'
+}
+type BatchResult = { kind: 'duplicate' } | {
+  kind: 'accepted'; observation: ProgressObservation; globalConsecutiveFailures: number
+}
+
+function digest(value: unknown): string {
+  return createHash('sha256').update(JSON.stringify(value)).digest('hex')
+}
+
+function remember<T>(map: Map<string, T>, key: string, value: T, bound: number): void {
+  map.delete(key)
+  map.set(key, value)
+  if (map.size > bound) map.delete(map.keys().next().value!)
+}
+
+const FILE_TOOLS = new Set(['read_file', 'write_file', 'edit_file', 'delete_file', 'create_dir', 'office_document', 'office_inspect'])
+
+export function operationIdentity(call: ObservedCall): { scopeKey: string; operationKey: string; mutationScopes?: string[]; mutationVersions?: (string | undefined)[] } {
+  const operationKey = queryFingerprint(call)
+  const { path, files, jobId, runId, taskId } = call.args
+  const paths = Array.isArray(files) ? files.map(file => record(file) ? file.path : undefined) : [path]
+  if (FILE_TOOLS.has(call.name) && paths.length && paths.length <= 16 && paths.every(p => typeof p === 'string' && p.trim())) {
+    const scopeKey = digest(['files', [...paths].sort()])
+    if (effectOf(call) !== 'mutation') return { scopeKey, operationKey }
+    const mutationVersions = call.name === 'edit_file' || call.name === 'write_file'
+      ? (Array.isArray(files) ? files : [call.args]).map(f => record(f) ? fileHash(f.expectedHash) : undefined)
+      : undefined
+    return { scopeKey, operationKey, mutationVersions, mutationScopes: paths.length === 1 ? [scopeKey] : paths.map(p => digest(['files', [p]])) }
+  }
+  const target = jobId ?? runId ?? taskId ?? path
+  return { scopeKey: typeof target === 'string' ? digest([call.name, target]) : operationKey, operationKey }
+}
+
+function effectOf(call: ObservedCall, mode?: ToolExecutionMode): ProgressEvidence['effect'] {
+  if (isTaskPlanControl(call.name)) return 'control'
+  if (call.name === 'office_document' && call.args.operation === 'inspect') return 'readonly'
+  if (FILE_TOOLS.has(call.name)) return ['read_file', 'office_inspect'].includes(call.name) ? 'readonly' : 'mutation'
+  if (call.name === 'execute_cmd' || mode === 'subagent' || call.name === 'http_request') return 'external'
+  if (mode === 'readonly' || ['command_output', 'wait_command', 'wait_commands', 'subagent_wait', 'task_status'].includes(call.name)) return 'readonly'
+  return 'unknown'
+}
+
+function version(value: unknown): string | undefined {
+  if (typeof value !== 'string' || !value) return undefined
+  return value.length <= 128 ? value : digest(value)
+}
+
+function fileHash(value: unknown): string | undefined {
+  return typeof value === 'string' && /^sha256:[a-f0-9]{64}$/.test(value) ? value : undefined
+}
+
+// Only known UTF-8 text destinations. Never predict bytes for structured formats,
+// copy operations, arbitrary extensions, or a partial edit without source bytes.
+const TEXT_TARGETS = new Set(['.txt', '.tsv', '.md', '.ts', '.js', '.tsx', '.jsx', '.py', '.go', '.java', '.c', '.cpp',
+  '.h', '.hpp', '.rs', '.css', '.html', '.sh', '.yaml', '.yml', '.toml', '.lock', '.svg'])
+
+function textTarget(args: Record<string, unknown>): string | undefined {
+  const normalized = normalizeWriteFileArgs(args)
+  if (!normalized.ok) return
+  const { path, data, trailingNewline } = normalized.args
+  if (typeof data !== 'string' || !TEXT_TARGETS.has(extname(path).toLowerCase()) || data.includes('\0')
+    || Buffer.from(data, 'utf8').toString('utf8') !== data) return
+  if (!trailingNewline || trailingNewline === 'preserve') return hashFileContent(data)
+  const ending = trailingNewline === 'LF' ? '\n' : trailingNewline === 'CRLF' ? '\r\n' : ''
+  return hashFileContent(data.replace(/[\r\n]+$/, '') + ending)
+}
+
+function reconciliationFor(call: ObservedCall, result: ToolResult | undefined, scopeKey: string, index: number): FileReconciliation {
+  const files = Array.isArray(call.args.files) ? call.args.files : undefined
+  const args = files ? files[index] as Record<string, unknown> : call.args
+  // Both builtins preserve submitted order in metadata.files. changes, in contrast,
+  // is sparse (unchanged/failed siblings are omitted), so match it by path only.
+  const rows = result?.metadata?.files
+  const row = files ? (Array.isArray(rows) && rows.length === files.length ? rows[index] : undefined) : result?.metadata
+  const details = files && call.name === 'edit_file' ? row?.output : row
+  const change = files ? result?.changes?.find(c => c.path === (row?.path ?? args.path)) : result?.change
+  const entry: FileReconciliation = { scopeKey }
+  const before = change?.oldHash ?? details?.oldHash ?? args.expectedHash ?? (args.createOnly === true ? 'missing' : undefined)
+  if (before === 'missing' || fileHash(before)) entry.beforeVersion = before
+  const applied = details?.fileMutationApplied === true || (files ? row?.success === true : result?.success)
+  const after = change?.newHash ?? details?.newHash ?? (applied ? details?.expectedHash : undefined)
+  const target = after === undefined && call.name === 'write_file' && details?.fileMutationApplied !== false
+    ? textTarget(args) : fileHash(after)
+  if (target) entry.afterVersion = target
+  else if (call.name === 'delete_file') entry.afterVersion = 'missing'
+  return entry
+}
+
+function markUnknownEffect(call: ObservedCall, item: ProgressEvidence, result?: ToolResult): void {
+  item.unknownEffect = true
+  item.kind = 'unknown'
+  if (!item.mutationScopes) return
+  if (Array.isArray(call.args.files)) {
+    item.reconciliation = item.mutationScopes.map((scope, i) => reconciliationFor(call, result, scope, i))
+  } else Object.assign(item, reconciliationFor(call, result, item.scopeKey, 0))
+}
+
+/** Caller selects potentially effectful calls that never produced a terminal result. */
+export function interruptedEvidence(call: { id: string; name: string; args: Record<string, unknown> }): ProgressEvidence {
+  const item: ProgressEvidence = { ...operationIdentity(call), toolCallId: call.id, toolName: call.name,
+    effect: effectOf(call), kind: 'unknown' }
+  markUnknownEffect(call, item)
+  return item
+}
+
+function classify(call: ObservedCall, result: ToolResult, item: ProgressEvidence,
+  persistence: BatchInput['persistence'], repeated: boolean): void {
+  const meta = result.metadata
+  if (meta?.governanceBlocked === true) { item.blocked = true; return }
+  if (result.status === 'failed') {
+    item.errorFingerprint = digest(meta?.code ?? meta?.errorCode ?? result.error ?? result.output)
+    if (!isTransientToolFailure(result)) item.kind = 'no_progress'
+    if (call.name === 'read_file' && !result.success && result.error === 'FILE_NOT_FOUND'
+      && typeof call.args.path === 'string' && call.args.path.trim() && call.args.files === undefined
+      && meta?.verifiedMissing === true && !meta.batch && meta.code === 'FILE_NOT_FOUND'
+      && meta.requestedPath === call.args.path && meta.expectedHash === undefined) {
+      item.verifiedMissing = true
+      item.afterVersion = 'missing'
+    }
+  }
+  if (item.effect === 'control') {
+    if (result.status === 'succeeded') item.kind = 'no_progress'
+    return
+  }
+  if (activeWork(call, result)) {
+    if (waitingOnActiveWork(call, result)) item.kind = 'verified_wait'
+    else if (repeated) { item.kind = 'no_progress'; item.idlePoll = true }
+    else item.kind = 'evidence'
+    return
+  }
+  if (item.effect !== 'readonly') {
+    const change = result.change ?? (result.changes?.length === 1 ? result.changes[0] : undefined)
+    const applied = meta?.fileMutationApplied === true || !!change || !!result.changes?.length
+    const before = version(change?.oldHash ?? meta?.beforeVersion ?? call.args.expectedHash)
+    const after = version(change?.newHash ?? meta?.afterVersion ?? (applied ? meta?.expectedHash : undefined))
+    if (meta?.unknownEffect === true || (applied && !result.success)
+      || (persistence !== 'confirmed' && (applied || result.success && meta?.fileMutationApplied !== false))) {
+      markUnknownEffect(call, item, result)
+      return
+    }
+    if (!Array.isArray(call.args.files)) {
+      if (before) item.beforeVersion = before
+      if (after) item.afterVersion = after
+    }
+    if (applied || (result.success && before && after && meta?.fileMutationApplied !== false)) {
+      item.kind = before && before === after ? 'no_progress' : 'progress'
+      return
+    }
+    if (result.status === 'succeeded' && (meta?.fileMutationApplied === false || meta?.noChange === true)) item.kind = 'no_progress'
+    return
+  }
+  if (result.status === 'succeeded') {
+    item.kind = repeated ? 'no_progress' : 'evidence'
+    if (call.name === 'read_file' && result.success && typeof call.args.path === 'string' && call.args.path.trim()
+      && call.args.files === undefined && !meta?.batch) {
+      const hash = fileHash(meta?.expectedHash)
+      if (hash) item.afterVersion = hash
+    }
+  }
+}
 
 function queryFingerprint(call: ObservedCall): string {
   return createHash('sha256').update(JSON.stringify({ name: call.name, args: canonical(call.args) })).digest('hex')
 }
 
+const checkpointHash = z.string().length(64).regex(/^[a-f0-9]+$/)
+const count = z.number().int().nonnegative().safe()
+const hashes = (limit: number) => checkpointHash.array().max(limit).refine(keys => new Set(keys).size === keys.length)
+const outcomes = (limit: number) => z.tuple([checkpointHash, checkpointHash]).array().max(limit)
+  .refine(rows => new Set(rows.map(([key]) => key)).size === rows.length)
+const progressState = z.object({
+  version: z.literal(1), legacySequence: count, consecutive: count,
+  previous: hashes(RECENT_MUTATION_OUTCOMES), observed: outcomes(RECENT_READONLY_OUTCOMES),
+  readonlyRecent: outcomes(RECENT_READONLY_OUTCOMES), advisoryReadonlyRecent: outcomes(RECENT_READONLY_OUTCOMES),
+  mutationRecent: outcomes(RECENT_MUTATION_OUTCOMES),
+  transitions: z.tuple([checkpointHash, checkpointHash, checkpointHash.nullable()]).array().max(RECENT_MUTATION_OUTCOMES)
+    .refine(rows => new Set(rows.map(([key]) => key)).size === rows.length),
+  batches: z.object({ key: checkpointHash, revision: count, settled: z.boolean(), emitted: hashes(256) }).strict()
+    .refine(row => !row.settled || !row.emitted.length).array().max(256)
+    .refine(rows => new Set(rows.map(row => row.key)).size === rows.length),
+  repeatedMutationBatches: count, repeatedReadonlyBatches: count, completedProgress: z.boolean(),
+  workflowOperations: count.lt(WORKFLOW_REVIEW_INTERVAL), workflowReviewPending: z.boolean(), workflowReviewActive: z.boolean(),
+  officeSkillLoaded: z.boolean(), officeResearchReads: count.max(OFFICE_RESEARCH_REVIEW_INTERVAL),
+  officeReviewPending: z.boolean(), officeReviewActive: z.boolean(), officeReviewIssued: z.boolean(),
+}).strict()
+
 /** Track absence of useful progress, rather than repetition of a tool name or arguments. */
 export class ToolProgressTracker {
+  private legacySequence = 0
+  private batches = new Map<string, { revision: number; settled: boolean; emitted: Map<string, boolean> }>()
+  private observed = new Map<string, string>()
+  private transitions = new Map<string, { reverse?: string; latest: string }>()
   private previous = new Set<string>()
   private consecutive = 0
   private readonlyRecent = new Map<string, string>()
@@ -171,6 +378,39 @@ export class ToolProgressTracker {
   private officeReviewIssued = false
 
   constructor(private readonly executionMode?: (call: ObservedCall) => ToolExecutionMode | undefined) {}
+
+  checkpoint(): z.infer<typeof progressState> {
+    return {
+      version: 1, legacySequence: this.legacySequence, consecutive: this.consecutive,
+      previous: [...this.previous], observed: [...this.observed], readonlyRecent: [...this.readonlyRecent],
+      advisoryReadonlyRecent: [...this.advisoryReadonlyRecent], mutationRecent: [...this.mutationRecent],
+      transitions: Array.from(this.transitions, ([key, row]) => [key, row.latest, row.reverse ?? null] as [string, string, string | null]),
+      batches: Array.from(this.batches, ([key, row]) => ({ key, revision: row.revision, settled: row.settled, emitted: [...row.emitted.keys()] })),
+      repeatedMutationBatches: this.repeatedMutationBatches, repeatedReadonlyBatches: this.repeatedReadonlyBatches,
+      completedProgress: this.completedProgress, workflowOperations: this.workflowOperations,
+      workflowReviewPending: this.workflowReviewPending, workflowReviewActive: this.workflowReviewActive,
+      officeSkillLoaded: this.officeSkillLoaded, officeResearchReads: this.officeResearchReads,
+      officeReviewPending: this.officeReviewPending, officeReviewActive: this.officeReviewActive, officeReviewIssued: this.officeReviewIssued,
+    }
+  }
+
+  restore(value: unknown): void {
+    const parsed = progressState.safeParse(value)
+    if (!parsed.success) throw new TypeError('Invalid tool progress checkpoint')
+    const { version: _version, previous, observed, readonlyRecent, advisoryReadonlyRecent, mutationRecent,
+      transitions, batches, ...counters } = parsed.data
+    // Apply only validated fields; the execution-mode resolver belongs to the live instance.
+    Object.assign(this, counters)
+    this.previous = new Set(previous)
+    this.observed = new Map(observed)
+    this.readonlyRecent = new Map(readonlyRecent)
+    this.advisoryReadonlyRecent = new Map(advisoryReadonlyRecent)
+    this.mutationRecent = new Map(mutationRecent)
+    this.transitions = new Map(transitions.map(([key, latest, reverse]) => [key, { latest, reverse: reverse ?? undefined }]))
+    this.batches = new Map(batches.map(({ key, revision, settled, emitted }) => [key, {
+      revision, settled, emitted: new Map(emitted.map(hash => [hash, true])),
+    }]))
+  }
 
   /** Request-local advice disappears after progress; it is never a stored user/plan message. */
   recoveryPrompt(): string | undefined {
@@ -197,6 +437,7 @@ export class ToolProgressTracker {
   }
 
   /** Only new completed evidence may reopen a reasoning-output recovery episode. */
+  failureBudgetReached(): boolean { return this.consecutive >= toolFailureLimit() }
   hasCompletedProgress(): boolean { return this.completedProgress }
 
   private observeOfficeResearch(calls: ObservedCall[], results: ToolResult[], modes: Array<ToolExecutionMode | undefined>): void {
@@ -218,7 +459,7 @@ export class ToolProgressTracker {
         this.officeReviewIssued = false
         continue
       }
-      if (isTaskPlanControl(call.name) || waitingOnActiveWork(call, result)) continue
+      if (isTaskPlanControl(call.name) || legacyActive(call, result)) continue
       const query = modes[index] === 'readonly' || call.name === 'office_document' && call.args.operation === 'inspect'
       if (!query) continue
       this.officeResearchReads = Math.min(OFFICE_RESEARCH_REVIEW_INTERVAL, this.officeResearchReads + 1)
@@ -226,7 +467,7 @@ export class ToolProgressTracker {
     }
   }
 
-  private observeMutationAdvice(calls: ObservedCall[], results: ToolResult[], modes: Array<ToolExecutionMode | undefined>): void {
+  private observeMutationAdvice(calls: ObservedCall[], results: ToolResult[], modes: Array<ToolExecutionMode | undefined>, items: ProgressEvidence[]): void {
     let resetAdvice = false
     let newEvidence = false
     let repeatedMutation = false
@@ -246,8 +487,8 @@ export class ToolProgressTracker {
         resetAdvice = true
         continue
       }
-      const query = queryFingerprint(call)
-      const outcome = outcomeFingerprint(call, result)
+      const query = items[index].operationKey
+      const outcome = items[index].outcomeHash!
       const recent = readonly ? this.advisoryReadonlyRecent : this.mutationRecent
       if (recent.get(query) !== outcome) newEvidence = true
       else if (!readonly) repeatedMutation = true
@@ -259,20 +500,80 @@ export class ToolProgressTracker {
     // two identical siblings in their first batch must not manufacture a repeat.
     for (const observation of observations) {
       const recent = observation.readonly ? this.advisoryReadonlyRecent : this.mutationRecent
-      recent.delete(observation.query)
-      recent.set(observation.query, observation.outcome)
-      const bound = observation.readonly ? RECENT_READONLY_OUTCOMES : RECENT_MUTATION_OUTCOMES
-      while (recent.size > bound) recent.delete(recent.keys().next().value!)
+      remember(recent, observation.query, observation.outcome,
+        observation.readonly ? RECENT_READONLY_OUTCOMES : RECENT_MUTATION_OUTCOMES)
     }
   }
 
   observe(calls: ObservedCall[], results: ToolResult[]): number {
-    this.completedProgress = false
+    const id = String(++this.legacySequence)
+    this.observeBatch({ runId: 'legacy', decisionRoundId: id, batchId: id, revision: 0,
+      phase: 'settled', persistence: 'confirmed', calls, results })
+    return this.consecutive
+  }
+
+  observeBatch(input: BatchInput): BatchResult {
+    const { runId, decisionRoundId, batchId, revision, phase, persistence } = input
+    const key = digest([runId, batchId])
+    const last = this.batches.get(key)
+    if (last && (last.settled || revision <= last.revision)) return { kind: 'duplicate' }
+    const emitted = last?.emitted ?? new Map<string, boolean>()
+    const evidence: ProgressEvidence[] = []
+    const calls: ObservedCall[] = [], results: ToolResult[] = [], items: ProgressEvidence[] = []
+    const modes: Array<ToolExecutionMode | undefined> = []
+    for (const [index, call] of input.calls.entries()) {
+      const result = input.results[index]
+      if (!result || result.metadata?.notExecuted || result.metadata?.deferred || result.status === 'waiting') continue
+      const mode = this.executionMode?.(call)
+      const item: ProgressEvidence = { ...operationIdentity(call), toolName: call.name, toolCallId: call.id ?? String(index),
+        kind: 'unknown', effect: effectOf(call, mode), outcomeHash: outcomeFingerprint(call, result) }
+      const callKey = digest(item.toolCallId)
+      // A snapshot can repeat completed siblings. Only emit their first terminal result,
+      // but account for the entire final snapshot once in the compatibility counters.
+      if (!emitted.has(callKey)) {
+        classify(call, result, item, persistence, this.observed.get(item.operationKey) === item.outcomeHash)
+        if (item.kind === 'progress') {
+          const prior = this.transitions.get(item.scopeKey)
+          const { beforeVersion, afterVersion } = item
+          const latest = afterVersion ? digest(afterVersion) : item.outcomeHash!
+          if (prior?.latest === latest) {
+            item.kind = 'no_progress'
+            // Do not re-assert a stale transition from a replayed receipt.
+            delete item.beforeVersion
+          } else {
+            if (beforeVersion && afterVersion && prior?.reverse === digest([beforeVersion, afterVersion])) item.kind = 'regression'
+            const reverse = beforeVersion && afterVersion ? digest([afterVersion, beforeVersion]) : undefined
+            remember(this.transitions, item.scopeKey, { latest, reverse }, RECENT_MUTATION_OUTCOMES)
+          }
+        }
+        evidence.push(item)
+        if (phase === 'partial' && ['succeeded', 'failed'].includes(result.status ?? '')) remember(emitted, callKey, true, 256)
+      }
+      if (result.metadata?.governanceBlocked !== true) {
+        calls.push(call); results.push(result); items.push(item); modes.push(mode)
+      }
+    }
+    for (const item of evidence) {
+      if (item.kind === 'evidence' || item.kind === 'no_progress' && !item.errorFingerprint) {
+        remember(this.observed, item.operationKey, item.outcomeHash!, RECENT_READONLY_OUTCOMES)
+      }
+    }
+    if (phase === 'settled') {
+      emitted.clear()
+      this.completedProgress = false
+      if (calls.length) this.accountSettled(calls, results, modes, items)
+    }
+    remember(this.batches, key, { revision, settled: phase === 'settled', emitted }, 256)
+    return { kind: 'accepted', observation: { runId, decisionRoundId, batchId, revision, phase, evidence },
+      globalConsecutiveFailures: this.consecutive }
+  }
+
+  private accountSettled(calls: ObservedCall[], results: ToolResult[], modes: Array<ToolExecutionMode | undefined>, items: ProgressEvidence[]): void {
     const operations = calls.filter((call, index) => {
       const result = results[index]
       return result && ['succeeded', 'failed'].includes(result.status ?? '')
         && !isTaskPlanControl(call.name)
-        && !waitingOnActiveWork(call, result) && !isTransientToolFailure(result)
+        && !legacyActive(call, result) && !isTransientToolFailure(result)
     }).length
     this.workflowOperations += operations
     if (this.workflowOperations >= WORKFLOW_REVIEW_INTERVAL) {
@@ -281,16 +582,15 @@ export class ToolProgressTracker {
     }
     // A completed write/command/child can change files even if their subsequent
     // read happens to return an earlier value. Do not inherit the old read epoch.
-    const modes = calls.map(call => this.executionMode?.(call))
     this.observeOfficeResearch(calls, results, modes)
     // Advice has its own exact-evidence window. The original previous-batch
     // progress bit resets on A/B alternation and must not control this episode.
-    this.observeMutationAdvice(calls, results, modes)
+    this.observeMutationAdvice(calls, results, modes, items)
     // A completed tool exchange does not prove the requested deliverable is
     // complete. Keep request-local focus for this tracker/turn; the next turn
     // creates a fresh tracker without altering history, permissions or limits.
     const possibleMutation = calls.some((call, index) => results[index]?.status === 'succeeded'
-      && modes[index] !== 'readonly' && !waitingOnActiveWork(call, results[index]))
+      && modes[index] !== 'readonly' && !legacyActive(call, results[index]))
     if (possibleMutation) this.readonlyRecent.clear()
 
     const current = new Set<string>()
@@ -299,23 +599,19 @@ export class ToolProgressTracker {
     for (let index = 0; index < calls.length; index++) {
       const result = results[index]
       if (!result) continue
-      const fingerprint = outcomeFingerprint(calls[index], result)
-      current.add(fingerprint)
+      const fingerprint = items[index].outcomeHash!
+      if (current.size < RECENT_MUTATION_OUTCOMES) current.add(fingerprint)
       if (isTransientToolFailure(result)) transientFailure = true
       else if (result.status === 'failed') permanentFailure = true
       else if (result.status === 'succeeded') {
-        if (waitingOnActiveWork(calls[index], result)) progress = true
+        if (legacyActive(calls[index], result)) progress = true
         else if (modes[index] === 'readonly') {
-          const query = queryFingerprint(calls[index])
+          const query = items[index].operationKey
           if (this.readonlyRecent.get(query) !== fingerprint) { progress = true; this.completedProgress = true }
           else { repeatedSuccess = true; repeatedReadonly = true }
           // Compare a query's latest outcome, not any old version: concurrent
           // edits can legitimately restore earlier content. Retain only hashes.
-          this.readonlyRecent.delete(query)
-          this.readonlyRecent.set(query, fingerprint)
-          if (this.readonlyRecent.size > RECENT_READONLY_OUTCOMES) {
-            this.readonlyRecent.delete(this.readonlyRecent.keys().next().value!)
-          }
+          remember(this.readonlyRecent, query, fingerprint, RECENT_READONLY_OUTCOMES)
         } else if (!this.previous.has(fingerprint)) { progress = true; this.completedProgress = true }
         else repeatedSuccess = true
       }
@@ -325,6 +621,5 @@ export class ToolProgressTracker {
     else if (permanentFailure || (repeatedSuccess && !transientFailure)) this.consecutive++
     this.repeatedReadonlyBatches = !progress && repeatedReadonly && !transientFailure && !possibleMutation
       ? this.repeatedReadonlyBatches + 1 : 0
-    return this.consecutive
   }
 }

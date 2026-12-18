@@ -15,6 +15,26 @@ async function run(client: LLMAdapter, chunks: LLMStreamChunk[], signal?: AbortS
 
 describe('model capacity recovery', () => {
   beforeEach(() => { vi.useFakeTimers() })
+
+  it('classifies Azure interruptions independently of replay eligibility', async () => {
+    const error = { error: { message: 'azureai_error_chunk code:internal_server_error, message:Busy' } }
+    expect(isRetryable(error)).toBe(true)
+    expect(isRetryable(new Error(detail))).toBe(true)
+    expect(isRetryable({ ...error, retryable: false })).toBe(false)
+    const stream = vi.fn(async function* () { yield { done: false, content: 'partial' }; throw error })
+    const fallback = adapter(vi.fn())
+    await expect(run(new FallbackAdapter({ primary: new RetryingAdapter(adapter(stream)), fallbacks: [fallback] }), [])).rejects.toBe(error)
+    expect(stream).toHaveBeenCalledTimes(1)
+    expect(fallback.stream).not.toHaveBeenCalled()
+  })
+
+  it('does not retry Azure policy errors despite status and capacity keywords', async () => {
+    const error = failure('azureai_error_chunk code:content_filter, message:network no_capacity')
+    expect(isRetryable(error)).toBe(false)
+    const stream = vi.fn(async function* (): AsyncGenerator<LLMStreamChunk> { throw error })
+    await expect(run(new RetryingAdapter(adapter(stream)), [])).rejects.toBe(error)
+    expect(stream).toHaveBeenCalledTimes(1)
+  })
   afterEach(() => { vi.useRealTimers() })
 
   it.each([

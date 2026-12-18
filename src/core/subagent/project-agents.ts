@@ -3,6 +3,7 @@ import os from 'node:os'
 import path from 'node:path'
 import type { Agent } from '../../storage/agent/index.js'
 import type { ProjectConfigMode } from '../runtime-profile.js'
+import { normalizeReasoningEffort } from '../model-capabilities/overrides.js'
 
 const MAX_FILE_BYTES = 128 * 1024
 const MAX_FILES = 64
@@ -56,14 +57,14 @@ function parseAgent(file: string, tenantId: string, scope: 'user' | 'project'): 
   const name = typeof value.name === 'string' && value.name.trim() ? value.name.trim() : id.slice(`${scope}:`.length)
   const temperature = value.temperature === undefined ? undefined : Number(value.temperature)
   if (temperature !== undefined && (!Number.isFinite(temperature) || temperature < 0 || temperature > 2)) throw new Error('temperature must be between 0 and 2')
+  const reasoningEffort = normalizeReasoningEffort(value.reasoningEffort)
   return {
     id, tenantId, name: name.slice(0, 128),
     ...(typeof value.description === 'string' ? { description: value.description.slice(0, 1024) } : {}),
     ...(typeof value.systemPrompt === 'string' ? { systemPrompt: value.systemPrompt.slice(0, 64 * 1024) } : {}),
     ...(typeof value.developerInstructions === 'string' ? { developerInstructions: value.developerInstructions.slice(0, 64 * 1024) } : {}),
     ...(typeof value.model === 'string' && value.model.trim() ? { model: value.model.trim().slice(0, 256) } : {}),
-    ...(value.reasoningEffort === 'low' || value.reasoningEffort === 'medium' || value.reasoningEffort === 'high'
-      ? { reasoningEffort: value.reasoningEffort } : {}),
+    ...(reasoningEffort ? { reasoningEffort } : {}),
     ...(temperature === undefined ? {} : { temperature }),
     // Repository templates are safe-by-default. A project may explicitly opt
     // into an inheriting executor, but merely listing a write tool must not

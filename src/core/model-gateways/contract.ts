@@ -43,7 +43,8 @@ export interface ModelGatewayInput {
       streamUsage?: boolean
     }
     defaultTemperature?: number
-    defaultReasoningEffort?: 'low' | 'medium' | 'high'
+    defaultReasoningEffort?: string
+    supportedReasoningEfforts?: string[]
     extraParams?: Record<string, unknown>
   }>
 }
@@ -95,7 +96,7 @@ const objectKeys = {
   root: ['kind', 'schemaVersion', 'gateways'],
   gateway: ['key', 'name', 'apiFormat', 'baseUrl', 'allowInsecureHttp', 'auth', 'models'],
   auth: ['type', 'requiredHeaders'],
-  model: ['modelId', 'displayName', 'modelKind', 'imageHostModel', 'contextWindow', 'maxOutputTokens', 'capabilities', 'defaultTemperature', 'defaultReasoningEffort', 'extraParams'],
+  model: ['modelId', 'displayName', 'modelKind', 'imageHostModel', 'contextWindow', 'maxOutputTokens', 'capabilities', 'defaultTemperature', 'defaultReasoningEffort', 'supportedReasoningEfforts', 'extraParams'],
   modelCapabilities: ['vision', 'thinking', 'toolCalling', 'streamUsage'],
 }
 
@@ -206,13 +207,25 @@ export function normalizeGateway(value: unknown, index = 0): ModelGatewayInput {
       catch { throw new ModelGatewayError('INVALID_GATEWAY_CONFIG', '默认温度必须是 0 到 2 之间的数字。', `${path}.models[${modelIndex}].defaultTemperature`) }
       if (modelKindOf({ modelId, modelKind: model.modelKind }) !== 'chat') throw new ModelGatewayError('INVALID_GATEWAY_CONFIG', '只有 chat 模型可以设置默认温度。', `${path}.models[${modelIndex}].defaultTemperature`)
     }
+    let defaultReasoningEffort: string | undefined
     if (Object.hasOwn(model, 'defaultReasoningEffort')) {
       try {
         if (model.defaultReasoningEffort === null) throw new Error('Import requires a reasoning effort value')
-        parseCapabilityOverridePatch({ defaultReasoningEffort: model.defaultReasoningEffort })
+        const parsed = parseCapabilityOverridePatch({ defaultReasoningEffort: model.defaultReasoningEffort })
+        if (parsed?.defaultReasoningEffort) defaultReasoningEffort = parsed.defaultReasoningEffort
       }
-      catch { throw new ModelGatewayError('INVALID_GATEWAY_CONFIG', '默认推理强度必须是 low、medium 或 high。', `${path}.models[${modelIndex}].defaultReasoningEffort`) }
+      catch { throw new ModelGatewayError('INVALID_GATEWAY_CONFIG', '默认推理强度须为 1–64 个字母、数字或 . _ : - 字符。', `${path}.models[${modelIndex}].defaultReasoningEffort`) }
       if (modelKindOf({ modelId, modelKind: model.modelKind }) !== 'chat') throw new ModelGatewayError('INVALID_GATEWAY_CONFIG', '只有 chat 模型可以设置默认推理强度。', `${path}.models[${modelIndex}].defaultReasoningEffort`)
+    }
+    let supportedReasoningEfforts: string[] | undefined
+    if (Object.hasOwn(model, 'supportedReasoningEfforts')) {
+      if (modelKindOf({ modelId, modelKind: model.modelKind }) !== 'chat') throw new ModelGatewayError('INVALID_GATEWAY_CONFIG', '只有 chat 模型可以设置可选推理档位。', `${path}.models[${modelIndex}].supportedReasoningEfforts`)
+      try {
+        if (model.supportedReasoningEfforts === null) throw new Error('Import requires a supportedReasoningEfforts array')
+        const parsed = parseCapabilityOverridePatch({ supportedReasoningEfforts: model.supportedReasoningEfforts })
+        if (parsed?.supportedReasoningEfforts) supportedReasoningEfforts = parsed.supportedReasoningEfforts
+      }
+      catch { throw new ModelGatewayError('INVALID_GATEWAY_CONFIG', '可选推理档位须为最多 16 项的合法档位数组（每项 1–64 个字母、数字或 . _ : - 字符）。', `${path}.models[${modelIndex}].supportedReasoningEfforts`) }
     }
     let extraParams: Record<string, unknown> | undefined
     if (Object.hasOwn(model, 'extraParams')) {
@@ -236,7 +249,8 @@ export function normalizeGateway(value: unknown, index = 0): ModelGatewayInput {
       ...(model.maxOutputTokens !== undefined ? { maxOutputTokens: model.maxOutputTokens as number } : {}),
       ...(modelCapabilities ? { capabilities: modelCapabilities } : {}),
       ...(model.defaultTemperature !== undefined ? { defaultTemperature: model.defaultTemperature as number } : {}),
-      ...(model.defaultReasoningEffort !== undefined ? { defaultReasoningEffort: model.defaultReasoningEffort as 'low' | 'medium' | 'high' } : {}),
+      ...(defaultReasoningEffort !== undefined ? { defaultReasoningEffort } : {}),
+      ...(supportedReasoningEfforts !== undefined ? { supportedReasoningEfforts } : {}),
       ...(extraParams ? { extraParams } : {}),
     }
   })

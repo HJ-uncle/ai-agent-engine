@@ -3,6 +3,7 @@ import { v4 as uuidv4 } from 'uuid'
 import type { Client, InValue, Transaction } from '@libsql/client'
 import { AgentConfigurationConflict, agentConfigurationRevision } from './configuration.js'
 import { ensureAgentSchema } from './schema.js'
+import { normalizeReasoningEffort } from '../../core/model-capabilities/overrides.js'
 
 export interface Agent {
   id: string
@@ -13,7 +14,7 @@ export interface Agent {
   /** Optional developer-level instructions for file-backed custom agents. */
   developerInstructions?: string
   model?: string
-  reasoningEffort?: 'low' | 'medium' | 'high'
+  reasoningEffort?: string
   temperature?: number
   skills: string[]
   mcpServers: string[]
@@ -98,8 +99,10 @@ export class SQLiteAgentStore {
       model: row['model'] ? String(row['model']) : undefined,
       temperature: row['temperature'] != null ? Number(row['temperature']) : undefined,
       ...(row['developer_instructions'] ? { developerInstructions: String(row['developer_instructions']) } : {}),
-      ...(row['reasoning_effort'] === 'low' || row['reasoning_effort'] === 'medium' || row['reasoning_effort'] === 'high'
-        ? { reasoningEffort: row['reasoning_effort'] } : {}),
+      ...(() => {
+        const effort = normalizeReasoningEffort(row['reasoning_effort'])
+        return effort ? { reasoningEffort: effort } : {}
+      })(),
       ...(row['read_only'] == null ? {} : { readOnly: Number(row['read_only']) !== 0 }),
       skills: skills.rows.map(r => String(r['skill_name'])),
       mcpServers: mcpServers.rows.map(r => String(r['mcp_server_name'])),

@@ -1,6 +1,9 @@
 import { describe, expect, it, vi } from 'vitest'
 import type { AgentContext, Message } from '../../agent-context/index.js'
 import type { LLMAdapter, LLMAdapterOptions } from '../../llm-adapter/types.js'
+import { createClient } from '@libsql/client'
+import { GovernanceJournal } from '../governance-journal.js'
+import { operationIdentity } from '../tool-progress.js'
 import { ReActStrategy } from '../react.js'
 
 vi.mock('../../../storage/todo/index.js', () => ({ TodoStore: class { async list() { return [] } } }))
@@ -24,7 +27,7 @@ function fixture(kind: 'root' | 'child' = 'root') {
       compress: vi.fn(async () => ({ preTokens: 0, postTokens: 0 })),
     },
     tools: {
-      list: () => [], has: () => true, executionMode: () => 'serial',
+      list: () => [], has: () => true, executionMode: (name: string) => name === 'read_file' ? 'readonly' : 'serial',
       execute: vi.fn(async () => ({ success: true, output: 'verified' })),
     },
     runObserver: { onOutput: vi.fn(), onUsage: vi.fn(), onOutcome: vi.fn() },
@@ -42,6 +45,84 @@ function fixture(kind: 'root' | 'child' = 'root') {
 }
 
 describe('explicit execution continuation', () => {
+  it('retains child state across attempts, isolates followups and rejects stale or interrupted writes', async () => {
+    const db = createClient({ url: 'file::memory:' })
+    try {
+      const { ctx } = fixture('child')
+      const a = await GovernanceJournal.open({ ...ctx, runId: 'old' }, 'enforce', false, db)
+      a.round = 12
+      expect(a.tracker.failureBudgetReached()).toBe(false)
+      await a.save()
+      const b = await GovernanceJournal.open({ ...ctx, executionContinuation: { ...ctx.executionContinuation!, previousRunId: 'old' } }, 'observe', true, db)
+      expect([b.logicalId, b.round, b.tracker.failureBudgetReached(), b.governor.checkpoint().mode]).toEqual([a.logicalId, 12, false, 'enforce'])
+      const other = await GovernanceJournal.open({ ...ctx, sessionId: 'another' }, 'observe', true, db)
+      expect(other.round).toBe(0)
+      const next = await GovernanceJournal.open(ctx, 'observe', true, db)
+      await expect(b.save()).rejects.toThrow()
+      await b.clear()
+      const write = { id: 'w', name: 'write_file', args: { path: 'private.txt', data: 'private-data' } }
+      const before = (await db.execute('SELECT payload FROM execution_governance')).rows.map(row => row.payload)
+      await next.begin([write])
+      const pending = (await db.execute('SELECT payload,intent FROM execution_governance WHERE intent IS NOT NULL')).rows[0]
+      expect(before).toContain(pending.payload)
+      expect(pending.intent).not.toContain('private')
+      const restored = await GovernanceJournal.open(ctx, 'observe', true, db)
+      expect(restored.round).toBe(12)
+      expect(restored.governor.admission(operationIdentity(write))).toBeTruthy()
+      expect(restored.warnings().join()).toContain('未确认')
+      await expect(next.save()).rejects.toThrow()
+      await db.execute("UPDATE execution_governance SET payload='{}'")
+      await expect(GovernanceJournal.open(ctx, 'observe', true, db)).rejects.toThrow(/无法安全继续/)
+    } finally { db.close() }
+  })
+
+  it('migrates the legacy table, replays unacknowledged prompts and confirms receipt on model output', async () => {
+    const db = createClient({ url: 'file::memory:' })
+    const original = GovernanceJournal.open.bind(GovernanceJournal)
+    const spy = vi.spyOn(GovernanceJournal, 'open').mockImplementation((ctx, mode, resume) => original(ctx, mode, resume, db))
+    try {
+      await db.execute('CREATE TABLE execution_governance(identity TEXT PRIMARY KEY,revision TEXT,payload TEXT,checksum TEXT)')
+      const { ctx, llm, run } = fixture('child')
+      const saved = await original(ctx, 'advisory', false, db)
+      saved.queue('warn')
+      saved.queue('warn')
+      await saved.save()
+      const pending = await original(ctx, 'observe', true, db)
+      expect(pending.warnings()).toHaveLength(1)
+      await run()
+      const sent = vi.mocked(llm.stream).mock.calls[0][1]?.requestContext
+      for (const warning of pending.warnings()) expect(sent).toContain(warning)
+      expect((await original(ctx, 'observe', true, db)).warnings()).toEqual([])
+    } finally { spy.mockRestore(); db.close() }
+  })
+
+  it('checks restored unknown effects before approved and deferred tool dispatch', async () => {
+    const db = createClient({ url: 'file::memory:' })
+    const original = GovernanceJournal.open.bind(GovernanceJournal)
+    const spy = vi.spyOn(GovernanceJournal, 'open').mockImplementation((ctx, mode, resume) => original(ctx, mode, resume, db))
+    try {
+      const { ctx, history, run } = fixture()
+      const write = { id: 'w1', name: 'write_file', args: { path: 'private.txt', data: 'private-data' } }
+      const old = await original(ctx, 'enforce', false, db)
+      const receipt = old.tracker.observeBatch({ runId: old.logicalId, decisionRoundId: '1', batchId: '1', revision: 0,
+        phase: 'settled', persistence: 'confirmed', calls: [write], results: [{ status: 'failed', success: false, output: '', metadata: { unknownEffect: true } }] })
+      if (receipt.kind !== 'accepted') throw Error('missing observation')
+      old.governor.observe(receipt.observation)
+      old.round = 1
+      await old.save()
+      Object.assign(ctx, { resumeToolCall: { decision: 'approved', toolCall: write },
+        resumeDeferredToolCalls: [{ toolCall: { ...write, id: 'w2' }, messageId: 'second' }] })
+      await run()
+      expect(ctx.tools.execute).not.toHaveBeenCalled()
+      expect(history.filter(m => m.metadata?.governanceBlocked).map(m => m.toolCallId)).toEqual(['w1', 'w2'])
+      expect(ctx.runObserver?.onOutcome).toHaveBeenCalledTimes(1)
+      const recovered = await original(ctx, 'observe', true, db)
+      expect(recovered.governor.admission(operationIdentity(write))).toBeTruthy()
+      expect(recovered.round).toBe(3)
+      expect((await db.execute('SELECT payload FROM execution_governance')).rows[0].payload).not.toContain('private')
+    } finally { spy.mockRestore(); db.close() }
+  })
+
   it.each(['root', 'child'] as const)('retains %s history and appends a distinct segment without a new user input', async kind => {
     const f = fixture(kind)
     f.history.push(
@@ -137,7 +218,11 @@ describe('explicit execution continuation', () => {
     f.ctx.tools.execute = vi.fn(async () => ({ success: true, output: 'verified', metadata: {
       subagentRunId: 'forged-child', attemptId: 'forged-attempt', executionAttemptId: 'forged-attempt', executionContinuation: { kind: 'forged' },
     } }))
-    await f.run()
+    // This child reuses fixture IDs, not the governance state of earlier attempts in other tests.
+    const db = createClient({ url: 'file::memory:' })
+    const original = GovernanceJournal.open.bind(GovernanceJournal)
+    const spy = vi.spyOn(GovernanceJournal, 'open').mockImplementation((ctx, mode, resume) => original(ctx, mode, resume, db))
+    try { await f.run() } finally { spy.mockRestore(); db.close() }
     expect(f.ctx.tools.execute).toHaveBeenCalledTimes(1)
     expect(f.history.find(message => message.role === 'tool')?.metadata).toMatchObject({
       subagentRunId: 'child-attempt-2', attemptId: 'attempt-2', executionAttemptId: 'attempt-2', executionContinuation: f.ctx.executionContinuation,

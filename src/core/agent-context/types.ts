@@ -111,7 +111,7 @@ export interface PendingAction {
 
 export type ToolOutcomeStatus = 'succeeded' | 'failed' | 'cancelled' | 'interrupted' | 'waiting'
 export type ToolExecutionMode = 'readonly' | 'subagent' | 'serial'
-export type ToolNotExecutedReason = 'sibling_rejected' | 'user_input_pending' | 'run_cancelled' | 'run_ended'
+export type ToolNotExecutedReason = 'sibling_rejected' | 'user_input_pending' | 'collaboration_pending' | 'run_cancelled' | 'run_ended'
 
 /** Unstarted siblings retain their original invocation across a parked attempt. */
 export interface DeferredToolCall {

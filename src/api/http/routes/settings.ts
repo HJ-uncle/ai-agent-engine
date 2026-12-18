@@ -9,6 +9,7 @@ import { resolveOSMMode, isValidMode, OSM_MODES, getOSMCompressRatio } from '../
 import { logger as engineLogger } from '../../../observability/index.js'
 import { MANAGED_KEYS } from '../../../core/aether-config.js'
 import { MAX_FILE_SIZE } from '../../../tools/file/constants.js'
+import { configuredGovernanceMode, GOVERNANCE_MODES, isGovernanceMode } from '../../../core/agent-loop/execution-governor.js'
 import { configuredContextWindowBudget, DEFAULT_CONTEXT_WINDOW_BUDGET, parseContextWindowBudget } from '../../../core/context-budget.js'
 import { configuredSubagentConcurrency, DEFAULT_SUBAGENT_CONCURRENCY, MAX_SUBAGENT_CONCURRENCY, parseSubagentConcurrency } from '../../../core/subagent/concurrency.js'
 import { getSubagentConcurrencyLimit, setSubagentConcurrencyLimit } from '../../../core/subagent/runner.js'
@@ -114,6 +115,7 @@ export async function settingsRoutes(fastify: FastifyInstance) {
       EMBEDDING_DIMENSIONS: parseInt(getStr('EMBEDDING_DIMENSIONS', '1536') || '1536', 10),
       EMBEDDING_SEND_DIMENSIONS: getStr('EMBEDDING_SEND_DIMENSIONS', 'false') === 'true',
       // ── Performance ──────────────────────────────────────────────────────
+      GOVERNANCE_MODE: configuredGovernanceMode(dbConfig.GOVERNANCE_MODE ?? undefined),
       TOOL_CONCURRENCY_LIMIT: clampToolConcurrency(parseInt(getStr('TOOL_CONCURRENCY_LIMIT', String(DEFAULT_TOOL_CONCURRENCY)), 10)),
       // Runtime queue capacity only. It is intentionally not a model field,
       // launch contract, or persisted setting.
@@ -181,6 +183,13 @@ export async function settingsRoutes(fastify: FastifyInstance) {
 
   fastify.put<{ Body: Record<string, string | number | boolean | WebFetchConfig | null> }>('/settings', { preHandler: requireRoles('admin') }, async (request, reply) => {
     const updates = request.body
+
+    // Environment keys are case-insensitive on Windows. Only accept the canonical key.
+    for (const key of Object.keys(updates)) {
+      if (key.toUpperCase() === 'GOVERNANCE_MODE' && (key !== 'GOVERNANCE_MODE' || !isGovernanceMode(updates[key]))) {
+        return reply.code(400).send(fail(400, `GOVERNANCE_MODE must be one of: ${GOVERNANCE_MODES.join(', ')}`))
+      }
+    }
 
     if (Object.prototype.hasOwnProperty.call(updates, 'SUBAGENT_CONCURRENCY_LIMIT')) {
       const raw = updates.SUBAGENT_CONCURRENCY_LIMIT

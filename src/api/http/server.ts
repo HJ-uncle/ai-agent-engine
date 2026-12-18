@@ -5,7 +5,10 @@ import { installDesktopAdminChannel, type ParentChannel } from './admin/desktop-
 import { getStartupInstanceTokenState } from '../../auth/instance-token.js'
 import { adminRoutes } from './routes/admin.js'
 import { isAdminPath } from './admin/surface.js'
-import { chatRoutes, stopAllOwnedExecutions } from './routes/chat.js'
+import { chatRoutes, hasChatActivity, stopAllOwnedExecutions } from './routes/chat.js'
+import { hasActiveFlows } from './routes/flows/flow-routes.js'
+import { installUpdateGate } from '../../runtime/update-gate.js'
+import { registerUpdateReadiness } from './routes/update-readiness.js'
 import { initializeOwnedExecutionStartup } from '../../core/collaboration/execution-owner.js'
 import { memoryRoutes } from './routes/memory.js'
 import { conversationRoutes } from './routes/conversation.js'
@@ -131,6 +134,9 @@ export async function buildServer(startup: RequestAuthenticationStartup = {}, pa
   await fastify.register(fastifyMultipart, { limits: { fileSize: 100 * 1024 * 1024 } })
 
   // Register routes under /api/v1
+  const busy = () => !!ownedShutdown || terminalManager.hasActivity() || hasActiveFlows() || hasChatActivity()
+    || cronScheduler.hasActivity() || commandJobs.hasActivity() || mediaJobs.hasActivity()
+  if (startup.desktopOwned && parent) installUpdateGate(fastify, parent, busy)
   await fastify.register(async (api) => {
     await api.register(chatRoutes)
     await api.register(memoryRoutes)
@@ -169,6 +175,7 @@ export async function buildServer(startup: RequestAuthenticationStartup = {}, pa
 
   // Health and metrics at root level
   await fastify.register(adminRoutes)
+  if (startup.desktopOwned) registerUpdateReadiness(fastify, busy)
   await fastify.register(metricsRoutes)
   await fastify.register(modelsRoutes)
   await fastify.register(modelGatewayRoutes)

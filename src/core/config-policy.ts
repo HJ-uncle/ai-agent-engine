@@ -7,6 +7,8 @@
  * bootstrap and the later runtime-config loader.
  */
 
+import { normalizeReasoningEffort } from './model-capabilities/overrides.js'
+
 const PROJECT_FIELDS = new Set([
   'runtimeProfile',
   'modelStore',
@@ -332,7 +334,6 @@ const AGENT_INTEGER_BOUNDS: Record<string, readonly [number, number]> = {
   toolOutputMaxChars: [256, 1_000_000],
 }
 
-const REASONING_EFFORT_VALUES = new Set(['low', 'medium', 'high'])
 const CONTROL_CHAR_RE = /[\u0000-\u001f\u007f]/
 
 function validateIntegerInRange(
@@ -532,10 +533,11 @@ export function validateAetherConfigDocument(
             agentsOut.defaultModel = agentsVal.trim()
           }
         } else if (agentsKey === 'defaultReasoningEffort') {
-          if (typeof agentsVal !== 'string' || !REASONING_EFFORT_VALUES.has(agentsVal.trim())) {
-            issues.push({ path: fieldPath, code: 'invalid-value', message: `${fieldPath} must be one of: low, medium, high` })
+          const effort = normalizeReasoningEffort(agentsVal)
+          if (!effort) {
+            issues.push({ path: fieldPath, code: 'invalid-value', message: `${fieldPath} must be 1–64 chars of letters, digits, or . _ : -` })
           } else {
-            agentsOut.defaultReasoningEffort = agentsVal.trim()
+            agentsOut.defaultReasoningEffort = effort
           }
         } else if (agentsKey === 'interruptionMessage') {
           if (typeof agentsVal !== 'string' || agentsVal.length > 2000) {

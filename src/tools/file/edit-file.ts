@@ -6,7 +6,7 @@ import { canonicalFilePathSync, readFileVersionSync, withFileLocks, type FileVer
 import { throwIfAborted } from '../../core/utils/abort.js'
 import { getToolOutputLimit } from '../../core/agent-loop/tool-output-limit.js'
 import { MAX_FILE_SIZE } from './constants.js'
-import { ChangeRecordingError, commitWriteChange, commitWriteChangeWithReceipt, decodeEditableText, readOldSnapshot } from './change-recorder.js'
+import { ChangeRecordingError, commitWriteChangeWithReceipt, decodeEditableText, readOldSnapshot } from './change-recorder.js'
 import { describeFileBytes, formatWriteReceipt } from './write-receipt.js'
 import { fileBatchSchema, hasFileBatch } from './file-batch.js'
 
@@ -206,7 +206,7 @@ function missingFile(): ToolResult {
 }
 
 function editError(error: unknown): ToolResult {
-  if (error instanceof ChangeRecordingError) return failure('EDIT_RECORD_FAILED', error.message, { fileMutationApplied: true, rollbackAvailable: false })
+  if (error instanceof ChangeRecordingError) return failure('EDIT_RECORD_FAILED', error.message + (error.receipt ? '\n' + formatWriteReceipt(error.receipt) : ''), { ...error.receipt, actualHash: error.receipt?.expectedHash, fileMutationApplied: true, rollbackAvailable: false })
   return failure('EDIT_FAILED', error instanceof Error ? error.message : String(error))
 }
 
@@ -242,9 +242,9 @@ async function executeEdit(canonicalPath: string, args: EditFileArgs, ctx: Agent
     catch (error) {
       const actual = readFileVersionSync(canonicalPath)
       if (actual.hash !== before.hash) {
-        const change = await commitWriteChange(ctx, args.path, canonicalPath, snapshot)
-        return { success: false, error: 'EDIT_WRITE_FAILED', output: `Write failed after changing the file; its actual bytes were recorded: ${error instanceof Error ? error.message : String(error)}`,
-          change, metadata: { code: 'EDIT_WRITE_FAILED', fileMutationApplied: true, rollbackAvailable: !change.truncated } }
+        const { change, receipt } = await commitWriteChangeWithReceipt(ctx, args.path, canonicalPath, snapshot)
+        return { success: false, error: 'EDIT_WRITE_FAILED', output: `Write failed after changing the file; its actual bytes were recorded: ${error instanceof Error ? error.message : String(error)}\n${formatWriteReceipt(receipt)}`,
+          change, metadata: { ...receipt, code: 'EDIT_WRITE_FAILED', fileMutationApplied: true, rollbackAvailable: !change.truncated } }
       }
       throw error
     }

@@ -5,9 +5,9 @@ import type { Tool, AgentContext, ToolResult } from '../../core/agent-context/in
 import { workspaceManager } from '../../workspace/index.js'
 import { MAX_FILE_SIZE } from './constants.js'
 import { handlerRegistry } from './handlers/registry.js'
-import { readOldSnapshot, commitWriteChange, commitWriteChangeWithReceipt, ChangeRecordingError, decodeEditableText, restoreSnapshot } from './change-recorder.js'
+import { readOldSnapshot, commitWriteChangeWithReceipt, ChangeRecordingError, decodeEditableText, restoreSnapshot } from './change-recorder.js'
 import { formatWriteReceipt } from './write-receipt.js'
-import { readFileVersionSync, withFileLocks } from '../../shared/file-version.js'
+import { hashFileContent, readFileVersionSync, withFileLocks } from '../../shared/file-version.js'
 import { normalizeWriteFileArgs } from '../../shared/write-file-args.js'
 import { throwIfAborted } from '../../core/utils/abort.js'
 import { writeConditionalFile } from './conditional-write.js'
@@ -51,16 +51,21 @@ const singleReadFileTool: Tool = {
       // Keep path discovery explicit, avoiding cross-task evidence substitution
       // and an unbounded directory walk on every failed read.
       const targetPath = workspaceManager.resolveReadPath(ctx, filePath)
-      if (!fs.existsSync(targetPath)) return {
-        success: false, error: 'FILE_NOT_FOUND',
-        output: `File not found: ${filePath}. Reading requires the specified file and does not guess another path. Use list_files or a search tool to locate it, then read its exact path.`,
-        metadata: { code: 'FILE_NOT_FOUND', requestedPath: filePath, fileMutationApplied: false },
-      }
-      
       return await withFileLocks([targetPath], async ([canonicalPath]) => {
         throwIfAborted(ctx.signal)
         workspaceManager.resolveReadPath(ctx, canonicalPath)
-        const stat = fs.statSync(canonicalPath)
+        // Only the authorized target's own stat can prove absence. A path policy,
+        // decoder, or later read may fail with ENOENT for a different resource.
+        let stat: fs.Stats
+        try { stat = fs.statSync(canonicalPath) }
+        catch (error) {
+          if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error
+          return {
+            success: false, error: 'FILE_NOT_FOUND',
+            output: `File not found: ${filePath}. Reading requires the specified file and does not guess another path. Use list_files or a search tool to locate it, then read its exact path.`,
+            metadata: { code: 'FILE_NOT_FOUND', requestedPath: filePath, fileMutationApplied: false, verifiedMissing: true },
+          }
+        }
         if (!stat.isFile()) return { success: false, output: `Path is not a regular file: ${filePath}` }
         if (stat.size > MAX_FILE_SIZE) return { success: false, output: `File too large (${stat.size} bytes, max ${MAX_FILE_SIZE} bytes)` }
         const before = readFileVersionSync(canonicalPath)
@@ -264,14 +269,18 @@ const singleWriteFileTool: Tool = {
                 error: 'WRITE_FAILED', metadata: { code: 'WRITE_FAILED', fileMutationApplied: true, rollbackAvailable: false } }
             }
           }
-          const after = await readOldSnapshot(canonicalPath)
-          if (after.oldHash !== snapshot.oldHash) {
-            const change = await commitWriteChange(ctx, filePath, canonicalPath, snapshot)
+          const after = readFileVersionSync(canonicalPath)
+          if (after.hash !== snapshot.oldHash) {
+            const { change, receipt } = await commitWriteChangeWithReceipt(ctx, filePath, canonicalPath, snapshot)
+            if (typeof prepared.data === 'string' && receipt.expectedHash === hashFileContent(prepared.data)) {
+              return { success: true, output: `Write reported an error, but requested bytes were verified on disk; do not retry.\n${formatWriteReceipt(receipt)}`,
+                change, metadata: { ...receipt, verifiedAfterError: true, fileMutationApplied: true, rollbackAvailable: !change.truncated } }
+            }
             return {
               success: false,
-              output: `Write failed after changing ${filePath}; the actual change was recorded: ${error instanceof Error ? error.message : String(error)}`,
+              output: `Write failed after changing ${filePath}; the actual change was recorded: ${error instanceof Error ? error.message : String(error)}\n${formatWriteReceipt(receipt)}`,
               change,
-              metadata: { fileMutationApplied: true, rollbackAvailable: !change.truncated },
+              metadata: { ...receipt, fileMutationApplied: true, rollbackAvailable: !change.truncated },
             }
           }
           throw error
@@ -300,8 +309,8 @@ const singleWriteFileTool: Tool = {
     } catch (err) {
       return {
         success: false,
-        output: `Write error: ${err instanceof Error ? err.message : 'Unknown error'}`,
-        ...(err instanceof ChangeRecordingError ? { metadata: { fileMutationApplied: true, rollbackAvailable: false } } : {}),
+        output: `Write error: ${err instanceof Error ? err.message : 'Unknown error'}${err instanceof ChangeRecordingError && err.receipt ? '\n' + formatWriteReceipt(err.receipt) : ''}`,
+        ...(err instanceof ChangeRecordingError ? { error: 'WRITE_RECORD_FAILED', metadata: { ...err.receipt, fileMutationApplied: true, rollbackAvailable: false } } : { metadata: { fileMutationApplied: false } }),
       }
     }
   },

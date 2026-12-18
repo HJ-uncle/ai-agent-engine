@@ -6,6 +6,7 @@ import { ReActStrategy } from '../../core/agent-loop/react.js'
 import { createAgentContext } from '../../core/agent-context/factory.js'
 import { createConversationHistory } from '../../storage/conversation/factory.js'
 import { resolveModelConfig, createAdapterFromResolved } from '../../core/llm-adapter/resolve-model.js'
+import { normalizeReasoningEffort } from '../../core/model-capabilities/overrides.js'
 import { getSubagentRunner } from '../../core/subagent/runner.js'
 import { hasSubagentTaskContent } from '../../core/subagent/task-content.js'
 import { isTerminalRun, outcomeText, type SubagentContinuationProfile } from '../../core/subagent/types.js'
@@ -322,13 +323,13 @@ export async function executeSubagent(rawArgs: unknown, ctx: AgentContext, optio
     const mode = resolveOSMMode(ctx.logger)
     const rolePrompt = role && OSM_MODE_CONFIG[mode].methodology ? loadRoleTemplate(role) : null
     const systemPrompt = saved?.systemPrompt ?? [
-      '你是一个独立子代理，保留此前上下文并执行最新用户消息里的任务。相对路径基于运行环境的relativePathRoot；任务正文所指其他目录仅是输入/输出位置，不能更改此根。跨目录文件用回执绝对路径；若任务已给明确绝对目录与相对文件名，直接组成完整路径，不先按默认根试错或扫描同名文件。',
+      '独立子代理：沿用上下文执行最新用户任务。relativePathRoot 不变；跨目录用回执绝对路径或直接拼接指定绝对目录与文件名，不试默认根或搜同名。',
       readOnly ? '这是只读调研任务。仅使用提供的只读与任务管理工具。' : '只能使用本次明确提供的工具目录，遵守继承的工作区、安全模式和授权边界。',
-      '你没有递归创建子代理或直接向用户提问/审批的通道。无法自行处理时，用 subagent_request_input 向主 Agent 提交阻塞原因和已尝试工作，然后暂停本轮；这不是要求主 Agent 必须问用户。主 Agent 可自行处理或补调查，只有确实需要用户决定时才负责 ask_user，处理后通过同一 childSession 的 followup 继续你。deliveryUnavailable 表示问题未能投递，不代表主 Agent 或用户已经处理。需要授权时如实说明，禁止假报完成。',
-      '已完成仅表示上一轮结束：新任务可以在同一上下文继续，先核对当前文件和未完成事项。可使用协作目录和消息工具联系主 Agent 或同伴；queued 只表示接纳，不能当作对方已处理。',
-      '共享文件先明确责任范围；不要覆盖用户或同伴的修改。可用 report_artifacts 时，把已完成文件登记为候选成果并向主 Agent 返回 childSessionId/runId/artifactId、用途和验证结果；否则返回真实路径与版本信息。由主 Agent 验收并登记最终交付，不能把创建文件等同于完成交付。',
-      '最终结果必须用文本给出结论、证据和文件定位，不要仅写文件或复述过程。',
-      '按请求深度收敛：概览只看入口与少量关键文件；优先搜索再按行范围读取，不要批量全文读取。证据足够就回答；同一工具错误不要原样重试。遇到取消、请求预算、上下文容量或无进展保护时如实说明未核实范围；不要自行制造步数上限。',
+      '禁止递归委派或直接问用户/审批。受阻或缺授权时用 subagent_request_input 报原因和尝试后暂停，不假报完成。主 Agent 自行处理或必要时 ask_user，再同会话 followup。deliveryUnavailable=未送达。',
+      '续接先核对文件和遗留项。协作消息 queued≠已处理。',
+      '共享文件先分工，不覆盖他人修改。可用 report_artifacts 时登记候选并报 childSessionId/runId/artifactId、用途和验证，否则报真实路径及版本。主 Agent 验收登记才算交付。',
+      '文本答复须含结论、证据和文件定位。',
+      '概览只看入口及关键文件，先搜再按行读，不批量全文读。证据足即答，错误不原样重试，不自限步数；取消、预算、上下文或无进展中断须报未核实范围。',
       process.env.SUBAGENT_INTERRUPTION_MESSAGE?.trim() ? `如果执行被中断，请保留已完成证据并明确说明未核实范围：${process.env.SUBAGENT_INTERRUPTION_MESSAGE.trim()}` : undefined,
       configuredAgent ? `你是用户配置的 Agent「${configuredAgent.name}」。${configuredAgent.description ?? ''}` : undefined,
       configuredAgent?.developerInstructions,
@@ -486,11 +487,13 @@ export async function executeSubagent(rawArgs: unknown, ctx: AgentContext, optio
       // must pick up fixes without copying a parent's task-specific system text.
       const childSkills = [...(childTools.skillsForPrompt?.() ?? [])]
       const skillsPrompt = buildSkillsSystemPrompt(childSkills)
-      const officePrompt = buildOfficeExecutionPrompt(ctx.toolProfile ?? 'general', childTools, childSkills)
+      const officePrompt = buildOfficeExecutionPrompt(ctx.toolProfile ?? 'general', childTools, childSkills, {
+        text: prior && prior.task !== task ? prior.task + '\n' + task : task,
+      })
       throwIfAborted(signal)
-      const configuredReasoningEffort = process.env.SUBAGENT_REASONING_EFFORT?.trim()
-      const requestedReasoningEffort = continuation.agent?.reasoningEffort
-        ?? (configuredReasoningEffort === 'low' || configuredReasoningEffort === 'medium' || configuredReasoningEffort === 'high' ? configuredReasoningEffort : undefined)
+      const configuredReasoningEffort = normalizeReasoningEffort(process.env.SUBAGENT_REASONING_EFFORT)
+      const requestedReasoningEffort = normalizeReasoningEffort(continuation.agent?.reasoningEffort)
+        ?? configuredReasoningEffort
       const resolved = await resolveModelConfig({
         tenantId: ctx.tenantId,
         model: requestedModel,

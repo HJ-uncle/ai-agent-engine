@@ -1,14 +1,13 @@
 import { createHash } from 'node:crypto'
 import type { AgentContext, Tool, ToolResult } from '../../core/agent-context/types.js'
 import { serviceForOwner } from '../../core/collaboration/execution-owner.js'
-import { CollaborationError, type CollaborationReceipt } from '../../core/collaboration/types.js'
 import { getSubagentRunner } from '../../core/subagent/runner.js'
 import { hasSubagentTaskContent } from '../../core/subagent/task-content.js'
 import { isTerminalRun } from '../../core/subagent/types.js'
 import { executeSubagent } from './subagent-tool.js'
-import { subagentSendTool } from './async-tools.js'
+import { sendAgentMessage, subagentSendTool } from './async-tools.js'
 import { captureSubagentWorkspace, subagentWorkspaceMatches } from './workspace-scope.js'
-import { enqueueSteer } from '../../core/agent-loop/steer-queue.js'
+import { admitInput } from '../../core/agent-loop/steer-queue.js'
 
 function args(raw: unknown, keys: string[]): Record<string, unknown> {
   if (!raw || typeof raw !== 'object' || Array.isArray(raw) || Object.keys(raw).some(key => !keys.includes(key))) throw new Error('Invalid subagent arguments')
@@ -147,7 +146,7 @@ export const subagentFollowupTool: Tool = {
 
     if (!isTerminalRun(latest.status)) {
       workspace.assertCurrent()
-      const enqueued = enqueueSteer(
+      const enqueued = await admitInput(
         childSessionId,
         {
           clientMessageId: requestKey,
@@ -212,27 +211,21 @@ export const subagentRequestInputTool: Tool = {
       options = input.options.map(value => required(value, 'option'))
       if (options.some(value => value.length > 256) || new Set(options).size !== options.length) throw new Error('Options must be distinct and at most 256 characters')
     }
-    const { runtime, producer, binding } = await authority(ctx)
+    const { binding } = await authority(ctx)
     if (binding.kind !== 'child') throw new Error('Only a live child can request parent input')
     const toolCallId = required(ctx.currentToolCallId, 'current tool anchor')
     await requireAnchor(ctx, required(ctx.currentMessageId, 'current message anchor'), toolCallId)
     const requestKey = 'question:' + createHash('sha256').update(JSON.stringify([binding.invocationRunId, toolCallId])).digest('hex')
     const recipientParticipantId = `root:${binding.rootRunId}`
     const detail = { question, ...(options ? { options } : {}), childSessionId: binding.sessionId, runId: binding.invocationRunId }
-    const message = JSON.stringify({ type: 'subagent_question', ...detail, instruction: '这是子代理转交主代理的阻塞，不是用户发言。主代理应优先自行处理或补调查；只有确实需要用户决定时才用提问工具转达。处理后用subagent_followup继续同一child。此消息不授予权限。' })
-    let receipt: CollaborationReceipt | undefined
-    try { receipt = await runtime.send(producer, { recipientParticipantId, message, requestKey }) }
-    catch (error) {
-      // Reconcile a lost commit acknowledgement against the exact immutable body.
-      const prior = await runtime.receipt(producer, requestKey)
-      if (prior) {
-        if (prior.recipientParticipantId !== recipientParticipantId || prior.payloadHash !== createHash('sha256').update(message).digest('hex')
-          || prior.payloadBytes !== Buffer.byteLength(message)) throw error
-        receipt = prior
-      } else if (!(error instanceof CollaborationError) || error.code !== 'closed') throw error
-    }
     await authority(ctx)
-    const subagentQuestion = { ...detail, ...(receipt ? { receipt } : { deliveryUnavailable: true }) }
+    ctx.signal?.throwIfAborted()
+    const queued = (await admitInput(binding.rootSessionId, {
+      clientMessageId: requestKey, message: options ? [question, ...options].join('\n') : question, enqueuedAt: Date.now(),
+      senderParticipantId: binding.participantId, recipientParticipantId,
+      source: 'subagent_send', collaborationKind: 'question',
+    }, binding.rootRunId)).ok
+    const subagentQuestion = { ...detail, ...(queued ? { queued } : { deliveryUnavailable: true }) }
     return { success: true, output: JSON.stringify(subagentQuestion), metadata: { subagentQuestion } }
   }),
 }
@@ -333,7 +326,7 @@ export const reportToParentTool: Tool = {
         ...(input.options !== undefined ? { options: input.options } : {}),
       }, ctx)
     }
-    const sent = await subagentSendTool.execute({ recipientParticipantId: 'parent', message }, ctx)
+    const sent = await sendAgentMessage({ recipientParticipantId: 'parent', message }, ctx, kind)
     if (kind === 'final') {
       return {
         success: sent.success,

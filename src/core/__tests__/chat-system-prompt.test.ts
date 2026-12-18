@@ -133,7 +133,7 @@ describe('one-source system prompt assembly', () => {
   it('keeps real calls and inter-agent/Office contracts after explicitly loading authorized definitions', async () => {
     const { registry } = await createToolRegistry({ toolProfile: 'general', allowedMcpServers: [], memoryScopes: ['session'] })
     const catalogue = registry.listForModel?.() ?? registry.list()
-    expect(catalogue.filter(tool => tool.name !== 'load_tools')).toHaveLength(69)
+    expect(catalogue.filter(tool => tool.name !== 'load_tools')).toHaveLength(72)
     expect(catalogue.some(tool => tool.name === 'cron_create')).toBe(true)
     expect(catalogue.filter(tool => tool.name === 'workbench_render')).toHaveLength(1)
     const initial = registry.listForRequest?.() ?? catalogue
@@ -180,10 +180,8 @@ describe('one-source system prompt assembly', () => {
       assignment: ['实际工作区', '独占文件/接口', '已有事实/来源', '必要约束', '验收与短回报要求', '不广播整套需求'],
       followup: ['运行中补充及完成后继续按childSessionId或runId用subagent_followup', '以新runId的真实结果验收', '旧结果不能代替',
         '暂停/取消后的旧消息不构成重新执行授权'],
-      wait: ['plan_update.wakeWhen.allSucceeded', 'subagent_start.taskKey', 'A:[1], B:[2,3]', 'their own group is ready',
-        'failures wake for repair', 'awaitDependencies:true', 'without model polling', 'subagent_wait(runIds/all:true)', 'subagent_cancel(runId/runIds/all:true)', 'Reuse supplied results', 'verify all delegated results before final'],
-      result: ['子回报仅给结论', '产物路径/版本', '必要证据', '已验/未验与阻碍', '通常一屏内',
-        '不贴源码全文', '主Agent抽查关键约束并集成', '不重做已验证工作'],
+      wait: ['plan_update.wakeWhen.allSucceeded', 'subagent_start.taskKey', '分组唤醒', '失败时核对原因', 'awaitDependencies:true', '禁止轮询', '验收真实结果'],
+      result: ['产物路径/版本', '必要证据', '已验/未验与阻碍', '主Agent抽查关键约束并集成', '不重做已验证工作', '不另开替身绕过取消或预算'],
     }
     for (const [contract, phrases] of Object.entries(collaborationContracts)) {
       for (const phrase of phrases) expect(common, `${contract} retains: ${phrase}`).toContain(phrase)

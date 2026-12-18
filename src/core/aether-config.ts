@@ -50,7 +50,7 @@ export interface AetherAgentsConfig {
   enabled?: boolean
   /** Default model and reasoning level for children without an explicit choice. */
   defaultModel?: string
-  defaultReasoningEffort?: 'low' | 'medium' | 'high'
+  defaultReasoningEffort?: string
   /** Optional operator/user-facing interruption guidance. */
   interruptionMessage?: string
 }

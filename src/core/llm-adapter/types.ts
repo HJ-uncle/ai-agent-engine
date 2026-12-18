@@ -170,7 +170,7 @@ export interface LLMAdapterOptions {
   thinkingEnabled?: boolean
   thinkingConfig?: Record<string, unknown> | null
   responseThinkingField?: string | null
-  reasoningEffort?: 'low' | 'medium' | 'high'
+  reasoningEffort?: string
   signal?: AbortSignal
   onRequestAttempt?: (event: LLMRequestAttemptEvent) => void | Promise<void>
   /** Set by the request loop; utility requests remain unknown. Not a wire parameter. */

@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest'
 import type { Message, ToolExecutionMode } from '../../agent-context/types.js'
+import { estimateTokens } from '../../utils/tokens.js'
 import { projectReadonlyHistory, readonlyHistoryNotice } from '../readonly-history.js'
 
 const mode = (call: { name: string }): ToolExecutionMode => ['read_file', 'grep', 'command_output', 'task_status'].includes(call.name) ? 'readonly' : 'serial'
@@ -152,6 +153,38 @@ describe('request-only redundant read-only history projection', () => {
     const input = Array.from({ length: 65 }, (_, index) => pair(String(index), 'same', 'grep', { pattern: String(index) })).flat()
     input.push(...pair('zero-again', 'same', 'grep', { pattern: '0' }))
     expect(projectReadonlyHistory(input, mode).collapsedPairs).toBe(0)
+  })
+
+  it('keeps the projected prefix stable when a large result repeats', () => {
+    const value = 'x'.repeat(100_000)
+    const prefix = pair('b', value)
+    const next = projectReadonlyHistory([...prefix, ...pair('c', value)], mode)
+    expect(next.messages).toEqual(prefix)
+    expect(next.collapsedPairs).toBe(1)
+  })
+
+  it('previews only recoverable completed reads without touching storage or active reads', () => {
+    const text = 'const value = 1234;\n'.repeat(2000)
+    const old = pair('old', text), live = pair('live', text)
+    old[1].id = 'stored-old'
+    live[1].id = 'stored-live'
+    const history: Message[] = [...old, { role: 'assistant', content: 'done' }, { role: 'user', content: 'next' }, ...live]
+    freeze(history)
+    expect(projectReadonlyHistory(history, mode).messages).toBe(history)
+    const result = projectReadonlyHistory(history, mode, true).messages
+    expect(result[1].modelInputContent).toContain('"messageId":"stored-old"')
+    expect(result[1].tokens!).toBeLessThan(estimateTokens(text) / 10)
+    console.log('estimated read tokens', estimateTokens(text), result[1].tokens)
+    expect(result[5]).toBe(live[1])
+    expect(old[1].content).toBe(text)
+  })
+
+  it.each([{ error: '' }, { error: null }, { change: {} }, { status: 'failed' }])('protects status/error and changes %j', patch => {
+    const old = pair('old', 'x'.repeat(10000))
+    old[1].id = 'stored-old'
+    Object.assign(old[1].metadata, patch)
+    const history: Message[] = [...old, { role: 'assistant', content: 'done' }, { role: 'user', content: 'next' }]
+    expect(projectReadonlyHistory(history, mode, true).messages).toBe(history)
   })
 
   it('reports only a static explanation and count, with no tool output or paths', () => {

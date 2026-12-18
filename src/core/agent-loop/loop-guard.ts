@@ -7,6 +7,7 @@
  */
 
 import { createHash } from 'node:crypto'
+import { z } from 'zod'
 import type { ToolResult } from '../agent-context/types.js'
 import { isTaskPlanControl } from '../task-plan/control.js'
 import { isTransientToolFailure } from './tool-progress.js'
@@ -14,8 +15,6 @@ import { isTransientToolFailure } from './tool-progress.js'
 export const DEFAULT_MAX_ITERATIONS = Number.POSITIVE_INFINITY
 export const DEFAULT_MAX_DURATION_MS = Number.POSITIVE_INFINITY
 export const DEFAULT_CONSECUTIVE_FAILURE_WARNING_THRESHOLD = 4
-export const DEFAULT_CONSECUTIVE_FAILURE_BREAK_THRESHOLD = 8
-export const DEFAULT_GLOBAL_CONSECUTIVE_FAILURE_BREAK_THRESHOLD = 15
 
 const READONLY_EXPLORATION_TOOLS = new Set([
   'read_file',
@@ -31,7 +30,7 @@ export const READONLY_LOOP_WARNING_PROMPT =
   'Notice: You have repeatedly called read-only file/search tools on the same targets across many consecutive iterations without making progress. Stop re-reading files you already inspected; immediately synthesize your findings and answer the user, or perform the next concrete action.'
 
 export const CONSECUTIVE_FAILURE_WARNING_PROMPT =
-  'Notice: Recent tool calls have failed repeatedly with non-transient errors. Stop guessing parameters or retrying the same failing call pattern. Read the exact error message and any listed valid options, switch to a different approach, or proceed without that call. Continued deterministic failures will automatically stop this turn.'
+  'Recent tool calls failed repeatedly. Review the error and change approach before retrying.'
 
 export interface LoopGuardToolCall {
   name: string
@@ -40,13 +39,11 @@ export interface LoopGuardToolCall {
 
 export interface ReadonlyLoopGuardOptions {
   warningThreshold?: number
-  breakThreshold?: number
 }
 
 export type ReadonlyLoopStatus =
   | { action: 'ok' }
   | { action: 'warn'; prompt: string; repeatedTargets: string[]; streak: number }
-  | { action: 'break'; message: string; repeatedTargets: string[]; streak: number }
 
 function normalizeTargetPath(raw: unknown): string | undefined {
   if (typeof raw !== 'string') return undefined
@@ -134,9 +131,28 @@ function extractReadonlyTargets(call: LoopGuardToolCall): string[] {
   return targets.length ? targets : [`tool:${call.name}`]
 }
 
+function guardHash(value: string): string {
+  return createHash('sha256').update(value).digest('hex')
+}
+
+const MAX_SAVED_KEYS = 1024
+const hash = z.string().length(64).regex(/^[a-f0-9]+$/)
+const streak = z.number().int().nonnegative().safe()
+const readonlyGuardState = z.object({
+  version: z.literal(1), stagnantStreak: streak, warned: z.boolean(), previousTargets: hash.nullable(),
+  targets: z.tuple([hash, streak.positive(), hash.nullable()]).array().max(MAX_SAVED_KEYS)
+    .refine(rows => new Set(rows.map(([key]) => key)).size === rows.length),
+}).strict().refine(state => (state.previousTargets === null) === (state.targets.length === 0)
+  && (!state.stagnantStreak || state.targets.length > 0) && (!state.warned || state.stagnantStreak > 0))
+const failureGuardState = z.object({
+  version: z.literal(1), globalStreak: streak, globalWarned: z.boolean(),
+  tools: z.tuple([hash, streak.positive(), hash]).array().max(MAX_SAVED_KEYS)
+    .refine(rows => new Set(rows.map(([key]) => key)).size === rows.length),
+  warned: hash.array().max(MAX_SAVED_KEYS).refine(keys => new Set(keys).size === keys.length),
+}).strict().refine(state => !state.globalWarned || state.globalStreak > 0)
+
 export class ReadonlyLoopGuard {
   private readonly warningThreshold: number
-  private readonly breakThreshold: number
   private readonly targetCounts = new Map<string, number>()
   private readonly targetFingerprints = new Map<string, string>()
   private stagnantStreak = 0
@@ -145,7 +161,27 @@ export class ReadonlyLoopGuard {
 
   constructor(options: ReadonlyLoopGuardOptions = {}) {
     this.warningThreshold = options.warningThreshold ?? 8
-    this.breakThreshold = options.breakThreshold ?? 12
+  }
+
+  checkpoint(): z.infer<typeof readonlyGuardState> {
+    return { version: 1, stagnantStreak: this.stagnantStreak, warned: this.warned,
+      previousTargets: this.previousTargets ?? null,
+      targets: [...this.targetCounts].slice(-MAX_SAVED_KEYS).map(([key, n]) => [key, n, this.targetFingerprints.get(key) ?? null]),
+    }
+  }
+
+  restore(value: unknown): void {
+    const parsed = readonlyGuardState.safeParse(value)
+    if (!parsed.success) throw new TypeError('Invalid readonly loop checkpoint')
+    const state = parsed.data
+    this.reset()
+    this.previousTargets = state.previousTargets ?? undefined
+    this.stagnantStreak = state.stagnantStreak
+    this.warned = state.warned
+    for (const [key, n, fp] of state.targets) {
+      this.targetCounts.set(key, n)
+      if (fp !== null) this.targetFingerprints.set(key, fp)
+    }
   }
 
   recordIteration(calls: LoopGuardToolCall[], results?: ToolResult[]): ReadonlyLoopStatus {
@@ -163,36 +199,32 @@ export class ReadonlyLoopGuard {
     const seenInIteration = new Set<string>()
     for (let index = 0; index < calls.length; index++) {
       const call = calls[index]
-      const fp = results ? resultFingerprint(results[index]) : undefined
+      const fingerprint = results ? resultFingerprint(results[index]) : undefined
+      const fp = fingerprint && guardHash(fingerprint)
       for (const target of extractReadonlyTargets(call)) {
-        if (seenInIteration.has(target)) continue
-        seenInIteration.add(target)
-        const prevCount = this.targetCounts.get(target)
-        const prevFp = this.targetFingerprints.get(target)
+        const key = guardHash(target)
+        if (seenInIteration.has(key)) continue
+        seenInIteration.add(key)
+        const prevCount = this.targetCounts.get(key)
+        const prevFp = this.targetFingerprints.get(key)
+        // Keep current targets newest if a very long turn exceeds the persistence window.
+        this.targetCounts.delete(key)
         // A brand-new target or changed evidence (e.g. file changed on disk)
         // indicates real exploration progress rather than a stagnant repeat loop.
-        if (prevCount === undefined) {
+        if (fp !== undefined) this.targetFingerprints.set(key, fp)
+        if (prevCount === undefined || (fp !== undefined && prevFp !== undefined && fp !== prevFp)) {
           madeProgress = true
-          if (fp !== undefined) this.targetFingerprints.set(target, fp)
-          this.targetCounts.set(target, 1)
+          this.targetCounts.set(key, 1)
           continue
         }
-        if (fp !== undefined && prevFp !== undefined && fp !== prevFp) {
-          madeProgress = true
-          this.targetFingerprints.set(target, fp)
-          this.targetCounts.set(target, 1)
-          continue
-        }
-        if (fp !== undefined) this.targetFingerprints.set(target, fp)
-        const nextCount = prevCount + 1
-        this.targetCounts.set(target, nextCount)
+        this.targetCounts.set(key, prevCount + 1)
         repeatedTargets.push(target)
       }
     }
 
     // Cross-query cycles already receive request-local advice. Only identical
-    // consecutive target sets qualify for the no-progress circuit breaker.
-    const targets = JSON.stringify([...seenInIteration].sort())
+    // consecutive target sets qualify for a reminder.
+    const targets = guardHash(JSON.stringify([...seenInIteration].sort()))
     const changed = this.previousTargets !== targets
     this.previousTargets = targets
     if (changed || madeProgress || repeatedTargets.length === 0) {
@@ -202,15 +234,6 @@ export class ReadonlyLoopGuard {
     }
 
     this.stagnantStreak += 1
-
-    if (this.stagnantStreak >= this.breakThreshold) {
-      return {
-        action: 'break',
-        repeatedTargets,
-        streak: this.stagnantStreak,
-        message: `检测到连续 ${this.stagnantStreak} 轮重复执行相同只读文件/搜索调用且无新进展，已触发防死循环保护并自动停止本轮执行。请基于已有信息继续，或缩小问题范围后重试。`,
-      }
-    }
 
     if (this.stagnantStreak >= this.warningThreshold && !this.warned) {
       this.warned = true
@@ -236,14 +259,11 @@ export class ReadonlyLoopGuard {
 
 export interface ConsecutiveFailureGuardOptions {
   warningThreshold?: number
-  breakThreshold?: number
-  globalBreakThreshold?: number
 }
 
 export type ConsecutiveFailureStatus =
   | { action: 'ok' }
   | { action: 'warn'; prompt: string; toolName?: string; streak: number }
-  | { action: 'break'; message: string; toolName?: string; streak: number }
 
 const TARGET_SCOPED_TOOLS = new Set(['read_file', 'edit_file', 'write_file', 'delete_file', 'execute_cmd'])
 
@@ -274,6 +294,11 @@ function extractTargetScope(call: LoopGuardToolCall): string | undefined {
  */
 export function normalizeErrorFingerprint(call: LoopGuardToolCall, result: ToolResult): string | null {
   if (isCancellationError(result)) return null
+  // Only the output header is stable across malformed spellings and wrapper errors.
+  if (call.name === 'get_skill' && typeof result.output === 'string') {
+    const candidate = /^INVALID_SKILL_NAME: ([^\r\n]+)/.exec(result.output)?.[1].trim()
+    if (candidate) return `get_skill|INVALID_SKILL_NAME|${candidate}`
+  }
   const code = String(result.metadata?.errorCode ?? result.metadata?.code ?? result.metadata?.errorType ?? '').trim().toLowerCase()
   const rawText = typeof result.error === 'string' && result.error.trim()
     ? result.error
@@ -306,8 +331,6 @@ export function normalizeErrorFingerprint(call: LoopGuardToolCall, result: ToolR
  */
 export class ConsecutiveFailureGuard {
   private readonly warningThreshold: number
-  private readonly breakThreshold: number
-  private readonly globalBreakThreshold: number
   private readonly perToolLastFingerprint = new Map<string, string>()
   private readonly perToolStreak = new Map<string, number>()
   private readonly warnedFingerprints = new Set<string>()
@@ -316,13 +339,32 @@ export class ConsecutiveFailureGuard {
 
   constructor(options: ConsecutiveFailureGuardOptions = {}) {
     this.warningThreshold = options.warningThreshold ?? DEFAULT_CONSECUTIVE_FAILURE_WARNING_THRESHOLD
-    this.breakThreshold = options.breakThreshold ?? DEFAULT_CONSECUTIVE_FAILURE_BREAK_THRESHOLD
-    this.globalBreakThreshold = options.globalBreakThreshold ?? Math.max(DEFAULT_GLOBAL_CONSECUTIVE_FAILURE_BREAK_THRESHOLD, this.breakThreshold)
+  }
+
+  checkpoint(): z.infer<typeof failureGuardState> {
+    return { version: 1, globalStreak: this.globalStreak, globalWarned: this.globalWarned,
+      tools: [...this.perToolStreak].slice(-MAX_SAVED_KEYS).map(([key, n]) => [key, n, this.perToolLastFingerprint.get(key)!]),
+      warned: [...this.warnedFingerprints].slice(-MAX_SAVED_KEYS),
+    }
+  }
+
+  restore(value: unknown): void {
+    const parsed = failureGuardState.safeParse(value)
+    if (!parsed.success) throw new TypeError('Invalid failure guard checkpoint')
+    const state = parsed.data
+    this.reset()
+    this.globalStreak = state.globalStreak
+    this.globalWarned = state.globalWarned
+    for (const [key, n, fp] of state.tools) {
+      this.perToolStreak.set(key, n)
+      this.perToolLastFingerprint.set(key, fp)
+    }
+    for (const fp of state.warned) this.warnedFingerprints.add(fp)
   }
 
   recordBatch(calls: LoopGuardToolCall[], results: ToolResult[]): ConsecutiveFailureStatus {
     let anySuccess = false
-    let worstBreak: { toolName?: string; streak: number } | undefined
+    let invalidSkillStreak = 0
     let worstWarn: { toolName?: string; fingerprint?: string; streak: number } | undefined
 
     for (let index = 0; index < calls.length; index++) {
@@ -331,23 +373,25 @@ export class ConsecutiveFailureGuard {
       if (!call || !result || isTaskPlanControl(call.name)) continue
       if (isTransientToolFailure(result)) continue
 
+      const key = guardHash(call.name)
       if (result.status === 'succeeded') {
         anySuccess = true
-        this.perToolStreak.delete(call.name)
-        this.perToolLastFingerprint.delete(call.name)
+        this.perToolStreak.delete(key)
+        this.perToolLastFingerprint.delete(key)
       } else if (result.status === 'failed') {
-        const fp = normalizeErrorFingerprint(call, result)
-        if (!fp) continue // Cancellation excluded
-
-        const prevFp = this.perToolLastFingerprint.get(call.name)
-        const nextToolStreak = prevFp === fp ? (this.perToolStreak.get(call.name) ?? 0) + 1 : 1
-        this.perToolLastFingerprint.set(call.name, fp)
-        this.perToolStreak.set(call.name, nextToolStreak)
+        const fingerprint = normalizeErrorFingerprint(call, result)
+        if (!fingerprint) continue // Cancellation excluded
+        const fp = guardHash(fingerprint)
+        const prevFp = this.perToolLastFingerprint.get(key)
+        const nextToolStreak = prevFp === fp ? (this.perToolStreak.get(key) ?? 0) + 1 : 1
+        this.perToolLastFingerprint.set(key, fp)
+        this.perToolStreak.delete(key)
+        this.perToolStreak.set(key, nextToolStreak)
         this.globalStreak += 1
+        invalidSkillStreak = fingerprint.startsWith('get_skill|INVALID_SKILL_NAME|')
+          ? Math.min(nextToolStreak, this.globalStreak) : 0
 
-        if (nextToolStreak >= this.breakThreshold && (!worstBreak || nextToolStreak > worstBreak.streak)) {
-          worstBreak = { toolName: call.name, streak: nextToolStreak }
-        } else if (
+        if (
           nextToolStreak >= this.warningThreshold
           && !this.warnedFingerprints.has(fp)
           && (!worstWarn || nextToolStreak > worstWarn.streak)
@@ -360,23 +404,18 @@ export class ConsecutiveFailureGuard {
     if (anySuccess) {
       this.globalStreak = 0
       this.globalWarned = false
-    } else if (this.globalStreak >= this.globalBreakThreshold && (!worstBreak || this.globalStreak > worstBreak.streak)) {
-      worstBreak = { streak: this.globalStreak }
     } else if (
-      this.globalStreak >= Math.max(this.warningThreshold, Math.floor(this.globalBreakThreshold * 0.6))
+      this.globalStreak >= Math.max(this.warningThreshold, 9)
       && !this.globalWarned
       && (!worstWarn || this.globalStreak > worstWarn.streak)
     ) {
       worstWarn = { streak: this.globalStreak }
     }
 
-    if (worstBreak) {
-      const subject = worstBreak.toolName ? `工具 ${worstBreak.toolName} ` : '工具调用'
+    if (!anySuccess && invalidSkillStreak >= 2 && invalidSkillStreak < this.warningThreshold) {
       return {
-        action: 'break',
-        toolName: worstBreak.toolName,
-        streak: worstBreak.streak,
-        message: `检测到${subject}连续 ${worstBreak.streak} 次非瞬时失败，已触发防死循环熔断并自动停止本轮执行。请检查报错原因或调整指令后重试。`,
+        action: 'warn', toolName: 'get_skill', streak: invalidSkillStreak,
+        prompt: 'Stop retrying malformed get_skill names. Use the exact listed name only, or continue without the skill.',
       }
     }
 

@@ -1,5 +1,6 @@
 import { afterEach, describe, expect, it, vi } from 'vitest'
-import { OpenAIResponsesAdapter, messagesToResponses, responseToLLM } from '../openai-responses.js'
+import { OpenAIResponsesAdapter, clearRejectedResponsesParamsForTests, messagesToResponses, responseToLLM } from '../openai-responses.js'
+import { resolveCapabilities } from '../../model-capabilities/index.js'
 import { FallbackAdapter, RetryingAdapter, isRetryable } from '../retry.js'
 import type { Response } from 'openai/resources/responses/responses'
 import type { LLMAdapterOptions, LLMStreamChunk } from '../types.js'
@@ -12,7 +13,7 @@ vi.mock('../../../security/guarded-http.js', () => ({
   }
 }))
 
-afterEach(() => { guardedOptions.length = 0; vi.unstubAllGlobals() })
+afterEach(() => { clearRejectedResponsesParamsForTests(); guardedOptions.length = 0; vi.unstubAllGlobals() })
 type Frame = { type: string; [key: string]: unknown }
 const usage = { input_tokens: 21, output_tokens: 7, input_tokens_details: { cached_tokens: 5 }, output_tokens_details: { reasoning_tokens: 3 } }
 const completed = (output: unknown[] = []): Frame => ({ type: 'response.completed', response: { model: 'fixture-model', status: 'completed', output, output_text: '完成', usage } })
@@ -569,5 +570,117 @@ describe('OpenAI Responses wire fidelity', () => {
         // consume
       }
     }).rejects.toThrow("The 'reasoning_text' in the thinking mode must be passed back to the API.")
+  })
+
+  it('requests reasoning summary and encrypted content when effort is set, and degrades each independently on 400', async () => {
+    const bodies: Array<Record<string, unknown>> = []
+    vi.stubGlobal('fetch', vi.fn(async (_url: string, init?: RequestInit) => {
+      const body = JSON.parse(String(init?.body)) as Record<string, unknown>
+      bodies.push(body)
+      if (bodies.length === 1) {
+        return new Response(JSON.stringify({
+          error: { message: 'Your organization must be verified to generate reasoning summaries.', param: 'reasoning.summary' },
+        }), { status: 400, headers: { 'content-type': 'application/json' } })
+      }
+      if (bodies.length === 2) {
+        return new Response(JSON.stringify({
+          error: { message: "Unsupported parameter: 'include'", param: 'include' },
+        }), { status: 400, headers: { 'content-type': 'application/json' } })
+      }
+      return wire([completed()])
+    }))
+
+    const adapter = new OpenAIResponsesAdapter('gpt-5-codex', 'fixture-key', 'https://fixture.invalid/reasoning/v1')
+    for await (const _chunk of adapter.stream([{ role: 'user', content: '检查代码' }], { model: 'gpt-5-codex', reasoningEffort: 'high' })) {
+      // consume
+    }
+    expect(bodies).toHaveLength(3)
+    expect(bodies[0].reasoning).toEqual({ effort: 'high', summary: 'auto' })
+    expect(bodies[0].include).toEqual(['reasoning.encrypted_content'])
+    expect(bodies[1].reasoning).toEqual({ effort: 'high' })
+    expect(bodies[1].include).toEqual(['reasoning.encrypted_content'])
+    expect(bodies[2].reasoning).toEqual({ effort: 'high' })
+    expect(bodies[2].include).toBeUndefined()
+
+    // Cached degradation avoids redundant retries on subsequent turns for the same route.
+    for await (const _chunk of adapter.stream([{ role: 'user', content: '继续' }], { model: 'gpt-5-codex', reasoningEffort: 'low' })) {
+      // consume
+    }
+    expect(bodies).toHaveLength(4)
+    expect(bodies[3].reasoning).toEqual({ effort: 'low' })
+    expect(bodies[3].include).toBeUndefined()
+  })
+
+  it('sends reasoning.effort=none when thinkingEnabled=false and falls back without disabling future effort tiers', async () => {
+    const bodies: Array<Record<string, unknown>> = []
+    vi.stubGlobal('fetch', vi.fn(async (_url: string, init?: RequestInit) => {
+      const body = JSON.parse(String(init?.body)) as Record<string, unknown>
+      bodies.push(body)
+      if (bodies.length === 1) {
+        return new Response(JSON.stringify({
+          error: { message: "Unsupported value: 'none' is not supported with this model. Supported values are: 'low', 'medium', and 'high'.", param: 'reasoning.effort' },
+        }), { status: 400, headers: { 'content-type': 'application/json' } })
+      }
+      return wire([completed()])
+    }))
+
+    const adapter = new OpenAIResponsesAdapter('o3', 'fixture-key', 'https://fixture.invalid/off/v1')
+    for await (const _chunk of adapter.stream([{ role: 'user', content: '关闭思考' }], { model: 'o3', thinkingEnabled: false })) {
+      // consume
+    }
+    expect(bodies).toHaveLength(2)
+    expect(bodies[0].reasoning).toEqual({ effort: 'none' })
+    expect(bodies[0].include).toBeUndefined()
+    expect(bodies[1].reasoning).toBeUndefined()
+
+    // Re-enabling thinking still sends reasoning.effort + summary + include.
+    for await (const _chunk of adapter.stream([{ role: 'user', content: '开启思考' }], { model: 'o3', reasoningEffort: 'medium' })) {
+      // consume
+    }
+    expect(bodies).toHaveLength(3)
+    expect(bodies[2].reasoning).toEqual({ effort: 'medium', summary: 'auto' })
+    expect(bodies[2].include).toEqual(['reasoning.encrypted_content'])
+  })
+
+  it('enables built-in thinking capability for gpt-5, gpt-6 and codex models', () => {
+    for (const model of ['gpt-5', 'gpt-5-codex', 'gpt-5.5', 'gpt-6.2-sol', 'codex-mini-latest', 'openai/gpt-5.2-codex']) {
+      expect(resolveCapabilities({ model, apiFormat: 'openai-responses' }).thinking).toBe(true)
+    }
+    expect(resolveCapabilities({ model: 'gpt-4o', apiFormat: 'openai-responses' }).thinking).toBeUndefined()
+  })
+
+  it('does not blacklist reasoning for a route when an extended/custom effort value is rejected', async () => {
+    const bodies: Array<Record<string, unknown>> = []
+    vi.stubGlobal('fetch', vi.fn(async (_url: string, init?: RequestInit) => {
+      const body = JSON.parse(String(init?.body)) as Record<string, unknown>
+      bodies.push(body)
+      const effort = (body.reasoning as { effort?: string } | undefined)?.effort
+      if (effort === 'xhigh') {
+        return new Response(JSON.stringify({
+          error: {
+            message: "Unsupported value: 'xhigh' is not supported with the 'gpt-5-mini' model. Supported values are: 'low', 'medium', and 'high'.",
+            param: 'reasoning.effort',
+          },
+        }), { status: 400, headers: { 'content-type': 'application/json' } })
+      }
+      return wire([completed()])
+    }))
+
+    const adapter = new OpenAIResponsesAdapter('gpt-5-mini', 'fixture-key', 'https://fixture.invalid/custom-effort/v1')
+    await expect(async () => {
+      for await (const _chunk of adapter.stream([{ role: 'user', content: '试试超高档' }], { model: 'gpt-5-mini', reasoningEffort: 'xhigh' })) {
+        // consume
+      }
+    }).rejects.toThrow(/xhigh/i)
+    expect(bodies).toHaveLength(1)
+    expect(bodies[0].reasoning).toEqual({ effort: 'xhigh', summary: 'auto' })
+
+    // Switching back to a supported effort must still send reasoning normally (no route-level poisoning).
+    for await (const _chunk of adapter.stream([{ role: 'user', content: '切回高档' }], { model: 'gpt-5-mini', reasoningEffort: 'high' })) {
+      // consume
+    }
+    expect(bodies).toHaveLength(2)
+    expect(bodies[1].reasoning).toEqual({ effort: 'high', summary: 'auto' })
+    expect(bodies[1].include).toEqual(['reasoning.encrypted_content'])
   })
 })

@@ -20,6 +20,29 @@ afterEach(() => {
 })
 
 describe('JSONL storage optimization preserves public history', () => {
+  it('reuses snapshot billing, skips blob reads and seeks directly to edited turns', async () => {
+    const writer = restart()
+    await writer.append({ id: 'old', role: 'user', content: '历史'.repeat(50000) }, ctx)
+    await writer.append({ id: 'latest', role: 'user', content: '问题' }, ctx)
+    await writer.append({ id: 'answer', role: 'assistant', content: '回答', usage: { totalTokens: 42 } }, ctx)
+    await writer.updateMessageContent('answer', ctx.tenantId, '新回答', 3)
+    const reader = restart(), reads = vi.spyOn(fs, 'readFileSync'), scans = vi.spyOn(fs, 'createReadStream')
+    expect((await restart().getSessionUsage(ctx)).totalTokens).toBe(42)
+    expect(reads.mock.calls.filter(([p]) => String(p).endsWith('.gz'))).toHaveLength(0)
+    expect(scans).toHaveBeenCalledTimes(1)
+    await reader.getFullHistory(ctx)
+    expect((await reader.getUsageTotals(ctx, 'absent')).sessionUsage.totalTokens).toBe(42)
+    expect(scans).toHaveBeenCalledTimes(1)
+    const first = await reader.getDisplayHistory(ctx, { limit: 1 })
+    reads.mockClear()
+    expect(await reader.getDisplayHistory(ctx, { limit: 1 })).toEqual(first)
+    expect(first.messages.at(-1)?.content).toBe('新回答')
+    expect(reads.mock.calls.filter(([p]) => String(p).endsWith('.gz'))).toHaveLength(0)
+    await writer.deleteMessage('answer', ctx.tenantId)
+    expect((await reader.getDisplayHistory(ctx, { limit: 1 })).messages.map(m => m.id)).toEqual(['latest'])
+    expect((await reader.getSessionUsage(ctx)).totalTokens).toBe(0)
+  })
+
   it('deduplicates image data and large tool output without leaking storage references to reads/search/pages', async () => {
     const history = restart(), data = 'data:image/png;base64,' + 'QUJD'.repeat(50000)
     const content = [{ type: 'text', text: 'image evidence' }, { type: 'image_url', image_url: { url: data } }]

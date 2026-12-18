@@ -279,7 +279,7 @@ describe('ReActStrategy', () => {
     const results = await collectYields(strategy.run('Loop forever', ctx))
 
     expect(results).toHaveLength(1)
-    expect(results[0]).toContain('[Max iterations (3) exceeded')
+    expect(results[0]).toContain('达到步数上限')
     expect(llm.stream).toHaveBeenCalledTimes(3)
   })
 
@@ -317,7 +317,7 @@ describe('ReActStrategy', () => {
       // 若 Superpower 放大了显式 cap，llm.complete 会被调用 12 次（3×4）；
       // 现在必须维持 3 次，且默认在最后一步进入软收尾。
       expect(llm.stream).toHaveBeenCalledTimes(3)
-      expect(results.join('')).toContain('执行步数上限')
+      expect(results.join('')).toContain('达到步数上限')
     } finally {
       if (prev === undefined) delete process.env.SUPERPOWER_MODE
       else process.env.SUPERPOWER_MODE = prev
@@ -558,7 +558,7 @@ describe('structured run lifecycle', () => {
   it('reports max_steps as a failure even when the loop emits explanatory text', async () => {
     const onOutcome = vi.fn()
     const output = await collectYields(new ReActStrategy(makeLLMAdapter([]), { maxIterations: 0 }).run('research', makeCtx({ runObserver: { onOutcome } })))
-    expect(output.join('')).toContain('Max iterations')
+    expect(output.join('')).toContain('达到步数上限')
     expect(onOutcome).toHaveBeenLastCalledWith(expect.objectContaining({ status: 'failed', stopReason: 'max_steps' }))
   })
 
@@ -687,7 +687,7 @@ describe('ReAct bounded finalization with opt-in cumulative budgets', () => {
     const output = await collectYields(new ReActStrategy(llm, { maxIterations: 2, finalizeOnLimit: true }).run('Inspect project', ctx))
     expect(ctx.tools.execute).toHaveBeenCalledTimes(1)
     expect(llm.stream).toHaveBeenLastCalledWith(expect.any(Array), expect.objectContaining({ tools: [], maxTokens: 4096 }))
-    expect(output.join('')).toContain('执行步数上限')
+    expect(output.join('')).not.toMatch(/步数上限|停止探索/)
     expect(output.join('')).toContain('probe.ts contains')
     expect(outcome).toHaveBeenLastCalledWith(expect.objectContaining({ status: 'failed', stopReason: 'max_steps', partialOutput: expect.stringContaining('probe.ts') }))
   })
@@ -700,8 +700,8 @@ describe('ReAct bounded finalization with opt-in cumulative budgets', () => {
     const ctx = makeCtx()
     const output = await collectYields(new ReActStrategy(llm, { maxIterations: 2, finalizeOnLimit: true }).run('Inspect', ctx))
     expect(ctx.tools.execute).toHaveBeenCalledTimes(1)
-    expect(output.join('')).toContain('tool result')
-    expect(output.join('')).toContain('证据片段')
+    expect(output.join('')).not.toContain('tool result')
+    expect(output.join('')).toContain('达到步数上限')
   })
 
   it('uses one no-tools summary only when an explicit budget cannot fund exploration plus a final answer', async () => {
@@ -726,8 +726,8 @@ describe('ReAct bounded finalization with opt-in cumulative budgets', () => {
     await ctx.history.append({ role: 'tool', content: 'export function realEntry() {}', toolCallId: 'r', toolName: 'read_file', createdAt: 2 }, ctx)
     const output = await collectYields(new ReActStrategy(llm).run('Inspect', ctx))
     expect(llm.stream).not.toHaveBeenCalled()
-    expect(output.join('')).toContain('realEntry')
-    expect(output.join('')).toContain('entry.ts')
+    expect(output.join('')).not.toContain('realEntry')
+    expect(output.join('')).toContain('用量预算不足')
     expect(output.join('')).not.toContain('LLM call failed')
   })
 })
@@ -929,7 +929,9 @@ describe('ReAct tiered budget reminders and duration/failure soft-landing', () =
     }
   })
 
-  it('soft-lands with diagnostic summary when consecutive tool failure breaker trips', async () => {
+  it('soft-lands with diagnostic summary when consecutive tool failure breaker trips', async ({ onTestFinished }) => {
+    vi.stubEnv('MAX_CONSECUTIVE_FAILURES', '8')
+    onTestFinished(() => { vi.unstubAllEnvs() })
     let calls = 0
     const llm: LLMAdapter = {
       provider: 'openai',
@@ -957,7 +959,7 @@ describe('ReAct tiered budget reminders and duration/failure soft-landing', () =
     expect(outcome).toHaveBeenLastCalledWith(expect.objectContaining({
       status: 'failed',
       stopReason: 'repeated_failure',
-      error: expect.objectContaining({ code: 'REPEATED_TOOL_FAILURE' }),
+      error: expect.objectContaining({ code: 'REPEATED_FAILURE' }),
     }))
   })
 
@@ -1082,7 +1084,9 @@ describe('ReAct tiered budget reminders and duration/failure soft-landing', () =
     }
   })
 
-  it('never auto-continues after repeated_failure soft-landing even when autoContinueWindows is set', async () => {
+  it('never auto-continues after repeated_failure soft-landing even when autoContinueWindows is set', async ({ onTestFinished }) => {
+    vi.stubEnv('MAX_CONSECUTIVE_FAILURES', '8')
+    onTestFinished(() => { vi.unstubAllEnvs() })
     let calls = 0
     const llm: LLMAdapter = {
       provider: 'openai',
@@ -1111,7 +1115,7 @@ describe('ReAct tiered budget reminders and duration/failure soft-landing', () =
     expect(outcome).toHaveBeenLastCalledWith(expect.objectContaining({
       status: 'failed',
       stopReason: 'repeated_failure',
-      error: expect.objectContaining({ code: 'REPEATED_TOOL_FAILURE' }),
+      error: expect.objectContaining({ code: 'REPEATED_FAILURE' }),
     }))
   })
 

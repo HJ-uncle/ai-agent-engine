@@ -66,8 +66,8 @@ describe('Anthropic SDK stream usage corrections', () => {
       ...output(), delta({ output_tokens: 20 }), { type: 'message_stop' },
     ])
     expect(failure).toBeUndefined()
-    expect(terminal).toMatchObject({ promptTokens: 330, completionTokens: 20, cacheHitTokens: 200, cacheMissTokens: 30 })
-    expect(finish).toMatchObject({ usage: { promptTokens: 330, completionTokens: 20, cacheHitTokens: 200, cacheMissTokens: 30 } })
+    expect(terminal).toMatchObject({ promptTokens: 330, completionTokens: 20, cacheHitTokens: 200, cacheMissTokens: 130 })
+    expect(finish).toMatchObject({ usage: { promptTokens: 330, completionTokens: 20, cacheHitTokens: 200, cacheMissTokens: 130, cacheWriteTokens: 30 } })
   })
 
   it('does not invent output usage before the provider reports it', async () => {
@@ -101,9 +101,11 @@ describe('Anthropic SDK stream usage corrections', () => {
     expect(failure).toBeUndefined()
     expect(chunks.filter(chunk => chunk.promptTokens !== undefined)).toHaveLength(0)
     expect(terminal).not.toHaveProperty('promptTokens')
-    expect(terminal).toMatchObject({ completionTokens: 9, cacheHitTokens: 200, cacheMissTokens: 30 })
+    expect(terminal).not.toHaveProperty('cacheMissTokens')
+    expect(terminal).toMatchObject({ completionTokens: 9, cacheHitTokens: 200 })
     expect(finish).toMatchObject({ usage: { promptTokens: 230, completionTokens: 9,
-      cacheHitTokens: 200, cacheMissTokens: 30, unknown: true } })
+      cacheHitTokens: 200, cacheWriteTokens: 30, unknown: true } })
+    expect(finish?.usage).not.toHaveProperty('cacheMissTokens')
   })
 
   it('recomputes input when cache read/creation are corrected without a new input_tokens field', async () => {
@@ -113,8 +115,8 @@ describe('Anthropic SDK stream usage corrections', () => {
       { type: 'message_stop' },
     ])
     expect(failure).toBeUndefined()
-    expect(terminal).toMatchObject({ promptTokens: 540, completionTokens: 20, cacheHitTokens: 400, cacheMissTokens: 40 })
-    expect(finish).toMatchObject({ usage: { promptTokens: 540, completionTokens: 20, cacheHitTokens: 400, cacheMissTokens: 40 } })
+    expect(terminal).toMatchObject({ promptTokens: 540, completionTokens: 20, cacheHitTokens: 400, cacheMissTokens: 140 })
+    expect(finish).toMatchObject({ usage: { promptTokens: 540, completionTokens: 20, cacheHitTokens: 400, cacheMissTokens: 140, cacheWriteTokens: 40 } })
   })
 
   it('preserves fields absent from later sparse snapshots and never adds repeated snapshots', async () => {
@@ -125,8 +127,8 @@ describe('Anthropic SDK stream usage corrections', () => {
       { type: 'message_stop' },
     ])
     expect(failure).toBeUndefined()
-    expect(terminal).toMatchObject({ promptTokens: 380, completionTokens: 20, cacheHitTokens: 200, cacheMissTokens: 30 })
-    expect(finish).toMatchObject({ usage: { promptTokens: 380, completionTokens: 20, cacheHitTokens: 200, cacheMissTokens: 30 } })
+    expect(terminal).toMatchObject({ promptTokens: 380, completionTokens: 20, cacheHitTokens: 200, cacheMissTokens: 180 })
+    expect(finish).toMatchObject({ usage: { promptTokens: 380, completionTokens: 20, cacheHitTokens: 200, cacheMissTokens: 180, cacheWriteTokens: 30 } })
   })
 
   it('honors explicit zero for input, output, cache reads and cache creation', async () => {
@@ -137,7 +139,7 @@ describe('Anthropic SDK stream usage corrections', () => {
     ])
     expect(failure).toBeUndefined()
     expect(terminal).toMatchObject({ promptTokens: 0, completionTokens: 0, cacheHitTokens: 0, cacheMissTokens: 0 })
-    expect(finish).toMatchObject({ usage: { promptTokens: 0, completionTokens: 0, cacheHitTokens: 0, cacheMissTokens: 0 } })
+    expect(finish).toMatchObject({ usage: { promptTokens: 0, completionTokens: 0, cacheHitTokens: 0, cacheMissTokens: 0, cacheWriteTokens: 0 } })
   })
 
   it('ignores invalid numeric patches while retaining the last reported counters', async () => {
@@ -148,8 +150,8 @@ describe('Anthropic SDK stream usage corrections', () => {
       { type: 'message_stop' },
     ])
     expect(failure).toBeUndefined()
-    expect(terminal).toMatchObject({ promptTokens: 330, completionTokens: 20, cacheHitTokens: 200, cacheMissTokens: 30 })
-    expect(finish).toMatchObject({ usage: { promptTokens: 330, completionTokens: 20, cacheHitTokens: 200, cacheMissTokens: 30 } })
+    expect(terminal).toMatchObject({ promptTokens: 330, completionTokens: 20, cacheHitTokens: 200, cacheMissTokens: 130 })
+    expect(finish).toMatchObject({ usage: { promptTokens: 330, completionTokens: 20, cacheHitTokens: 200, cacheMissTokens: 130, cacheWriteTokens: 30 } })
   })
 
   it('retains reported input when cancelled after the usage frame and before visible output', async () => {

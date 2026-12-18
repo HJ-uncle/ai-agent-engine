@@ -14,7 +14,11 @@ vi.hoisted(() => { process.env.ENCRYPTION_KEY = 'c4'.repeat(32) })
 const fixture = path.dirname(process.env.DATA_DIR!)
 let serial = 0, app: FastifyInstance | undefined
 let scope: { tenantId: string; sessionId: string }, file: string
-beforeAll(async () => { await initDb() })
+beforeAll(async () => {
+  // The SQLite fallback contract needs the legacy conversation tables even in a lite host.
+  vi.stubEnv('AETHER_SQLITE_SCHEMA', 'full')
+  await initDb()
+})
 beforeEach(() => {
   scope = { tenantId: 'display-tenant', sessionId: `display-${++serial}` }
   file = path.join(fixture, 'sessions', scope.tenantId, scope.sessionId + '.jsonl')
@@ -23,6 +27,7 @@ beforeEach(() => {
 afterEach(async () => { await app?.close(); app = undefined; vi.restoreAllMocks() })
 afterAll(async () => {
   await closeDb()
+  vi.unstubAllEnvs()
   const root = path.resolve('.e2e-tmp', 'vitest-runtime')
   if (path.dirname(path.resolve(fixture)) !== root) throw new Error('Unsafe display fixture cleanup')
   fs.rmSync(fixture, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 })
@@ -79,14 +84,27 @@ it('keeps display mutations separate from append/summary, and folds original too
   expect((await history.getDisplayHistory(scope)).turns.map(turn => turn.userMessageId)).toEqual(['u3'])
 })
 
+// The display reader uses positioned reads on one pinned descriptor, not streams.
+// Interleave at the second pass over byte zero, never on a later reopen.
+function betweenDisplayPasses(mutate: () => void) {
+  const open = fs.promises.open
+  vi.spyOn(fs.promises, 'open').mockImplementationOnce(async (candidate, flags, mode) => {
+    expect(String(candidate)).toBe(file)
+    const handle = await open(candidate, flags, mode)
+    let passes = 0
+    handle.read = new Proxy(handle.read, {
+      apply(read, target, args) {
+        if (args[3] === 0 && ++passes === 2) mutate()
+        return Reflect.apply(read, target, args)
+      },
+    })
+    return handle
+  })
+}
+
 it('pins the index and bodies to one byte prefix while a live run appends between passes', async () => {
   write([row('u1', 'user', 1), row('a1', 'assistant', 2)])
-  const original = fs.createReadStream
-  let passes = 0
-  vi.spyOn(fs, 'createReadStream').mockImplementation((candidate, options) => {
-    if (String(candidate) === file && ++passes === 2) append([row('u2', 'user', 3)])
-    return original(candidate, options)
-  })
+  betweenDisplayPasses(() => append([row('u2', 'user', 3)]))
   const history = new JSONLConversationHistory(), first = await history.getDisplayHistory(scope)
   expect(first.turns.map(turn => turn.userMessageId)).toEqual(['u1'])
   expect(first.messages.map(message => message.id)).toEqual(['u1', 'a1'])
@@ -97,12 +115,7 @@ it('pins the index and bodies to one byte prefix while a live run appends betwee
 
 it('keeps one file identity across replacement and invalidates the next display cache', async () => {
   write([row('before', 'user', 1), row('answer', 'assistant', 2)])
-  const original = fs.createReadStream
-  let passes = 0
-  vi.spyOn(fs, 'createReadStream').mockImplementation((candidate, options) => {
-    if (String(candidate) === file && ++passes === 2) { fs.renameSync(file, file + '.old'); write([row('after', 'user', 1)]) }
-    return original(candidate, options)
-  })
+  betweenDisplayPasses(() => { fs.renameSync(file, file + '.old'); write([row('after', 'user', 1)]) })
   const first = await new JSONLConversationHistory().getDisplayHistory(scope)
   const second = await new JSONLConversationHistory().getDisplayHistory(scope)
   expect(first.messages.map(message => message.id)).toEqual(['before', 'answer'])
@@ -116,12 +129,7 @@ it('ignores foreign scope and an incomplete tail even if that line completes bet
     { ...row('foreign-tenant', 'user', 3), tenantId: 'different-tenant' }])
   const pending = JSON.stringify(row('next-user', 'user', 4))
   fs.appendFileSync(file, pending.slice(0, -8))
-  const original = fs.createReadStream
-  let passes = 0
-  vi.spyOn(fs, 'createReadStream').mockImplementation((candidate, options) => {
-    if (String(candidate) === file && ++passes === 2) fs.appendFileSync(file, pending.slice(-8) + '\n')
-    return original(candidate, options)
-  })
+  betweenDisplayPasses(() => fs.appendFileSync(file, pending.slice(-8) + '\n'))
   const history = new JSONLConversationHistory()
   const first = await history.getDisplayHistory(scope)
   expect(first.turns.map(turn => turn.userMessageId)).toEqual(['child-user'])

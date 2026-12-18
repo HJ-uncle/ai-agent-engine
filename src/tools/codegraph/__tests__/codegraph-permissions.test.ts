@@ -13,6 +13,7 @@ import { createSubagentToolRegistry } from '../../subagent/subagent-tool.js'
 import { codegraphTool } from '../codegraph-tool.js'
 import { loadCodeGraph } from '../codegraph-module.js'
 import { openReadonlyCodegraphSnapshot, disposeReadonlyCodegraphSnapshots } from '../codegraph-readonly.js'
+import * as freshness from '../codegraph-sync-manager.js'
 import * as indexing from '../index-runner.js'
 
 let fixture: string, authorized: string, outside: string, manager: WorkspaceManager, ctx: AgentContext
@@ -61,18 +62,35 @@ describe('research codegraph authorization with the installed SDK', () => {
       expect(fs.statSync(path.join(authorized, '.ae', 'codegraph.db-wal')).size).toBeGreaterThan(0)
       expect(fs.existsSync(path.join(authorized, '.ae', 'codegraph.db-shm'))).toBe(true)
       const before = directoryState(authorized), temporaryBefore = snapshots()
+      const reason = vi.spyOn(freshness, 'graphFreshnessReason').mockReturnValue('pending')
       for (const args of [{ action: 'status' }, { action: 'search', query: 'add' }, { action: 'callers', query: 'add' }, { action: 'callees', query: 'total' }, { action: 'impact', query: 'add' }, { action: 'files' }]) {
         const result = await ctx.tools.execute('codegraph', args, ctx)
         expect(result.success, result.output).toBe(true)
+        expect(result.output).toContain('更新尚未完成，请核对当前源码')
         if (args.action === 'status') expect(result.output).toContain('partial')
         if (args.action === 'search') expect(result.output).toContain('function add')
         if (args.action === 'files') expect(result.output).toContain('calc.ts')
       }
+      const miss = { action: 'search', query: 'zzAbsentSymbol' }
+      reason.mockReturnValue(undefined)
+      const normal = await ctx.tools.execute('codegraph', miss, ctx)
+      expect(normal.output).toBe('📋 代码图中未找到与「zzAbsentSymbol」匹配的符号')
+      for (const [state, hint] of [['error', '更新失败'], ['disabled', '自动更新已关闭']] as const) {
+        reason.mockReturnValue(state)
+        const result = await ctx.tools.execute('codegraph', miss, ctx)
+        expect(result.success).toBe(true)
+        expect(result.output).toBe(`${normal.output}\n代码图${hint}，请核对当前源码。`)
+      }
+      reason.mockClear()
+      const failed = await ctx.tools.execute('codegraph', { action: 'search' }, ctx)
+      expect(failed.success).toBe(false)
+      expect(failed.output).not.toContain('核对当前源码')
       expect(directoryState(authorized)).toEqual(before)
       expect(snapshots().length).toBe(temporaryBefore.length + 1) // Reused across all query actions.
       disposeReadonlyCodegraphSnapshots()
       expect(snapshots()).toEqual(temporaryBefore)
       expect((await ctx.tools.execute('codegraph', { action: 'index' }, ctx)).success).toBe(false)
+      expect(reason).not.toHaveBeenCalled()
     } finally { writer.close() }
   }, 40_000)
 

@@ -1,5 +1,5 @@
 import type { AgentContext } from '../agent-context/types.js'
-import { createHash, randomUUID } from 'node:crypto'
+import { createHash } from 'node:crypto'
 import { serviceForOwner, type ExecutionOwner } from '../collaboration/execution-owner.js'
 import { projectOwnedSubagent } from './projection.js'
 import { BudgetExceededError, RequestBudget, type RequestAttempt } from './budget.js'
@@ -457,7 +457,8 @@ export class SubagentRunner {
     timer?.unref?.()
     let release: (() => void) | undefined
     let requestBudget: RequestBudget | undefined
-    let outcome: RunOutcome | undefined
+    let terminal: Promise<SubagentRunView> | undefined
+    const commit = (candidate: RunOutcome) => terminal ??= Promise.resolve().then(() => persist(candidate))
     let attemptsSeen = false
     let partialOutput = ''
     // One reference to the loop's current cumulative string, never a copied history.
@@ -469,7 +470,12 @@ export class SubagentRunner {
     this.fallbackBudgets.set(group, fallback)
     this.budgetUsers.set(group, (this.budgetUsers.get(group) ?? 0) + 1)
     const observer: RunObserver = {
-      onOutcome: (value) => { outcome = value },
+      onOutcome: async value => {
+        const receipt = await commit(value)
+        if (receipt.status === value.status) return value
+        return { status: receipt.status === 'cancelled' ? 'cancelled' : 'failed', stopReason: receipt.stopReason,
+          error: receipt.error, partialOutput: receipt.partialOutput }
+      },
       onCompaction: async (compaction) => {
         // Keep the negotiated v2 event vocabulary compatible with older viewers.
         await emit(await this.store.appendHeader(tenantId, runId, 'output.updated', { compaction }, { allowedStatuses: ['running', 'cancelling'] }))
@@ -521,6 +527,7 @@ export class SubagentRunner {
       }
     }
 
+    const executeOnce = async (): Promise<RunOutcome | undefined> => {
     try {
       await emit(created)
       if (cancelPromise) await cancelPromise
@@ -544,22 +551,24 @@ export class SubagentRunner {
         if (!executionHeader) throw new Error(`Subagent run ${runId} disappeared before execution`)
         await execute({ snapshot: executionHeader, signal: controller.signal, observer, onRequestAttempt, executionOwner, requestBudget: requestBudget ?? parent.requestBudget ?? (!parent.onRequestAttempt ? fallback : undefined) })
       }
-      if (!outcome) outcome = { status: 'failed', stopReason: 'missing_outcome', error: { code: 'MISSING_RUN_OUTCOME', message: '子代理循环未报告明确终态，未将文本误判为成功。', retryable: false } }
+      if (!terminal) return { status: 'failed', stopReason: 'missing_outcome', error: { code: 'MISSING_RUN_OUTCOME', message: '子代理循环未报告明确终态，未将文本误判为成功。', retryable: false } }
     } catch (error) {
-      outcome = { status: 'failed', stopReason: error instanceof BudgetExceededError ? 'budget_exceeded' : 'execution_error', error: errorInfo(error) }
+      return { status: 'failed', stopReason: error instanceof BudgetExceededError ? 'budget_exceeded' : 'execution_error', error: errorInfo(error) }
     } finally {
       requestBudget?.close()
       release?.()
       if (timer) clearTimeout(timer)
-      parent.signal?.removeEventListener('abort', onParentAbort)
       if (cancelPromise) await cancelPromise
       const users = (this.budgetUsers.get(group) ?? 1) - 1
       if (users <= 0) { this.budgetUsers.delete(group); this.fallbackBudgets.delete(group) }
       else this.budgetUsers.set(group, users)
     }
 
-    const latest = await this.store.getRunHeader(tenantId, runId)
-    if (!latest) { this.active.delete(key); throw new Error(`Subagent run ${runId} disappeared`) }
+    }
+
+    const persist = async (outcome: RunOutcome): Promise<SubagentRunView> => {
+      const latest = await this.store.getRunHeader(tenantId, runId)
+      if (!latest) throw new Error(`Subagent run ${runId} disappeared`)
     if (controller.signal.aborted || latest.status === 'cancelling') {
       outcome = {
         status: timedOut ? 'failed' : 'cancelled',
@@ -568,9 +577,9 @@ export class SubagentRunner {
         ...(timedOut ? { error: { code: 'DEADLINE_EXCEEDED', message: '子代理超过执行时限。', retryable: false } } : {}),
       }
     }
-    let final = outcome!
-    const finishRequestKey = randomUUID()
-    try {
+      let final = outcome
+      // Each continuation has its own immutable run id. Never mint a fresh key on retry.
+      const finishRequestKey = `terminal:${runId}`
       const resultBody = final.status === 'succeeded' ? final.finalOutput ?? final.output ?? '' : final.partialOutput ?? final.finalOutput ?? final.output ?? latestCompleteOutput
       let summary: string, resultFields: Partial<SubagentResultMetadata> = {}
       try {
@@ -587,9 +596,9 @@ export class SubagentRunner {
       }
       const finishPayloadHash = createHash('sha256').update(JSON.stringify(final)).digest('hex')
       let finished: SubagentMutation | null
-      try { finished = await this.store.appendHeader(tenantId, runId, 'finished', (current) => {
+      const write = () => this.store.appendHeader(tenantId, runId, 'finished', (current) => {
         // Cancellation may win after the read above; decide the winner inside the write transaction.
-        const settled = current.status === 'cancelling' && !timedOut
+        const settled = (current.status === 'cancelling' || controller.signal.aborted) && !timedOut
           ? { ...final, status: 'cancelled' as const, stopReason: current.stopReason ?? 'cancelled', partialOutput: final.partialOutput ?? final.finalOutput ?? final.output }
           : final
         return {
@@ -599,10 +608,18 @@ export class SubagentRunner {
           ...(settled.status === 'cancelled' && current.nonPlanToolCount > 0 ? { externalEffectStatus: 'unknown' as const } : {}),
           finishedAt: Date.now(), durationMs: current.startedAt ? Date.now() - current.startedAt : 0,
         }
-      }, { allowedStatuses: ['queued', 'running', 'cancelling'], cancelActiveTools: true, finishRequestKey, finishPayloadHash }) }
+      }, { allowedStatuses: ['queued', 'running', 'cancelling'], cancelActiveTools: true, finishRequestKey, finishPayloadHash })
+      try { finished = await write() }
       catch (error) {
         finished = await this.store.finishReceipt(tenantId, runId, finishRequestKey, finishPayloadHash)
-        if (!finished) throw error
+        if (!finished) {
+          // Only a confirmed missing receipt permits another conditional transaction.
+          try { finished = await write() }
+          catch (retryError) {
+            finished = await this.store.finishReceipt(tenantId, runId, finishRequestKey, finishPayloadHash)
+            if (!finished) throw new AggregateError([error, retryError], 'SUBAGENT_FINISH_ACK_UNKNOWN')
+          }
+        }
       }
       if (!finished) throw new Error('SUBAGENT_FINISH_ACK_UNKNOWN')
       emitAgentLifecycleEvent({ tenantId, sessionId: initial.rootSessionId,
@@ -619,7 +636,16 @@ export class SubagentRunner {
       const result = finished?.view ?? await this.store.getRunView(tenantId, runId)
       if (!result) throw new Error(`Subagent run ${runId} disappeared after settlement`)
       return result
-    } finally { this.active.delete(key) }
+    }
+    try {
+      const fallbackOutcome = await executeOnce()
+      if (terminal) return await terminal
+      if (!fallbackOutcome) throw new Error('SUBAGENT_MISSING_OUTCOME')
+      return await commit(fallbackOutcome)
+    } finally {
+      parent.signal?.removeEventListener('abort', onParentAbort)
+      this.active.delete(key)
+    }
   }
 
   async cancel(tenantId: string, runId: string, reason = 'user_cancelled'): Promise<SubagentRunView | null> {

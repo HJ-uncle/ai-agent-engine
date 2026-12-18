@@ -1,3 +1,4 @@
+import { graphFreshnessReason } from './codegraph-sync-manager.js'
 import type { Tool, AgentContext, ToolResult } from '../../core/agent-context/index.js'
 import { workspaceManager } from '../../workspace/index.js'
 import { loadCodeGraph } from './codegraph-module.js'
@@ -217,6 +218,13 @@ export const codegraphTool: Tool = {
         }
       }
 
+      const queryResult = (output: string): ToolResult => {
+        const reason = graphFreshnessReason(root)
+        const hint = reason === 'pending' ? '代码图更新尚未完成'
+          : reason === 'error' ? '代码图更新失败'
+          : reason === 'disabled' ? '代码图自动更新已关闭' : undefined
+        return { success: true, output: hint ? output + '\n' + hint + '，请核对当前源码。' : output }
+      }
       const readonly = requiresReadonlyCodegraph()
       const cg = readonly ? await openReadonlyCodegraphSnapshot(root, CodeGraph, assertCurrent) : CodeGraph.openSync(root)
       try {
@@ -251,21 +259,21 @@ export const codegraphTool: Tool = {
               lines.push(`- 语言分布: ${langs}`)
             }
             if (lastAt) lines.push(`- 最近索引时间: ${new Date(lastAt).toLocaleString()}`)
-            return { success: true, output: lines.join('\n') }
+            return queryResult(lines.join('\n'))
           }
 
           case 'search': {
             if (!args.query) return { success: false, output: '❌ action=search 需要 query 参数' }
             const hits = cg.searchNodes(args.query, { limit: limit + 10 })
             if (hits.length === 0) {
-              return { success: true, output: `📋 代码图中未找到与「${args.query}」匹配的符号` }
+              return queryResult(`📋 代码图中未找到与「${args.query}」匹配的符号`)
             }
             const lines = [`📋 符号搜索「${args.query}」（${hits.length} 条）:`]
             for (const { node, score } of hits.slice(0, limit)) {
               lines.push(`  - [${score.toFixed(2)}] ${fmtNode(node)} (nodeId: ${node.id})`)
             }
             if (hits.length > limit) lines.push(`  ... 还有 ${hits.length - limit} 条未显示`)
-            return { success: true, output: lines.join('\n') }
+            return queryResult(lines.join('\n'))
           }
 
           case 'callers':
@@ -287,7 +295,7 @@ export const codegraphTool: Tool = {
               action === 'callers' ? 'caller' : 'callee',
               limit
             )
-            return { success: true, output: body }
+            return queryResult(body)
           }
 
           case 'impact': {
@@ -299,7 +307,7 @@ export const codegraphTool: Tool = {
               ? [...sub.nodes.values()]
               : Object.values(sub.nodes ?? {})
             if (nodes.length === 0) {
-              return { success: true, output: `📋 「${args.query ?? args.nodeId}」的影响面: 无上游依赖节点（可能是叶子入口）` }
+              return queryResult(`📋 「${args.query ?? args.nodeId}」的影响面: 无上游依赖节点（可能是叶子入口）`)
             }
             const lines = [
               `📋 「${args.query ?? args.nodeId}」改动影响面（深度 ${depth}）:`,
@@ -309,13 +317,13 @@ export const codegraphTool: Tool = {
               lines.push(`  - ${fmtNode(n)}`)
             }
             if (nodes.length > limit) lines.push(`  ... 还有 ${nodes.length - limit} 个节点未显示`)
-            return { success: true, output: lines.join('\n') }
+            return queryResult(lines.join('\n'))
           }
 
           case 'files': {
             const files = cg.getFiles()
             if (files.length === 0) {
-              return { success: true, output: `📋 索引内暂无文件记录: ${root}` }
+              return queryResult(`📋 索引内暂无文件记录: ${root}`)
             }
             const byLang: Record<string, number> = {}
             for (const f of files) byLang[f.language] = (byLang[f.language] ?? 0) + 1
@@ -335,7 +343,7 @@ export const codegraphTool: Tool = {
             }
             if (q) lines.push(`（按关键词「${args.query}」过滤出 ${filtered.length} 个，显示前 ${shown.length} 个）`)
             else if (files.length > limit) lines.push(`  ... 还有 ${files.length - limit} 个未显示（可用 query 参数按路径过滤）`)
-            return { success: true, output: lines.join('\n') }
+            return queryResult(lines.join('\n'))
           }
 
           default:

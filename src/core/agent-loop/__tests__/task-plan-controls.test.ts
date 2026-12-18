@@ -99,7 +99,7 @@ describe('built-in task-plan transport', () => {
     const frames = await f.run()
     expect(objectsOf(frames, 'tool_args')).toEqual([{ toolCallId: 'read-1', name: 'read_file', args: '{"path":"a.ts"}' }])
     expect(ordinaryToolFrames(frames).every(frame => !frame.includes('plan-1'))).toBe(true)
-    expect(f.ctx.tools.execute).toHaveBeenCalledWith('plan_update', { plan: [] }, expect.anything())
+    expect(f.ctx.tools.execute).toHaveBeenCalledWith('plan_update', { plan: [], expectedRevision: 1 }, expect.anything())
   })
 
   it.each(['cancelled', 'interrupted'] as const)('settles a %s plan announcement on a provider break without ever executing it', async status => {

@@ -238,21 +238,15 @@ export function buildSkillsSystemPrompt(skills: ExternalSkill[]): string {
   if (skills.length === 0) return ''
 
   const rows = skills
-    .map((sk, i) => `${String(i + 1).padStart(2, ' ')}. **${sk.name}** — ${sk.description}`)
+    .map(sk => `- name=${JSON.stringify(sk.name)} — ${sk.description.replace(/\s+/g, ' ').trim()}`)
     .join('\n')
 
   return [
     '---',
     '# Available Skills Index',
     '',
-    `你有 ${skills.length} 个外部技能。当用户请求**确实匹配**下列技能时（中文意图需映射到英文技能名，如「查新闻」→ \`web-search\`）：`,
-    '1. 先用 `get_skill({name: "<英文技能名>"})` 取回 SKILL.md 并阅读；',
-    '2. 按 SKILL.md 的实际说明使用现有工具；只有技能提供并要求执行脚本时才调用 `run_skill_script`。',
-    '',
-    '不匹配任何技能时**忽略本段**，不要为了「走流程」而强行套用技能；不确定是否有匹配可用 `list_skills` 查全量。',
-    '禁止凭空编造技能名或工具名。',
-    '',
-    '## Skills Index:',
+    '仅在任务匹配时，原样复制下列 name 值调用 `get_skill`，先阅读 SKILL.md。不确定名称时查 `list_skills`。',
+    '按技能说明使用现有工具；仅当技能提供并要求运行脚本时调用 `run_skill_script`。',
     rows,
     '---',
   ].join('\n')

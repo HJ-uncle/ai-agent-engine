@@ -61,7 +61,8 @@ beforeEach(() => {
   vi.stubEnv('AETHER_ALLOWED_WORKSPACE_ROOTS', fixture)
   vi.stubEnv('AETHER_WORKSPACE_BINDINGS_FILE', path.join(fixture, 'bindings.json'))
   const manager = new WorkspaceManager(path.join(fixture, 'scratch'))
-  manager.bind({ tenantId: 'fixture', sessionId: 'parent' }, fixture)
+  fs.mkdirSync(path.join(fixture, 'project'))
+  manager.bind({ tenantId: 'fixture', sessionId: 'parent' }, path.join(fixture, 'project'))
   vi.spyOn(workspaceManager, 'getPaths').mockImplementation(scope => manager.getPaths(scope))
   vi.spyOn(workspaceManager, 'bindingReadGuard').mockImplementation((scope, expected) => manager.bindingReadGuard(scope, expected))
   vi.spyOn(skillsRegistry, 'getSkills').mockReturnValue([])
@@ -87,7 +88,7 @@ describe('Office workflow in actual subagent model requests', () => {
     const { prepared, parent } = await parentContext()
     const agent = { id: 'selected-office', name: 'Selected Office', skills: [], mcpServers: [], knowledgeBases: [],
       allowedTools: ['read_file', 'write_file', 'get_skill', 'office_document', 'office_inspect'] }
-    const result = await executeSubagent({ task: '根据已有共享草稿制作分工内办公文件；本测试只核对指令，不写文件。', ...(mode === 'inherited' ? { builtinRole: 'executor' } : {}) }, parent,
+    const result = await executeSubagent({ task: '根据已有共享草稿制作分工内 Excel 文件；本测试只核对指令，不写文件。', ...(mode === 'inherited' ? { builtinRole: 'executor' } : {}) }, parent,
       mode === 'selected' ? { agent, userDelegated: true } : {})
     expect(result.success, result.output).toBe(true)
     expect(model.requests).toHaveLength(1)
@@ -102,9 +103,22 @@ describe('Office workflow in actual subagent model requests', () => {
     expect(model.requests[0].tools?.some(tool => tool.name === 'get_skill')).toBe(true)
   })
 
+  it('does not add an Office workflow to an ordinary executor', async () => {
+    const { parent } = await parentContext()
+    expect((await executeSubagent({ task: '核对项目结构', builtinRole: 'executor' }, parent)).success).toBe(true)
+    const { estimateTokens } = await import('../../../core/utils/tokens.js')
+    const prompt = model.requests[0].systemPrompt!
+    const delegation = prompt.split('你的职责是')[0]
+    for (const rule of ['relativePathRoot', '授权边界', 'subagent_request_input', 'report_artifacts', '证据和文件定位']) {
+      expect(delegation).toContain(rule)
+    }
+    expect(estimateTokens(delegation)).toBeLessThan(600)
+    expect(model.requests[0].systemPrompt).not.toMatch(/## Office (reading|delivery)/)
+  })
+
   it('readonly research receives only Office reading guidance and no native creation skill', async () => {
     const { parent } = await parentContext()
-    expect((await executeSubagent({ task: '只读审查已有材料，不写文件', builtinRole: 'research' }, parent)).success).toBe(true)
+    expect((await executeSubagent({ task: '只读审查已有材料.pdf，不写文件', builtinRole: 'research' }, parent)).success).toBe(true)
     const prompt = model.requests[0].systemPrompt!
     expect(prompt).toContain('## Office reading')
     expect(prompt).not.toContain('## Office delivery')
@@ -116,10 +130,10 @@ describe('Office workflow in actual subagent model requests', () => {
     const { prepared, parent } = await parentContext()
     model.prior = { schemaVersion: 1, runId: 'prior-office', childSessionId: 'office-fixture-child', tenantId: 'fixture',
       parentSessionId: 'parent', rootSessionId: 'parent', parentConversationId: 'old-turn', parentMessageId: 'old-message', parentToolCallId: 'old-call',
-      task: 'Original Office work', description: 'Office executor', modelId: 'scripted-office', status: 'succeeded', lastSeq: 1,
+      task: '制作 Excel 表格', description: 'Office executor', modelId: 'scripted-office', status: 'succeeded', lastSeq: 1,
       createdAt: 1, updatedAt: 1, usage: {}, toolCount: 0, activeToolCount: 0, nonPlanToolCount: 0, transcriptRef: 'fixture',
       continuation: { builtinRole: 'executor', builtinRoleVersion: 1, readOnly: false, systemPrompt: 'FROZEN_CUSTOM_ROLE',
-        toolNames: prepared.registry.list().map(tool => tool.name), workspacePaths: [fixture], projectRoot: fixture, cwd: fixture } }
+        toolNames: prepared.registry.list().map(tool => tool.name), workspacePaths: [path.join(fixture, 'project')], projectRoot: path.join(fixture, 'project'), cwd: path.join(fixture, 'project') } }
     expect((await executeSubagent({ resumeRunId: 'prior-office', task: '复用共享草稿继续办公工作；仅核对当前规则' }, parent)).success).toBe(true)
     const prompt = model.requests[0].systemPrompt!
     expect(prompt).toContain('FROZEN_CUSTOM_ROLE')

@@ -71,6 +71,21 @@ describe('selected skill reference reads without workspace expansion', () => {
     expect(listAvailableSkillReferences(skill)).toContain('references/documents.md')
   })
 
+  it('suggests only unique visible names without reading main or reference content', async () => {
+    const [, tool] = createSkillTools([skill, skill], { hiddenSkills: ['aether-offica'] })
+    expect(tool.parameters.properties?.name).toMatchObject({ enum: [skill.name] })
+    for (const resource of [undefined, 'references/documents.md']) {
+      for (const name of ['AETHER_OFFICE', 'aether-ofice', 'aether-offcie', 'aether-offica', 'unknown', null]) {
+        const result = await tool.execute({ name, resource }, {} as never)
+        expect(result.success).toBe(false)
+        const expected = !name || name === 'unknown' || name === 'aether-offica' ? '?' : skill.name
+        expect(result.output.split('\n')[0]).toBe(`INVALID_SKILL_NAME: ${expected}`)
+      }
+    }
+    const [, ambiguous] = createSkillTools([skill, { ...skill, name: 'aether-offices' }])
+    expect((await ambiguous.execute({ name: 'aether-officex' }, {} as never)).output.split('\n')[0]).toBe('INVALID_SKILL_NAME: ?')
+  })
+
   it('treats empty, whitespace, null, and SKILL.md resource values in get_skill as main SKILL.md', async () => {
     const tools = createSkillTools([skill])
     const getSkill = tools.find(t => t.name === 'get_skill')

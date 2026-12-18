@@ -51,6 +51,10 @@ let runtime: CollaborationRuntime, owners: ExecutionOwners, parent: AgentContext
 let id = 0
 beforeEach(async () => {
   await database.closeDb()
+  // The SQLite continuation cases require history tables even under a desktop host.
+  vi.stubEnv('AETHER_SQLITE_SCHEMA', 'full')
+  vi.stubEnv('AETHER_ASSOCIATED_DB', undefined)
+  vi.stubEnv('AETHER_SQLITE_MODE', undefined)
   vi.stubEnv('AUTH_ENABLED', 'true'); vi.stubEnv('AETHER_DESKTOP_OWNED', '0')
   fs.mkdirSync('.e2e-tmp', { recursive: true }); directory = path.join(fs.mkdtempSync(path.resolve('.e2e-tmp/team-tools-')), 'project'); fs.mkdirSync(directory)
   vi.stubEnv('DATA_DIR', path.join(directory, 'fixture.db')); vi.stubEnv('HISTORY_BACKEND', 'jsonl')

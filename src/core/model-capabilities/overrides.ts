@@ -10,7 +10,50 @@ const booleanKeys = new Set([
   'caching', 'parallelTools', 'streamUsage', 'prefix',
 ])
 
-const reasoningEffortValues = new Set(['low', 'medium', 'high'])
+export const REASONING_EFFORT_MAX_LENGTH = 64
+export const REASONING_EFFORT_PATTERN = /^[a-zA-Z0-9][a-zA-Z0-9._:-]{0,63}$/
+export const SUPPORTED_REASONING_EFFORTS_MAX_ITEMS = 16
+const RESERVED_THINKING_MODE_ALIASES = new Set(['auto', 'off', 'on'])
+
+export function normalizeReasoningEffort(value: unknown): string | undefined {
+  if (typeof value !== 'string') return undefined
+  const trimmed = value.trim()
+  if (!trimmed || trimmed.length > REASONING_EFFORT_MAX_LENGTH) return undefined
+  if (!REASONING_EFFORT_PATTERN.test(trimmed)) return undefined
+  if (RESERVED_THINKING_MODE_ALIASES.has(trimmed.toLowerCase())) return undefined
+  return trimmed
+}
+
+export function isValidReasoningEffort(value: unknown): value is string {
+  return normalizeReasoningEffort(value) !== undefined
+}
+
+export function isDisableReasoningEffort(value: unknown): boolean {
+  if (typeof value !== 'string') return false
+  const normalized = value.trim().toLowerCase()
+  return normalized === 'none' || normalized === 'disabled'
+}
+
+export function validateSupportedReasoningEfforts(value: unknown): string[] {
+  if (!Array.isArray(value)) {
+    throw new Error('supportedReasoningEfforts must be an array of reasoning effort strings or null')
+  }
+  const seen = new Set<string>()
+  const result: string[] = []
+  for (const item of value) {
+    const normalized = normalizeReasoningEffort(item)
+    if (!normalized) {
+      throw new Error('Each supportedReasoningEfforts entry must be 1–64 chars of letters, digits, or . _ : -')
+    }
+    if (seen.has(normalized)) continue
+    seen.add(normalized)
+    result.push(normalized)
+    if (result.length > SUPPORTED_REASONING_EFFORTS_MAX_ITEMS) {
+      throw new Error(`supportedReasoningEfforts cannot exceed ${SUPPORTED_REASONING_EFFORTS_MAX_ITEMS} items`)
+    }
+  }
+  return result
+}
 
 export const CHAT_EXTRA_PARAMS_MAX_KEYS = 32
 export const CHAT_EXTRA_PARAMS_MAX_BYTES = 16 * 1024
@@ -42,6 +85,7 @@ export const GATEWAY_CHAT_CAPABILITY_OVERRIDE_KEYS = new Set<keyof ModelCapabili
   'streamUsage',
   'defaultTemperature',
   'defaultReasoningEffort',
+  'supportedReasoningEfforts',
   'extraParams',
 ])
 
@@ -114,10 +158,18 @@ export function parseCapabilityOverridePatch(value: unknown): CapabilityOverride
         normalized.defaultReasoningEffort = null
         continue
       }
-      if (typeof item !== 'string' || !reasoningEffortValues.has(item)) {
-        throw new Error('defaultReasoningEffort must be low, medium, high, or null')
+      const effort = normalizeReasoningEffort(item)
+      if (!effort) {
+        throw new Error('defaultReasoningEffort must be 1–64 chars of letters, digits, or . _ : -, or null')
       }
-      normalized.defaultReasoningEffort = item as 'low' | 'medium' | 'high'
+      normalized.defaultReasoningEffort = effort
+    } else if (key === 'supportedReasoningEfforts') {
+      if (item === null) {
+        normalized.supportedReasoningEfforts = null
+        continue
+      }
+      const efforts = validateSupportedReasoningEfforts(item)
+      normalized.supportedReasoningEfforts = efforts.length > 0 ? efforts : null
     } else if (key === 'extraParams') {
       if (item === null) {
         normalized.extraParams = null

@@ -119,6 +119,7 @@ describe('whole file conditional publication', () => {
     expect(stagingFiles()).toEqual([])
   })
   it('rejects external edits while an asynchronous format writer is generating bytes, and discards unpublished binary backup', async () => {
+    vi.spyOn(await import('../../../security/source-change-policy.js'), 'isSourceChangeProtectionEnabled').mockResolvedValue(true)
     const { file, expectedHash } = seed(Buffer.from([0, 1, 2, 3]), 'report.docx')
     const entered = deferred(), release = deferred()
     const handler = handlerRegistry.getHandler(file)
@@ -142,6 +143,7 @@ describe('whole file conditional publication', () => {
     expect(stagingFiles()).toEqual([])
   })
   it('does not let a resumed source-change choice overwrite a second external edit', async () => {
+    vi.spyOn(await import('../../../security/source-change-policy.js'), 'isSourceChangeProtectionEnabled').mockResolvedValue(true)
     const { file, expectedHash } = seed(Buffer.from([0, 1, 2, 3]), 'report.docx')
     const entered = deferred(), release = deferred()
     const handler = handlerRegistry.getHandler(file)
@@ -181,7 +183,7 @@ describe('whole file conditional publication', () => {
     const { file, expectedHash } = seed()
     vi.spyOn(ChangeStore.prototype, 'record').mockRejectedValueOnce(new Error('synthetic storage failure'))
     const result = await writeFileTool.execute({ path: file, data: 'published', expectedHash }, ctx)
-    expect(result).toMatchObject({ success: false, metadata: { fileMutationApplied: true, rollbackAvailable: false } })
+    expect(result).toMatchObject({ success: false, metadata: { expectedHash: hashFileContent('published'), fileMutationApplied: true, rollbackAvailable: false } })
     expect(fs.readFileSync(file, 'utf8')).toBe('published')
     expect(await store.list(ctx.tenantId, ctx.sessionId)).toHaveLength(0)
     expect(stagingFiles()).toEqual([])

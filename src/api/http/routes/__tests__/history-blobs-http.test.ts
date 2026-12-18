@@ -1,5 +1,4 @@
 import fs from 'node:fs'
-import os from 'node:os'
 import path from 'node:path'
 import Fastify, { type FastifyInstance } from 'fastify'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
@@ -16,7 +15,11 @@ import { StreamBus, activeStreams } from '../../../../core/stream-pipeline/strea
 import { conversationRoutes } from '../conversation.js'
 import { chatRoutes } from '../chat.js'
 
-vi.hoisted(() => { process.env.ENCRYPTION_KEY = 'c3'.repeat(32) })
+vi.hoisted(() => {
+  process.env.ENCRYPTION_KEY = 'c3'.repeat(32)
+  delete process.env.AETHER_ASSOCIATED_DB
+  delete process.env.AETHER_SQLITE_MODE
+})
 const ctx = { tenantId: 'blob-http-tenant', sessionId: 'blob-http-session' }
 const image = largeNativePng()
 const longText = 'BLOB_HTTP_EVIDENCE 原始正文与工具参数必须完整保留。\n'.repeat(800)
@@ -36,7 +39,8 @@ function assertNoStorageFields(value: unknown): void {
 }
 
 beforeEach(async () => {
-  fixture = fs.mkdtempSync(path.join(os.tmpdir(), 'aether-blob-http-'))
+  fs.mkdirSync('.e2e-tmp', { recursive: true })
+  fixture = fs.mkdtempSync(path.resolve('.e2e-tmp/aether-blob-http-'))
   vi.stubEnv('DATA_DIR', path.join(fixture, 'agent.db'))
   vi.stubEnv('HISTORY_BACKEND', 'jsonl')
   vi.stubEnv('WORKSPACE_ROOT', path.join(fixture, 'workspaces'))
@@ -72,7 +76,7 @@ afterEach(async () => {
   if (db) await db.whenClosed()
   vi.restoreAllMocks(); vi.unstubAllEnvs()
   const resolved = path.resolve(fixture)
-  if (path.dirname(resolved) !== path.resolve(os.tmpdir()) || !path.basename(resolved).startsWith('aether-blob-http-')) throw new Error('Unsafe blob HTTP fixture cleanup')
+  if (path.dirname(resolved) !== path.resolve('.e2e-tmp') || !path.basename(resolved).startsWith('aether-blob-http-')) throw new Error('Unsafe blob HTTP fixture cleanup')
   fs.rmSync(resolved, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 })
 })
 
@@ -115,8 +119,14 @@ describe('public HTTP history over real externalized JSONL', () => {
     expect(turn.json().code).toBe(200)
     assertNoStorageFields(turn.json())
     expect(turn.json().data.find((message: Message) => message.id === run.userMessageId).content).toEqual(displayedImage)
-    // This older turn API intentionally keeps its existing provider-snapshot field contract.
-    expect(turn.json().data.find((message: Message) => message.id === run.userMessageId).modelInputContent[1].image_url.url).toBe(image.url)
+    // The same turn must hydrate the provider snapshot internally, but never expose it over HTTP.
+    expect(turn.json().data.find((message: Message) => message.id === run.userMessageId)).not.toHaveProperty('modelInputContent')
+    expect(turn.body).not.toContain('PRIVATE_MODEL_CONTEXT')
+    const stored = await createConversationHistory().getByConversationId(run.turnId, ctx.tenantId)
+    const input = stored.find(message => message.id === run.userMessageId)?.modelInputContent
+    if (!Array.isArray(input)) throw new Error('Missing stored provider snapshot')
+    expect(input[1].image_url.url).toBe(image.url)
+    expect(input[0].text).toBe('PRIVATE_MODEL_CONTEXT ' + longText)
     const foreign = await app.inject({ method: 'GET', url: `/conversation/archive?sessionId=${ctx.sessionId}`, headers: { 'x-tenant': 'another-tenant' } })
     expect(foreign.json().data).toEqual([])
     expect(foreign.body).not.toContain(image.base64)

@@ -1,5 +1,8 @@
 import type { ConversationArchive, ConversationConditionalAppend, ConversationHistory, ConversationToolCallAnchor, Message, AgentContext } from '../../core/agent-context/index.js'
 import { getDb } from '../sqlite/db.js'
+import type { VisualReceipt } from '../../core/agent-loop/visual-receipt.js'
+import { advanceVisualStatements, assertLive, visualEpoch, visualStale, withVisualGuard, type VisualGuard } from './visual-epoch.js'
+import { appendSQLiteVisual, cleanupSQLiteVisual, endSQLiteGroup, readSQLiteVisual, visualKey, visualLine, visualScope } from './visual-log.js'
 import type { Row } from '@libsql/client'
 import { v4 as uuidv4 } from 'uuid'
 import { estimateTokens } from '../../core/utils/tokens.js'
@@ -344,6 +347,28 @@ export class SQLiteConversationHistory implements ConversationHistory {
     finally { tx.close() }
   }
 
+  async visualEpoch(ctx: Ctx): Promise<number> {
+    const db = getDb()
+    endSQLiteGroup(db)
+    return visualEpoch(db, visualScope(ctx))
+  }
+
+  async readVisual(ctx: Ctx, key: string, guard?: VisualGuard): Promise<VisualReceipt[]> {
+    const db = getDb()
+    endSQLiteGroup(db)
+    return withVisualGuard(db, ctx, visualScope(ctx), guard, async (tx, address) => {
+      const result = await readSQLiteVisual(tx, address, visualKey(key))
+      assertLive(guard)
+      return result
+    })
+  }
+
+  async appendVisual(ctx: Ctx, key: string, receipt: VisualReceipt, guard?: VisualGuard): Promise<void> {
+    const line = visualLine(key, receipt)
+    if (isTombstoned(ctx.tenantId, ctx.sessionId)) return guard ? visualStale() : undefined
+    await appendSQLiteVisual(getDb(), ctx, line, guard)
+  }
+
   async getFullHistory(ctx: Ctx): Promise<Message[]> {
     return this.getRawMessages(ctx)
   }
@@ -592,9 +617,11 @@ export class SQLiteConversationHistory implements ConversationHistory {
   /** 硬删除指定ID之后的消息 */
   async deleteMessagesAfterId(id: number, sessionId: string, tenantId: string): Promise<void> {
     const db = getDb()
+    endSQLiteGroup(db)
     await ensureUsageArchive(db)
     await ensureSQLiteDeliverySchema(db)
-    await db.batch([...invalidateSQLiteDeliveryStatements(sqliteHistoryScope(tenantId, sessionId)), {
+    const scope = visualScope({ tenantId, sessionId })
+    const [, reset] = await db.batch([...advanceVisualStatements(scope), ...invalidateSQLiteDeliveryStatements(sqliteHistoryScope(tenantId, sessionId)), {
       sql: `DELETE FROM conversation_usage_archive WHERE tenant_id=? AND session_id=? AND
         (row_id>? OR message_id IN (SELECT message_id FROM conversations WHERE tenant_id=? AND session_id=? AND id>?))`,
       args: [tenantId, sessionId, id, tenantId, sessionId, id],
@@ -602,6 +629,7 @@ export class SQLiteConversationHistory implements ConversationHistory {
       sql: `DELETE FROM conversations WHERE tenant_id = ? AND session_id = ? AND id > ?`,
       args: [tenantId, sessionId, id],
     }], 'write')
+    await cleanupSQLiteVisual(db, scope, Number(reset.rows[0]?.retired))
   }
 
   /** 硬删除一整轮对话（同一 conversation_id 的所有行） */
@@ -705,6 +733,7 @@ export class SQLiteConversationHistory implements ConversationHistory {
 
   async clear(ctx: Ctx, options?: { tombstone?: boolean }): Promise<void> {
     const db = getDb()
+    endSQLiteGroup(db)
     await ensureUsageArchive(db)
     await ensureSQLiteDeliverySchema(db)
     // 默认设置墓碑：阻止后续 N 秒内的 append（防止正在跑的 SSE 流回写"复活"会话）。
@@ -713,10 +742,12 @@ export class SQLiteConversationHistory implements ConversationHistory {
     if (options?.tombstone !== false) {
       setTombstone(ctx.tenantId, ctx.sessionId)
     }
-    await db.batch([...invalidateSQLiteDeliveryStatements(sqliteHistoryScope(ctx.tenantId, ctx.sessionId)), {
+    const scope = visualScope(ctx)
+    const [, reset] = await db.batch([...advanceVisualStatements(scope), ...invalidateSQLiteDeliveryStatements(sqliteHistoryScope(ctx.tenantId, ctx.sessionId)), {
       sql: 'DELETE FROM conversations WHERE tenant_id = ? AND session_id = ?',
       args: [ctx.tenantId, ctx.sessionId],
     }, { sql: 'DELETE FROM conversation_usage_archive WHERE tenant_id=? AND session_id=?', args: [ctx.tenantId, ctx.sessionId] }], 'write')
+    await cleanupSQLiteVisual(db, scope, Number(reset.rows[0]?.retired))
   }
 
   /** 列出该租户下所有有历史消息的 session，按最新消息时间倒序 */

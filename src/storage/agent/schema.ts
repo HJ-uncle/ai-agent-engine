@@ -1,4 +1,5 @@
 import type { Client } from '@libsql/client'
+import { relaxAgentReasoningEffortCheck } from '../sqlite/migrations/045_agent_reasoning_effort.js'
 
 /**
  * Agent CRUD is retained as a compatibility API even when cli-lite starts with
@@ -28,7 +29,7 @@ async function initializeAgentSchema(db: Client): Promise<void> {
     system_prompt TEXT,
     developer_instructions TEXT,
     model TEXT,
-    reasoning_effort TEXT CHECK (reasoning_effort IS NULL OR reasoning_effort IN ('low', 'medium', 'high')),
+    reasoning_effort TEXT CHECK (reasoning_effort IS NULL OR length(trim(reasoning_effort)) BETWEEN 1 AND 64),
     temperature REAL,
     read_only INTEGER CHECK (read_only IS NULL OR read_only IN (0, 1)),
     created_at INTEGER NOT NULL DEFAULT (unixepoch()),
@@ -58,6 +59,7 @@ async function initializeAgentSchema(db: Client): Promise<void> {
 
   const columns = new Set((await db.execute('PRAGMA table_info(agents)')).rows.map(row => String(row.name)))
   if (!columns.has('developer_instructions')) await db.execute('ALTER TABLE agents ADD COLUMN developer_instructions TEXT')
-  if (!columns.has('reasoning_effort')) await db.execute("ALTER TABLE agents ADD COLUMN reasoning_effort TEXT CHECK (reasoning_effort IS NULL OR reasoning_effort IN ('low', 'medium', 'high'))")
+  if (!columns.has('reasoning_effort')) await db.execute("ALTER TABLE agents ADD COLUMN reasoning_effort TEXT CHECK (reasoning_effort IS NULL OR length(trim(reasoning_effort)) BETWEEN 1 AND 64)")
   if (!columns.has('read_only')) await db.execute('ALTER TABLE agents ADD COLUMN read_only INTEGER CHECK (read_only IS NULL OR read_only IN (0, 1))')
+  await relaxAgentReasoningEffortCheck(db)
 }

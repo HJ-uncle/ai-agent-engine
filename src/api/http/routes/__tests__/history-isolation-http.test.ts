@@ -18,7 +18,12 @@ import type { SubagentEvent } from '../../../../core/subagent/types.js'
 import type { AgentContext, Message } from '../../../../core/agent-context/types.js'
 import { chatRoutes, unregisterActiveChat } from '../chat.js'
 
-vi.hoisted(() => { process.env.ENCRYPTION_KEY = 'd8'.repeat(32) })
+vi.hoisted(() => {
+  process.env.ENCRYPTION_KEY = 'd8'.repeat(32)
+  // Route imports can initialize the client before beforeEach binds DATA_DIR.
+  delete process.env.AETHER_ASSOCIATED_DB
+  delete process.env.AETHER_SQLITE_MODE
+})
 const tenantId = 'compaction-progress-tenant', sessionId = 'compaction-progress-session'
 const ctx = { tenantId, sessionId }
 type StoredMessage = Message & { conversationId?: string }
@@ -29,6 +34,7 @@ let release: ReturnType<typeof deferred>
 let entered: ReturnType<typeof deferred>
 let beforeCompression: Message[]
 const model = 'compaction-fixture-model'
+const task = 'Continue the verified task.', independentTask = 'Independent A.'
 
 function deferred() {
   let resolve!: () => void
@@ -127,7 +133,7 @@ function collectStream(response: Response) {
 
 async function startChat() {
   const response = await fetch(base + '/chat', { method: 'POST', headers: { 'content-type': 'application/json', 'x-aether-tool-profile': 'code' },
-    body: JSON.stringify({ message: 'Continue the verified task.', model, sessionId, skills: [], mcpServers: [], knowledgeBases: [], memoryScope: 'off' }),
+    body: JSON.stringify({ message: task, model, sessionId, skills: [], mcpServers: [], knowledgeBases: [], memoryScope: 'off' }),
     signal: AbortSignal.timeout(15_000) })
   expect(response.status).toBe(200)
   expect(response.headers.get('content-type')).toContain('text/event-stream')
@@ -203,7 +209,7 @@ describe('HTTP automatic compaction progress while the summarizer is pending', (
     })
     vi.spyOn(ReActStrategy.prototype, 'run').mockImplementation(async function* (_prompt, agentCtx) {
       const invocation = ++invocationCount
-      await agentCtx.history.append({ id: agentCtx.userMessageId, role: 'user', content: `Verified task round ${invocation}.`,
+      await agentCtx.history.append({ id: agentCtx.userMessageId, role: 'user', content: task,
         conversationId: agentCtx.turnId } as StoredMessage, agentCtx)
       await persistAnswer(agentCtx)
       yield '\x00__usage__' + JSON.stringify({ currentPromptTokens: invocation === 1 ? 95_000 : 1_000, contextWindow: 100_000, modelId: model })
@@ -345,7 +351,7 @@ describe('cross-session HTTP history isolation', () => {
     let original: ReturnType<typeof collectStream> | undefined
     let independent: ReturnType<typeof collectStream> | undefined
     vi.spyOn(ReActStrategy.prototype, 'run').mockImplementation(async function* (_prompt, agentCtx) {
-      await agentCtx.history.append({ id: agentCtx.userMessageId, role: 'user', content: 'Synthetic isolation task.',
+      await agentCtx.history.append({ id: agentCtx.userMessageId, role: 'user', content: agentCtx.sessionId === codeA ? independentTask : task,
         conversationId: agentCtx.turnId } as StoredMessage, agentCtx)
       if (agentCtx.sessionId === codeA) {
         enteredA.resolve()
@@ -365,7 +371,7 @@ describe('cross-session HTTP history isolation', () => {
     })
     try {
       const responseA = await fetch(base + '/chat', { method: 'POST', headers: { 'content-type': 'application/json' },
-        body: JSON.stringify({ message: 'Independent A.', model, sessionId: codeA, skills: [], mcpServers: [], knowledgeBases: [], memoryScope: 'off' }),
+        body: JSON.stringify({ message: independentTask, model, sessionId: codeA, skills: [], mcpServers: [], knowledgeBases: [], memoryScope: 'off' }),
         signal: AbortSignal.timeout(10_000) })
       expect(responseA.status).toBe(200)
       independent = collectStream(responseA)
@@ -378,7 +384,7 @@ describe('cross-session HTTP history isolation', () => {
         fetch(base + '/chat/cancel', { method: 'POST', headers: { 'content-type': 'application/json' },
           body: JSON.stringify({ sessionId: codeA }), signal: AbortSignal.timeout(1_000) }).then(async response => ({ status: response.status, body: await response.json() })),
       ])
-      fs.writeFileSync(path.resolve('../http-probe-latest.json'), JSON.stringify({
+      fs.writeFileSync(path.join(fixture, 'http-probe-latest.json'), JSON.stringify({
         snapshot: results[0].status, cancellation: results[1].status, summaryPending: !original.finished,
       }, null, 2))
       expect(results.map(result => result.status), 'Both Code A requests must finish before B summary is released').toEqual(['fulfilled', 'fulfilled'])

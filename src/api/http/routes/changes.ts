@@ -1,5 +1,6 @@
 import type { FastifyInstance, FastifyRequest } from 'fastify'
 import { ChangeStore, type ChangeStatus, type RevertBatchInput } from '../../../storage/changes/index.js'
+import { deferChangeContent } from '../initial-display.js'
 import { success, fail } from '../response.js'
 
 const store = new ChangeStore()
@@ -15,16 +16,17 @@ export async function changeRoutes(fastify: FastifyInstance) {
     } } }
   }, async (req, reply) => reply.send(success(await store.previewRevert(getTenantId(req), req.body))))
 
-  fastify.get<{ Querystring: { sessionId: string; status?: ChangeStatus; createdAfter?: number; view?: 'net' } }>('/changes', {
+  fastify.get<{ Querystring: { sessionId: string; status?: ChangeStatus; createdAfter?: number; view?: 'net'; initialDisplay?: string } }>('/changes', {
     schema: { querystring: { type: 'object', required: ['sessionId'], properties: {
-      sessionId: { type: 'string', minLength: 1 }, status: { type: 'string', enum: ['pending', 'kept', 'reverted'] }, createdAfter: { type: 'number' }, view: { type: 'string', enum: ['net'] }
+      sessionId: { type: 'string', minLength: 1 }, status: { type: 'string', enum: ['pending', 'kept', 'reverted'] }, createdAfter: { type: 'number' }, view: { type: 'string', enum: ['net'] }, initialDisplay: { type: 'string' }
     } } }
   }, async (req, reply) => {
+    const project = (rows: Awaited<ReturnType<typeof store.list>>) => req.query.initialDisplay === '1' ? deferChangeContent(rows) : rows
     if (req.query.view === 'net') {
       if (req.query.status !== undefined && req.query.status !== 'pending') return reply.code(400).send(fail(40001, '净变化视图仅支持 pending 状态'))
-      return reply.send(success(await store.listNet(getTenantId(req), req.query.sessionId, req.query.createdAfter)))
+      return reply.send(success(project(await store.listNet(getTenantId(req), req.query.sessionId, req.query.createdAfter))))
     }
-    return reply.send(success(await store.list(getTenantId(req), req.query.sessionId, req.query.status, req.query.createdAfter)))
+    return reply.send(success(project(await store.list(getTenantId(req), req.query.sessionId, req.query.status, req.query.createdAfter))))
   })
 
   fastify.post<{ Body: RevertBatchInput }>('/changes/revert-batch', {
@@ -35,6 +37,14 @@ export async function changeRoutes(fastify: FastifyInstance) {
       createdAfter: { type: 'number' }, scope: { type: 'string', enum: ['pending', 'all'] }, fromTurnId: { type: 'string', minLength: 1 }
     } } }
   }, async (req, reply) => reply.send(success(await store.revertBatch(getTenantId(req), req.body))))
+
+  fastify.get<{ Params: { id: string }; Querystring: { sessionId?: string } }>('/changes/:id', async (req, reply) => {
+    const { sessionId } = req.query
+    if (typeof sessionId !== 'string' || !sessionId) return reply.code(400).send(fail(40001, 'sessionId is required'))
+    const change = await store.getById(req.params.id, getTenantId(req))
+    if (!change || change.sessionId !== sessionId) return reply.code(404).send(fail(40400, 'Change not found'))
+    return reply.send(success(change))
+  })
 
   fastify.post<{ Params: { id: string } }>('/changes/:id/keep', async (req, reply) => {
     const updated = await store.markStatus(req.params.id, getTenantId(req), 'kept')

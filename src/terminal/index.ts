@@ -228,6 +228,10 @@ class TerminalManager {
     this.releaseSession(id, session)
   }
 
+  hasActivity(): boolean {
+    return !!(this.sessions.size || this.pending.size || this.starting.size || this.closing.size || this.cleanups.size || this.cleanupPromises.size)
+  }
+
   async killAll(): Promise<void> {
     this.generation++
     // Shutdown must also wait for creates currently inside the Docker probe;

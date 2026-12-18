@@ -44,7 +44,18 @@ describe('thinking intent inherited by child model resolution', () => {
 })
 
 describe('child reasoning effort', () => {
-  it.each(['low', 'medium', 'high'] as const)('inherits %s into a changed DeepSeek model wire config', async effort => {
+  it('preserves a custom effort override on the same thinking-capable connection', async () => {
+    const effort = 'vendor:ultra-v2'
+    const child = await resolveModelConfig({ tenantId: 't',
+      parent: { ...parent, thinkingEnabled: true, reasoningEffort: 'low',
+        capabilities: { thinking: true, supportedReasoningEfforts: ['low', effort] } },
+      overrides: { reasoningEffort: effort } })
+    expect(child.reasoningEffort).toBe(effort)
+    expect(child.thinkingConfig).toEqual({ reasoning_effort: effort })
+    expect(mocks.getModels).not.toHaveBeenCalled()
+  })
+
+  it.each(['low', 'medium', 'high', 'xhigh', 'vendor:ultra-v2'])('inherits %s into a changed DeepSeek model wire config', async effort => {
     mocks.getModels.mockResolvedValue([{ id: 'child', modelId: 'deepseek-child', provider: 'deepseek', isEnabled: true, capabilities: { thinking: true } }])
     mocks.getWhitelists.mockResolvedValue([])
     const child = await resolveModelConfig({ tenantId: 't', model: 'deepseek-child', parent: { ...parent, thinkingEnabled: true, reasoningEffort: effort } })

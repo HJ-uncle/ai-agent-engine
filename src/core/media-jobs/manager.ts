@@ -146,6 +146,8 @@ export class MediaJobManager {
 
   constructor(private readonly options: MediaJobManagerOptions = {}) {}
 
+  hasActivity(): boolean { return !!(this.active.size || this.queuedSet.size || this.shuttingDown) }
+
   private get db(): Client { return this.options.db ?? getDb() }
   private get assets(): SessionMediaAssetStore { return this.options.assets ?? sessionMediaAssets }
   private get modelsStore(): ModelsStore { return this.options.modelsStore ?? new ModelsStore() }

@@ -12,9 +12,21 @@ import { SQLiteConversationHistory } from './history.js'
 import { JSONLConversationHistory } from './jsonl-history.js'
 import { serializeConversationHistory } from './serialization.js'
 
+// Fastify plugin scopes share the underlying server, not their instance object.
+const routeHistories = new WeakMap<object, ConversationHistory>()
+
+export function routeConversationHistory(server: object): ConversationHistory {
+  let history = routeHistories.get(server)
+  if (!history) {
+    history = createConversationHistory()
+    routeHistories.set(server, history)
+  }
+  return history
+}
+
 export function createConversationHistory(maxTokens?: number): ConversationHistory {
   if (process.env.HISTORY_BACKEND === 'sqlite') {
-    return serializeConversationHistory(new SQLiteConversationHistory(maxTokens))
+    return serializeConversationHistory(new SQLiteConversationHistory(maxTokens), true)
   }
-  return serializeConversationHistory(new JSONLConversationHistory(maxTokens))
+  return serializeConversationHistory(new JSONLConversationHistory(maxTokens), true)
 }

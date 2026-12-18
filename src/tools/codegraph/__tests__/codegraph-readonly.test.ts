@@ -40,6 +40,7 @@ describe('bounded reusable codegraph disk snapshots', () => {
     const allocations = vi.spyOn(Buffer, 'allocUnsafe'), open = vi.spyOn(sdk, 'openSync')
     const graph = await openReadonlyCodegraphSnapshot(root, sdk, () => {})
     try {
+      await expect(graph.sync({ paths: ['example.ts'] })).rejects.toThrow('只读查询不能创建或更新索引')
       expect(before.size).toBeGreaterThan(64 * 1024 * 1024)
       expect(graph.searchNodes('add', { limit: 5 }).some(hit => hit.node.name === 'add')).toBe(true)
       expect(graph.getIndexState()).toBe('complete')
