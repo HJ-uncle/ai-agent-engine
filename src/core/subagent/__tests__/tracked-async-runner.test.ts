@@ -317,7 +317,7 @@ describe.each(['jsonl', 'sqlite'])('%s tracked async runner', selected => {
   })
   it('refuses a closed actual datasource and validates bounds before cancellation', async () => {
     const child = await held('bounds')
-    for (const timeoutMs of [-1, 60_001, NaN, 0.5]) await expect(runner.cancelOwned(parent, child.start.runId, { timeoutMs })).rejects.toThrow('Invalid subagent wait timeout')
+    for (const timeoutMs of [-1, 3_600_001, NaN, 0.5]) await expect(runner.cancelOwned(parent, child.start.runId, { timeoutMs })).rejects.toThrow('Invalid subagent wait timeout')
     expect(child.execution.signal.aborted).toBe(false); child.finish.release(); await child.start.completion
     expect((await db.closeWithReceipt()).healthy).toBe(true)
     await expect(runner.waitOwned(parent, child.start.runId)).rejects.toThrow('Datasource')
@@ -427,7 +427,7 @@ describe.each(['jsonl', 'sqlite'])('%s tracked async runner', selected => {
     for (const ids of [[], Array<string>(1), ['', child.start.runId], ['  '], [child.start.runId, child.start.runId], Array.from({ length: 9 }, () => randomUUID())]) {
       await expect(runner.waitManyOwned(parent, ids)).rejects.toThrow('Invalid subagent wait runIds')
     }
-    for (const timeoutMs of [-1, 60_001, NaN, 0.5]) await expect(runner.waitManyOwned(parent, [child.start.runId], { timeoutMs })).rejects.toThrow('Invalid subagent wait timeout')
+    for (const timeoutMs of [-1, 3_600_001, NaN, 0.5]) await expect(runner.waitManyOwned(parent, [child.start.runId], { timeoutMs })).rejects.toThrow('Invalid subagent wait timeout')
     const aborter = new AbortController(); aborter.abort(new Error('Already ended'))
     await expect(runner.waitManyOwned(parent, [child.start.runId], { signal: aborter.signal })).rejects.toThrow('Already ended')
     await expect(runner.waitManyOwned(parent, [child.start.runId, randomUUID()])).rejects.toThrow('JOIN_UNKNOWN')

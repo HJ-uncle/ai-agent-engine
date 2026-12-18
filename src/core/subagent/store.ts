@@ -5,7 +5,7 @@ import { getDb } from '../../storage/sqlite/db.js'
 import { getSubagentPayloadFiles } from './payload-files.js'
 import { SubagentPayloadCodec } from './payload-codec.js'
 import { pluginContinuationFor } from './plugin-continuation.js'
-import { checkedResultMetadata, resultMetadata, resultPreview, resultStorageReference, SUBAGENT_RESULT_PAGE_BYTES, utf8Prefix, type SubagentResultMetadata, type SubagentResultPage } from './result.js'
+import { buildResultSummary, checkedResultMetadata, resultMetadata, resultPreview, resultStorageReference, SUBAGENT_RESULT_PAGE_BYTES, utf8Prefix, type SubagentResultMetadata, type SubagentResultPage } from './result.js'
 import { up } from '../../storage/sqlite/migrations/019_subagent_runs.js'
 import { ensureSubagentDeltaSchema } from './durable-schema.js'
 import { ensureDiscoverySchema } from './discovery-schema.js'
@@ -204,8 +204,22 @@ export class SubagentStore {
     const current = await this.getRunHeader(tenantId, runId)
     if (!current || current.parentSessionId !== parentSessionId || current.resultRef !== metadata.resultRef
       || options.rootSessionId && current.rootSessionId !== options.rootSessionId) return null
+    let summary: SubagentResultPage['summary']
+    if (offset === 0) {
+      let toolCalls: Awaited<ReturnType<SubagentStore['toolRows']>> = []
+      try { toolCalls = await this.toolRows(this.db, current, { limit: 64, recent: true }) } catch { /* legacy/missing tool rows */ }
+      summary = buildResultSummary({
+        status: current.status,
+        stopReason: current.stopReason,
+        error: current.error,
+        waitingFor: current.waitingFor,
+        metadata,
+        toolCalls,
+      })
+    }
     return { runId, resultRef: metadata.resultRef, resultHash: metadata.resultHash, resultKind: metadata.resultKind,
-      encoding: 'utf8', offset, totalBytes: metadata.resultBytes, hasMore, ...(hasMore ? { nextOffset } : {}), text }
+      encoding: 'utf8', offset, totalBytes: metadata.resultBytes, hasMore, ...(hasMore ? { nextOffset } : {}),
+      ...(summary ? { summary } : {}), text }
   }
 
   async findHeaderByParentTool(tenantId: string, parentSessionId: string, parentToolCallId: string): Promise<SubagentRunHeader | null> {

@@ -2,7 +2,7 @@ import path from 'node:path'
 import fs from 'node:fs'
 import { workspaceManager } from '../../../workspace/index.js'
 import { withRepositoryLease, repositoryLeaseStatus, recoverRepositoryLease, recoveredRepositoryOwner, activeCloneRepositoryLease, rejectBusyRepositoryLease } from '../../../workspace/repository-lease.js'
-import type { WorkspaceBindingSnapshot } from '../../../workspace/manager.js'
+import type { WorkspaceBindingSnapshot, WorkspaceBindingGuard, WorkspaceBindingLease } from '../../../workspace/manager.js'
 import type { ExternalCommonDirAuthorizer } from '../../../workspace/git-worktree.js'
 import { resolveGitWorkspace, type GitWorkspace } from './git-workspace.js'
 
@@ -24,6 +24,13 @@ export function expectedBinding(value: { expectedRoot?: string; bindingEpoch?: s
   return { root: value.expectedRoot, epoch: value.bindingEpoch }
 }
 
+// Only fixed metadata commands. Worktree status, diff, blame and stash may
+// run configured filters or helpers. New operations default to exclusive.
+const snapshotQueries = new Set([
+  'branch-info', 'divergence', 'incoming', 'log', 'list-authors', 'user-name',
+  'list-branches', 'list-remote-branches', 'list-tags', 'list-remotes'
+])
+
 /** Session selection and physical repository are separate resources: two
  * sessions may share one index and must not execute simultaneous Git actions.
  *
@@ -34,48 +41,88 @@ export function expectedBinding(value: { expectedRoot?: string; bindingEpoch?: s
  * mutation: queuing a second write could replay a side effect after the
  * first operation has already changed the index. */
 export async function withGitBinding<T>(context: { tenantId: string; sessionId: string }, cwdRelative: string,
-  expected: WorkspaceBindingSnapshot | undefined, action: (workspace: GitWorkspace) => Promise<T>, waitMs = 0, prepareInit = false, cloneOnly = false, access: 'read' | 'write' = 'write'): Promise<T> {
-  const bindingWaitMs = 30_000
-  return workspaceManager.withBindingLease(context, expected, async binding => {
-    const cwd=workspaceManager.resolveSafePath(context,cwdRelative||'.')
+  expected: WorkspaceBindingSnapshot | undefined, action: (workspace: GitWorkspace) => Promise<T>, waitMs = 0, prepareInit = false, cloneOnly = false, access: 'read' | 'write' = 'write', query?: { op: string; signal: AbortSignal }): Promise<T> {
+  const signal = query?.signal
+  signal?.throwIfAborted()
+  const exclusive = (snapshot = expected) => workspaceManager.withBindingLease(context, snapshot, binding => execute(binding, false), {
+    waitMs: 30_000, leaseKind: 'repository-child', signal, operation: access === 'read' ? 'git-query' : 'git-action'
+  })
+  if (access === 'read' && query && !prepareInit && !cloneOnly && (snapshotQueries.has(query.op) || query.op === 'status') &&
+      typeof workspaceManager.bindingReadGuard === 'function') {
+    const guard = workspaceManager.bindingReadGuard(context, expected)
+    // Scratch epochs are deterministic: bind -> unbind can return the same
+    // root and epoch. Only a persisted project selection has an ABA fence.
+    if (!/^(scratch|unbound):/.test(guard.snapshot.epoch) && workspaceManager.getBoundDirectory(context) === guard.snapshot.root) {
+      return execute(guard, true)
+    }
+    return exclusive(guard.snapshot)
+  }
+  return exclusive()
+
+  async function execute(binding: WorkspaceBindingGuard | WorkspaceBindingLease, snapshotRead: boolean): Promise<T> {
+    const resource = 'resource' in binding ? binding.resource : undefined
+    const check = () => { signal?.throwIfAborted(); binding.assertCurrent() }
+    const cwd = snapshotRead ? workspaceManager.resolveSafePathForSnapshot(context, binding.snapshot, cwdRelative || '.')
+      : workspaceManager.resolveSafePath(context, cwdRelative || '.')
     const allowExternalCommonDir = externalCommonDirAuthorizer(context, binding.snapshot.root)
     let workspace = await resolveGitWorkspace(binding.snapshot.root, cwd, { allowExternalCommonDir })
-    binding.assertCurrent()
+    check()
+    if (snapshotRead && query?.op === 'status' && workspace.repository) return exclusive(binding.snapshot)
     // A new task's private root is lazy. Scanning reports no repository without
     // creating that directory (even a repository lease would create it).
     if (workspace.unavailable === 'missing' && !cwdRelative && (access === 'read' || prepareInit) &&
         path.relative(binding.snapshot.root, workspaceManager.getScratchDirectory(context)) === '' &&
         workspaceManager.getBoundDirectory(context) === null) {
-      if (access === 'read') return action({ base: workspace.base, cwd: workspace.cwd, assertBinding: binding.assertCurrent })
+      if (access === 'read') {
+        const result = await action({ base: workspace.base, cwd: workspace.cwd, assertBinding: check })
+        check()
+        return result
+      }
       // Only explicit init materializes this exact root under its binding lease.
       // Re-check path components before mkdir and discover the repository afresh.
       fs.mkdirSync(workspaceManager.resolveSafePathForSnapshot(context, binding.snapshot, '.'), { recursive: true })
       workspace = await resolveGitWorkspace(binding.snapshot.root, cwd)
       binding.assertCurrent()
     }
-    workspace.assertBinding = binding.assertCurrent
+    workspace.assertBinding = check
     // A bound task directory can disappear after the session is created. Keep
     // this a typed, read-only outcome instead of calling realpathSync/cwd Git
     // discovery and leaking an ENOENT into the Git panel.
-    if (workspace.unavailable && !cloneOnly) return await action(workspace)
+    if (workspace.unavailable && !cloneOnly) {
+      const result = await action(workspace)
+      check()
+      return result
+    }
     if (!workspace.unavailable) {
       const cloning=scopedCloneLease(binding.snapshot.root,cwd)
       if(cloning)rejectBusyRepositoryLease(cloning)
     }
-    workspace.bindingResource={...binding.resource,root:binding.snapshot.root,epoch:binding.snapshot.epoch}
+    if (snapshotRead && !workspace.repository) {
+      // No command is possible; do not materialize a fallback .ae lock.
+      const result = await action(workspace)
+      check()
+      return result
+    }
+    if (resource) workspace.bindingResource={...resource,root:binding.snapshot.root,epoch:binding.snapshot.epoch}
     if(cloneOnly)return action(workspace)
     if(prepareInit && !workspace.repository) fs.mkdirSync(path.join(workspace.cwd,'.git'),{recursive:true})
     const lock = repositoryLock(workspace,prepareInit)
-    return withRepositoryLease(lock,async(scope,assertOwned)=>{
-      const assertBinding=()=>{binding.assertCurrent();assertOwned()}
+    const result = await withRepositoryLease(lock,async(scope,assertOwned)=>{
+      const assertBinding=()=>{check();assertOwned()}
       workspace.assertBinding=assertBinding
       workspace.processScope={...scope,run(file,args,options){
         const beforeDispatch=options.beforeDispatch
-        return scope.run(file,args,{...options,beforeDispatch:()=>{assertBinding();beforeDispatch?.()}})
+        const env = snapshotRead ? { ...options.env, GIT_OPTIONAL_LOCKS: '0', GIT_NO_LAZY_FETCH: '1' } : options.env
+        const command = snapshotRead ? ['-c', 'log.showSignature=false', '-c', 'core.fsmonitor=false', ...args] : args
+        return scope.run(file,command,{...options,env,signal:signal ?? options.signal,beforeDispatch:()=>{assertBinding();beforeDispatch?.()}})
       }}
       workspace.assertBinding();return action(workspace)
-    },waitMs,{...binding.resource,root:binding.snapshot.root,epoch:binding.snapshot.epoch},access)
-  }, bindingWaitMs)
+    },waitMs,workspace.bindingResource,access,snapshotRead ? check : signal?.throwIfAborted.bind(signal))
+    // Includes the final native close/audit window, even for queries that
+    // tolerate a missing upstream or catch other Git failures.
+    if (access === 'read') check()
+    return result
+  }
 }
 
 function scopedCloneLease(root:string,cwd:string):string|undefined {

@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto'
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
@@ -160,23 +161,27 @@ describe('write_file byte-preserving copyFrom', () => {
     expect(await changes.list(ctx.tenantId, ctx.sessionId)).toHaveLength(0)
   })
 
-  it('checks source size and regular-file status before reading or creating any target', async () => {
-    const huge = seed('huge.bin', ''), directory = path.join(root, 'source-directory')
-    fs.truncateSync(huge.path, MAX_FILE_SIZE + 1)
-    fs.mkdirSync(directory)
-    const before = fs.readdirSync(root).sort()
-    const originalRead = fs.readFileSync.bind(fs)
-    const read = vi.spyOn(fs, 'readFileSync').mockImplementation((file: any, options?: any) => {
-      if (path.resolve(String(file)) === huge.path) throw new Error('Oversized source must be rejected before materializing it')
-      return originalRead(file, options)
-    })
-    for (const [file, code] of [[huge.path, 'COPY_SOURCE_TOO_LARGE'], [directory, 'COPY_SOURCE_NOT_FILE']]) {
-      const result = await writeFileTool.execute({ path: path.join(root, 'new/target.bin'), copyFrom: { path: file, expectedHash: hashFileContent('unused') } }, ctx)
-      expect(result).toMatchObject({ success: false, error: code, metadata: { fileMutationApplied: false } })
-      expect(fs.readdirSync(root).sort()).toEqual(before)
-    }
-    read.mockRestore()
-    expect(fs.statSync(huge.path).size).toBe(MAX_FILE_SIZE + 1)
+  it('streams above MAX_FILE_SIZE, validates both versions and snapshots large targets', async () => {
+    const source = seed('huge.bin', '')
+    const target = path.join(root, 'target.bin')
+    fs.truncateSync(source.path, MAX_FILE_SIZE + 1)
+    const digest = createHash('sha256')
+    const chunk = Buffer.alloc(1024 * 1024)
+    for (let i = 0; i < MAX_FILE_SIZE; i += chunk.length) digest.update(chunk)
+    const expectedHash = 'sha256:' + digest.update(Buffer.alloc(1)).digest('hex')
+    const copyFrom = { path: source.path, expectedHash }
+    const sync = vi.spyOn(fs, 'readFileSync'), asyncRead = vi.spyOn(fs.promises, 'readFile')
+    const result = await writeFileTool.execute({ path: target, copyFrom }, ctx)
+    expect(result, result.output).toMatchObject({ success: true, metadata: { copyVerified: true, expectedHash, byteLength: MAX_FILE_SIZE + 1 } })
+    expect(await writeFileTool.execute({ path: target, expectedHash: hashFileContent('wrong'), copyFrom }, ctx)).toMatchObject({ error: 'WRITE_VERSION_CONFLICT' })
+    expect(await writeFileTool.execute({ path: target, expectedHash, copyFrom: from(source) }, ctx)).toMatchObject({ error: 'COPY_SOURCE_VERSION_CONFLICT' })
+    expect(fs.statSync(target).size).toBe(MAX_FILE_SIZE + 1)
+    for (const [file] of [...sync.mock.calls, ...asyncRead.mock.calls]) expect([source.path, target]).not.toContain(String(file))
+    expect(fs.readdirSync(path.join(root, 'change-snapshots'))).toHaveLength(1)
+  }, 30000)
+
+  it('rejects a directory source', async () => {
+    expect(await writeFileTool.execute({ path: 'target.bin', copyFrom: { path: root, expectedHash: hashFileContent('') } }, ctx)).toMatchObject({ error: 'COPY_SOURCE_NOT_FILE' })
   })
 
   it('serializes opposite-direction copies with both file versions and does not deadlock', async () => {
@@ -200,12 +205,15 @@ describe('write_file byte-preserving copyFrom', () => {
       { ...ctx, signal: alreadyCancelled.signal })
     expect(first.success).toBe(false)
     expect(tree()).toEqual(before)
-    const controller = new AbortController(), originalWrite = fs.writeFileSync.bind(fs)
+    const controller = new AbortController(), open = fs.createWriteStream.bind(fs)
     let stageObserved = false
-    vi.spyOn(fs, 'writeFileSync').mockImplementation((file: any, data: any, options?: any) => {
-      originalWrite(file, data, options)
-      const candidate = String(file)
-      if (candidate.includes(`${path.sep}file-writes${path.sep}`)) { stageObserved = true; controller.abort() }
+    vi.spyOn(fs, 'createWriteStream').mockImplementation((file, options) => {
+      const stream = open(file, options)
+      stream.once('finish', () => {
+        const candidate = String(file)
+        if (candidate.includes(`${path.sep}file-writes${path.sep}`)) { stageObserved = true; controller.abort() }
+      })
+      return stream
     })
     const second = await writeFileTool.execute({ path: target.path, expectedHash: target.expectedHash, copyFrom: from(source) },
       { ...ctx, signal: controller.signal })
@@ -220,14 +228,17 @@ describe('write_file byte-preserving copyFrom', () => {
 
   it('rejects a source changed by an external writer after staging but before publication', async () => {
     const source = seed('source.txt', 'initial source\n'), target = seed('target.txt', 'keep target\r\n')
-    const external = Buffer.from('external source winner\r\n'), originalWrite = fs.writeFileSync.bind(fs)
+    const external = Buffer.from('external source winner\r\n'), open = fs.createWriteStream.bind(fs)
     let stageObserved = false
-    vi.spyOn(fs, 'writeFileSync').mockImplementation((file: any, data: any, options?: any) => {
-      originalWrite(file, data, options)
-      if (String(file).includes(`${path.sep}file-writes${path.sep}`)) {
-        stageObserved = true
-        originalWrite(source.path, external)
-      }
+    vi.spyOn(fs, 'createWriteStream').mockImplementation((file, options) => {
+      const stream = open(file, options)
+      stream.once('finish', () => {
+        if (String(file).includes(`${path.sep}file-writes${path.sep}`)) {
+          stageObserved = true
+          fs.writeFileSync(source.path, external)
+        }
+      })
+      return stream
     })
     const result = await writeFileTool.execute({ path: target.path, expectedHash: target.expectedHash, copyFrom: from(source) }, ctx)
     expect(stageObserved).toBe(true)

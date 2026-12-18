@@ -10,6 +10,7 @@ import { extname } from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
 import { workspaceManager } from '../../workspace/index.js'
 import { createSaveScreenshotTool } from './save-screenshot.js'
+import { attachFailureObservation } from './failure-observation.js'
 
 const tabId = z.string().min(1).max(128)
 const selector = z.string().min(1).max(2000)
@@ -152,7 +153,7 @@ export const browserTools: Tool[] = [...definitions.map(definition => ({
     const action = definition.action === 'set_viewport' ? 'viewport' : definition.action === 'network_request' ? 'network_detail' : definition.action
     const result = normalizeBrowserFailure(await browserBridge.execute(action, parsed.data, ctx), action,
       'tabId' in parsed.data ? parsed.data.tabId : undefined)
-    if (!result.success) return result
+    if (!result.success) return attachFailureObservation(definition.action, parsed.data as Record<string, unknown>, result, ctx)
     if (definition.action === 'network' || definition.action === 'network_request') {
       return fitBrowserNetworkOutput(result, definition.action, parsed.data, getToolOutputLimit(ctx.toolProfile))
     }

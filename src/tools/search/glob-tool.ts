@@ -9,6 +9,7 @@ import type { Tool, AgentContext, ToolResult } from '../../core/agent-context/in
 import { workspaceManager } from '../../workspace/index.js'
 import { getToolOutputLimit } from '../../core/agent-loop/tool-output-limit.js'
 import { throwIfAborted } from '../../core/utils/abort.js'
+import { buildOffsetPaginationMeta, normalizeOffsetLimit } from '../pagination.js'
 
 const SCAN_TIMEOUT_MS = 2000
 const COUNT_SCAN_LIMIT = 100_000
@@ -32,12 +33,13 @@ export const globTool: Tool = {
     if (!rawArgs || typeof rawArgs !== 'object' || Array.isArray(rawArgs)) {
       return { success: false, output: 'glob: 请提供 pattern 和可选分页参数。' }
     }
-    const { pattern, cwd = '.', limit = 100, offset = 0, countOnly = false } = rawArgs as { pattern: string; cwd?: string; limit?: number; offset?: number; countOnly?: boolean }
+    const { pattern, cwd = '.', limit: rawLimit, offset: rawOffset, countOnly = false } = rawArgs as { pattern: string; cwd?: string; limit?: number; offset?: number; countOnly?: boolean }
+    const pageArgs = normalizeOffsetLimit(rawOffset, rawLimit, { defaultLimit: 100, minLimit: 1, maxLimit: 2000, maxOffset: 100000 })
     if (typeof pattern !== 'string' || !pattern.trim() || typeof cwd !== 'string' || typeof countOnly !== 'boolean'
-      || !Number.isSafeInteger(limit) || limit < 1 || limit > 2000
-      || !Number.isSafeInteger(offset) || offset < 0 || offset > 100000 || countOnly && offset !== 0) {
+      || !pageArgs.ok || countOnly && pageArgs.offset !== 0) {
       return { success: false, output: 'glob: pattern 必须非空；limit 为1至2000的整数；offset 为0至100000的整数；countOnly 需为布尔值且不接受非零offset。' }
     }
+    const { offset, limit } = pageArgs
     try {
       throwIfAborted(ctx.signal)
       const basePath = workspaceManager.resolveReadPath(ctx, cwd)
@@ -84,8 +86,15 @@ export const globTool: Tool = {
       if (incompleteReason && !results.length) {
         return { success: false, output: 'glob: 扫描超时，未取得可继续的页面；请缩小 cwd 或 pattern。', metadata: { code: 'GLOB_SCAN_TIMEOUT', offset } }
       }
-      const nextOffset = hasMore ? offset + results.length : null
       const timedOut = incompleteReason === 'time'
+      const pagination = buildOffsetPaginationMeta({
+        offset,
+        limit,
+        count: results.length,
+        hasMore,
+        truncated: hasMore || timedOut,
+      })
+      const { nextOffset } = pagination
       // Expose the timeout both in the header (model-visible) and metadata.
       const header = `Glob page offset=${offset} count=${results.length} limit=${limit} hasMore=${hasMore} nextOffset=${nextOffset}${timedOut ? ' truncatedByTimeout=true' : ''}`
       return {

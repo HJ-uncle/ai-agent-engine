@@ -1,3 +1,4 @@
+import { copyVersion, streamBytes } from './stream-copy.js'
 import fs from 'node:fs'
 import path from 'node:path'
 import type { AgentContext, ToolResult } from '../../core/agent-context/index.js'
@@ -16,6 +17,9 @@ import { clearWriteVersionConflict, isSourceChangeProtectionEnabled, recordWrite
 const failure = (code: string, output: string, details: Record<string, unknown> = {}): ToolResult => ({
   success: false, error: code, output: `${code}: ${output}`, metadata: { code, fileMutationApplied: false, ...details },
 })
+function sameVersion(a: fs.Stats, b: fs.Stats) {
+  return a.dev === b.dev && a.ino === b.ino && a.size === b.size && a.ctimeMs === b.ctimeMs && a.mtimeMs === b.mtimeMs
+}
 function version(file: string): string {
   try { if (fs.statSync(file).size > MAX_FILE_SIZE) throw new Error('Conditional writes require a bounded original file') }
   catch (error) { if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error }
@@ -27,7 +31,6 @@ export interface CopySourceSnapshot {
   path: string
   submittedPath: string
   expectedHash: string
-  content: Buffer
 }
 
 /** Caller owns the canonical process lock. Async format generation is staged so
@@ -58,14 +61,19 @@ export async function writeConditionalFile(args: NormalizedWriteFileArgs, canoni
   let sourceChoice: SourceChangeChoice | undefined
   const resumeAction = ctx.resumeToolCall?.pendingAction
   if (resumeAction?.type === 'source_change') sourceChoice = resolveSourceChangeChoice(resumeAction, ctx.resumeToolCall?.output)
-  const initial = version(canonicalPath)
+  let observed = copySource ? await copyVersion(canonicalPath, ctx.signal) : undefined
+  const captureTarget = (): SourceFileSnapshot => observed ? {
+    protocolVersion: 1, kind: 'files', root: path.dirname(canonicalPath), capturedAt: Date.now(),
+    files: [{ path: canonicalPath, hash: observed.hash, byteLength: observed.byteLength }],
+  } : captureSourceFiles([canonicalPath], path.dirname(canonicalPath))
+  const initial = observed?.hash ?? version(canonicalPath)
   if (initial !== expected) {
     if (!sourceChoice) return conflictFailure(expected, initial, 'File changed or already exists. Read its current version before writing.')
     const resumedSourceAction = resumeAction?.type === 'source_change' ? resumeAction : undefined
     const frozenAfter = resumedSourceAction?.after && typeof resumedSourceAction.after === 'object'
       && Array.isArray((resumedSourceAction.after as { files?: unknown }).files) ? (resumedSourceAction.after as { files: Array<{ hash?: unknown }> }).files[0]?.hash : undefined
     if (typeof frozenAfter === 'string' && frozenAfter !== initial) {
-      const after = captureSourceFiles([canonicalPath], path.dirname(canonicalPath))
+      const after = captureTarget()
       const previous = resumedSourceAction!.after as SourceFileSnapshot
       const check = { changed: true, before: previous, after,
         changes: [{ path: canonicalPath, before: previous.files[0], after: after.files[0], kind: previous.files[0].hash === 'missing' ? 'created' as const : after.files[0].hash === 'missing' ? 'deleted' as const : 'modified' as const }] }
@@ -80,14 +88,15 @@ export async function writeConditionalFile(args: NormalizedWriteFileArgs, canoni
     expected = initial
   }
   let baseline: SourceFileSnapshot
-  try { baseline = captureSourceFiles([canonicalPath], path.dirname(canonicalPath)) }
+  try { baseline = captureTarget() }
   catch (error) { return failure('SOURCE_SNAPSHOT_FAILED', error instanceof Error ? error.message : String(error)) }
   let snapshot: ChangeSnapshot | undefined, staging: string | undefined, published = false
   try {
-    snapshot = await readOldSnapshot(canonicalPath)
+    snapshot = await readOldSnapshot(canonicalPath, ctx.signal)
     if (snapshot.oldHash !== expected) {
+      if (copySource) observed = await copyVersion(canonicalPath, ctx.signal)
       if (sourceChoice) {
-        const after = captureSourceFiles([canonicalPath], path.dirname(canonicalPath))
+        const after = captureTarget()
         const check = { changed: true, before: baseline, after, changes: [{ path: canonicalPath,
           before: baseline.files[0], after: after.files[0], kind: baseline.files[0].hash === 'missing' ? 'created' as const : after.files[0].hash === 'missing' ? 'deleted' as const : 'modified' as const }] }
         const pending = sourceChangePendingAction(check, { phase: 'write', operation: 'write_file' })
@@ -103,22 +112,29 @@ export async function writeConditionalFile(args: NormalizedWriteFileArgs, canoni
     staging = ownedStage
     const temporary = path.join(ownedStage, path.basename(canonicalPath))
     try {
-      if (copySource) fs.writeFileSync(temporary, copySource.content)
+      if (copySource) {
+        const staged = await streamBytes(workspaceManager.resolveSafePath(ctx, copySource.path), temporary, ctx.signal)
+        if (staged.hash !== copySource.expectedHash) return failure('COPY_SOURCE_VERSION_CONFLICT', 'Source changed; destination preserved.',
+          { sourcePath: copySource.path, expectedHash: copySource.expectedHash, actualHash: staged.hash })
+      }
       else await handlerRegistry.getHandler(canonicalPath).write(temporary, args.data, ctx)
     }
     catch (error) { return failure('WRITE_FORMAT_FAILED', error instanceof Error ? error.message : String(error)) }
     throwIfAborted(ctx.signal)
-    if (!fs.statSync(temporary).isFile() || fs.statSync(temporary).size > MAX_FILE_SIZE) return failure('WRITE_FILE_TOO_LARGE', 'Generated file exceeds the conditional write size limit; original bytes were preserved.')
+    if (!fs.statSync(temporary).isFile() || (!copySource && fs.statSync(temporary).size > MAX_FILE_SIZE)) return failure('WRITE_FILE_TOO_LARGE', 'Generated file exceeds the conditional write size limit; original bytes were preserved.')
+    const currentSource = copySource ? await copyVersion(workspaceManager.resolveSafePath(ctx, copySource.path), ctx.signal) : undefined
+    if (copySource) observed = await copyVersion(workspaceManager.resolveSafePath(ctx, canonicalPath), ctx.signal)
     workspaceManager.resolveSafePath(ctx, canonicalPath)
     const samePath = (left: string, right: string) => process.platform === 'win32' ? left.toLowerCase() === right.toLowerCase() : left === right
     const submittedPath = workspaceManager.resolveSafePath(ctx, args.path)
     if (!samePath(canonicalFilePathSync(canonicalPath), canonicalPath) || !samePath(canonicalFilePathSync(submittedPath), canonicalPath)) return failure('WRITE_PATH_CONFLICT', 'Target path changed during format generation.')
-    const current = version(canonicalPath)
+    const current = observed?.hash ?? version(canonicalPath)
+    if (observed?.stat && !sameVersion(observed.stat, fs.statSync(canonicalPath))) return conflictFailure(expected, undefined, 'Target changed during verification.')
     if (current !== expected) {
       if (!protectionEnabled) {
         return conflictFailure(expected, current, '写入期间文件已被外部修改，请先读取最新版本后再重新提交编辑。')
       }
-      const after = captureSourceFiles([canonicalPath], path.dirname(canonicalPath))
+      const after = captureTarget()
       const check = { changed: true, before: baseline, after, changes: [{ path: canonicalPath,
         before: baseline.files[0], after: after.files[0], kind: baseline.files[0].hash === 'missing' ? 'created' as const : after.files[0].hash === 'missing' ? 'deleted' as const : 'modified' as const }] }
       const pending = sourceChangePendingAction(check, { phase: 'write', operation: 'write_file' })
@@ -140,11 +156,8 @@ export async function writeConditionalFile(args: NormalizedWriteFileArgs, canoni
         throw error
       }
       if (!sourceStat.isFile()) return failure('COPY_SOURCE_NOT_FILE', 'Source is no longer a regular file.')
-      if (sourceStat.size > MAX_FILE_SIZE) return failure('COPY_SOURCE_TOO_LARGE', 'Source now exceeds the copy size limit.')
-      const currentSource = readFileVersionSync(copySource.path)
-      if (currentSource.content !== null && currentSource.content.byteLength > MAX_FILE_SIZE) return failure('COPY_SOURCE_TOO_LARGE', 'Source now exceeds the copy size limit.')
-      if (currentSource.hash !== copySource.expectedHash) return failure('COPY_SOURCE_VERSION_CONFLICT', 'Source changed while preparing the copy; destination was preserved.',
-        { sourcePath: copySource.path, expectedHash: copySource.expectedHash, actualHash: currentSource.hash })
+      if (!currentSource?.stat || !sameVersion(currentSource.stat, sourceStat) || currentSource.hash !== copySource.expectedHash) return failure('COPY_SOURCE_VERSION_CONFLICT', 'Source changed while preparing the copy; destination was preserved.',
+        { sourcePath: copySource.path, expectedHash: copySource.expectedHash, actualHash: currentSource?.hash })
       throwIfAborted(ctx.signal)
     }
     // There is no await from the final version read to publication. Hard-link
@@ -159,7 +172,7 @@ export async function writeConditionalFile(args: NormalizedWriteFileArgs, canoni
     } else fs.renameSync(temporary, canonicalPath)
     published = true
     clearWriteVersionConflict(turnKey, canonicalPath)
-    const { change, receipt } = await commitWriteChangeWithReceipt(ctx, args.path, canonicalPath, snapshot)
+    const { change, receipt } = await commitWriteChangeWithReceipt(ctx, args.path, canonicalPath, snapshot, !!copySource)
     if (copySource && receipt.expectedHash !== copySource.expectedHash) return {
       success: false, error: 'COPY_VERIFICATION_FAILED',
       output: `COPY_VERIFICATION_FAILED: The observed destination bytes do not match the source snapshot.\n${formatWriteReceipt(receipt)}`,

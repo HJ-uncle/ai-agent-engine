@@ -27,6 +27,7 @@ export interface SubagentStart {
 export type SubagentWait = { state: 'completed'; run: SubagentRunView } | { state: 'pending'; runId: string; reason?: 'message' }
 export interface SubagentWaitMany { state: 'completed' | 'pending'; runs: SubagentWait[]; reason?: 'message' }
 export interface SubagentWaitOptions { timeoutMs?: number; signal?: AbortSignal }
+export const MAX_SUBAGENT_WAIT_MS = 3_600_000
 export type OwnedSubagentState = { runId: string; state: 'running' }
   | { runId: string; state: 'joined'; run: SubagentRunView }
   | { runId: string; state: 'failed'; error: unknown }
@@ -266,7 +267,7 @@ export class SubagentRunner {
   /** Timeout/abort ends this observation only; it never aborts a shared child executor. */
   async waitOwned(parent: AgentContext, runId: string, options: SubagentWaitOptions = {}): Promise<SubagentWait> {
     const timeout = options.timeoutMs ?? 30_000
-    if (!Number.isSafeInteger(timeout) || timeout < 0 || timeout > 60_000) throw new RangeError('Invalid subagent wait timeout')
+    if (!Number.isSafeInteger(timeout) || timeout < 0 || timeout > MAX_SUBAGENT_WAIT_MS) throw new RangeError('Invalid subagent wait timeout')
     const signals = [...new Set([parent.signal, options.signal].filter((signal): signal is AbortSignal => !!signal))]
     for (const signal of signals) signal.throwIfAborted()
     const owned = await this.ownedCompletion(parent, runId)
@@ -307,7 +308,7 @@ export class SubagentRunner {
   /** Wait for all owned executors started by this canonical root attempt under one shared deadline. */
   async waitAllOwned(parent: AgentContext, options: SubagentWaitOptions = {}): Promise<SubagentWaitMany> {
     const timeout = options.timeoutMs ?? 60_000
-    if (!Number.isSafeInteger(timeout) || timeout < 0 || timeout > 60_000) throw new RangeError('Invalid subagent wait timeout')
+    if (!Number.isSafeInteger(timeout) || timeout < 0 || timeout > MAX_SUBAGENT_WAIT_MS) throw new RangeError('Invalid subagent wait timeout')
     parent.signal?.throwIfAborted(); options.signal?.throwIfAborted()
     const observed = await this.observeOwned(parent)
     const ids = observed.runs.map(run => run.runId)
@@ -317,7 +318,7 @@ export class SubagentRunner {
 
   private async waitOwnedSet(parent: AgentContext, ids: readonly string[], options: SubagentWaitOptions = {}): Promise<SubagentWaitMany> {
     const timeout = options.timeoutMs ?? 60_000
-    if (!Number.isSafeInteger(timeout) || timeout < 0 || timeout > 60_000) throw new RangeError('Invalid subagent wait timeout')
+    if (!Number.isSafeInteger(timeout) || timeout < 0 || timeout > MAX_SUBAGENT_WAIT_MS) throw new RangeError('Invalid subagent wait timeout')
     const signals = [...new Set([parent.signal, options.signal].filter((signal): signal is AbortSignal => !!signal))]
     for (const signal of signals) signal.throwIfAborted()
     // Validate every target before attaching an observer, including readable
@@ -369,7 +370,7 @@ export class SubagentRunner {
 
   /** A cancellation ACK is pending until the actual executor, projection and ticket all join. */
   async cancelOwned(parent: AgentContext, runId: string, options: SubagentWaitOptions & { reason?: string } = {}): Promise<SubagentWait> {
-    if (!Number.isSafeInteger(options.timeoutMs ?? 30_000) || (options.timeoutMs ?? 30_000) < 0 || (options.timeoutMs ?? 30_000) > 60_000) throw new RangeError('Invalid subagent wait timeout')
+    if (!Number.isSafeInteger(options.timeoutMs ?? 30_000) || (options.timeoutMs ?? 30_000) < 0 || (options.timeoutMs ?? 30_000) > MAX_SUBAGENT_WAIT_MS) throw new RangeError('Invalid subagent wait timeout')
     parent.signal?.throwIfAborted(); options.signal?.throwIfAborted()
     const owned = await this.ownedCompletion(parent, runId)
     parent.signal?.throwIfAborted(); options.signal?.throwIfAborted()
@@ -385,7 +386,7 @@ export class SubagentRunner {
       throw new RangeError('Invalid subagent cancel runIds: expected 1-8 unique non-empty IDs')
     }
     const timeout = options.timeoutMs ?? 30_000
-    if (!Number.isSafeInteger(timeout) || timeout < 0 || timeout > 60_000) throw new RangeError('Invalid subagent wait timeout')
+    if (!Number.isSafeInteger(timeout) || timeout < 0 || timeout > MAX_SUBAGENT_WAIT_MS) throw new RangeError('Invalid subagent wait timeout')
     parent.signal?.throwIfAborted(); options.signal?.throwIfAborted()
     const ids = [...runIds]
     const owned = await Promise.all(ids.map(runId => this.ownedCompletion(parent, runId)))
@@ -399,7 +400,7 @@ export class SubagentRunner {
   /** Cancel all currently active owned runs of this canonical root attempt only. */
   async cancelAllOwned(parent: AgentContext, options: SubagentWaitOptions & { reason?: string } = {}): Promise<SubagentWaitMany> {
     const timeout = options.timeoutMs ?? 30_000
-    if (!Number.isSafeInteger(timeout) || timeout < 0 || timeout > 60_000) throw new RangeError('Invalid subagent wait timeout')
+    if (!Number.isSafeInteger(timeout) || timeout < 0 || timeout > MAX_SUBAGENT_WAIT_MS) throw new RangeError('Invalid subagent wait timeout')
     parent.signal?.throwIfAborted(); options.signal?.throwIfAborted()
     const observed = await this.observeOwned(parent)
     const activeIds = observed.runs.filter(run => run.state === 'running').map(run => run.runId)

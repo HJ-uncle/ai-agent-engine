@@ -1,5 +1,5 @@
 import { isThinkingDisabled } from './thinking.js'
-import { abortableDelay, isAbortError, throwIfAborted } from '../utils/abort.js'
+import { isAbortError } from '../utils/abort.js'
 /**
  * DeepSeek 专有通道适配器
  * ============================================================================
@@ -153,7 +153,8 @@ export class DeepSeekAdapter extends OpenAIAdapter {
   }
 
   override async complete(messages: Message[], options?: LLMAdapterOptions): Promise<LLMResponse> {
-    return this._withRetry(() => this._doComplete(messages, options), 0, options?.signal)
+    // 429 等可重试错误统一由外层 RetryingAdapter 处理，避免适配器层与外层叠加乘法重试
+    return this._doComplete(messages, options)
   }
 
   private async _doComplete(messages: Message[], options?: LLMAdapterOptions): Promise<LLMResponse> {
@@ -176,24 +177,6 @@ export class DeepSeekAdapter extends OpenAIAdapter {
       }
     } catch (err) {
       throw this._mapError(err, options)
-    }
-  }
-
-  /**
-   * 指数退避重试（仅对 429 自动重试，最多 3 次；1s / 2s / 4s）
-   */
-  private async _withRetry<T>(fn: () => Promise<T>, attempt = 0, signal?: AbortSignal): Promise<T> {
-    throwIfAborted(signal)
-    try {
-      return await fn()
-    } catch (err) {
-      if (!signal?.aborted && err instanceof DeepSeekRateLimitError && attempt < 3) {
-        const delay = Math.pow(2, attempt) * 1000   // 1s, 2s, 4s
-        console.warn(`[DeepSeek] 429 速率限制，${delay / 1000}s 后第 ${attempt + 1} 次重试...`)
-        await abortableDelay(delay, signal)
-        return this._withRetry(fn, attempt + 1, signal)
-      }
-      throw err
     }
   }
 

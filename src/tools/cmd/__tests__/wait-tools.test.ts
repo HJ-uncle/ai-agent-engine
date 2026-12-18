@@ -215,7 +215,7 @@ describe('bounded command waits', () => {
     expect(commandJobs.output).not.toHaveBeenCalled()
   })
 
-  it.each([null, {}, { jobId: '' }, { jobId: 'a', waitMs: -1 }, { jobId: 'a', waitMs: 300_001 },
+  it.each([null, {}, { jobId: '' }, { jobId: 'a', waitMs: -1 }, { jobId: 'a', waitMs: 3_600_001 },
     { jobId: 'a', waitMs: 0.5 }, { jobId: 'a', cursor: -1 }, { jobId: 'a', cursorOffset: NaN }])('rejects invalid single arguments %j', async input => {
     expect(await waitCommandTool.execute(input, context)).toMatchObject({ success: false, error: 'COMMAND_INVALID_ARGUMENTS' })
     expect(commandJobs.waitForCompletion).not.toHaveBeenCalled()
@@ -223,7 +223,8 @@ describe('bounded command waits', () => {
 
   it.each([{}, { jobs: [] }, { jobs: [{ jobId: 'a' }, { jobId: 'a' }] },
     { jobs: Array.from({ length: 9 }, (_, index) => ({ jobId: `${index}` })) },
-    { jobs: [{ jobId: 'a', cursorOffset: Infinity }] }, { jobs: [{ jobId: 'a' }], waitMs: '10' }])('rejects invalid batch arguments %j', async input => {
+    { jobs: [{ jobId: 'a', cursorOffset: Infinity }] }, { jobs: [{ jobId: 'a' }], waitMs: '10' },
+    { jobs: [{ jobId: 'a' }], waitMs: 3_600_001 }])('rejects invalid batch arguments %j', async input => {
     expect(await waitCommandsTool.execute(input, context)).toMatchObject({ success: false, error: 'COMMAND_INVALID_ARGUMENTS' })
     expect(commandJobs.waitForCompletion).not.toHaveBeenCalled()
   })

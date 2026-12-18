@@ -1,5 +1,6 @@
 import fs from 'node:fs'
 import path from 'node:path'
+import { MAX_CHANGE_CONTENT_BYTES } from './limits.js'
 import { v4 as uuidv4 } from 'uuid'
 import type { Client, InValue } from '@libsql/client'
 import { getDb } from '../sqlite/db.js'
@@ -99,7 +100,6 @@ export interface RevertPreviewResult {
   changes: Array<Pick<FileChange, 'id' | 'path' | 'status' | 'turnId' | 'source' | 'requiresExplicitRevert'> & { entryType?: 'directory' }>
 }
 
-const MAX_CONTENT_CHARS = 100_000
 const schemas = new WeakMap<Client, Promise<void>>()
 
 /** Durable byte snapshots live beside the configured database, not in SQLite text cells. */
@@ -226,7 +226,9 @@ export class ChangeStore {
   /** Call inside the shared file lock, after the actual filesystem mutation succeeded. */
   async record(tenantId: string, input: RecordChangeInput): Promise<FileChange> {
     await this.ensureTable()
-    const truncated = Boolean(input.truncated || (input.oldContent?.length ?? 0) > MAX_CONTENT_CHARS || (input.newContent?.length ?? 0) > MAX_CONTENT_CHARS)
+    const oldTooLarge = Buffer.byteLength(input.oldContent ?? '') > MAX_CHANGE_CONTENT_BYTES
+    const newTooLarge = Buffer.byteLength(input.newContent ?? '') > MAX_CHANGE_CONTENT_BYTES
+    const truncated = Boolean(input.truncated || oldTooLarge || newTooLarge)
     const oldHash = input.oldHash === undefined ? (input.truncated ? null : hashFileContent(input.oldContent)) : input.oldHash
     const newHash = input.newHash === undefined ? (input.truncated ? null : hashFileContent(input.newContent)) : input.newHash
     if (!truncated && (oldHash !== hashFileContent(input.oldContent) || newHash !== hashFileContent(input.newContent))) {
@@ -237,8 +239,8 @@ export class ChangeStore {
       sql: `INSERT INTO file_changes (seq, id, tenant_id, session_id, turn_id, run_id, path, kind, old_content, new_content, old_hash, new_hash, old_snapshot_ref, new_snapshot_ref, truncated, status, created_at, source, command_job_id, requires_explicit_revert, producer_child_session_id, producer_run_id, created_directories)
         SELECT COALESCE(MAX(seq), 0) + 1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?, ?, ?, ?, ?, ?, ? FROM file_changes RETURNING *`,
       args: [uuidv4(), tenantId, input.sessionId, input.turnId ?? null, input.runId ?? null, canonicalFilePathSync(input.path), input.kind,
-        (input.oldContent?.length ?? 0) > MAX_CONTENT_CHARS ? null : input.oldContent,
-        (input.newContent?.length ?? 0) > MAX_CONTENT_CHARS ? null : input.newContent,
+        oldTooLarge ? null : input.oldContent,
+        newTooLarge ? null : input.newContent,
         oldHash, newHash, input.oldSnapshotRef ?? null, input.newSnapshotRef ?? null, truncated ? 1 : 0, Date.now(),
         input.source ?? null, input.commandJobId ?? null, input.requiresExplicitRevert ? 1 : 0, input.producerChildSessionId ?? null, input.producerRunId ?? null,
         input.createdDirectories?.length ? JSON.stringify(input.createdDirectories) : null]

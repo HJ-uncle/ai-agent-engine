@@ -2,7 +2,7 @@ import { isManagedChildTenant, isPersonalAccountTenant } from '../auth/account-s
 import path from 'node:path'
 import fs from 'node:fs'
 import { randomUUID, createHash } from 'node:crypto'
-import { acquireResourceLease, acquireResourceLeaseAsync, recoverOrphanInProcessLease, sweepOrphanInProcessLeases, type ResourceLease } from './binding-lease.js'
+import { acquireResourceLease, acquireResourceLeaseAsync, hasLocalLease, type LeaseKind, type LeaseWaitOptions, recoverOrphanInProcessLease, sweepOrphanInProcessLeases, type ResourceLease } from './binding-lease.js'
 import { recoverGitBindingLease } from './binding-git-recovery.js'
 import type { AgentContext } from '../core/agent-context/index.js'
 import { getSecurityMode } from '../security/policy-engine.js'
@@ -37,6 +37,8 @@ interface ChildWorkspaceScope {
   scratch: string
 }
 type Bindings = Map<string, string> & { epochs: Map<string, string> }
+type BindingLeaseOptions = LeaseWaitOptions & { leaseKind?: LeaseKind }
+type BindOptions = LeaseWaitOptions & { forceRebind?: boolean }
 export interface WorkspaceBindingSnapshot { root: string; epoch: string }
 export interface BoundWorkspacePathOptions {
   /** Allow paths inside the session scratch directory (default: true). */
@@ -325,13 +327,17 @@ export class WorkspaceManager {
    * their async I/O. They must not wait for a long Git scan of the same session;
    * a concurrent rebind still invalidates the response instead of mixing roots. */
   bindingReadGuard(ctx: CtxLike, expected?: WorkspaceBindingSnapshot): WorkspaceBindingGuard {
+    return this.bindingGuard(ctx, expected, 'during read')
+  }
+
+  private bindingGuard(ctx: CtxLike, expected: WorkspaceBindingSnapshot | undefined, phase: 'during read' | 'before dispatch'): WorkspaceBindingGuard {
     const snapshot = this.getBindingSnapshot(ctx)
     if (expected && (expected.root !== snapshot.root || expected.epoch !== snapshot.epoch)) throw new Error('Workspace binding changed; refresh the task target before retrying')
     return {
       snapshot,
       assertCurrent: () => {
         const next = this.getBindingSnapshot(ctx)
-        if (snapshot.root !== next.root || snapshot.epoch !== next.epoch) throw new Error('Workspace binding changed during read; operation rejected')
+        if (snapshot.root !== next.root || snapshot.epoch !== next.epoch) throw new Error(`Workspace binding changed ${phase}; operation rejected`)
       }
     }
   }
@@ -437,32 +443,36 @@ export class WorkspaceManager {
 
   /** Hold the selection through asynchronous side effects. CAS also guards
    * every actual dispatch against direct external state edits while awaiting. */
-  async withBindingLease<T>(ctx: CtxLike, expected: WorkspaceBindingSnapshot | undefined, action: (lease: WorkspaceBindingLease) => Promise<T>, waitMs: number | { waitMs: number; leaseKind: 'in-process' } = 0): Promise<T> {
+  async withBindingLease<T>(ctx: CtxLike, expected: WorkspaceBindingSnapshot | undefined, action: (lease: WorkspaceBindingLease) => Promise<T>, wait: number | BindingLeaseOptions = 0): Promise<T> {
     this.assertContext(ctx)
-    if (fs.existsSync(this.sessionLeaseFile(ctx)) || fs.existsSync(this.sessionLeaseFile(ctx) + '.recovery.lock')) {
+    const options = typeof wait === 'number' ? { waitMs: wait } : wait
+    options.signal?.throwIfAborted()
+    const file = this.sessionLeaseFile(ctx)
+    const context = { tenantId: ctx.tenantId!, sessionId: ctx.sessionId! }
+    if (!hasLocalLease(file) && (fs.existsSync(file) || fs.existsSync(file + '.recovery.lock'))) {
       const current = this.getBindingSnapshot(ctx)
-      await recoverGitBindingLease(
-        this.sessionLeaseFile(ctx),
-        current.root,
-        { tenantId: ctx.tenantId!, sessionId: ctx.sessionId! },
-        commonDir => this.canAccessExternalGitCommonDir(ctx, commonDir, current.root)
-      )
+      await recoverGitBindingLease(file, current.root, context, commonDir => this.canAccessExternalGitCommonDir(ctx, commonDir, current.root))
     }
     // Only pure file operations opt in: Git descendants need their own recovery proof.
-    const held = await acquireResourceLeaseAsync(this.sessionLeaseFile(ctx), 'workspace session',
-      { tenantId: ctx.tenantId!, sessionId: ctx.sessionId! }, typeof waitMs === 'number' ? waitMs : waitMs.waitMs,
-      typeof waitMs === 'number' ? undefined : { leaseKind: waitMs.leaseKind })
+    const held = await acquireResourceLeaseAsync(file, 'workspace session', context, options.waitMs, options)
     try {
-      const snapshot = this.getBindingSnapshot(ctx)
-      if (expected && (expected.root !== snapshot.root || expected.epoch !== snapshot.epoch)) throw new Error('Workspace binding changed; refresh the task target before retrying')
-      const assertCurrent = () => {
-        held.assertOwned()
-        const next = this.getBindingSnapshot(ctx)
-        if (snapshot.root !== next.root || snapshot.epoch !== next.epoch) throw new Error('Workspace binding changed before dispatch; operation rejected')
-      }
-      assertCurrent()
-      return await action({ snapshot, assertCurrent, resource:{file:this.sessionLeaseFile(ctx),generation:held.owner.generation,pid:held.owner.pid} })
+      options.signal?.throwIfAborted()
+      const guard = this.bindingGuard(ctx, expected, 'before dispatch')
+      held.assertOwned()
+      return await action({
+        snapshot: guard.snapshot,
+        assertCurrent() { held.assertOwned(); guard.assertCurrent() },
+        resource: { file, generation: held.owner.generation, pid: held.owner.pid }
+      })
     } finally { held.release() }
+  }
+
+  /** Stage expensive work under a read guard first. Commit only against that
+   * exact snapshot, without spawning descendants or retrying the mutation. */
+  withBindingCommit<T>(ctx: CtxLike, expected: WorkspaceBindingSnapshot, action: (lease: WorkspaceBindingLease) => T | Promise<T>, options: LeaseWaitOptions = {}): Promise<T> {
+    return this.withBindingLease(ctx, expected, async lease => action(lease), {
+      waitMs: 3000, operation: 'commit', ...options, leaseKind: 'in-process'
+    })
   }
 
   /** Git recovery may release only the exact interrupted selection lease that
@@ -626,88 +636,74 @@ export class WorkspaceManager {
     try {
       const state = this.acquireInProcessLease(`${this.bindingsFile()}.write.lock`, 'workspace binding state')
       try {
-        const bindings = this.readBindings()
-        const allowDesktopSelection = process.env.AETHER_DESKTOP_OWNED === '1' && !this.isAuthenticated(ctx.tenantId)
-        const canonical = this.validateSelectedDirectory(
-          ctx.tenantId,
-          workspaceRoot,
-          bindings,
-          !allowDesktopSelection
-        )
-        bindings.set(this.bindingKey(ctx), canonical)
-        const epoch = randomUUID()
-        bindings.epochs.set(this.bindingKey(ctx), epoch)
-        this.persistBindings(bindings)
-        return Object.freeze({ root: canonical, epoch })
+        return this.commitSelection(ctx, workspaceRoot, true)
       } finally { state.release() }
     } finally { session.release() }
   }
 
-  /**
-   * Bind a session while queuing behind an in-flight bind for the same
-   * session. Work mode can mount the workspace and Git panels together; both
-   * issue the bind request during their first render. The synchronous API
-   * intentionally keeps its fail-fast behaviour for callers that already
-   * own the lifecycle lock, while HTTP callers use this variant so a
-   * duplicate request waits for the first one to finish.
-   */
-  async bindSnapshotAsync(ctx: CtxLike, workspaceRoot: string, waitMs = 30_000): Promise<Readonly<WorkspaceBindingSnapshot>> {
+  private selection(ctx: CtxLike, workspaceRoot: string, bindings: Bindings): string {
+    const desktop = process.env.AETHER_DESKTOP_OWNED === '1' && !this.isAuthenticated(ctx.tenantId)
+    return this.validateSelectedDirectory(ctx.tenantId, workspaceRoot, bindings, !desktop)
+  }
+
+  private commitSelection(ctx: CtxLike, workspaceRoot: string, force: boolean): Readonly<WorkspaceBindingSnapshot> {
+    const bindings = this.readBindings()
+    const root = this.selection(ctx, workspaceRoot, bindings)
+    const key = this.bindingKey(ctx)
+    if (!force && bindings.get(key) === root) return Object.freeze({ root, epoch: bindings.epochs.get(key)! })
+    const epoch = randomUUID()
+    bindings.set(key, root)
+    bindings.epochs.set(key, epoch)
+    this.persistBindings(bindings)
+    return Object.freeze({ root, epoch })
+  }
+
+  /** Re-selecting a validated persisted directory is a read, even during Git.
+   * Recheck under both locks when racing another first bind. */
+  async bindSnapshotAsync(ctx: CtxLike, workspaceRoot: string, wait: number | BindOptions = 30_000): Promise<Readonly<WorkspaceBindingSnapshot>> {
     this.assertContext(ctx)
-    if (fs.existsSync(this.sessionLeaseFile(ctx)) || fs.existsSync(this.sessionLeaseFile(ctx) + '.recovery.lock')) {
-      const allowDesktopSelection = process.env.AETHER_DESKTOP_OWNED === '1' && !this.isAuthenticated(ctx.tenantId)
-      const selected = this.validateSelectedDirectory(ctx.tenantId, workspaceRoot, this.readBindings(), !allowDesktopSelection)
-      await recoverGitBindingLease(
-        this.sessionLeaseFile(ctx),
-        selected,
-        { tenantId: ctx.tenantId!, sessionId: ctx.sessionId! },
-        commonDir => this.canAccessExternalGitCommonDir(ctx, commonDir, selected)
-      )
+    const options = typeof wait === 'number' ? { waitMs: wait } : wait
+    options.signal?.throwIfAborted()
+    const file = this.sessionLeaseFile(ctx)
+    const bindings = this.readBindings()
+    const selected = this.selection(ctx, workspaceRoot, bindings)
+    const key = this.bindingKey(ctx)
+    if (!options.forceRebind && bindings.get(key) === selected) return Object.freeze({ root: selected, epoch: bindings.epochs.get(key)! })
+    if (!hasLocalLease(file) && (fs.existsSync(file) || fs.existsSync(file + '.recovery.lock'))) {
+      await recoverGitBindingLease(file, selected, { tenantId: ctx.tenantId!, sessionId: ctx.sessionId! },
+        commonDir => this.canAccessExternalGitCommonDir(ctx, commonDir, selected))
     }
-    const session = await acquireResourceLeaseAsync(
-      this.sessionLeaseFile(ctx),
-      'workspace session',
-      { tenantId: ctx.tenantId!, sessionId: ctx.sessionId! },
-      waitMs,
-      { leaseKind: 'in-process' }
-    )
-    try {
-      const state = await acquireResourceLeaseAsync(`${this.bindingsFile()}.write.lock`, 'workspace binding state', undefined, waitMs, { leaseKind: 'in-process' })
-      try {
-        const bindings = this.readBindings()
-        const allowDesktopSelection = process.env.AETHER_DESKTOP_OWNED === '1' && !this.isAuthenticated(ctx.tenantId)
-        const canonical = this.validateSelectedDirectory(
-          ctx.tenantId,
-          workspaceRoot,
-          bindings,
-          !allowDesktopSelection
-        )
-        bindings.set(this.bindingKey(ctx), canonical)
-        const epoch = randomUUID()
-        bindings.epochs.set(this.bindingKey(ctx), epoch)
-        this.persistBindings(bindings)
-        return Object.freeze({ root: canonical, epoch })
-      } finally { state.release() }
-    } finally { session.release() }
+    return this.commitBindingState(ctx, { operation: 'bind', ...options }, () => this.commitSelection(ctx, workspaceRoot, !!options.forceRebind))
   }
 
-  async unbindSnapshotAsync(ctx: CtxLike, waitMs = 30_000): Promise<Readonly<WorkspaceBindingSnapshot>> {
+  async unbindSnapshotAsync(ctx: CtxLike, wait: number | LeaseWaitOptions = 30_000): Promise<Readonly<WorkspaceBindingSnapshot>> {
     this.assertContext(ctx)
-    const session = await acquireResourceLeaseAsync(
-      this.sessionLeaseFile(ctx),
-      'workspace session',
-      { tenantId: ctx.tenantId!, sessionId: ctx.sessionId! },
-      waitMs,
-      { leaseKind: 'in-process' }
-    )
+    const options = typeof wait === 'number' ? { waitMs: wait } : wait
+    return this.commitBindingState(ctx, { operation: 'unbind', ...options }, () => {
+      const bindings = this.readBindings()
+      const key = this.bindingKey(ctx)
+      if (bindings.delete(key)) {
+        bindings.epochs.delete(key)
+        this.persistBindings(bindings)
+      }
+      return this.getBindingSnapshot(ctx)
+    })
+  }
+
+  /** Selection changes must tolerate a missing previous project. They use
+   * session -> state ordering, not a read guard against the previous root. */
+  private async commitBindingState<T>(ctx: CtxLike, options: LeaseWaitOptions, commit: () => T): Promise<T> {
+    const waitMs = options.waitMs ?? 30_000
+    const lease = { ...options, leaseKind: 'in-process' as const }
+    const session = await acquireResourceLeaseAsync(this.sessionLeaseFile(ctx), 'workspace session',
+      { tenantId: ctx.tenantId!, sessionId: ctx.sessionId! }, waitMs, lease)
     try {
-      const state = await acquireResourceLeaseAsync(`${this.bindingsFile()}.write.lock`, 'workspace binding state', undefined, waitMs, { leaseKind: 'in-process' })
+      const state = await acquireResourceLeaseAsync(`${this.bindingsFile()}.write.lock`, 'workspace binding state', undefined, waitMs, lease)
       try {
-        const bindings = this.readBindings()
-        const key = this.bindingKey(ctx)
-        if (bindings.delete(key) || bindings.epochs.delete(key)) {
-          this.persistBindings(bindings)
-        }
-        return this.getBindingSnapshot(ctx)
+        options.signal?.throwIfAborted()
+        session.assertOwned()
+        state.assertOwned()
+        return commit()
       } finally { state.release() }
     } finally { session.release() }
   }

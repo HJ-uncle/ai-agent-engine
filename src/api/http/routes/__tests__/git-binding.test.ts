@@ -9,9 +9,15 @@ import { beforeEach, afterEach, expect, it, vi } from 'vitest'
 import { WorkspaceManager } from '../../../../workspace/manager.js'
 import { acquireResourceLease } from '../../../../workspace/binding-lease.js'
 import { gitRoutes } from '../git.js'
+import { withGitBinding } from '../git-binding.js'
+import { acquireRepositoryLease } from '../../../../workspace/repository-lease.js'
 
 const holder = vi.hoisted(() => ({ manager: undefined as WorkspaceManager | undefined }))
 vi.mock('../../../../workspace/index.js', () => ({ workspaceManager: {
+  getBoundDirectory: (...args: Parameters<WorkspaceManager['getBoundDirectory']>) => holder.manager!.getBoundDirectory(...args),
+  getScratchDirectory: (...args: Parameters<WorkspaceManager['getScratchDirectory']>) => holder.manager!.getScratchDirectory(...args),
+  bindingReadGuard: (...args: Parameters<WorkspaceManager['bindingReadGuard']>) => holder.manager!.bindingReadGuard(...args),
+  resolveSafePathForSnapshot: (...args: Parameters<WorkspaceManager['resolveSafePathForSnapshot']>) => holder.manager!.resolveSafePathForSnapshot(...args),
   getBindingSnapshot: (...args: Parameters<WorkspaceManager['getBindingSnapshot']>) => holder.manager!.getBindingSnapshot(...args),
   withBindingLease: (...args: Parameters<WorkspaceManager['withBindingLease']>) => holder.manager!.withBindingLease(...args),
   getWorkingDirectory: (...args: Parameters<WorkspaceManager['getWorkingDirectory']>) => holder.manager!.getWorkingDirectory(...args),
@@ -80,6 +86,52 @@ it('actual Git child holds session and physical repository through close; other 
   expect(git(a,['log','-1','--format=%s']).trim()).toBe('held commit');expect(manager.bind(ctx(),b)).toBe(fs.realpathSync(b))
   expect((await mutation('stage',{path:'peer.txt'},'peer')).data.success).toBe(true)
 },40000)
+it('metadata reads do not take a session lease, while status and scratch still do', async () => {
+  const manager = holder.manager!, lease = vi.spyOn(manager, 'withBindingLease')
+  const read = async (op: string, id = 'session') => (await app.inject({ method: 'GET', url: `/git/${op}?sessionId=${id}` })).json().data
+  expect(await read('branch-info')).toMatchObject({ success: true, info: { branch: 'main' } })
+  expect(await read('log')).toMatchObject({ success: true, commits: [{ subject: 'initial' }] })
+  const empty = path.join(fixture, 'projects', 'empty')
+  fs.mkdirSync(empty)
+  manager.bind(ctx('empty'), empty)
+  expect(await read('status', 'empty')).toMatchObject({ success: true, isRepo: false })
+  expect(fs.readdirSync(empty)).toEqual([])
+  expect(lease).not.toHaveBeenCalled()
+  expect(await read('status')).toMatchObject({ success: true, isRepo: true })
+  expect(lease).toHaveBeenCalledTimes(1)
+  const scratch = manager.getScratchDirectory(ctx('scratch'))
+  expect(await read('branch-info', 'scratch')).toMatchObject({ success: true, isRepo: false })
+  expect(lease).toHaveBeenCalledTimes(2)
+  expect(lease.mock.calls[1][3]).toMatchObject({ leaseKind: 'repository-child' })
+  expect(fs.existsSync(scratch)).toBe(false)
+}, 15000)
+
+it('rejects stale metadata after same-root ABA and releases only after native close', async () => {
+  const manager = holder.manager!, lock = path.join(a, '.git', '.aether-operation.lock')
+  await expect(withGitBinding(ctx(), '', undefined, async workspace => {
+    expect(workspace.bindingResource).toBeUndefined()
+    expect(fs.existsSync(lock)).toBe(true)
+    manager.bind(ctx(), b)
+    manager.bind(ctx(), a)
+    await expect(workspace.processScope!.run('git', ['--version'], { cwd: a, env: env() })).rejects.toThrow(/binding changed/)
+    return 'discard this stale response'
+  }, 3000, false, false, 'read', { op: 'branch-info', signal: new AbortController().signal })).rejects.toThrow(/binding changed/)
+  expect(fs.existsSync(lock)).toBe(false)
+  expect(JSON.parse(fs.readFileSync(lock + '.last-audit.json', 'utf8')).proof.empty).toBe(true)
+})
+
+it('aborts a queued snapshot query without dispatch or touching another owner', async () => {
+  const file = path.join(a, '.git', '.aether-operation.lock'), lease = await acquireRepositoryLease(file)
+  const controller = new AbortController(), action = vi.fn(async () => 'unexpected')
+  try {
+    const waiting = withGitBinding(ctx(), '', undefined, action, 5000, false, false, 'read', { op: 'log', signal: controller.signal })
+    setTimeout(() => controller.abort(), 100)
+    await expect(waiting).rejects.toMatchObject({ name: 'AbortError' })
+    lease.assertOwned()
+    expect(action).not.toHaveBeenCalled()
+  } finally { lease.release() }
+}, 10000)
+
 it('generation mismatch never releases a newer lease; orphan diagnostics retain the file',()=>{
   const file=path.join(fixture,'diagnostic.lock'),held=acquireResourceLease(file,'test resource',ctx());const replacement={...held.owner,generation:randomUUID()};fs.writeFileSync(file,JSON.stringify(replacement)+'\n')
   expect(()=>held.release()).toThrow(/ownership changed/);expect(JSON.parse(fs.readFileSync(file,'utf8')).generation).toBe(replacement.generation)

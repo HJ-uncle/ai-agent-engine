@@ -8,7 +8,7 @@ import * as database from '../../../storage/sqlite/db.js'
 import { ChangeStore } from '../../../storage/changes/index.js'
 import { clearSecurityMode, setSecurityMode } from '../../../security/policy-engine.js'
 import { hashFileContent } from '../../../shared/file-version.js'
-import { commitWriteChangeWithReceipt, decodeEditableText, readOldSnapshot } from '../change-recorder.js'
+import { MAX_CHANGE_CONTENT_BYTES, commitWriteChangeWithReceipt, decodeEditableText, readOldSnapshot } from '../change-recorder.js'
 import { describeFileBytes, formatWriteReceipt } from '../write-receipt.js'
 import { readFileTool, writeFileTool } from '../super-file-tool.js'
 import { editFileTool } from '../edit-file.js'
@@ -134,7 +134,7 @@ describe('actual written byte receipts', () => {
 
   it('keeps facts for large text even when the rollback snapshot is stored outside SQLite', async () => {
     const file = path.join(root, 'large.txt')
-    const text = '中'.repeat(40000) + '\r\n\r\n'
+    const text = '中'.repeat(Math.ceil(MAX_CHANGE_CONTENT_BYTES / 3)) + '\r\n\r\n'
     const result = await writeFileTool.execute({ path: file, data: text, expectedHash: 'missing' }, ctx)
     const receipt = parseReceipt(result.output)
     expect(result.success, result.output).toBe(true)

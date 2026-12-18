@@ -44,7 +44,7 @@ describe('subagent wait, cancel and send tool contracts', () => {
     { all: false }, { all: 'true' }, { runIds: [] }, { runIds: [''] }, { runIds: ['  '] },
     { runIds: ['one', 'one'] }, { runIds: Array.from({ length: 9 }, (_, i) => String(i)) },
     { runIds: ['one', 2] }, { runIds: 'one' }, { runIds: ['one'], tenantId: 'other' },
-    { runIds: ['one'], timeoutMs: -1 }, { runIds: ['one'], timeoutMs: 60001 }, { runIds: ['one'], timeoutMs: 0.5 },
+    { runIds: ['one'], timeoutMs: -1 }, { runIds: ['one'], timeoutMs: 3_600_001 }, { runIds: ['one'], timeoutMs: 0.5 },
   ])('rejects invalid or authority-bearing wait arguments before starting an observation: %j', async args => {
     expect((await subagentWaitTool.execute(args, ctx)).success).toBe(false)
     expect(fixture.wait).not.toHaveBeenCalled(); expect(fixture.waitMany).not.toHaveBeenCalled(); expect(fixture.waitAll).not.toHaveBeenCalled()
@@ -64,8 +64,8 @@ describe('subagent wait, cancel and send tool contracts', () => {
   it('waits for all owned runs via all:true and handles empty sets cleanly', async () => {
     fixture.waitAll.mockResolvedValueOnce({ state: 'completed', runs: [completed('one'), completed('two')] })
       .mockResolvedValueOnce({ state: 'completed', runs: [] })
-    const result = await subagentWaitTool.execute({ all: true, timeoutMs: 60000 }, ctx)
-    expect(fixture.waitAll).toHaveBeenCalledWith(ctx, { timeoutMs: 60000 })
+    const result = await subagentWaitTool.execute({ all: true, timeoutMs: 3_600_000 }, ctx)
+    expect(fixture.waitAll).toHaveBeenCalledWith(ctx, { timeoutMs: 3_600_000 })
     expect(result.success).toBe(true)
     expect(JSON.parse(result.output).runs.map((run: any) => run.runId)).toEqual(['one', 'two'])
     const empty = await subagentWaitTool.execute({ all: true }, ctx)

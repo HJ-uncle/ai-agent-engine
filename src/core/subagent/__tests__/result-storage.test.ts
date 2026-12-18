@@ -184,4 +184,38 @@ describe('immutable complete child results and bounded ownership-scoped reads', 
     }
     expect(restored).toBe(text)
   })
+
+  it('attaches fact-only SubagentResultSummary v1 on offset=0 only, never fabricating from free text, and drops summary under tight fitResultPage budgets', async () => {
+    const body = 'All tests passed! Created fake.txt.\n' + 'x'.repeat(2048)
+    const run = await new SubagentRunner(store).run(input(), parent, async ({ observer }) => {
+      await observer.onToolStart({ toolCallId: 't1', name: 'edit_file', args: { path: 'src/app.ts' } })
+      await observer.onToolEnd({ toolCallId: 't1', name: 'edit_file', success: true, output: 'ok' })
+      await observer.onToolStart({ toolCallId: 't2', name: 'execute_cmd', args: { command: 'npx', args: ['vitest', 'run'] } })
+      await observer.onToolEnd({
+        toolCallId: 't2', name: 'execute_cmd', success: false,
+        output: JSON.stringify({ type: 'command_result', version: 1, exitCode: 1 }),
+      })
+      await observer.onOutcome({ status: 'succeeded', finalOutput: body })
+    })
+    const first = (await store.getResultPage('tenant', 'parent', run.runId, { offset: 0, limitBytes: 512 }))!
+    expect(first.summary).toMatchObject({
+      version: 1,
+      status: 'succeeded',
+      resultRef: run.resultRef,
+      resultHash: run.resultHash,
+      totalBytes: run.resultBytes,
+      truncated: false,
+      artifacts: [{ path: 'src/app.ts', tool: 'edit_file', kind: 'edit' }],
+      verification: [{ command: 'npx vitest run', status: 'failed', exitCode: 1 }],
+      unresolvedItems: ['tool_failed:execute_cmd'],
+    })
+    expect(first.summary!.artifacts!.some(a => a.path === 'fake.txt')).toBe(false)
+    const second = (await store.getResultPage('tenant', 'parent', run.runId, { offset: first.nextOffset!, limitBytes: 512 }))!
+    expect(second.summary).toBeUndefined()
+
+    const tight = fitResultPage(first, 400)
+    expect(JSON.stringify(tight).length).toBeLessThanOrEqual(400)
+    expect(tight.summary).toBeUndefined()
+    expect(tight.text.length).toBeGreaterThan(0)
+  })
 })

@@ -95,7 +95,7 @@ function fitReceipt(page: CommandJobOutput, options: CommandReceiptOptions): Com
   const budget = options.maxChars
   const receipt = pageReceipt(page)
   const changes = fileChanges(page.job, Math.floor(budget / 3))
-  if (changes.minimum && !changes.summary) return budgetFailure(page.job, budget, changes.minimum * 3)
+  if (changes.minimum && !changes.summary && budget < 400) return budgetFailure(page.job, budget, changes.minimum * 3)
   if (changes.summary) receipt.fileChanges = changes.summary
   const full = JSON.stringify(receipt)
   if (full.length <= budget) return { job: page.job, receipt, output: full }
@@ -135,7 +135,9 @@ function fitReceipt(page: CommandJobOutput, options: CommandReceiptOptions): Com
     if (low > 0) current = candidate(low)
     break
   }
-  if (!current.entries.length) return budgetFailure(page.job, budget, minimum)
+  // When the minimal structured status receipt fits, prefer returning it with
+  // empty entries and unchanged cursor/offset (hasMore: true) rather than
+  // failing the whole observation under tight output budgets.
   return { job: page.job, receipt: current, output: JSON.stringify(current) }
 }
 

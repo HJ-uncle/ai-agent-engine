@@ -9,6 +9,7 @@ import fs, { promises as fsPromises } from 'node:fs'
 import path from 'node:path'
 import type { Tool, AgentContext, ToolResult } from '../../core/agent-context/index.js'
 import { workspaceManager } from '../../workspace/index.js'
+import { buildOffsetPaginationMeta, normalizeOffsetLimit } from '../pagination.js'
 
 const execFileAsync = promisify(execFile)
 
@@ -309,13 +310,10 @@ function validateArguments(raw: unknown): string | undefined {
   if (typeof args.pattern !== 'string') return 'pattern 必须是字符串。'
   if (['path', 'filePattern'].some(key => args[key] !== undefined && typeof args[key] !== 'string')) return 'path/filePattern 必须是字符串。'
   if (args.caseSensitive !== undefined && typeof args.caseSensitive !== 'boolean') return 'caseSensitive 必须是布尔值。'
-  const maxResults = args.maxResults === undefined ? 50 : args.maxResults
-  const offset = args.offset === undefined ? 0 : args.offset
+  const pageArgs = normalizeOffsetLimit(args.offset, args.maxResults, { defaultLimit: 50, minLimit: 1, safeSumExtra: 1 })
   const timeoutMs = args.timeoutMs
-  if (typeof maxResults !== 'number' || !Number.isSafeInteger(maxResults) || maxResults < 1
-    || typeof offset !== 'number' || !Number.isSafeInteger(offset) || offset < 0
-    || (timeoutMs !== undefined && (typeof timeoutMs !== 'number' || !Number.isSafeInteger(timeoutMs) || timeoutMs < 0))
-    || !Number.isSafeInteger(offset + maxResults + 1)) {
+  if (!pageArgs.ok
+    || (timeoutMs !== undefined && (typeof timeoutMs !== 'number' || !Number.isSafeInteger(timeoutMs) || timeoutMs < 0))) {
     return 'maxResults 必须是正整数，offset/timeoutMs 必须是非负整数，offset + maxResults + 1 必须是安全整数。'
   }
   return undefined
@@ -325,7 +323,14 @@ function validateArguments(raw: unknown): string | undefined {
 function searchPage(lines: string[], pattern: string, backend: string, offset: number, maxResults: number, timedOut = false, effectiveTimeoutMs?: number): ToolResult {
   const page = lines.slice(offset, offset + maxResults)
   const hasMore = lines.length > offset + maxResults
-  const nextOffset = hasMore ? offset + maxResults : null
+  const pagination = buildOffsetPaginationMeta({
+    offset,
+    limit: maxResults,
+    count: page.length,
+    hasMore,
+    truncated: hasMore || timedOut,
+  })
+  const { nextOffset } = pagination
   const progress = `offset=${offset} count=${page.length} maxResults=${maxResults} hasMore=${hasMore} nextOffset=${nextOffset}`
   const heading = page.length
     ? `Found ${page.length} match(es) [${backend}]: ${progress}`

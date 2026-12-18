@@ -6,7 +6,7 @@ import { commandJobScope } from './execute-command.js'
 import { readCommandReceipt } from './command-receipt.js'
 
 const DEFAULT_WAIT_MS = 30_000
-const MAX_WAIT_MS = 300_000
+const MAX_WAIT_MS = 3_600_000
 const MAX_JOBS = 8
 
 interface JobRequest { jobId: string; cursor?: number; cursorOffset?: number }
@@ -63,11 +63,11 @@ async function waitTogether(jobs: readonly JobRequest[], waitMs: number, ctx: Ag
 
 export const waitCommandTool: Tool = {
   name: 'wait_command', displayName: '等待命令',
-  description: '等待当前会话命令结束并读取有界增量输出，默认30秒、最多300秒；waitMs=0立即读取。超时返回真实running/cancelling状态，不取消、不重新执行。首次cursor=0，续读将nextCursor/nextOffset原样传为cursor/cursorOffset；hasMore时继续读取。子代理只可读取自身运行拥有的命令。',
+  description: '等待当前会话命令结束并读取有界增量输出，默认30秒、最多3600秒（1小时）；waitMs=0立即读取。超时返回真实running/cancelling状态，不取消、不重新执行。首次cursor=0，续读将nextCursor/nextOffset原样传为cursor/cursorOffset；hasMore时继续读取。子代理只可读取自身运行拥有的命令。',
   parameters: { type: 'object', properties: { ...jobProperties, waitMs: waitProperty }, required: ['jobId'] },
   async execute(rawArgs: unknown, ctx: AgentContext): Promise<ToolResult> {
     if (!isRecord(rawArgs) || !validJob(rawArgs) || !validWait(rawArgs.waitMs)) {
-      return failure(ctx, 'Expected jobId, optional nonnegative integer cursor/cursorOffset and waitMs from 0 to 300000.', 'COMMAND_INVALID_ARGUMENTS')
+      return failure(ctx, `Expected jobId, optional nonnegative integer cursor/cursorOffset and waitMs from 0 to ${MAX_WAIT_MS}.`, 'COMMAND_INVALID_ARGUMENTS')
     }
     const args = rawArgs as JobRequest & { waitMs?: number }
     const failures = await waitTogether([args], args.waitMs ?? DEFAULT_WAIT_MS, ctx)
@@ -91,7 +91,7 @@ export const waitCommandTool: Tool = {
 
 export const waitCommandsTool: Tool = {
   name: 'wait_commands', displayName: '等待多个命令',
-  description: '并发等待当前会话1至8个不同命令，共用一个deadline（默认10秒、最多60秒），每项保留独立状态、错误和增量游标。全部输出共享当前调用预算；逐项将nextCursor/nextOffset原样传为cursor/cursorOffset，hasMore继续读取。超时仍运行的命令返回running/cancelling，不取消、不重启。子代理仅可读取自身运行的命令。',
+  description: '并发等待当前会话1至8个不同命令，共用一个deadline（默认30秒、最多3600秒/1小时），每项保留独立状态、错误和增量游标。全部输出共享当前调用预算；逐项将nextCursor/nextOffset原样传为cursor/cursorOffset，hasMore继续读取。超时仍运行的命令返回running/cancelling，不取消、不重启。子代理仅可读取自身运行的命令。',
   parameters: { type: 'object', properties: {
     jobs: { type: 'array', minItems: 1, maxItems: MAX_JOBS, items: { type: 'object', properties: jobProperties, required: ['jobId'] } },
     waitMs: waitProperty,
@@ -99,7 +99,7 @@ export const waitCommandsTool: Tool = {
   async execute(rawArgs: unknown, ctx: AgentContext): Promise<ToolResult> {
     if (!isRecord(rawArgs) || !Array.isArray(rawArgs.jobs) || rawArgs.jobs.length < 1 || rawArgs.jobs.length > MAX_JOBS
       || !rawArgs.jobs.every(validJob) || new Set(rawArgs.jobs.map(job => job.jobId)).size !== rawArgs.jobs.length || !validWait(rawArgs.waitMs)) {
-      return failure(ctx, 'Expected 1-8 unique jobs with jobId, optional nonnegative cursor/cursorOffset and waitMs from 0 to 60000.', 'COMMAND_INVALID_ARGUMENTS')
+      return failure(ctx, `Expected 1-8 unique jobs with jobId, optional nonnegative cursor/cursorOffset and waitMs from 0 to ${MAX_WAIT_MS}.`, 'COMMAND_INVALID_ARGUMENTS')
     }
     const jobs = rawArgs.jobs as JobRequest[]
     const envelope = { type: 'command_results', version: 1, results: [] as unknown[] }

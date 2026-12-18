@@ -218,9 +218,26 @@ describe('pending changes represent final byte differences', () => {
     expect(JSON.stringify(rows)).not.toContain('other-tenant')
   })
 
+  it('defers large text until selection and restores both versions through 20 MiB', async () => {
+    const file = path.join(fixture, 'panel.tsx')
+    const before = 'x'.repeat(134_075)
+    const after = '界'.repeat(6_990_506) + 'ab'
+    expect(Buffer.byteLength(after)).toBe(20 * 1024 * 1024)
+    fs.writeFileSync(file, before)
+    const change = await mutate(file, after)
+    const [row] = await net('&initialDisplay=1')
+    expect(row).toMatchObject({ truncated: false, deferredContent: true, oldContent: null, newContent: null })
+    expect(row.projectionIssue).toBeUndefined()
+    const detail = (await app.inject(`/changes/${change.id}?sessionId=${session}`)).json().data
+    expect(detail.oldContent).toBe(before)
+    expect(detail.newContent).toBe(after)
+    expect(await store.revertBatch(tenant, { sessionId: session })).toMatchObject({ reverted: 1, unavailable: 0 })
+    expect(fs.readFileSync(file, 'utf8')).toBe(before)
+  })
+
   it('uses full hashes for large cancelled files while retaining unavailable nonzero snapshots', async () => {
     const file = path.join(fixture, 'large.txt')
-    const first = await mutate(file, 'x'.repeat(100_001))
+    const first = await mutate(file, '界'.repeat(6_990_507)) // 20 MiB + 1 byte
     expect(await net()).toEqual([expect.objectContaining({ id: first.id, truncated: true, projectionIssue: 'snapshot-unavailable' })])
     await mutate(file, null)
     expect(await net()).toEqual([])
@@ -304,7 +321,7 @@ describe('pending changes represent final byte differences', () => {
       const visible = path.join(root, 'visible.txt'); fs.writeFileSync(visible, 'visible');
       await store.record('restart', { sessionId: 'restart', path: visible, kind: 'write', oldContent: null, newContent: 'visible' });`
     const run = (script: string) => JSON.parse(execFileSync(process.execPath, ['--import', 'tsx', '--input-type=module', '--eval', imports + script + result], {
-      encoding: 'utf8', timeout: 30_000, windowsHide: true, env: { ...process.env, DATA_DIR: path.join(fixture, 'history.db') }
+      encoding: 'utf8', timeout: 30_000, windowsHide: true, env: { ...process.env, AETHER_ASSOCIATED_DB: path.join(fixture, 'history.db'), DATA_DIR: path.join(fixture, 'history.db') }
     }).trim())
     const before = run(seed)
     const after = run('')

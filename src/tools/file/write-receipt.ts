@@ -5,7 +5,7 @@ export interface FileWriteReceipt {
   expectedHash: string
   sha256?: string
   byteLength: number | null
-  encoding: 'utf-8' | 'binary-or-non-utf8' | 'missing'
+  encoding: 'utf-8' | 'binary-or-non-utf8' | 'missing' | 'uninspected'
   utf8Bom?: boolean
   trailingLineEnding?: 'LF' | 'CRLF' | 'CR' | 'none'
   /** Consecutive line separators at EOF; CRLF is one separator. */

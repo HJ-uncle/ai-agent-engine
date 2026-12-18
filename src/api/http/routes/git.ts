@@ -420,6 +420,11 @@ export async function gitRoutes(fastify: FastifyInstance) {
   })
 
   fastify.get<{ Params: { op: string }; Querystring: Query }>('/git/:op', async (request, reply) => {
+    const controller = new AbortController()
+    const cancel = () => controller.abort()
+    request.raw.once('aborted', cancel)
+    reply.raw.once('close', cancel)
+    if (request.raw.aborted || reply.raw.destroyed) cancel()
     try {
       const sessionId = text(request.query.sessionId || 'default', 'sessionId', 256) || 'default'
       const cwdRelative = request.query.cwd === '.' ? '' : relative(request.query.cwd || '', 'cwd')
@@ -527,11 +532,14 @@ export async function gitRoutes(fastify: FastifyInstance) {
       // local Git refresh. Queue behind the physical repository lease instead
       // of failing immediately with a transient git-busy/orphan message;
       // mutations wait only for known readers and still refuse another writer.
-      }, 30_000, false, false, 'read')
+      }, 30_000, false, false, 'read', { op, signal: controller.signal })
       return reply.send(data)
     } catch (error) {
       const failure = gitQueryFailure(error)
       return reply.code(200).send(fail(50000, failure.error, failure))
+    } finally {
+      request.raw.off('aborted', cancel)
+      reply.raw.off('close', cancel)
     }
   })
 }

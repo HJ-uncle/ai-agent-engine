@@ -132,4 +132,31 @@ describe('budget-safe command model receipts', () => {
       .toMatchObject({ status: 'cancelled', entries: [], nextCursor: 0, nextOffset: 0, hasMore: true })
     expect(await readCommandReceipt({ ...scope, sessionId: 'foreign' }, job.jobId, { maxChars: 500, manager })).toBeNull()
   })
+
+  it('preserves minimal structured status receipt with unchanged cursor when budget cannot fit log entries', async () => {
+    const job = await seed([{ seq: 1, stream: 'stdout', text: 'long output line '.repeat(40) }], { status: 'succeeded', exitCode: 0 })
+    const tight = await readCommandReceipt(scope, job.jobId, { cursor: 0, cursorOffset: 0, maxChars: 220, manager })
+    expect(tight?.error).toBeUndefined()
+    expect(tight!.output.length).toBeLessThanOrEqual(220)
+    expect(tight!.receipt).toMatchObject({
+      jobId: job.jobId, status: 'succeeded', exitCode: 0, entries: [], nextCursor: 0, nextOffset: 0, hasMore: true,
+    })
+    const full = await readCommandReceipt(scope, job.jobId, { cursor: tight!.receipt!.nextCursor, cursorOffset: tight!.receipt!.nextOffset, maxChars: 2000, manager })
+    expect(full?.error).toBeUndefined()
+    expect(full!.receipt).toMatchObject({ nextCursor: 1, nextOffset: 0, hasMore: false })
+  })
+
+  it('omits fileChanges under low budgets (<1024) so status and logs remain readable', async () => {
+    const changes = [{ id: 'change-1', path: 'files/output.txt', kind: 'write',
+      oldHash: 'sha256:' + 'a'.repeat(64), newHash: 'sha256:' + 'b'.repeat(64), status: 'pending' }]
+    const job = await seed([{ seq: 1, stream: 'stdout', text: 'build ok' }], { changes,
+      changeTracking: { status: 'partial', root: '/isolated-fixture', note: 'bounded', skippedCount: 1, recordedCount: 1 } })
+    const result = await readCommandReceipt(scope, job.jobId, { maxChars: 500, manager })
+    expect(result?.error).toBeUndefined()
+    expect(result!.output.length).toBeLessThanOrEqual(500)
+    expect(result!.receipt).toMatchObject({ jobId: job.jobId, status: 'succeeded', exitCode: 0, nextCursor: 1, hasMore: false })
+    expect(result!.receipt!.fileChanges).toBeUndefined()
+    expect(result!.receipt!.entries[0]?.text).toBe('build ok')
+    expect(result!.job.changes).toEqual(changes)
+  })
 })

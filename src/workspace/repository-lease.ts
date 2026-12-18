@@ -104,7 +104,7 @@ export function prepareCloneDestinationLock(target:string):string {
   }
   return file
 }
-export async function acquireRepositoryLease(file: string, waitMs=0, bindingLease?: RepositoryLeaseOwner['bindingLease'], access: 'read' | 'write' = 'write'): Promise<RepositoryLease> {
+export async function acquireRepositoryLease(file: string, waitMs=0, bindingLease?: RepositoryLeaseOwner['bindingLease'], access: 'read' | 'write' = 'write', assertAdmission?: () => void): Promise<RepositoryLease> {
   const deadline=Date.now()+Math.max(0,Math.min(waitMs,30_000))
   const readerDeadline=Date.now()+30_000
   // Read-only callers are allowed to queue behind a live Git operation, but a
@@ -116,6 +116,9 @@ export async function acquireRepositoryLease(file: string, waitMs=0, bindingLeas
   // audit helper on every 25ms poll.
   let nextOrphanAudit = 0
   for(;;) {
+    // A queued snapshot read can be cancelled or lose its binding. Check
+    // before creating anything, never during the native cleanup protocol.
+    assertAdmission?.()
     if(fs.existsSync(file+'.recovery.lock')) {if(Date.now()>=deadline)throw new Error('Git recovery is in progress; retry after it completes');await new Promise(resolve=>setTimeout(resolve,25));continue}
     const owner: RepositoryLeaseOwner={schema:3,protocol:repositoryProtocol,generation:randomUUID(),acquiredAt:new Date().toISOString(),resource:path.resolve(file),owner:{...repositoryOwnerIdentity()},jobName:'',phase:'reserved',access,...(bindingLease?{bindingLease}:{})}
     owner.jobName=repositoryJobName(owner.generation)
@@ -181,8 +184,8 @@ export function recoverRepositoryLease(file: string, expectedGeneration: string)
   } finally {fs.closeSync(descriptor);fs.unlinkSync(recoveryFile)}
 }
 
-export async function withRepositoryLease<T>(file: string, action: (scope: RepositoryProcessScope, assertOwned:()=>void)=>Promise<T>, waitMs=0, bindingLease?: RepositoryLeaseOwner['bindingLease'], access: 'read' | 'write' = 'write'): Promise<T> {
-  const lease=await acquireRepositoryLease(file,waitMs,bindingLease,access)
+export async function withRepositoryLease<T>(file: string, action: (scope: RepositoryProcessScope, assertOwned:()=>void)=>Promise<T>, waitMs=0, bindingLease?: RepositoryLeaseOwner['bindingLease'], access: 'read' | 'write' = 'write', assertAdmission?: () => void): Promise<T> {
+  const lease=await acquireRepositoryLease(file,waitMs,bindingLease,access,assertAdmission)
   let scope: RepositoryProcessScope | undefined, result: T | undefined, failure: unknown
   try {
     scope=await openRepositoryProcessScope(lease.owner.jobName,`${file}.native-close-${lease.owner.generation}.json`,supervisor=>lease.update({phase:'supervising',supervisor}))

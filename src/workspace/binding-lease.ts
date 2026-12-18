@@ -8,6 +8,32 @@ export type LeaseKind = 'in-process' | 'repository-child'
 export interface LeaseOwner { pid: number; generation: string; acquiredAt: string; resource: string; tenantId?: string; sessionId?: string; recoveryKind?: 'workspace-binding-metadata'; birth?: string; leaseKind?: LeaseKind }
 export interface ResourceLease { owner: Readonly<LeaseOwner>; assertOwned(): void; release(): void }
 
+export interface LeaseWaitOptions { waitMs?: number; signal?: AbortSignal; operation?: string }
+
+// Hints only: every wake-up must still win the exclusive file create. Keep
+// other processes (and other worker threads) on a bounded polling fallback.
+const localLeases = new Set<string>()
+const waiters = new Map<string, Set<() => void>>()
+export function hasLocalLease(file: string): boolean { return localLeases.has(file) }
+
+function waitForRelease(file: string, ms: number, signal?: AbortSignal): Promise<void> {
+  return new Promise(resolve => {
+    const pending = waiters.get(file) ?? new Set<() => void>()
+    const wake = () => {
+      clearTimeout(timer)
+      signal?.removeEventListener('abort', wake)
+      pending.delete(wake)
+      if (!pending.size) waiters.delete(file)
+      resolve()
+    }
+    const timer = setTimeout(wake, ms)
+    pending.add(wake)
+    waiters.set(file, pending)
+    signal?.addEventListener('abort', wake, { once: true })
+    if (signal?.aborted) wake()
+  })
+}
+
 function current(file: string): LeaseOwner | undefined {
   try {
     const stat = fs.lstatSync(file)
@@ -81,7 +107,18 @@ export function acquireResourceLease(file: string, resource: string, context?: {
   const assertOwned = () => {
     if (released || current(file)?.generation !== owner.generation) throw new Error('Resource lease ownership changed')
   }
-  return { owner, assertOwned, release() { if (released) return; assertOwned(); fs.unlinkSync(file); released = true } }
+  localLeases.add(file)
+  return { owner, assertOwned, release() {
+    if (released) return
+    try {
+      assertOwned()
+      fs.unlinkSync(file)
+      released = true
+    } finally {
+      localLeases.delete(file)
+      waiters.get(file)?.forEach(wake => wake())
+    }
+  } }
 }
 
 /** Pure in-process leases (uploads, metadata binds/unbinds, state writes) never
@@ -141,20 +178,46 @@ export async function acquireResourceLeaseAsync(
   resource: string,
   context: { tenantId: string; sessionId: string } | undefined,
   waitMs = 0,
-  options?: Pick<LeaseOwner, 'leaseKind'>
+  options?: Pick<LeaseOwner, 'leaseKind'> & Pick<LeaseWaitOptions, 'signal' | 'operation'>
 ): Promise<ResourceLease> {
-  const deadline = Date.now() + Math.max(0, Math.min(waitMs, 30_000))
+  const start = performance.now()
+  const deadline = start + Math.max(0, Math.min(waitMs || 0, 30_000))
+  const signal = options?.signal
   let triedRecovery = false
-  for (;;) {
-    try { return acquireResourceLease(file, resource, context, options) }
-    catch (error) {
-      if ((error as NodeJS.ErrnoException).code !== 'WORKSPACE_LEASE_BUSY') throw error
-      if (!triedRecovery) {
-        triedRecovery = true
-        if (recoverOrphanInProcessLease(file, context)) continue
+  let acquired: number | undefined
+  const diagnose = () => {
+    const now = performance.now()
+    const waited = (acquired ?? now) - start
+    const held = acquired === undefined ? 0 : now - acquired
+    if (waited < 250 && held < 1000) return
+    const label = options?.operation
+    const operation = label && /^[a-z][a-z0-9_.:-]{0,47}$/i.test(label) ? label : 'workspace'
+    console.warn('[workspace] slow lease', { operation, acquired: acquired !== undefined, waitMs: Math.round(waited), holdMs: Math.round(held) })
+  }
+  try {
+    for (;;) {
+      signal?.throwIfAborted()
+      try {
+        // Only the recovery metadata belongs in the cross-process lock file.
+        const lease = acquireResourceLease(file, resource, context, { leaseKind: options?.leaseKind })
+        acquired = performance.now()
+        return { ...lease, release() { try { lease.release() } finally { diagnose() } } }
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code !== 'WORKSPACE_LEASE_BUSY') throw error
+        const local = hasLocalLease(file)
+        if (!local && !triedRecovery) {
+          triedRecovery = true
+          if (recoverOrphanInProcessLease(file, context)) continue
+        }
+        const remaining = deadline - performance.now()
+        if (remaining <= 0) throw error
+        await waitForRelease(file, Math.ceil(local ? remaining : Math.min(20, remaining)), signal)
+        signal?.throwIfAborted()
+        if (performance.now() >= deadline) throw error
       }
-      if (Date.now() >= deadline) throw error
-      await new Promise(resolve => setTimeout(resolve, Math.min(20, Math.max(1, deadline - Date.now()))))
     }
+  } catch (error) {
+    diagnose()
+    throw error
   }
 }

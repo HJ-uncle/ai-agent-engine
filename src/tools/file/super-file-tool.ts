@@ -1,3 +1,4 @@
+import { copyVersion } from './stream-copy.js'
 import fs from 'node:fs'
 import path from 'node:path'
 import { performance } from 'node:perf_hooks'
@@ -222,20 +223,17 @@ const singleWriteFileTool: Tool = {
             throw error
           }
           if (!sourceStat.isFile()) return failCopy('COPY_SOURCE_NOT_FILE', 'The source must be a regular file.')
-          if (sourceStat.size > MAX_FILE_SIZE) return failCopy('COPY_SOURCE_TOO_LARGE', `Source exceeds ${MAX_FILE_SIZE} bytes.`)
           try {
             const destinationStat = fs.statSync(canonicalPath)
             if (sourceStat.ino !== 0 && sourceStat.ino === destinationStat.ino && sourceStat.dev === destinationStat.dev) {
               return failCopy('COPY_SAME_FILE', 'Source and destination refer to the same file identity.')
             }
           } catch (error) { if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error }
-          const source = readFileVersionSync(canonicalSource)
-          if (source.content === null) return failCopy('COPY_SOURCE_MISSING', 'The source file disappeared before it could be read.')
-          if (source.content.byteLength > MAX_FILE_SIZE) return failCopy('COPY_SOURCE_TOO_LARGE', `Source exceeds ${MAX_FILE_SIZE} bytes.`)
-          if (source.hash !== copyFrom.expectedHash) return failCopy('COPY_SOURCE_VERSION_CONFLICT', 'Source changed; use its current file version before copying.',
+          const source = await copyVersion(canonicalSource, ctx.signal)
+          if (source.hash !== copyFrom.expectedHash) return failCopy('COPY_SOURCE_VERSION_CONFLICT', 'Source changed before copying.',
             { sourcePath: canonicalSource, expectedHash: copyFrom.expectedHash, actualHash: source.hash })
           return writeConditionalFile(normalized.args, canonicalPath, ctx,
-            { path: canonicalSource, submittedPath: copyFrom.path, expectedHash: source.hash, content: source.content })
+            { path: canonicalSource, submittedPath: copyFrom.path, expectedHash: copyFrom.expectedHash })
         }
         let prepared = normalized.args
         if (trailingNewline !== undefined && trailingNewline !== 'preserve') {

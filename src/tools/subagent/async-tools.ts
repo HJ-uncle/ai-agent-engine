@@ -24,8 +24,9 @@ function page(args: Record<string, unknown>): { cursor?: string; limit?: number 
   const cursor = args.cursor === '' || args.cursor === '0' ? undefined : args.cursor
   return { cursor, limit: args.limit as number | undefined }
 }
+const MAX_SUBAGENT_WAIT_MS = 3_600_000
 function timeout(value: unknown): number | undefined {
-  if (value !== undefined && (!Number.isSafeInteger(value) || Number(value) < 0 || Number(value) > 60_000)) throw new Error('Wait timeout must be 0..60000 ms')
+  if (value !== undefined && (!Number.isSafeInteger(value) || Number(value) < 0 || Number(value) > MAX_SUBAGENT_WAIT_MS)) throw new Error(`Wait timeout must be 0..${MAX_SUBAGENT_WAIT_MS} ms`)
   return value as number | undefined
 }
 async function canonical(ctx: AgentContext) {
@@ -51,13 +52,13 @@ const batchWaitParameters = { type: 'object', properties: {
   runId: { type: 'string', description: 'Single target; mutually exclusive with runIds and all.' },
   runIds: { type: 'array', items: { type: 'string' }, minItems: 1, maxItems: 8, uniqueItems: true, description: 'Wait for all targets together; prefer this for multiple tasks.' },
   all: { type: 'boolean', description: 'Set true to wait for all owned runs of the current parent task; mutually exclusive with runId and runIds.' },
-  timeoutMs: { type: 'integer', minimum: 0, maximum: 60000, description: 'One shared deadline; batch default 60000.' },
+  timeoutMs: { type: 'integer', minimum: 0, maximum: MAX_SUBAGENT_WAIT_MS, description: 'One shared deadline; batch default 60000.' },
 }, additionalProperties: false }
 const batchCancelParameters = { type: 'object', properties: {
   runId: { type: 'string', description: 'Single target runId; mutually exclusive with runIds and all.' },
   runIds: { type: 'array', items: { type: 'string' }, minItems: 1, maxItems: 8, uniqueItems: true, description: 'Cancel 1-8 unique owned runIds together; mutually exclusive with runId and all.' },
   all: { type: 'boolean', description: 'Set true to cancel all active owned runs of the current parent task; mutually exclusive with runId and runIds.' },
-  timeoutMs: { type: 'integer', minimum: 0, maximum: 60000, description: 'One shared cleanup deadline; default 30000.' },
+  timeoutMs: { type: 'integer', minimum: 0, maximum: MAX_SUBAGENT_WAIT_MS, description: 'One shared cleanup deadline; default 30000.' },
 }, additionalProperties: false }
 
 function parseTargetSelector(args: Record<string, unknown>, label: string): { mode: 'single'; runId: string } | { mode: 'many'; runIds: string[] } | { mode: 'all' } {
@@ -347,7 +348,8 @@ export const subagentReadResultTool: Tool = {
     await runtime.store.assertProducer(service.db, binding); service.producerForExecution(ctx.executionOwner!); ctx.signal?.throwIfAborted()
     return { success: true, output: JSON.stringify(fitted), metadata: { subagentResultPage: {
       runId, resultRef: fitted.resultRef, resultHash: fitted.resultHash, resultKind: fitted.resultKind, offset: fitted.offset,
-      totalBytes: fitted.totalBytes, hasMore: fitted.hasMore, nextOffset: fitted.nextOffset } } }
+      totalBytes: fitted.totalBytes, hasMore: fitted.hasMore, nextOffset: fitted.nextOffset,
+      ...(fitted.summary ? { summary: fitted.summary } : {}) } } }
   }),
 }
 

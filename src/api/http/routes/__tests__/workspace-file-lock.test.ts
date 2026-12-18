@@ -15,7 +15,7 @@ const { resolveSafePath, resolveSafePathForSnapshot, bindingReadGuard, getBoundD
   bindSnapshotAsync: vi.fn(),
   withBindingLease: vi.fn()
 }))
-vi.mock('../../../../workspace/index.js', () => ({ workspaceManager: { resolveSafePath, resolveSafePathForSnapshot, bindingReadGuard, getBoundDirectory, getBindingSnapshot, bindSnapshotAsync, withBindingLease } }))
+vi.mock('../../../../workspace/index.js', () => ({ workspaceManager: { resolveSafePath, resolveSafePathForSnapshot, bindingReadGuard, getBoundDirectory, getBindingSnapshot, bindSnapshotAsync, withBindingLease, withBindingCommit: withBindingLease } }))
 let app: FastifyInstance
 let fixture: string
 beforeEach(async () => {

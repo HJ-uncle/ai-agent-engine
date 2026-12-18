@@ -1,7 +1,9 @@
+import { streamBytes } from './stream-copy.js'
 import path from 'node:path'
 import fs from 'node:fs'
 import crypto from 'node:crypto'
 import type { AgentContext } from '../../core/agent-context/index.js'
+import { MAX_CHANGE_CONTENT_BYTES } from '../../storage/changes/limits.js'
 import { ChangeStore } from '../../storage/changes/index.js'
 import { readFileVersion } from '../../shared/file-version.js'
 import { captureCreatedDirectories, missingParentDirectories } from '../../storage/changes/directories.js'
@@ -9,8 +11,7 @@ import { describeFileBytes, type FileWriteReceipt } from './write-receipt.js'
 
 /** Snapshot payloads are bounded; hashes always describe the complete file bytes. */
 const changeStore = new ChangeStore()
-/** Align inline text change snapshots with the workspace text preview limit (4 MiB). */
-export const MAX_CHANGE_CONTENT_BYTES = 4 * 1024 * 1024
+export { MAX_CHANGE_CONTENT_BYTES }
 const BINARY_EXTENSIONS = new Set([
   '.xlsx', '.xls', '.docx', '.doc', '.pptx', '.ppt', '.pdf',
   '.png', '.jpg', '.jpeg', '.gif', '.webp', '.ico', '.bmp',
@@ -93,8 +94,22 @@ export function restoreSnapshot(absPath: string, snapshot: ChangeSnapshot): void
   fs.writeFileSync(absPath, snapshot.oldContent, 'utf8')
 }
 
+async function largeSnapshot(file: string, signal?: AbortSignal) {
+  try { if (fs.statSync(file).size <= MAX_CHANGE_CONTENT_BYTES) return }
+  catch (error) { if ((error as NodeJS.ErrnoException).code === 'ENOENT') return; throw error }
+  const snapshotRef = crypto.randomUUID() + '.bin'
+  try {
+    const { hash, byteLength } = await streamBytes(file, path.join(snapshotRoot(), snapshotRef), signal)
+    const snapshot: ChangeSnapshot = { oldContent: null, oldHash: hash, exists: true, truncated: true, snapshotRef }
+    const receipt: FileWriteReceipt = { path: file, expectedHash: hash, sha256: hash.slice(7), byteLength, encoding: 'uninspected' }
+    return { snapshot, receipt }
+  } catch (error) { discardSnapshot(snapshotRef); throw error }
+}
+
 /** Call while holding the canonical file lock. Read failures prevent mutation. */
-export async function readOldSnapshot(absPath: string): Promise<ChangeSnapshot> {
+export async function readOldSnapshot(absPath: string, signal?: AbortSignal): Promise<ChangeSnapshot> {
+  const large = await largeSnapshot(absPath, signal)
+  if (large) return large.snapshot
   const { content, hash } = await readFileVersion(absPath)
   if (content === null) return { oldContent: null, oldHash: hash, exists: false, truncated: false, missingParents: missingParentDirectories(absPath) }
   const text = content.byteLength > MAX_CHANGE_CONTENT_BYTES ? null : decodeEditableText(absPath, content)
@@ -123,25 +138,32 @@ export async function commitWriteChange(
 
 /** Facts are returned separately and are never added to the durable change model. */
 export async function commitWriteChangeWithReceipt(
-  ctx: AgentContext, displayPath: string, absPath: string, snapshot: ChangeSnapshot,
+  ctx: AgentContext, displayPath: string, absPath: string, snapshot: ChangeSnapshot, streamCopy = false,
 ): Promise<{ change: Record<string, unknown>; receipt: FileWriteReceipt }> {
-  const result = await recordWriteChange(ctx, displayPath, absPath, snapshot, true)
+  const result = await recordWriteChange(ctx, displayPath, absPath, snapshot, true, streamCopy)
   return { change: result.change, receipt: result.receipt! }
 }
 
 async function recordWriteChange(
-  ctx: AgentContext, displayPath: string, absPath: string, snapshot: ChangeSnapshot, includeReceipt: boolean,
+  ctx: AgentContext, displayPath: string, absPath: string, snapshot: ChangeSnapshot, includeReceipt: boolean, streamCopy = false,
 ): Promise<{ change: Record<string, unknown>; receipt?: FileWriteReceipt }> {
   let receipt: FileWriteReceipt | undefined
   let afterSnapshotRef: string | undefined
   try {
     // Snapshot, hash and receipt must refer to exactly the same observed bytes.
     // A second read after awaiting SQLite could mix two external file versions.
-    const observed = await readFileVersion(absPath)
-    const after = snapshotFromBytes(absPath, observed.content)
+    const large = streamCopy ? await largeSnapshot(absPath) : undefined
+    let after: ChangeSnapshot
+    if (large) {
+      after = large.snapshot
+      receipt = large.receipt
+    } else {
+      const observed = await readFileVersion(absPath)
+      after = snapshotFromBytes(absPath, observed.content)
+      if (includeReceipt) receipt = describeFileBytes(absPath, observed,
+        observed.content === null ? null : decodeEditableText(absPath, observed.content))
+    }
     afterSnapshotRef = after.snapshotRef
-    receipt = includeReceipt ? describeFileBytes(absPath, observed,
-      observed.content === null ? null : decodeEditableText(absPath, observed.content)) : undefined
     const change = await changeStore.record(ctx.tenantId, {
       sessionId: ctx.rootSessionId ?? ctx.sessionId, path: absPath, kind: 'write',
       ...(ctx.parentSessionId && ctx.runId ? { producerChildSessionId: ctx.sessionId, producerRunId: ctx.runId } : {}),

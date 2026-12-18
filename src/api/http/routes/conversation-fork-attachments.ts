@@ -1,7 +1,8 @@
 import { constants } from 'node:fs'
 import { copyFile, lstat, mkdir, unlink } from 'node:fs/promises'
 import path from 'node:path'
-import { workspaceManager } from '../../../workspace/index.js'
+import { checkedScratch, enterScratch } from '../../../workspace/attachment-store.js'
+import { withFileLocks } from '../../../shared/file-version.js'
 
 type Session = { tenantId: string; sessionId: string }
 
@@ -28,44 +29,39 @@ export async function copyForkAttachments(
   }
   const copied = new Set<string>()
   if (!names.size) return copied
-  const sourceRoot = workspaceManager.getScratchDirectory(source)
-  const targetRoot = workspaceManager.getScratchDirectory(target)
-  const sourceBinding = workspaceManager.bindingReadGuard(source)
-  const targetBinding = workspaceManager.bindingReadGuard(target)
-  const check = (session: Session, snapshot: typeof sourceBinding.snapshot, file: string): void => {
-    workspaceManager.resolveBoundWorkspacePathForSnapshot(session, snapshot, file, { forbidSymlinkComponents: true })
-  }
-  for (const name of names) {
-    const from = path.join(sourceRoot, name)
-    const to = path.join(targetRoot, name)
-    check(source, sourceBinding.snapshot, from)
-    const stat = await lstat(from).catch((error: NodeJS.ErrnoException) => {
-      if (error.code === 'ENOENT') return undefined
-      throw error
-    })
-    // Missing historical/legacy attachments do not prevent branching. Never
-    // search another session or copy a file from the shared project as a fallback.
-    if (!stat?.isFile()) continue
-    check(target, targetBinding.snapshot, to)
-    await mkdir(path.dirname(to), { recursive: true })
-    sourceBinding.assertCurrent()
-    targetBinding.assertCurrent()
-    check(source, sourceBinding.snapshot, from)
-    check(target, targetBinding.snapshot, to)
-    await copyFile(from, to, constants.COPYFILE_EXCL)
-    written.push(to)
-    copied.add(name)
-    sourceBinding.assertCurrent()
-    targetBinding.assertCurrent()
-  }
+  const release = enterScratch([source, target])
+  try {
+    for (const name of names) {
+      const from = await checkedScratch(source, name, true)
+      const to = await checkedScratch(target, name, true)
+      await withFileLocks([from, to], async () => {
+        await checkedScratch(source, name)
+        // Missing legacy files do not prevent branching. Never read the project.
+        const stat = await lstat(from).catch((error: NodeJS.ErrnoException) => {
+          if (error.code !== 'ENOENT') throw error
+        })
+        if (!stat?.isFile()) return
+        await checkedScratch(target, name)
+        await mkdir(path.dirname(to), { recursive: true, mode: 0o700 })
+        await checkedScratch(source, name)
+        await checkedScratch(target, name)
+        await copyFile(from, to, constants.COPYFILE_EXCL)
+        written.push(to)
+        copied.add(name)
+      })
+    }
+  } finally { release() }
   return copied
 }
 
 export async function rollbackForkAttachments(target: Session, written: readonly string[]): Promise<void> {
   for (const file of written) {
     try {
-      workspaceManager.resolveBoundWorkspacePathForSnapshot(target, workspaceManager.getBindingSnapshot(target), file, { forbidSymlinkComponents: true })
-      await unlink(file)
+      const release = enterScratch([target])
+      try {
+        const name = path.relative(await checkedScratch(target), file).split(path.sep).join('/')
+        await withFileLocks([file], async () => unlink(await checkedScratch(target, name)))
+      } finally { release() }
     } catch { /* best effort; never delete pre-existing files or follow links */ }
   }
 }

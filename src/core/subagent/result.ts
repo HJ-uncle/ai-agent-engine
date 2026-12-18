@@ -1,5 +1,6 @@
 import { createHash } from 'node:crypto'
 import { SUBAGENT_PAYLOAD_MAX_BYTES, type SubagentPayloadReference } from './payload-files.js'
+import type { RunError, RunStatus, SubagentToolCall } from './types.js'
 
 export const SUBAGENT_RESULT_SUMMARY_BYTES = 8192
 export const SUBAGENT_RESULT_PAGE_BYTES = 64 * 1024
@@ -13,6 +14,32 @@ export interface SubagentResultMetadata {
   resultTruncated: boolean
   resultKind: 'final' | 'partial'
 }
+export interface SubagentResultSummaryArtifact {
+  path: string
+  tool: string
+  kind: 'write' | 'edit' | 'delete' | 'artifact'
+}
+
+export interface SubagentResultSummaryVerification {
+  command: string
+  status: 'succeeded' | 'failed' | 'cancelled'
+  exitCode?: number | null
+}
+
+/** Fact-only structured summary derived strictly from machine state and tool receipts (never free-text). */
+export interface SubagentResultSummary {
+  version: 1
+  status: RunStatus
+  stopReason?: string
+  resultRef: string
+  resultHash: string
+  totalBytes: number
+  truncated: boolean
+  artifacts?: SubagentResultSummaryArtifact[]
+  verification?: SubagentResultSummaryVerification[]
+  unresolvedItems?: string[]
+}
+
 export interface SubagentResultPage {
   runId: string
   resultRef: string
@@ -23,6 +50,7 @@ export interface SubagentResultPage {
   totalBytes: number
   hasMore: boolean
   nextOffset?: number
+  summary?: SubagentResultSummary
   text: string
 }
 
@@ -65,21 +93,131 @@ export function resultStorageReference(tenantId: string, metadata: SubagentResul
     tenantHash: createHash('sha256').update(tenantId).digest('hex'), hash: metadata.resultHash, bytes: metadata.resultBytes }
 }
 
+function extractArtifactPaths(toolName: string, args: unknown): SubagentResultSummaryArtifact[] {
+  if (!args || typeof args !== 'object' || Array.isArray(args)) return []
+  const record = args as Record<string, unknown>
+  const kind: SubagentResultSummaryArtifact['kind'] | null =
+    toolName === 'write_file' || toolName === 'office_document' ? 'write'
+      : toolName === 'edit_file' ? 'edit'
+        : toolName === 'delete_file' ? 'delete'
+          : toolName === 'report_artifacts' ? 'artifact'
+            : null
+  if (!kind) return []
+  const paths: string[] = []
+  if (typeof record.path === 'string' && record.path.trim()) paths.push(record.path.trim())
+  if (Array.isArray(record.files)) {
+    for (const item of record.files) {
+      if (item && typeof item === 'object' && !Array.isArray(item) && typeof (item as Record<string, unknown>).path === 'string') {
+        const value = ((item as Record<string, unknown>).path as string).trim()
+        if (value) paths.push(value)
+      }
+    }
+  }
+  if (Array.isArray(record.artifacts)) {
+    for (const item of record.artifacts) {
+      if (item && typeof item === 'object' && !Array.isArray(item) && typeof (item as Record<string, unknown>).path === 'string') {
+        const value = ((item as Record<string, unknown>).path as string).trim()
+        if (value) paths.push(value)
+      }
+    }
+  }
+  return paths.map(filePath => ({ path: filePath, tool: toolName, kind }))
+}
+
+function parseCommandExitCode(output: string | undefined): number | null | undefined {
+  if (!output) return undefined
+  try {
+    const parsed = JSON.parse(output) as Record<string, unknown>
+    if (parsed && typeof parsed === 'object' && parsed.type === 'command_result') {
+      if (typeof parsed.exitCode === 'number' && Number.isInteger(parsed.exitCode)) return parsed.exitCode
+      if (parsed.exitCode === null) return null
+    }
+  } catch { /* non-JSON or truncated preview; never guess from free text */ }
+  return undefined
+}
+
+export function buildResultSummary(input: {
+  status: RunStatus
+  stopReason?: string
+  error?: RunError
+  waitingFor?: 'root'
+  metadata: SubagentResultMetadata
+  toolCalls?: readonly Pick<SubagentToolCall, 'name' | 'status' | 'args' | 'output' | 'error'>[]
+}): SubagentResultSummary {
+  const artifacts: SubagentResultSummaryArtifact[] = []
+  const seenArtifacts = new Set<string>()
+  const verification: SubagentResultSummaryVerification[] = []
+  const unresolved: string[] = []
+  const seenUnresolved = new Set<string>()
+  const addUnresolved = (item: string) => {
+    if (!seenUnresolved.has(item) && unresolved.length < 8) { seenUnresolved.add(item); unresolved.push(item) }
+  }
+
+  if (input.status === 'failed' || input.status === 'cancelled' || input.status === 'blocked' || input.status === 'interrupted') {
+    const detail = input.error?.code ?? input.stopReason
+    addUnresolved(detail ? `${input.status}:${detail}` : input.status)
+  }
+  if (input.waitingFor) addUnresolved(`waiting_for:${input.waitingFor}`)
+
+  for (const call of input.toolCalls ?? []) {
+    if (call.status === 'succeeded') {
+      for (const item of extractArtifactPaths(call.name, call.args)) {
+        const key = `${item.kind}:${item.path}`
+        if (!seenArtifacts.has(key) && artifacts.length < 16) { seenArtifacts.add(key); artifacts.push(item) }
+      }
+    }
+    if (call.name === 'execute_cmd' && call.status !== 'running' && verification.length < 8) {
+      const argsObj = call.args && typeof call.args === 'object' && !Array.isArray(call.args) ? call.args as Record<string, unknown> : null
+      const cmd = typeof argsObj?.command === 'string' && argsObj.command.trim() ? argsObj.command.trim() : null
+      if (cmd) {
+        const argv = Array.isArray(argsObj?.args) ? (argsObj!.args as unknown[]).filter((v): v is string => typeof v === 'string').slice(0, 4) : []
+        const label = [cmd, ...argv].join(' ').slice(0, 120)
+        const exitCode = parseCommandExitCode(call.output)
+        verification.push({ command: label, status: call.status, ...(exitCode !== undefined ? { exitCode } : {}) })
+      }
+    }
+    if (call.status === 'failed') {
+      addUnresolved(call.error?.code ? `tool_failed:${call.name}:${call.error.code}` : `tool_failed:${call.name}`)
+    }
+  }
+
+  return {
+    version: 1,
+    status: input.status,
+    ...(input.stopReason ? { stopReason: input.stopReason } : {}),
+    resultRef: input.metadata.resultRef,
+    resultHash: input.metadata.resultHash,
+    totalBytes: input.metadata.resultBytes,
+    truncated: input.metadata.resultTruncated,
+    ...(artifacts.length ? { artifacts } : {}),
+    ...(verification.length ? { verification } : {}),
+    ...(unresolved.length ? { unresolvedItems: unresolved } : {}),
+  }
+}
+
 /** Keep the complete JSON receipt below ReAct's per-tool cap, including escaped control characters. */
 export function fitResultPage(page: SubagentResultPage, maxChars: number): SubagentResultPage {
   if (JSON.stringify(page).length <= maxChars) return page
-  const withText = (text: string): SubagentResultPage => {
-    const next = page.offset + Buffer.byteLength(text), { nextOffset: _old, text: _text, ...header } = page
-    return { ...header, hasMore: next < page.totalBytes, ...(next < page.totalBytes ? { nextOffset: next } : {}), text }
+  let source = page
+  const makeWithText = (base: SubagentResultPage) => (text: string): SubagentResultPage => {
+    const next = base.offset + Buffer.byteLength(text), { nextOffset: _old, text: _text, ...header } = base
+    return { ...header, hasMore: next < base.totalBytes, ...(next < base.totalBytes ? { nextOffset: next } : {}), text }
+  }
+  let withText = makeWithText(source)
+  if (source.summary && JSON.stringify(withText('')).length + 8 > maxChars) {
+    const { summary: _omitted, ...withoutSummary } = source
+    source = withoutSummary
+    withText = makeWithText(source)
+    if (JSON.stringify(source).length <= maxChars) return source
   }
   if (JSON.stringify(withText('')).length + 8 > maxChars) throw new RangeError('Tool output allowance is too small for a result page receipt')
-  let low = 0, high = Buffer.byteLength(page.text)
+  let low = 0, high = Buffer.byteLength(source.text)
   while (low < high) {
     const mid = Math.ceil((low + high) / 2)
-    if (JSON.stringify(withText(utf8Prefix(page.text, mid))).length <= maxChars) low = mid
+    if (JSON.stringify(withText(utf8Prefix(source.text, mid))).length <= maxChars) low = mid
     else high = mid - 1
   }
-  const fitted = withText(utf8Prefix(page.text, low))
-  if (page.text && !fitted.text) throw new RangeError('Tool output allowance cannot carry a UTF-8 result character')
+  const fitted = withText(utf8Prefix(source.text, low))
+  if (source.text && !fitted.text) throw new RangeError('Tool output allowance cannot carry a UTF-8 result character')
   return fitted
 }
