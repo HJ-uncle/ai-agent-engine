@@ -10,7 +10,7 @@ import OpenAI from 'openai'
 import type { Headers as SdkHeaders } from 'openai/core'
 import { inspectionBody, inspectionPayload } from './data-inspection.js'
 import { preserveProviderStreamErrors } from './anthropic-stream-error.js'
-import { mergeThoughtSignature, readThoughtSignature, SKIP_THOUGHT_SIGNATURE, thoughtSignatureRoute, toolThoughtSignature } from './thought-signature.js'
+import { mergeThoughtSignature, readMessageThoughtSignature, readThoughtSignature, SKIP_THOUGHT_SIGNATURE, thoughtSignatureRoute, toolThoughtSignature } from './thought-signature.js'
 import { applyChatExtraParams } from '../model-capabilities/overrides.js'
 
 // OpenAI SDK 4 discards a top-level JSON error code unless it is nested under `error`.
@@ -583,6 +583,13 @@ function messagesToOpenAI(
     if (preserveThoughtSignatures && msg.role === 'assistant' && msg.toolCall && toolThoughtSignature(msg)) signedCallIds.add(msg.toolCall.id)
   }
   const pendingSignedCalls: Message[] = []
+  // The gateway signs once per turn, so a signature identifies the assistant message
+  // it belongs to. A call carrying a different signature is a later iteration: appending
+  // it to the buffered message would grow an already-sent prefix and void its cache.
+  const pendingSignature = (): string | undefined => {
+    const first = pendingSignedCalls.find(msg => msg.role === 'assistant' && msg.toolCall)
+    return first ? toolThoughtSignature(first) : undefined
+  }
   const emitToolResult = (msg: Message): void => {
     const previous = result.length
     convertMessage({ ...msg, role: 'tool' })
@@ -609,9 +616,7 @@ function messagesToOpenAI(
       else result.push({ role: 'user', content: (msg as Message).content } as OpenAI.Chat.ChatCompletionMessageParam)
     }
     pendingSignedCalls.length = 0
-    pendingSignedHasResults = false
   }
-  let pendingSignedHasResults = false
   const convertMessage = (msg: Message): void => {
     if (msg.role === 'tool') {
       const tcId = msg.toolCallId ?? ''
@@ -683,10 +688,18 @@ function messagesToOpenAI(
       }
       return
     }
-    if (pendingSignedHasResults) flushSignedCalls()
     if (preserveThoughtSignatures && (signedCallIds.has(msg.toolCall?.id ?? '')
-      || (pendingSignedCalls.length > 0 && msg.role === 'assistant' && msg.toolCall && !pendingSignedHasResults))) {
+      || (pendingSignedCalls.length > 0 && msg.role === 'assistant' && msg.toolCall))) {
       if (msg.role === 'assistant' && msg.toolCall && validToolResultIds.has(msg.toolCall.id)) {
+        const current = pendingSignature()
+        const incoming = toolThoughtSignature(msg)
+        // An unsigned sibling belongs to the batch already buffered; only two
+        // differing signatures prove the call came from a later iteration.
+        if (!current || !incoming || current === incoming) {
+          pendingSignedCalls.push(msg)
+          return
+        }
+        flushSignedCalls()
         pendingSignedCalls.push(msg)
         return
       }
@@ -730,10 +743,18 @@ function messagesToOpenAI(
       })
       return
     }
-    if (pendingSignedHasResults) flushSignedCalls()
     if (preserveThoughtSignatures && (signedCallIds.has(msg.toolCall?.id ?? '')
-      || (pendingSignedCalls.length > 0 && msg.role === 'assistant' && msg.toolCall && !pendingSignedHasResults))) {
+      || (pendingSignedCalls.length > 0 && msg.role === 'assistant' && msg.toolCall))) {
       if (msg.role === 'assistant' && msg.toolCall && validToolResultIds.has(msg.toolCall.id)) {
+        const current = pendingSignature()
+        const incoming = toolThoughtSignature(msg)
+        // An unsigned sibling belongs to the batch already buffered; only two
+        // differing signatures prove the call came from a later iteration.
+        if (!current || !incoming || current === incoming) {
+          pendingSignedCalls.push(msg)
+          return
+        }
+        flushSignedCalls()
         pendingSignedCalls.push(msg)
         return
       }
@@ -761,7 +782,7 @@ function messagesToOpenAI(
     }
   }
   for (const msg of messages) {
-    if (preserveThoughtSignatures && msg.role === 'tool' && pendingSignedCalls.length && !pendingSignedHasResults) {
+    if (preserveThoughtSignatures && msg.role === 'tool' && pendingSignedCalls.length) {
       emitToolResult(msg)
       continue
     }
@@ -1102,12 +1123,16 @@ export class OpenAIAdapter implements LLMAdapter {
     const message = choice.message
 
     // Primary: structured tool_calls from API
-    let toolCalls = message.tool_calls?.map((tc) => ({
-      id: tc.id,
-      name: tc.function.name,
-      args: JSON.parse(repairJson(tc.function.arguments)) as Record<string, unknown>,
-      ...(readThoughtSignature(tc) ? { thoughtSignature: readThoughtSignature(tc) } : {}),
-    }))
+    const messageSignature = preserveThoughtSignatures ? readMessageThoughtSignature(message) : undefined
+    let toolCalls = message.tool_calls?.map((tc) => {
+      const signature = readThoughtSignature(tc) ?? messageSignature
+      return {
+        id: tc.id,
+        name: tc.function.name,
+        args: JSON.parse(repairJson(tc.function.arguments)) as Record<string, unknown>,
+        ...(signature ? { thoughtSignature: signature } : {}),
+      }
+    })
 
     // Fallback: Qwen/vLLM may embed tool calls as <tool_call> XML in content
     const normalizedText = splitThinkingTagPrefix(message.content ?? '')
@@ -1230,6 +1255,14 @@ export class OpenAIAdapter implements LLMAdapter {
     let manualModel: string | undefined = undefined
     let streamFinishReason: LLMStreamChunk['finishReason']
     const thinkingTags = new ThinkingTagNormalizer()
+    // AIGW delivers the turn's signature once on the delta, possibly before or after
+    // the tool_call chunks. Keep it so every call in this turn replays the real value.
+    let turnThoughtSignature: string | undefined
+    // Calls announced before the signature arrived must be corrected in the same turn,
+    // otherwise history stores them unsigned and the next request reshapes that message.
+    const signatureBackfill = new Map<number, string>()
+    const announcedToolIndices = new Set<number>()
+    const signedToolIndices = new Set<number>()
 
     // Retry/fallback is centralized in wrappers, with a single delivery boundary.
     const stream = await streamWithParamFallback(
@@ -1258,6 +1291,21 @@ export class OpenAIAdapter implements LLMAdapter {
         const delta = chunk.choices?.[0]?.delta
         if (!delta) continue
 
+        if (preserveThoughtSignatures) {
+          const signature = readMessageThoughtSignature(delta)
+          if (signature && !turnThoughtSignature) {
+            turnThoughtSignature = signature
+            for (const index of announcedToolIndices) {
+              if (!signedToolIndices.has(index)) signatureBackfill.set(index, signature)
+            }
+          }
+          for (const tc of delta.tool_calls ?? []) {
+            const index = (tc as { index?: number }).index ?? 0
+            announcedToolIndices.add(index)
+            if (readThoughtSignature(tc) ?? turnThoughtSignature) signedToolIndices.add(index)
+          }
+        }
+
         // 尝试多字段提取推理内容（兼容 reasoning_content / thought / reasoning）
         const rContent = (options?.responseThinkingField ? (delta as any)[options.responseThinkingField] : null) ||
           (delta as any).reasoning_content ||
@@ -1266,23 +1314,28 @@ export class OpenAIAdapter implements LLMAdapter {
         const text = thinkingTags.push(typeof delta.content === 'string' ? delta.content : '')
         const reasoningContent = (typeof rContent === 'string' ? rContent : '') + (text.reasoningContent ?? '') || undefined
 
-        if (text.content || reasoningContent || delta.tool_calls) {
+        const backfilledCalls = signatureBackfill.size
+          ? [...signatureBackfill].map(([index, thoughtSignature]) => ({ index, thoughtSignature }))
+          : undefined
+        if (backfilledCalls) signatureBackfill.clear()
+
+        if (text.content || reasoningContent || delta.tool_calls || backfilledCalls) {
           yield {
             content: text.content,
             reasoningContent,
-            toolCalls: preserveThoughtSignatures && delta.tool_calls ? delta.tool_calls.map((tc: any) => ({
+            toolCalls: backfilledCalls ?? (preserveThoughtSignatures && delta.tool_calls ? delta.tool_calls.map((tc: any) => ({
               id: tc.id,
               // 某些第三方 GPT 兼容 API 返回不完整 chunk，tc.function 可能是 undefined
               name: tc.function?.name,
               args: tc.function?.arguments, // string delta（流式增量字符串）
               index: tc.index ?? 0,
-              thoughtSignature: readThoughtSignature(tc),
+              thoughtSignature: readThoughtSignature(tc) ?? turnThoughtSignature,
             })).filter((tc: any) => tc.name !== undefined || tc.id !== undefined || tc.args !== undefined || tc.thoughtSignature !== undefined) : delta.tool_calls?.map((tc: any) => ({
               id: tc.id,
               name: tc.function?.name,
               args: tc.function?.arguments,
               index: tc.index ?? 0,
-            })).filter((tc: any) => tc.name !== undefined || tc.id !== undefined || tc.args !== undefined),
+            })).filter((tc: any) => tc.name !== undefined || tc.id !== undefined || tc.args !== undefined)),
             done: false,
             model: manualModel ?? String(params.model),
           }

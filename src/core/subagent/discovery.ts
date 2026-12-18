@@ -8,7 +8,7 @@ const active = new Set<RunStatus>(['queued', 'running', 'cancelling'])
 const statuses = new Set<string>([...active, 'succeeded', 'failed', 'cancelled', 'blocked', 'interrupted'])
 export type DiscoveryScope = { tenantId: string; parentSessionId: string; rootSessionId?: string; parentConversationId?: string }
 export type DiscoveryOptions = { mode: 'active' | 'changes'; afterRevision?: number; cursor?: string; limit?: number; responseBytes?: number }
-export type DiscoveryIdentity = Pick<SubagentRun, 'tenantId' | 'runId' | 'parentSessionId' | 'rootSessionId' | 'parentConversationId' | 'parentMessageId' | 'parentToolCallId' | 'childSessionId' | 'modelId' | 'agentId' | 'agentName' | 'createdAt'>
+export type DiscoveryIdentity = Pick<SubagentRun, 'tenantId' | 'runId' | 'parentSessionId' | 'rootSessionId' | 'parentConversationId' | 'parentMessageId' | 'parentToolCallId' | 'childSessionId' | 'modelId' | 'agentId' | 'agentName' | 'planStepId' | 'createdAt'>
 export type DiscoveryRef = DiscoveryIdentity & { revision: number; createdRevision: number; runSeq: number; status: RunStatus; deleted: boolean }
 export type DiscoveryPage = {
   protocolVersion: 1; source: 'durable-lifecycle'; generation: string; scope: DiscoveryScope;
@@ -73,6 +73,7 @@ function identityOf(run: Lifecycle): DiscoveryIdentity {
   const identity: DiscoveryIdentity = { tenantId: run.tenantId, runId: run.runId, rootSessionId: run.rootSessionId,
     parentSessionId: run.parentSessionId, parentConversationId: run.parentConversationId, parentMessageId: run.parentMessageId,
     parentToolCallId: run.parentToolCallId, childSessionId: run.childSessionId, modelId: run.modelId, createdAt: run.createdAt,
+    ...(run.planStepId ? { planStepId: run.planStepId } : {}),
     ...(run.agentId === undefined ? {} : { agentId: run.agentId }), ...(run.agentName === undefined ? {} : { agentName: run.agentName }) }
   for (const key of ['tenantId', 'runId', 'rootSessionId', 'parentSessionId', 'parentConversationId', 'parentMessageId', 'parentToolCallId', 'childSessionId', 'modelId'] as const) {
     if (typeof identity[key] !== 'string' || !identity[key].length) throw new DiscoveryRecoveryError('invalid_identity', 'Incomplete discovery identity: ' + key)
@@ -85,7 +86,7 @@ const scalar = (field: string) => `coalesce(json_extract(m.record,'$.${field}'),
 const bootstrapIdentity = `json_object('tenantId',r.tenant_id,'runId',r.run_id,'parentSessionId',r.parent_session_id,
   'rootSessionId',${scalar('rootSessionId')},'parentConversationId',${scalar('parentConversationId')},
   'parentMessageId',${scalar('parentMessageId')},'parentToolCallId',r.parent_tool_call_id,'childSessionId',r.child_session_id,
-  'modelId',${scalar('modelId')},'agentId',${scalar('agentId')},'agentName',${scalar('agentName')},'createdAt',r.created_at)`
+  'planStepId',${scalar('planStepId')},'modelId',${scalar('modelId')},'agentId',${scalar('agentId')},'agentName',${scalar('agentName')},'createdAt',r.created_at)`
 
 /** One write transaction publishes the completion marker after bounded SQL-only scalar batches. */
 export async function ensureParentDiscovery(tx: Transaction, tenantId: string, parentSessionId: string): Promise<void> {

@@ -91,11 +91,12 @@ describe('subagent_send & subagent_followup steer-queue routing', () => {
 
   it('routes child replies to the active root once, including retries after drain', async () => {
     registerSteerSession('parent-session', 'root-run-1')
+    mockStore.getRunHeader.mockResolvedValue({ childSessionId: 'child-session-1', rootSessionId: 'parent-session', planStepId: 'step-7' })
     const child = makeCtx({ sessionId: 'child-session-1', parentSessionId: 'parent-session', runId: 'child-run-1' })
     const args = { message: 'ready', requestKey: 'reply-1' }
     expect((await subagentSendTool.execute(args, child)).success).toBe(true)
     expect(drainPendingSteers('parent-session', 'root-run-1')).toMatchObject([{
-      clientMessageId: 'reply-1', source: 'subagent_send', senderParticipantId: 'child:child-session-1',
+      planStepId: 'step-7', clientMessageId: 'reply-1', source: 'subagent_send', senderParticipantId: 'child:child-session-1',
       recipientParticipantId: 'root:root-run-1',
     }])
     expect((await subagentSendTool.execute(args, child)).success).toBe(true)
@@ -111,7 +112,7 @@ describe('subagent_send & subagent_followup steer-queue routing', () => {
       parentSessionId: 'parent-session',
       rootSessionId: 'parent-session',
       status: 'running',
-      description: 'worker',
+      description: 'worker', planStepId: 'step-2',
       continuation: {},
     })
 
@@ -128,7 +129,7 @@ describe('subagent_send & subagent_followup steer-queue routing', () => {
 
     const drained = drainPendingSteers('child-session-1', 'child-run-1')
     expect(drained).toHaveLength(1)
-    expect(drained[0].source).toBe('subagent_followup')
+    expect(drained[0]).toMatchObject({ source: 'subagent_followup', planStepId: 'step-2' })
   })
 
   it('subagent_followup short-polls winding-down child until terminal and seamlessly resumes', async () => {

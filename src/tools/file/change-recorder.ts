@@ -165,7 +165,7 @@ async function recordWriteChange(
     }
     afterSnapshotRef = after.snapshotRef
     const change = await changeStore.record(ctx.tenantId, {
-      sessionId: ctx.rootSessionId ?? ctx.sessionId, path: absPath, kind: 'write',
+      sessionId: ctx.rootSessionId ?? ctx.sessionId, path: absPath, kind: 'write', toolCallId: ctx.currentToolCallId,
       ...(ctx.parentSessionId && ctx.runId ? { producerChildSessionId: ctx.sessionId, producerRunId: ctx.runId } : {}),
       turnId: ctx.turnId ?? ctx.parentConversationId ?? ctx.conversationId, runId: ctx.rootRunId,
       oldContent: snapshot.oldContent, newContent: after.oldContent,
@@ -195,7 +195,7 @@ export async function commitDeleteChange(
     const after = await readOldSnapshot(absPath)
     afterSnapshotRef = after.snapshotRef
     const change = await changeStore.record(ctx.tenantId, {
-      sessionId: ctx.rootSessionId ?? ctx.sessionId, path: absPath, kind: 'delete',
+      sessionId: ctx.rootSessionId ?? ctx.sessionId, path: absPath, kind: 'delete', toolCallId: ctx.currentToolCallId,
       ...(ctx.parentSessionId && ctx.runId ? { producerChildSessionId: ctx.sessionId, producerRunId: ctx.runId } : {}),
       turnId: ctx.turnId ?? ctx.parentConversationId ?? ctx.conversationId, runId: ctx.rootRunId,
       oldContent: snapshot.oldContent, newContent: after.oldContent,

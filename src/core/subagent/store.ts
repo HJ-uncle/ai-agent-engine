@@ -1,6 +1,7 @@
 import { createHash, randomUUID } from 'node:crypto'
 import { collectFinishedChildGovernance, removeDeletedGovernance } from '../agent-loop/governance-lifecycle.js'
 import type { Client, Transaction } from '@libsql/client'
+import { resolvePlanStep } from './plan-link.js'
 import { getDb } from '../../storage/sqlite/db.js'
 import { getSubagentPayloadFiles } from './payload-files.js'
 import { SubagentPayloadCodec } from './payload-codec.js'
@@ -46,7 +47,7 @@ const stateKeys = ['status', 'lastSeq', 'updatedAt', 'startedAt', 'finishedAt', 
 const stateOf = (run: SubagentRunHeader, includeLatestActivity = true) => Object.fromEntries(stateKeys
   .filter(key => key !== 'latestActivity' || includeLatestActivity)
   .filter(key => run[key] !== undefined).map(key => [key, run[key]]))
-const identityOf = (run: SubagentRunHeader): SubagentIdentity => ({ tenantId: run.tenantId, rootSessionId: run.rootSessionId, parentSessionId: run.parentSessionId, parentConversationId: run.parentConversationId, parentMessageId: run.parentMessageId, parentToolCallId: run.parentToolCallId, childSessionId: run.childSessionId })
+const identityOf = (run: SubagentRunHeader): SubagentIdentity => ({ tenantId: run.tenantId, rootSessionId: run.rootSessionId, parentSessionId: run.parentSessionId, parentConversationId: run.parentConversationId, parentMessageId: run.parentMessageId, parentToolCallId: run.parentToolCallId, childSessionId: run.childSessionId, ...(run.planStepId ? { planStepId: run.planStepId } : {}) })
 function pageSize(value = 64): number { if (!Number.isSafeInteger(value) || value < 1 || value > 200) throw new RangeError('Invalid subagent page size'); return value }
 function sequence(value: number): number { if (!Number.isSafeInteger(value) || value < 1) throw new RangeError('Invalid subagent watermark'); return value }
 function decodeCursor(raw: string | undefined, expected: string): Record<string, unknown> | undefined {
@@ -75,6 +76,7 @@ export interface ParentProjection {
 }
 
 export interface FollowupAdmission {
+  planStepId?: string
   payloadHash: string
   childSessionId: string
   resumeFromRunId: string
@@ -405,7 +407,8 @@ export class SubagentStore {
     if (input.continuationMode !== undefined && !['continue', 'followup'].includes(input.continuationMode)) throw new Error('SUBAGENT_RESUME_UNAVAILABLE: 无效续接方式。')
     if (!input.resumeFromRunId) {
       if (input.continuationMode) throw new Error('SUBAGENT_RESUME_UNAVAILABLE: 续接方式需要原执行。')
-      return { childSessionId: input.childSessionId ?? `subagent-${randomUUID()}`, continuation: input.continuation,
+      const planStepId = await resolvePlanStep(tx, input.tenantId, input.parentSessionId, input.planStepId)
+      return { planStepId, childSessionId: input.childSessionId ?? `subagent-${randomUUID()}`, continuation: input.continuation,
         taskTurnId: input.parentConversationId, continuationMode: undefined, anchor: undefined }
     }
     const prior = await this.readHeader(tx, input.tenantId, input.resumeFromRunId, undefined, true)
@@ -425,7 +428,8 @@ export class SubagentStore {
       anchor = parse<DelegatedInputAnchor>(rows.rows[0].anchor)
       if (anchor.contentHash !== createHash('sha256').update(prior.task).digest('hex')) throw new Error('SUBAGENT_INPUT_IDENTITY_CHANGED')
     }
-    return { childSessionId: prior.childSessionId, continuation: pluginContinuationFor(input, prior), continuationMode,
+    const planStepId = await resolvePlanStep(tx, input.tenantId, input.parentSessionId, input.planStepId, prior.planStepId)
+    return { planStepId, childSessionId: prior.childSessionId, continuation: pluginContinuationFor(input, prior), continuationMode,
       taskTurnId: continuationMode === 'continue' ? prior.taskTurnId ?? prior.parentConversationId : input.parentConversationId, anchor }
   }
 
@@ -638,6 +642,7 @@ export class SubagentStore {
       const existing = await tx.execute({ sql: 'SELECT run_id FROM subagent_runs WHERE tenant_id=? AND parent_session_id=? AND parent_tool_call_id=?', args: [input.tenantId, input.parentSessionId, input.parentToolCallId] })
       if (existing.rows[0]) {
         const header = (await this.readHeader(tx, input.tenantId, String(existing.rows[0].run_id), undefined, true))!
+        if (input.planStepId !== undefined && header.planStepId !== input.planStepId) throw new Error('Subagent planStepId conflict')
         await admit?.(tx, header, { created: false })
         const view = await this.viewAt(tx, header)
         // Idempotent creation publishes a checkpoint if the caller reattaches
@@ -646,8 +651,8 @@ export class SubagentStore {
         return { header, view, event }
       }
       const now = Date.now()
-      const { childSessionId, continuation, continuationMode, taskTurnId, anchor } = await this.resumedTask(tx, input)
-      const header: SubagentRunHeader = { ...input, continuation, continuationMode, taskTurnId, agentId: continuation?.agent?.id ?? input.agentId, agentName: continuation?.agent?.name ?? input.agentName,
+      const { childSessionId, continuation, continuationMode, taskTurnId, anchor, planStepId } = await this.resumedTask(tx, input)
+      const header: SubagentRunHeader = { ...input, ...(planStepId ? { planStepId } : {}), continuation, continuationMode, taskTurnId, agentId: continuation?.agent?.id ?? input.agentId, agentName: continuation?.agent?.name ?? input.agentName,
         schemaVersion: 1, runId: input.runId ?? randomUUID(), childSessionId, status: 'queued', lastSeq: 1, createdAt: now, updatedAt: now, usage: {}, transcriptRef: `session:${childSessionId}`,
         toolCount: 0, activeToolCount: 0, nonPlanToolCount: 0 }
       const record = Object.fromEntries(Object.entries(header).filter(([key]) => !stateKeys.includes(key as typeof stateKeys[number]) && key !== 'toolCount' && key !== 'activeToolCount' && key !== 'nonPlanToolCount'))
@@ -809,12 +814,13 @@ export class SubagentStore {
       if (existing.rows[0]) {
         const data = parse<SubagentRun | { schemaVersion: 2; runId: string }>(existing.rows[0].snapshot)
         const run = data.schemaVersion === 1 ? data : await this.canonicalAt((await this.readHeader(tx, input.tenantId, data.runId, undefined, true))!, tx)
+        if (input.planStepId !== undefined && run.planStepId !== input.planStepId) throw new Error('Subagent planStepId conflict')
         return { schemaVersion: 1, kind: 'created', runId: run.runId, seq: run.lastSeq, snapshot: run }
       }
       const now = Date.now()
-      const { childSessionId, continuation, continuationMode, taskTurnId, anchor } = await this.resumedTask(tx, input)
+      const { childSessionId, continuation, continuationMode, taskTurnId, anchor, planStepId } = await this.resumedTask(tx, input)
       const run: SubagentRun = {
-        ...input, continuation, continuationMode, taskTurnId,
+        ...input, ...(planStepId ? { planStepId } : {}), continuation, continuationMode, taskTurnId,
         agentId: continuation?.agent?.id ?? input.agentId,
         agentName: continuation?.agent?.name ?? input.agentName,
         schemaVersion: 1, runId: input.runId ?? randomUUID(), childSessionId,

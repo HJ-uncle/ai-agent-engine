@@ -219,12 +219,12 @@ export async function createCommandChangeObserver(ctx: AgentContext, root: strin
           oldSnapshot = snapshotFromBytes(canonical, oldContent)
           newSnapshot = snapshotFromBytes(canonical, content)
           const change = await store.record(tenantId, { sessionId, ...producer,
-            turnId: job.turnId, runId: job.runId, path: canonical, kind: content === null ? 'delete' : 'write',
+            turnId: job.turnId, runId: job.runId, toolCallId: job.toolCallId, path: canonical, kind: content === null ? 'delete' : 'write',
             oldContent: oldSnapshot.oldContent, newContent: newSnapshot.oldContent, oldHash: oldSnapshot.oldHash, newHash: newSnapshot.oldHash,
             oldSnapshotRef: oldSnapshot.snapshotRef, newSnapshotRef: newSnapshot.snapshotRef, truncated: oldSnapshot.truncated || newSnapshot.truncated,
             source: 'command-observation', commandJobId: job.jobId, requiresExplicitRevert: true })
           recorded = true
-          changes.push(receipt(change, canonicalRoot, job.toolCallId))
+          changes.push(receipt(change, canonicalRoot))
         })
       } catch { skip(candidate.path, 'recording-failed') }
       finally {
@@ -254,10 +254,10 @@ export async function createCommandChangeObserver(ctx: AgentContext, root: strin
   return { initial: tracking('observing'), finish: () => finished ??= finish(), dispose: () => before.files.clear() }
 }
 
-function receipt(change: FileChange, root: string, toolCallId?: string): Record<string, unknown> {
+function receipt(change: FileChange, root: string): Record<string, unknown> {
   return { id: change.id, seq: change.seq, sessionId: change.sessionId, path: change.path, displayPath: path.relative(root, change.path),
     kind: change.kind, oldHash: change.oldHash, newHash: change.newHash, status: change.status, truncated: change.truncated,
-    createdAt: change.createdAt, turnId: change.turnId, runId: change.runId, toolCallId,
+    createdAt: change.createdAt, turnId: change.turnId, runId: change.runId, toolCallId: change.toolCallId,
     ...(change.producerChildSessionId && change.producerRunId ? { producerChildSessionId: change.producerChildSessionId, producerRunId: change.producerRunId } : {}),
     source: change.source, commandJobId: change.commandJobId, requiresExplicitRevert: true, isNew: change.oldHash === 'missing' }
 }

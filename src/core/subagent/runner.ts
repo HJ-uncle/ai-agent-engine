@@ -20,6 +20,7 @@ interface ActiveRun {
 export interface SubagentStart {
   readonly runId: string
   readonly childSessionId: string
+  readonly planStepId?: string
   readonly admittedSeq: number
   /** The runner and canonical root retain this executor plus projection join. */
   readonly completion: Promise<SubagentRunView>
@@ -32,6 +33,7 @@ export type OwnedSubagentState = { runId: string; state: 'running' }
   | { runId: string; state: 'joined'; run: SubagentRunView }
   | { runId: string; state: 'failed'; error: unknown }
 export interface OwnedSubagentSummary {
+  planStepId?: string
   runId: string
   childSessionId: string
   description: string
@@ -152,7 +154,7 @@ export class SubagentRunner {
       this.completions.set(key, completion)
       void completion.finally(() => { if (this.completions.get(key) === completion) this.completions.delete(key) }).catch(() => undefined)
     }
-    const start = Object.freeze({ runId: snapshot.runId, childSessionId: snapshot.childSessionId, admittedSeq: snapshot.lastSeq, completion })
+    const start = Object.freeze({ runId: snapshot.runId, childSessionId: snapshot.childSessionId, ...(snapshot.planStepId ? { planStepId: snapshot.planStepId } : {}), admittedSeq: snapshot.lastSeq, completion })
     if (parent.executionOwner) {
       let runs = ownedCompletions.get(parent.executionOwner)
       if (!runs) { runs = new Map(); ownedCompletions.set(parent.executionOwner, runs) }
@@ -198,6 +200,7 @@ export class SubagentRunner {
         return {
           runId: entry.start.runId,
           childSessionId: entry.start.childSessionId,
+          ...(entry.start.planStepId ? { planStepId: entry.start.planStepId } : {}),
           description: entry.description,
           state: 'completed' as const,
           status: entry.observation.run.status,
@@ -208,6 +211,7 @@ export class SubagentRunner {
         return {
           runId: entry.start.runId,
           childSessionId: entry.start.childSessionId,
+          ...(entry.start.planStepId ? { planStepId: entry.start.planStepId } : {}),
           description: entry.description,
           state: 'failed' as const,
         }
@@ -215,6 +219,7 @@ export class SubagentRunner {
       return {
         runId: entry.start.runId,
         childSessionId: entry.start.childSessionId,
+        ...(entry.start.planStepId ? { planStepId: entry.start.planStepId } : {}),
         description: entry.description,
         state: 'running' as const,
       }

@@ -8,6 +8,7 @@ import { createConversationHistory } from '../../storage/conversation/factory.js
 import { resolveModelConfig, createAdapterFromResolved } from '../../core/llm-adapter/resolve-model.js'
 import { normalizeReasoningEffort } from '../../core/model-capabilities/overrides.js'
 import { getSubagentRunner } from '../../core/subagent/runner.js'
+import { resolvePlanStep } from '../../core/subagent/plan-link.js'
 import { hasSubagentTaskContent } from '../../core/subagent/task-content.js'
 import { isTerminalRun, outcomeText, type SubagentContinuationProfile } from '../../core/subagent/types.js'
 import { SQLiteAgentStore } from '../../storage/agent/index.js'
@@ -236,6 +237,7 @@ export const subagentTool: Tool = {
       task: { type: 'string', description: '新任务或真实补充；写清完整路径、目标、范围、文件分工、只读或写入约束与验收。仅继续 resumeRunId 的原任务时省略，保留原上下文且不新增委托消息。' },
       builtinRole: { type: 'string', enum: [...BUILTIN_AGENT_ROLES], description: 'research=严格只读调研；executor=实际执行与产物制作；general=综合任务。与 agentId、旧 role 参数互斥；同模板可多次创建独立实例。' },
       agentId: { type: 'string', description: '自定义 Agent 的精确 ID；仅使用用户明确选择或当前已注册发现工具返回的 ID。agent_list/agent_get 只在部分模式提供；未获得真实 ID 时省略，不猜测。继承该 Agent 的模型、系统提示及资源绑定。' },
+      planStepId: { type: 'string', minLength: 1, maxLength: 128, description: '关联父会话已有计划项的完整 ID；续接省略沿用仍有效的原关联。' },
       resumeRunId: { type: 'string', description: '继续子代理最新终态 runId；省略 task 为原任务无缝继续，提供 task 为真实追加任务。复用 childSession，不能并发、从旧执行分叉或改变权限；中断后先核对最后动作。' },
       description: { type: 'string', description: '新任务必填的简短标题：与task同时生成，使用用户语言概括具体目标，不超过50字符，例如“Mod 扩展与权限调研”。不包含路径、“只读”、文件分工、执行步骤或验收要求，不复制task开头；完整信息留在task。' },
       systemPrompt: { type: 'string' },
@@ -277,6 +279,9 @@ export async function executeSubagent(rawArgs: unknown, ctx: AgentContext, optio
     if (args.role !== undefined && !ROLE_VALUES.includes(args.role as SubagentRole)) return { success: false, output: `subagent: 未知 role '${String(args.role)}'，可选值为 ${ROLE_VALUES.join(' / ')}` }
     if (args.access !== undefined && args.access !== 'read-only' && args.access !== 'inherit') return { success: false, output: 'subagent: access 必须为 read-only 或 inherit。' }
     const runner = getSubagentRunner()
+    let planStepId: string | undefined
+    try { planStepId = await resolvePlanStep(runner.store.db, ctx.tenantId, ctx.sessionId, args.planStepId) }
+    catch (error) { return { success: false, output: error instanceof Error ? error.message : String(error) } }
     const resumeRunId = typeof args.resumeRunId === 'string' ? args.resumeRunId.trim() : undefined
     if (args.resumeRunId !== undefined && !resumeRunId) return { success: false, output: 'subagent: resumeRunId 必须是非空字符串。' }
     const prior = resumeRunId ? await runner.store.getRunHeader(ctx.tenantId, resumeRunId, true) : null
@@ -425,6 +430,7 @@ export async function executeSubagent(rawArgs: unknown, ctx: AgentContext, optio
       parentConversationId: ctx.conversationId ?? '',
       parentMessageId: ctx.currentMessageId ?? '',
       parentToolCallId: ctx.currentToolCallId ?? `direct-${randomUUID()}`,
+      ...(planStepId ? { planStepId } : {}),
       resumeFromRunId: resumeRunId, continuation,
       ...(prior ? { continuationMode: continueTask ? 'continue' as const : 'followup' as const } : {}),
       agentId: continuation.agent?.id, agentName: continuation.agent?.name,
@@ -573,7 +579,7 @@ export async function executeSubagent(rawArgs: unknown, ctx: AgentContext, optio
     if ('completion' in result) {
       if (taskKey) await bindTaskKey(ctx, taskKey, result.runId)
       const admission = { state: 'admitted', runId: result.runId, childSessionId: result.childSessionId, admittedSeq: result.admittedSeq,
-        ...(taskKey ? { taskKey } : {}) }
+        ...(result.planStepId ? { planStepId: result.planStepId } : {}), ...(taskKey ? { taskKey } : {}) }
       return { success: true, output: JSON.stringify(admission), metadata: { subagentAdmission: admission } }
     }
     return { success: result.status === 'succeeded', output: outcomeText(result), durationMs: result.durationMs, metadata: { subagent: result } }

@@ -34,6 +34,7 @@ async function seed(sessionId:string,step='核对真实结果'):Promise<TaskPlan
 }
 beforeAll(async()=>{
   fixtureDir=fs.mkdtempSync(path.join(os.tmpdir(),'aether-plan-recovery-'))
+  vi.stubEnv('AETHER_SQLITE_SCHEMA','full');vi.stubEnv('AETHER_SQLITE_MODE',undefined)
   vi.stubEnv('DATA_DIR',path.join(fixtureDir,'agent.db'));closeDb()
   clients.push(getDb() as LocalSqliteProcessClient);await initDb()
 })
@@ -140,7 +141,8 @@ async function settleRejectedPlan(ctx:AgentContext, before:TaskPlan) {
 
 describe('plan recovery envelope through actual ReAct settlement budgets',()=>{
   it.each([
-    {profile:'general' as const,generalBase:undefined,codeLimit:undefined,expectedLimit:8_000,snapshot:'too_large'},
+    {profile:'general' as const,generalBase:undefined,codeLimit:undefined,expectedLimit:24_000,snapshot:'available'},
+    {profile:'general' as const,generalBase:'4000',codeLimit:undefined,expectedLimit:8_000,snapshot:'too_large'},
     {profile:'general' as const,generalBase:'512',codeLimit:undefined,expectedLimit:1_024,snapshot:'too_large'},
     {profile:'general' as const,generalBase:'128',codeLimit:undefined,expectedLimit:256,snapshot:'too_large'},
     {profile:'code' as const,generalBase:undefined,codeLimit:undefined,expectedLimit:65_536,snapshot:'available'},
@@ -171,6 +173,7 @@ describe('plan recovery envelope through actual ReAct settlement budgets',()=>{
     expect(output.indexOf('"recovery"')).toBeLessThan(output.indexOf('"savedPlan"'))
   })
   it.each([false,true])('suggests todo_list only when it belongs to the actual provided catalog: %s',async enabled=>{
+    vi.stubEnv('TOOL_OUTPUT_MAX_CHARS','4000')
     const ctx=context('catalog-'+randomUUID());ctx.toolProfile='general'
     if(enabled){const tool=todoTools.find(t=>t.name==='todo_list');if(!tool)throw new Error('Missing builtin todo_list');ctx.tools.register(tool)}
     const own=await store.updatePlan(tenantId,ctx.sessionId,{plan:Array.from({length:60},(_,i)=>({step:`步骤${i} `+'细节'.repeat(95),status:'in_progress'}))})

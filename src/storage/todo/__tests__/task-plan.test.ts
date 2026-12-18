@@ -269,3 +269,40 @@ describe('plan entry and legacy compatibility', () => {
     expect(await store.list(tenant, session)).toEqual([])
   })
 })
+
+describe('two-level goal snapshots', () => {
+  const goal = { kind: 'goal', step: '附件独立存储', status: 'in_progress', progressText: ' 核对兼容路径 ' }
+  const child = { kind: 'step', step: '支持自动等待', status: 'completed', resultText: '按一次即可发送', parentIndex: 1 }
+  it('resolves forward references once, survives reopening and preserves fields through legacy updates', async () => {
+    const saved = await store.updatePlan(tenant, session, { plan: [child, goal, steps[0]] })
+    const [first, parent] = saved.plan
+    expect(first).toMatchObject({ parentId: parent!.id, kind: 'step', resultText: child.resultText })
+    expect(first).not.toHaveProperty('parentIndex')
+    expect(parent!.progressText).toBe('核对兼容路径')
+    await closeDb()
+    connect()
+    await initDb()
+    expect(await store.getPlan(tenant, session)).toEqual(saved)
+    expect((await store.list(tenant, session))[0]).toMatchObject({ parentId: parent!.id, status: 'done', resultText: child.resultText })
+    const flat = saved.plan.map(({ id, step, status }) => ({ id, step, status }))
+    expect(await store.updatePlan(tenant, session, { plan: flat })).toEqual(saved)
+    const updated = await store.updatePlan(tenant, session, { plan: [{ ...flat[1], progressText: null }, { ...flat[0], resultText: null }] })
+    expect(updated.revision).toBe(saved.revision + 1)
+    expect(updated.plan[0]).not.toHaveProperty('progressText')
+    expect(updated.plan[1]).not.toHaveProperty('resultText')
+    expect(updated.plan[1]!.parentId).toBe(parent!.id)
+    expect(await store.getPlan(tenant, session)).toEqual(updated)
+  })
+  it('rejects dangling, nested, ambiguous and cross-session references atomically', async () => {
+    const saved = await store.updatePlan(tenant, session, { plan: [child, goal] })
+    expect(await store.delete(saved.plan[1]!.id, tenant, session)).toBe(false)
+    const foreign = await store.updatePlan(tenant, 'other', { plan: [goal] })
+    for (const plan of [[saved.plan[0]], [child, child], [goal, { ...child, parentIndex: 0, parentId: null }],
+      [goal, child], [child, goal, { ...child, step: 'nested', parentIndex: 0 }],
+      [goal, { ...saved.plan[0], parentId: foreign.plan[0]!.id }], [{ ...goal, progressText: 'x'.repeat(241) }]]) {
+      await expect(store.updatePlan(tenant, session, { plan })).rejects.toThrow()
+      expect(await store.getPlan(tenant, session)).toEqual(saved)
+    }
+    await expect(store.updatePlan(tenant, session, { plan: [], expectedRevision: 0 })).rejects.toMatchObject({ savedPlan: saved })
+  })
+})

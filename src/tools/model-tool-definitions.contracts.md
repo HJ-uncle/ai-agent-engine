@@ -51,7 +51,7 @@ MCP、用户工具、同名扩展、输出 schema、执行函数、preflight、�
 | run_skill_script | SKILL.md 的完整确切命令；SKILLS_ROOT；0/省略无截止但用户停止仍取消。绑定版保留独立严格脚本目录及命令语法限制，不能使用通用版描述替代。 |
 | glob | 路径 glob；cwd、limit、offset 仍在，按 offset 续页。 |
 | grep | 文本/正则搜索；文件 glob；caseSensitive；maxResults 默认 50，offset 匹配条目分页，timeout 省略/0 不限时。 |
-| plan_update | 本会话完整计划替换，省略移除、[] 清空；新增不填 ID、修改/重命名复用真实完整 ID；唯一标题；有证据才 completed；只在范围/进度变化更新，静默且不用 shell 管理。 |
+| plan_update | 本会话完整计划替换，省略移除、[] 清空；新增不填 ID、修改/重命名复用真实完整 ID；唯一标题；有证据才 completed；默认扁平，kind=step 必须指向 goal（parentId 或本次 plan 从 0 起的 parentIndex，互斥）；kind、parentId、progressText、resultText 和 wakeWhen 省略保留、null 清除。顶层 activeStepId 指定本轮后续普通工具归属的真实计划项 ID，null 清空。只在范围/进度变化更新，静默且不用 shell 管理。 |
 | cron_list | 当前租户、真实精确 ID。 |
 | cron_preview | 只读预览 UTC 发生时刻；完整 interval/calendar/legacy schema 不变。 |
 | cron_create | 间隔/带时区日历/旧式计划；IANA 时区与 HH:mm；复用保持 Agent；新目标安全默认；项目须明确选定；跳过重叠/错过；消息、通知、profile、旧字段、null 清除与截止语义不变。 |

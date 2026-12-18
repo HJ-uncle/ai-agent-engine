@@ -10,7 +10,13 @@ export type TodoStatus = 'pending' | 'in_progress' | 'done' | 'cancelled'
 export type TodoPriority = 'low' | 'medium' | 'high'
 export type PlanStatus = 'pending' | 'in_progress' | 'completed' | 'cancelled'
 
-export interface Todo {
+interface PlanFields {
+  kind?: 'goal' | 'step'
+  parentId?: string
+  progressText?: string
+  resultText?: string
+}
+export interface Todo extends PlanFields {
   id: string
   tenantId: string
   sessionId?: string
@@ -37,10 +43,13 @@ export interface UpdateTodoInput {
   priority?: TodoPriority
   dueAt?: number
 }
-export interface PlanStepInput { id?: string; step: string; status: PlanStatus; wakeWhen?: WakeWhen | null }
+interface PlanEntry { step: string; status: PlanStatus; wakeWhen?: WakeWhen | null }
+export type PlanStepInput = PlanEntry & { id?: string; parentIndex?: number } & {
+  [K in keyof PlanFields]?: PlanFields[K] | null
+}
 export interface PlanUpdateInput { plan: PlanStepInput[]; explanation?: string; expectedRevision?: number; awaitDependencies?: boolean }
 export interface TaskPlan {
-  plan: Array<PlanStepInput & { id: string }>
+  plan: Array<PlanEntry & PlanFields & { id: string }>
   explanation?: string
   revision: number
   updatedAt: number
@@ -64,6 +73,11 @@ export const PlanUpdateSchema = z.object({
     id: z.string().trim().min(1).max(128).optional(),
     step: z.string().trim().min(1).max(240),
     status: z.enum(['pending', 'in_progress', 'completed', 'cancelled']),
+    kind: z.enum(['goal', 'step']).nullable().optional(),
+    parentId: z.string().trim().min(1).max(128).nullable().optional(),
+    parentIndex: z.number().int().min(0).max(99).optional(),
+    progressText: z.string().trim().min(1).max(240).nullable().optional(),
+    resultText: z.string().trim().min(1).max(240).nullable().optional(),
     wakeWhen: z.object({ allSucceeded: z.array(z.string().trim().min(1).max(200)
       .refine(value => !value.startsWith('task:') || /^task:[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/.test(value), 'task 引用需要有效 taskKey'))
       .min(1).max(32).refine(refs => new Set(refs).size === refs.length, '依赖不能重复') }).strict().nullable().optional(),
@@ -75,6 +89,9 @@ export const PlanUpdateSchema = z.object({
   const ids = new Set<string>()
   const steps = new Set<string>()
   input.plan.forEach((item, index) => {
+    if (item.parentIndex !== undefined && (item.parentId !== undefined || item.parentIndex >= input.plan.length)) {
+      ctx.addIssue({ code: z.ZodIssueCode.custom, path: ['plan', index, 'parentIndex'], message: 'parentIndex 必须引用本次计划条目且不能与 parentId 并用' })
+    }
     if (item.id && ids.has(item.id)) ctx.addIssue({ code: z.ZodIssueCode.custom, path: ['plan', index, 'id'], message: '计划 id 不能重复' })
     if (steps.has(item.step)) ctx.addIssue({ code: z.ZodIssueCode.custom, path: ['plan', index, 'step'], message: '计划步骤标题不能重复' })
     if (item.id) ids.add(item.id)
@@ -82,8 +99,37 @@ export const PlanUpdateSchema = z.object({
   })
 })
 
+// Input-only indexes never leave this transaction. Resolve after assigning all
+// engine IDs so a goal can also follow its steps in the submitted snapshot.
+function resolveHierarchy(items: PlanStepInput[], entries: TaskPlan['plan'], existing: Map<string, TaskPlan['plan'][number]>): void {
+  const goals = new Set<string>()
+  for (const [index, entry] of entries.entries()) {
+    const raw = items[index]!
+    const old = existing.get(entry.id)
+    const kind = raw.kind === undefined ? old?.kind : raw.kind
+    const parentId = raw.parentIndex !== undefined ? entries[raw.parentIndex]!.id
+      : raw.parentId === undefined ? old?.parentId : raw.parentId
+    const progressText = raw.progressText === undefined ? old?.progressText : raw.progressText
+    const resultText = raw.resultText === undefined ? old?.resultText : raw.resultText
+    if (kind) entry.kind = kind
+    if (parentId) entry.parentId = parentId
+    if (progressText) entry.progressText = progressText
+    if (resultText) entry.resultText = resultText
+    if (kind === 'goal') goals.add(entry.id)
+  }
+  for (const entry of entries) {
+    if (entry.kind === 'step' ? !entry.parentId || !goals.has(entry.parentId) : entry.parentId) {
+      throw new Error('计划步骤必须且只能引用本次计划中的一级目标，其他条目不能设置父级')
+    }
+  }
+}
+
 function rowToTodo(row: Row): Todo {
   return {
+    ...(row.plan_kind === 'goal' || row.plan_kind === 'step' ? { kind: row.plan_kind } : {}),
+    ...(row.parent_id ? { parentId: String(row.parent_id) } : {}),
+    ...(row.progress_text ? { progressText: String(row.progress_text) } : {}),
+    ...(row.result_text ? { resultText: String(row.result_text) } : {}),
     id: String(row.id), tenantId: String(row.tenant_id),
     sessionId: row.session_id == null ? undefined : String(row.session_id),
     title: String(row.title), description: row.description == null ? undefined : String(row.description),
@@ -99,15 +145,19 @@ function requireScope(tenantId: string, sessionId: string): void {
 }
 async function scopedRows(db: Pick<Transaction, 'execute'>, tenantId: string, sessionId: string): Promise<Todo[]> {
   let result: { rows: Row[] }
+  const ordered = (fields: string) => db.execute({
+    sql: `SELECT t.*${fields} FROM todos t LEFT JOIN task_plan_items p
+      ON p.todo_id=t.id AND p.tenant_id=t.tenant_id AND p.session_id=t.session_id
+      WHERE t.tenant_id=? AND t.session_id=?
+      ORDER BY CASE WHEN p.position IS NULL THEN 1 ELSE 0 END, p.position, t.created_at DESC, t.id`,
+    args: [tenantId, sessionId],
+  })
   try {
-    result = await db.execute({
-      sql: `SELECT t.* FROM todos t LEFT JOIN task_plan_items p
-        ON p.todo_id=t.id AND p.tenant_id=t.tenant_id AND p.session_id=t.session_id
-        WHERE t.tenant_id=? AND t.session_id=?
-        ORDER BY CASE WHEN p.position IS NULL THEN 1 ELSE 0 END, p.position, t.created_at DESC, t.id`,
-      args: [tenantId, sessionId],
-    })
+    result = await ordered(', p.plan_kind, p.parent_id, p.progress_text, p.result_text')
   } catch (error) {
+    if (/no such column: p\.(plan_kind|parent_id|progress_text|result_text)/i.test(String(error))) {
+      return (await ordered('')).rows.map(rowToTodo)
+    }
     // A legacy database can be opened by a lightweight route before the full
     // migration runner has completed. The ordinary todo table is still a
     // valid fallback; plan ordering becomes available after migration.
@@ -130,7 +180,11 @@ async function readPlan(db: Pick<Transaction, 'execute'>, tenantId: string, sess
     if (!/no such table:\s*task_plans/i.test(String(error instanceof Error ? error.message : error))) throw error
   }
   return {
-    plan: todos.map(todo => ({ id: todo.id, step: todo.title, status: planStatus(todo.status), ...(conditions.has(todo.id) ? { wakeWhen: conditions.get(todo.id)! } : {}) })),
+    plan: todos.map(({ id, title, status, kind, parentId, progressText, resultText }) => ({
+      id, step: title, status: planStatus(status), ...(conditions.has(id) ? { wakeWhen: conditions.get(id)! } : {}),
+      ...(kind ? { kind } : {}), ...(parentId ? { parentId } : {}),
+      ...(progressText ? { progressText } : {}), ...(resultText ? { resultText } : {}),
+    })),
     explanation: metadata?.explanation == null ? undefined : String(metadata.explanation),
     revision: Number(metadata?.revision ?? 0), updatedAt: Number(metadata?.updated_at ?? 0),
   }
@@ -194,7 +248,18 @@ export class TodoStore {
   async delete(id: string, tenantId: string, sessionId?: string): Promise<boolean> {
     const args: InValue[] = [id, tenantId]
     if (sessionId !== undefined) args.push(sessionId)
-    const res = await this.db.execute({ sql: `DELETE FROM todos WHERE id=? AND tenant_id=?${sessionId === undefined ? '' : ' AND session_id=?'}`, args })
+    const sql = `DELETE FROM todos WHERE id=? AND tenant_id=?${sessionId === undefined ? '' : ' AND session_id=?'}`
+    // Legacy todo_delete must not leave steps orphaned. Full plan replacements
+    // remove the old associations first, in the same write transaction.
+    let res
+    try {
+      res = await this.db.execute({ sql: `${sql} AND NOT EXISTS (
+        SELECT 1 FROM task_plan_items p WHERE p.parent_id=todos.id
+          AND p.tenant_id=todos.tenant_id AND p.session_id=todos.session_id)`, args })
+    } catch (error) {
+      if (!/no such (?:table: task_plan_items|column: p\.parent_id)/i.test(String(error))) throw error
+      res = await this.db.execute({ sql, args })
+    }
     return (res.rowsAffected ?? 0) > 0
   }
 
@@ -231,7 +296,7 @@ export class TodoStore {
       const existing = new Map(previous.plan.map(item => [item.id, item]))
       const retained = new Set<string>()
       const explicit = new Set<string>()
-      const plan = input.plan.map(item => {
+      const plan: TaskPlan['plan'] = input.plan.map(item => {
         let id = item.id
         if (id && !existing.has(id)) throw new TaskPlanIdentityError(`计划步骤「${id}」不属于当前会话或不存在`, previous)
         if (!id) {
@@ -245,6 +310,7 @@ export class TodoStore {
         const wakeWhen = item.status === 'cancelled' ? undefined : item.wakeWhen === undefined ? existing.get(id)?.wakeWhen : item.wakeWhen
         return { id, step: item.step, status: item.status, ...(wakeWhen ? { wakeWhen } : {}) }
       })
+      resolveHierarchy(input.plan, plan, existing)
       const explanation = input.explanation ?? previous.explanation
       if (JSON.stringify(plan) === JSON.stringify(previous.plan) && explanation === previous.explanation) {
         if (authority) {
@@ -274,7 +340,13 @@ export class TodoStore {
             VALUES (?, ?, ?, ?, ?, 'medium', ?, ?)`,
           args: [item.id, tenantId, sessionId, item.step, todoStatus(item.status), now, now],
         })
-        await tx.execute({ sql: 'INSERT INTO task_plan_items (tenant_id, session_id, todo_id, position) VALUES (?, ?, ?, ?)', args: [tenantId, sessionId, item.id, position] })
+        const key = [tenantId, sessionId, item.id, position]
+        // Lightweight callers can still write flat plans on a pre-046 database.
+        if (item.kind || item.progressText || item.resultText) await tx.execute({
+          sql: 'INSERT INTO task_plan_items (tenant_id, session_id, todo_id, position, plan_kind, parent_id, progress_text, result_text) VALUES (?, ?, ?, ?, ?, ?, ?, ?)',
+          args: [...key, item.kind ?? null, item.parentId ?? null, item.progressText ?? null, item.resultText ?? null],
+        })
+        else await tx.execute({ sql: 'INSERT INTO task_plan_items (tenant_id, session_id, todo_id, position) VALUES (?, ?, ?, ?)', args: key })
       }
       const revision = previous.revision + 1
       await tx.execute({

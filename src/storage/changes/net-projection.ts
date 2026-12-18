@@ -57,6 +57,8 @@ export function projectSegment(segment: ChangeSegment, issue?: ProjectionIssue):
     // A combined diff can include several writers; do not attribute all bytes to its last writer.
     producerChildSessionId: sameProducer ? last.producerChildSessionId : undefined,
     producerRunId: sameProducer ? last.producerRunId : undefined,
+    toolCallId: sameTurn && sameRun && sameProducer && segment.changes.every(change => change.toolCallId === last.toolCallId)
+      ? last.toolCallId : undefined,
     oldContent: first.oldContent, oldHash: first.oldHash, oldSnapshotRef: first.oldSnapshotRef,
     kind: last.newHash === 'missing' ? 'delete' : last.kind,
     truncated,

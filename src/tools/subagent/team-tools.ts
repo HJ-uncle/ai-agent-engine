@@ -2,6 +2,7 @@ import { createHash } from 'node:crypto'
 import type { AgentContext, Tool, ToolResult } from '../../core/agent-context/types.js'
 import { serviceForOwner } from '../../core/collaboration/execution-owner.js'
 import { getSubagentRunner } from '../../core/subagent/runner.js'
+import { resolvePlanStep } from '../../core/subagent/plan-link.js'
 import { hasSubagentTaskContent } from '../../core/subagent/task-content.js'
 import { isTerminalRun } from '../../core/subagent/types.js'
 import { executeSubagent } from './subagent-tool.js'
@@ -50,7 +51,7 @@ export async function childDirectory(ctx: AgentContext, options: { cursor?: stri
     const terminal = isTerminalRun(run.status)
     const reason = !hasContinuation ? 'missing_continuation' : !subagentWorkspaceMatches({ workspacePaths, projectRoot, cwd }, ctx, workspace) ? 'workspace_changed' : !terminal ? 'active' : undefined
     return { childSessionId: run.childSessionId, runId: run.runId, agentId: run.agentId, agentName: run.agentName,
-      resumeFromRunId: run.resumeFromRunId, continuationMode: run.continuationMode, taskTurnId: run.taskTurnId,
+      planStepId: run.planStepId, resumeFromRunId: run.resumeFromRunId, continuationMode: run.continuationMode, taskTurnId: run.taskTurnId,
       ...run.continuationDisplay, task: run.task.slice(0, 1200), description: run.description.slice(0, 160), status: run.status,
       updatedAt: run.updatedAt, canResume: !reason, ...(reason ? { resumeUnavailableReason: reason } : {}),
       currentTurn: run.parentConversationId === ctx.turnId,
@@ -93,16 +94,17 @@ export const subagentFollowupTool: Tool = {
   description: '主Agent按 childSessionId 或 runId（二选一）向具体子代理追加工作：运行中可靠投递补充；已完成/中断则保留原上下文并启动新一轮。返回started/queued均不代表任务完成。相同requestKey重试必须保持目标和正文一致；无需先查目录。中断后先核实未知外部动作，明确取消的任务仅在有新需求时继续。',
   parameters: { type: 'object', properties: {
     childSessionId: { type: 'string', description: '目标子代理会话 ID；与 runId 互斥。' },
+    planStepId: { type: 'string', minLength: 1, maxLength: 128, description: '父会话已有计划项 ID；续接省略沿用有效关联，运行中不可改绑。' },
     runId: { type: 'string', description: '目标子代理的 runId，自动解析对应的 childSessionId；与 childSessionId 互斥。' },
     message: { type: 'string' },
     requestKey: { type: 'string' },
   }, required: ['message'], additionalProperties: false },
   execute: guarded(async (raw, ctx) => {
     ctx.signal?.throwIfAborted()
-    const input = args(raw, ['childSessionId', 'runId', 'message', 'requestKey'])
+    const input = args(raw, ['childSessionId', 'runId', 'message', 'requestKey', 'planStepId'])
     const hasChild = typeof input.childSessionId === 'string' ? input.childSessionId.trim().length > 0 : input.childSessionId !== undefined
     const hasRun = typeof input.runId === 'string' ? input.runId.trim().length > 0 : input.runId !== undefined
-    if (!hasChild && !hasRun) throw new Error('Provide runId or childSessionId')
+    if (hasChild === hasRun) throw new Error('Provide exactly one of runId or childSessionId')
     const message = required(input.message, 'message')
     if (!hasSubagentTaskContent(message)) throw new Error('续派消息需要包含实际任务，不能只有空白或标点。请补充要完成的工作。')
     if (Buffer.byteLength(message) > 32 * 1024) throw new Error('Follow-up message exceeds 32 KiB')
@@ -128,11 +130,20 @@ export const subagentFollowupTool: Tool = {
     }
     if (childSessionId.length > 256) throw new Error('Follow-up identity is too long')
     const requestKey = `followup:${ctx.rootRunId ?? ctx.sessionId}:${key}`
+    // Reject stale owners before reserving a request key or binding a new plan target.
+    if (ctx.executionOwner) {
+      await authority(ctx, true)
+      await requireAnchor(ctx, required(ctx.currentMessageId, 'message anchor'), required(ctx.currentToolCallId, 'tool anchor'))
+    }
+    const planStepId = await resolvePlanStep(runner.store.db, ctx.tenantId, ctx.sessionId, input.planStepId)
+    const link = planStepId ? { planStepId } : {}
+    const payloadHash = createHash('sha256').update(JSON.stringify(planStepId ? [childSessionId, message, planStepId] : [childSessionId, message])).digest('hex')
     const existing = await runner.store.followupAdmission(ctx.tenantId, ctx.sessionId, requestKey)
     if (existing) {
+      if (existing.payloadHash !== payloadHash) throw new Error('Follow-up requestKey payload conflict')
       // Re-enter the original immutable admission, never resume our own successor.
       return attachStartedAction(await executeSubagent(
-        { task: message, resumeRunId: existing.resumeFromRunId, description: existing.description },
+        { ...link, task: message, resumeRunId: existing.resumeFromRunId, description: existing.description },
         { ...ctx, currentToolCallId: existing.parentToolCallId, currentMessageId: existing.parentMessageId },
         { asynchronous: true },
       ))
@@ -145,6 +156,7 @@ export const subagentFollowupTool: Tool = {
     }
 
     if (!isTerminalRun(latest.status)) {
+      if (planStepId && latest.planStepId !== planStepId) throw new Error('运行中的子代理不能修改 planStepId。')
       workspace.assertCurrent()
       const enqueued = await admitInput(
         childSessionId,
@@ -154,14 +166,14 @@ export const subagentFollowupTool: Tool = {
           enqueuedAt: Date.now(),
           senderParticipantId: `root:${ctx.rootRunId ?? ctx.sessionId}`,
           recipientParticipantId: `child:${childSessionId}`,
-          source: 'subagent_followup',
+          source: 'subagent_followup', ...(latest.planStepId ? { planStepId: latest.planStepId } : {}),
         },
         latest.runId,
       )
       if (enqueued.ok) {
         return {
           success: true,
-          output: JSON.stringify({ action: 'queued', childSessionId, runId: enqueued.runId, requestKey }),
+          output: JSON.stringify({ action: 'queued', childSessionId, runId: enqueued.runId, planStepId: latest.planStepId, requestKey }),
         }
       }
       // Target is winding down (no_active_run / run_mismatch): short-poll until terminal then resume seamlessly.
@@ -180,9 +192,8 @@ export const subagentFollowupTool: Tool = {
     workspace.assertCurrent()
     const parentToolCallId = ctx.currentToolCallId ?? key
     const parentMessageId = ctx.currentMessageId ?? requestKey
-    const payloadHash = createHash('sha256').update(JSON.stringify([childSessionId, message])).digest('hex')
     const admission = await runner.store.reserveFollowup(ctx.tenantId, ctx.sessionId, requestKey, {
-      payloadHash,
+      payloadHash, ...link,
       childSessionId,
       resumeFromRunId: latest.runId,
       parentToolCallId,
@@ -190,7 +201,7 @@ export const subagentFollowupTool: Tool = {
       description: latest.description,
     })
     return attachStartedAction(await executeSubagent(
-      { task: message, resumeRunId: admission.resumeFromRunId, description: admission.description },
+      { ...link, task: message, resumeRunId: admission.resumeFromRunId, description: admission.description },
       { ...ctx, currentToolCallId: admission.parentToolCallId, currentMessageId: admission.parentMessageId },
       { asynchronous: true },
     ))
@@ -217,13 +228,15 @@ export const subagentRequestInputTool: Tool = {
     await requireAnchor(ctx, required(ctx.currentMessageId, 'current message anchor'), toolCallId)
     const requestKey = 'question:' + createHash('sha256').update(JSON.stringify([binding.invocationRunId, toolCallId])).digest('hex')
     const recipientParticipantId = `root:${binding.rootRunId}`
-    const detail = { question, ...(options ? { options } : {}), childSessionId: binding.sessionId, runId: binding.invocationRunId }
+    const sender = await getSubagentRunner().store.getRunHeader(ctx.tenantId, binding.invocationRunId)
+    const link = sender?.childSessionId === binding.sessionId && sender.planStepId ? { planStepId: sender.planStepId } : {}
+    const detail = { ...link, question, ...(options ? { options } : {}), childSessionId: binding.sessionId, runId: binding.invocationRunId }
     await authority(ctx)
     ctx.signal?.throwIfAborted()
     const queued = (await admitInput(binding.rootSessionId, {
       clientMessageId: requestKey, message: options ? [question, ...options].join('\n') : question, enqueuedAt: Date.now(),
       senderParticipantId: binding.participantId, recipientParticipantId,
-      source: 'subagent_send', collaborationKind: 'question',
+      source: 'subagent_send', collaborationKind: 'question', ...link,
     }, binding.rootRunId)).ok
     const subagentQuestion = { ...detail, ...(queued ? { queued } : { deliveryUnavailable: true }) }
     return { success: true, output: JSON.stringify(subagentQuestion), metadata: { subagentQuestion } }

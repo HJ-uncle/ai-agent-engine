@@ -120,6 +120,29 @@ async function questioningChild() {
 }
 
 describe('persistent child directory and follow-up', () => {
+  it('links new and resumed runs only to exact parent items without rebinding the original', async () => {
+    const { TodoStore } = await import('../../../storage/todo/index.js')
+    const { plan } = await new TodoStore().updatePlan('team', 'parent', { plan: [
+      { step: 'Design', status: 'completed' }, { step: 'Verify', status: 'in_progress' },
+    ] })
+    await anchor('subagent_start')
+    const args = { task: 'Check chart styles', builtinRole: 'research' }
+    expect((await executeSubagent({ ...args, planStepId: 'missing' }, parent)).success).toBe(false)
+    const started = await executeSubagent({ ...args, planStepId: plan[0].id }, parent, { asynchronous: true })
+    expect(started.success, started.output).toBe(true)
+    const first = JSON.parse(started.output)
+    expect(first.planStepId).toBe(plan[0].id)
+    expect(await runner.waitOwned(parent, first.runId, { timeoutMs: 3000 })).toMatchObject({ state: 'completed', run: { planStepId: plan[0].id } })
+    await anchor()
+    const follow = { runId: first.runId, message: 'Verify chart labels', planStepId: plan[1].id }
+    const next = await subagentFollowupTool.execute(follow, parent)
+    expect(next.success, next.output).toBe(true)
+    expect(JSON.parse(next.output)).toMatchObject({ childSessionId: first.childSessionId, planStepId: plan[1].id })
+    expect((await subagentFollowupTool.execute({ ...follow, planStepId: plan[0].id }, parent)).success).toBe(false)
+    expect(await runner.waitOwned(parent, JSON.parse(next.output).runId, { timeoutMs: 3000 })).toMatchObject({ state: 'completed', run: { planStepId: plan[1].id } })
+    expect((await store.getRunHeader('team', first.runId))?.planStepId).toBe(plan[0].id)
+  })
+
   it('requires a current explicit user selection to revive an individually stopped child even with old delegated permissions', async () => {
     const original = await seed(false, [directory], true), previous = (await store.getRunHeader('team', original.runId, true))!
     await parent.history.append({ id: 'stopped-delegation', role: 'user', content: previous.task,

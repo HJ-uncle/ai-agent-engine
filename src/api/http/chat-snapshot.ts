@@ -39,6 +39,7 @@ export function persistedTurnProjection(history: HistoryMessage[], run: Recovera
       if (message.reasoningContent) frames.push({ thinking: message.reasoningContent })
       if (typeof message.content === 'string' && message.content) frames.push({ content: message.content })
       if (message.toolCall) frames.push({ toolStart: { name: message.toolCall.name, toolName: message.toolCall.name,
+        planStepId: message.toolCall.planStepId ?? message.metadata?.planStepId,
         toolCallId: message.toolCall.id, args: message.toolCall.args, messageId: message.id, rootRunId: run.runId, turnId: run.turnId } })
       if (message.usage) {
         const input = message.usage.currentPromptTokens ?? message.usage.promptTokens
@@ -82,9 +83,9 @@ export function persistedTurnProjection(history: HistoryMessage[], run: Recovera
     .sort((left, right) => left.batchIndex - right.batchIndex)
   for (const item of deferred) frames.push({
     toolStart: { name: item.toolCall.name, toolName: item.toolCall.name, toolCallId: item.toolCall.id,
-      args: item.toolCall.args, messageId: item.messageId, rootRunId: run.runId, turnId: run.turnId },
+      planStepId: item.toolCall.planStepId, args: item.toolCall.args, messageId: item.messageId, rootRunId: run.runId, turnId: run.turnId },
   }, { toolResult: { toolCallId: item.toolCall.id, name: item.toolCall.name, toolName: item.toolCall.name,
-    output: '', status: 'waiting', metadata: { status: 'waiting', deferred: true, waitingReason: 'batch_waiting' },
+    planStepId: item.toolCall.planStepId, output: '', status: 'waiting', metadata: { status: 'waiting', deferred: true, waitingReason: 'batch_waiting' },
     rootRunId: run.runId, turnId: run.turnId } })
   if (Object.keys(usage).length || modelId) frames.push({ usage: { ...usage,
     ...(contextUsageEstimated === undefined ? {} : { contextUsageEstimated }),

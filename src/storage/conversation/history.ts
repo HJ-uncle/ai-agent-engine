@@ -147,6 +147,7 @@ function rowToMessage(row: Row): Message & { conversationId?: string } {
         msg.toolCall = {
           id: tool_call_id ?? '',
           name: resolvedName,
+          ...(typeof msg.metadata?.planStepId === 'string' ? { planStepId: msg.metadata.planStepId } : {}),
           args: parsed,
           ...(typeof thoughtSignature === 'string' && thoughtSignature ? { thoughtSignature } : {}),
         }

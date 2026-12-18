@@ -48,6 +48,19 @@ function seed(content: string | Buffer = 'alpha=1\r\nbeta=2\r\n', name = 'file.t
   return { file, expectedHash: hashFileContent(Buffer.from(content)) }
 }
 
+it('persists each edit call but does not assign a combined net diff to the last call', async () => {
+  const { file } = seed('one')
+  for (const [oldText, newText] of [['one', 'two'], ['two', 'three']]) {
+    const result = await editFileTool.execute({ path: file, expectedHash: hashFileContent(oldText), edits: [{ oldText, newText }] },
+      { ...ctx, currentToolCallId: `edit-${newText}` })
+    expect(result).toMatchObject({ success: true, change: { toolCallId: `edit-${newText}` } })
+    const [net] = await store.listNet(ctx.tenantId, ctx.sessionId)
+    expect(net.toolCallId).toBe(newText === 'two' ? 'edit-two' : undefined)
+  }
+  const history = await new ChangeStore().list(ctx.tenantId, ctx.sessionId)
+  expect(history.map(change => change.toolCallId).sort()).toEqual(['edit-three', 'edit-two'])
+})
+
 function batchItem([name, content, replacement]: [string, string, string]) {
   const { file, expectedHash } = seed(content, name)
   return { path: file, expectedHash, edits: [{ oldText: 'alpha', newText: replacement }] }
@@ -100,7 +113,7 @@ describe('batch exact edit', () => {
   it('accepts the maximum of 16 independent files', async () => {
     const files = Array.from({ length: 16 }, (_, index) => batchItem([`${index}.txt`, 'alpha', 'alpha']))
     const result = await editFileTool.execute({ files }, ctx)
-    expect(result.success).toBe(true)
+    expect(result.success, result.output).toBe(true)
     expect(JSON.parse(result.output)).toMatchObject({ succeededCount: 16, failedCount: 0 })
   })
 

@@ -7,7 +7,7 @@ export interface PublicationScope {
   tenantId: string; parentSessionId: string; rootSessionId: string; parentTurnId: string
   rootRunId: string; attemptId: string; streamId: string
 }
-export type PublishedChildIdentity = Pick<SubagentRun, 'tenantId' | 'runId' | 'rootSessionId' | 'parentSessionId' | 'parentConversationId' | 'parentMessageId' | 'parentToolCallId' | 'childSessionId' | 'modelId' | 'createdAt' | 'agentId' | 'agentName'>
+export type PublishedChildIdentity = Pick<SubagentRun, 'tenantId' | 'runId' | 'rootSessionId' | 'parentSessionId' | 'parentConversationId' | 'parentMessageId' | 'parentToolCallId' | 'childSessionId' | 'modelId' | 'createdAt' | 'agentId' | 'agentName' | 'planStepId'>
 export interface PublishedChildRef { identity: PublishedChildIdentity; atSeq: number; firstOrdinal: number }
 export interface PublishedFence extends PublicationScope {
   generation: string; eventSequence: number; revision: number; usageRevision: number
@@ -43,7 +43,7 @@ export async function ensurePublicationOwner(tx: Transaction, scope: Publication
     args: [...ownerArgs(scope), usage.generation, scope.rootSessionId, scope.parentTurnId, scope.rootRunId, scope.attemptId] })
 }
 
-const identityFields = ['tenantId', 'runId', 'rootSessionId', 'parentSessionId', 'parentConversationId', 'parentMessageId', 'parentToolCallId', 'childSessionId', 'modelId', 'createdAt', 'agentId', 'agentName'] as const
+const identityFields = ['tenantId', 'runId', 'rootSessionId', 'parentSessionId', 'parentConversationId', 'parentMessageId', 'parentToolCallId', 'childSessionId', 'modelId', 'createdAt', 'agentId', 'agentName', 'planStepId'] as const
 const identitySelect = (record: string, header: string) => identityFields.map(key => `coalesce(json_extract(${header},'$.${key}'),json_extract(${record},'$.${key}')) AS ${key}`).join(',')
 const metricSelect = (source: string) => `json_extract(${source},'$.usage.totalTokens') AS tokens,json_extract(${source},'$.usage.inputTokens') AS input_tokens,json_extract(${source},'$.usage.outputTokens') AS output_tokens,json_extract(${source},'$.usage.unknown') AS unknown,json_extract(${source},'$.finishedAt') AS finished_at`
 async function exactEvidence(q: RecoveryQuery, scope: PublicationScope, runId: string, atSeq: number) {

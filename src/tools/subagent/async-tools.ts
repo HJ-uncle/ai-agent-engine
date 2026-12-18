@@ -94,7 +94,7 @@ async function formatObservationReceipt(
     const run = item.run
     const projection = await runner.store.ownedParentProjection(ctx.tenantId, run.runId, run.lastSeq)
     if (!projection.acknowledged || !projection.disposition) throw new Error('SUBAGENT_RESULT_PROJECTION_UNKNOWN')
-    return { state: item.state, runId: run.runId, childSessionId: run.childSessionId, status: run.status,
+    return { state: item.state, runId: run.runId, planStepId: run.planStepId, childSessionId: run.childSessionId, status: run.status,
       stopReason: run.stopReason, errorCode: run.error?.code, projection: projection.disposition,
       ...(projection.disposition === 'suppressed' ? {} : { resultMessageId: 'subagent-result:' + run.runId }) }
   }))
@@ -139,6 +139,7 @@ export async function sendAgentMessage(raw: unknown, ctx: AgentContext, collabor
     const senderParticipantId = isChild ? `child:${ctx.sessionId}` : `root:${ctx.rootRunId ?? ctx.runId ?? ctx.sessionId}`
     const runner = getSubagentRunner()
 
+    let planStepId: string | undefined
     let targetSessionId: string
     let recipientParticipantId: string
     let expectedRunId: string | undefined
@@ -171,6 +172,7 @@ export async function sendAgentMessage(raw: unknown, ctx: AgentContext, collabor
         targetSessionId = childSessionId
         recipientParticipantId = rawTarget
         expectedRunId = latest.runId
+        planStepId = latest.planStepId
       } else {
         throw new Error('Invalid recipientParticipantId')
       }
@@ -186,8 +188,13 @@ export async function sendAgentMessage(raw: unknown, ctx: AgentContext, collabor
       targetSessionId = header.childSessionId
       recipientParticipantId = `child:${header.childSessionId}`
       expectedRunId = targetRunId
+      planStepId = header.planStepId
     }
 
+    if (isChild && ctx.runId) {
+      const sender = await runner.store.getRunHeader(ctx.tenantId, ctx.runId)
+      planStepId = sender?.childSessionId === ctx.sessionId && sender.rootSessionId === rootSessionId ? sender.planStepId : undefined
+    }
     const enqueued = await admitInput(
       targetSessionId,
       {
@@ -196,7 +203,7 @@ export async function sendAgentMessage(raw: unknown, ctx: AgentContext, collabor
         enqueuedAt: Date.now(),
         senderParticipantId,
         recipientParticipantId,
-        source: 'subagent_send', collaborationKind,
+        source: 'subagent_send', collaborationKind, ...(planStepId ? { planStepId } : {}),
       },
       expectedRunId,
     )
@@ -211,6 +218,7 @@ export async function sendAgentMessage(raw: unknown, ctx: AgentContext, collabor
       requestKey,
       recipientParticipantId,
       runId: enqueued.runId,
+      ...(planStepId ? { planStepId } : {}),
     }
     return { success: true, output: JSON.stringify(receipt), metadata: { collaborationReceipt: receipt } }
 }
@@ -281,6 +289,7 @@ export const subagentParticipantsTool: Tool = {
         kind: 'child',
         sessionId: run.childSessionId,
         runId: run.runId,
+        planStepId: run.planStepId,
         agentId: run.agentId,
         agentName: run.agentName,
         status: run.status,
@@ -311,6 +320,7 @@ export const subagentInboxTool: Tool = {
     const items = pending.slice(0, limit).map(item => ({
       clientMessageId: item.clientMessageId,
       senderParticipantId: item.senderParticipantId,
+      ...('planStepId' in item && typeof item.planStepId === 'string' ? { planStepId: item.planStepId } : {}),
       source: item.source,
       enqueuedAt: item.enqueuedAt,
     }))

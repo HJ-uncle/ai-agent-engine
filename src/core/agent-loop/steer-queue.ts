@@ -11,6 +11,7 @@ export interface SteerItem {
   message: string
   attachments?: SteerAttachment[]
   enqueuedAt: number
+  planStepId?: string
   senderParticipantId?: string
   recipientParticipantId?: string
   source?: string

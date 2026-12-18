@@ -157,6 +157,7 @@ export function projectSubagentRunView(input: SubagentRun | SubagentRunView, bud
   if (!input || !['1', '2'].includes(String(input.schemaVersion)) || !integer(input.lastSeq)) throw new Error('Invalid subagent view version or sequence')
   if (input.schemaVersion === 2 && (input.view !== 'summary' || !checkedCoverage(input))) throw new Error('Invalid subagent coverage')
   for (const key of identityKeys) if (typeof input[key] !== 'string' || Buffer.byteLength(input[key], 'utf8') > 4096) throw new Error(`Invalid subagent identity: ${key}`)
+  if (input.planStepId !== undefined && (typeof input.planStepId !== 'string' || !input.planStepId.trim() || input.planStepId.length > 128)) throw new Error('Invalid subagent planStepId')
   for (const key of ['resumeFromRunId', 'taskTurnId', 'agentId', 'modelId', 'transcriptRef'] as const)
     if (input[key] !== undefined && (typeof input[key] !== 'string' || Buffer.byteLength(input[key], 'utf8') > 4096)) throw new Error(`Invalid subagent reference: ${key}`)
   if (input.parentToolName !== undefined && !['subagent', 'subagent_start'].includes(input.parentToolName)) throw new Error('Invalid subagent parent tool mode')
@@ -216,6 +217,7 @@ export function projectSubagentRunView(input: SubagentRun | SubagentRunView, bud
     runId: input.runId, tenantId: input.tenantId, rootSessionId: input.rootSessionId,
     parentSessionId: input.parentSessionId, parentConversationId: input.parentConversationId,
     parentMessageId: input.parentMessageId, parentToolCallId: input.parentToolCallId, childSessionId: input.childSessionId,
+    ...(input.planStepId === undefined ? {} : { planStepId: input.planStepId }),
     ...(input.parentToolName === undefined ? {} : { parentToolName: input.parentToolName }),
     ...(input.resumeFromRunId === undefined ? {} : { resumeFromRunId: input.resumeFromRunId }),
     ...(input.taskTurnId === undefined ? {} : { taskTurnId: input.taskTurnId }),
@@ -287,7 +289,7 @@ export function projectSubagentRunView(input: SubagentRun | SubagentRunView, bud
 export function mergeSubagentViews(existing: SubagentRunView, incoming: SubagentRunView): SubagentViewMerge {
   const reject = (reason: string, status: 'conflict' | 'invalid' = 'conflict'): SubagentViewMerge => ({ status, view: existing, reason })
   if (!checkedCoverage(existing) || !checkedCoverage(incoming)) return reject('Invalid subagent coverage', 'invalid')
-  if (identityKeys.some(key => existing[key] !== incoming[key])) return reject('Subagent identity conflict', 'invalid')
+  if (existing.planStepId !== incoming.planStepId || identityKeys.some(key => existing[key] !== incoming[key])) return reject('Subagent identity conflict', 'invalid')
   if (incoming.lastSeq < existing.lastSeq) return { status: 'merged', view: existing }
   if (terminal(existing.status) && existing.status !== incoming.status) return reject('Terminal subagent cannot change outcome')
   if (incoming.lastSeq > existing.lastSeq) return { status: 'merged', view: projectSubagentRunView(incoming) }
@@ -328,8 +330,9 @@ export function applySubagentDelta(existing: SubagentRunView | undefined, event:
     || identityKeys.some(key => key !== 'runId' && typeof event.identity[key] !== 'string')) return invalid('Invalid subagent delta sequence or identity')
   if (!['created', 'started', 'cancelling', 'tool.started', 'tool.completed', 'usage.updated', 'output.updated', 'finished'].includes(event.kind)
     || ['tool.started', 'tool.completed'].includes(event.kind) && !event.toolUpsert) return invalid('Invalid subagent delta kind or missing tool')
-  if (existing && (existing.runId !== event.runId || identityKeys.some(key => key !== 'runId' && existing[key] !== event.identity[key]))) return invalid('Subagent delta identity mismatch')
+  if (existing && (existing.runId !== event.runId || existing.planStepId !== event.identity.planStepId || identityKeys.some(key => key !== 'runId' && existing[key] !== event.identity[key]))) return invalid('Subagent delta identity mismatch')
   const patch = event.headerPatch ?? {}
+  if (patch.planStepId !== undefined && patch.planStepId !== event.identity.planStepId) return invalid('Subagent planStepId conflict')
   if (identityKeys.some(key => key === 'runId' ? patch.runId !== undefined && patch.runId !== event.runId
     : patch[key] !== undefined && patch[key] !== event.identity[key])) return invalid('Subagent delta header identity mismatch')
   if (patch.lastSeq !== undefined && patch.lastSeq !== event.seq) return invalid('Subagent delta header sequence mismatch')
@@ -350,7 +353,7 @@ export function applySubagentDelta(existing: SubagentRunView | undefined, event:
   if (existing && (existing.lastSeq !== event.baseSeq || existing.recoveryRequired)) return { status: 'gap',
     view: { ...existing, recoveryRequired: true }, reason: 'Subagent delta base sequence is unavailable' }
   if (!existing && (event.baseSeq !== 0 || !event.header || event.kind !== 'created')) return { status: 'gap', reason: 'Subagent delta creation header is unavailable' }
-  if (event.header && (event.header.runId !== event.runId || event.header.lastSeq !== event.seq
+  if (event.header && (event.header.runId !== event.runId || event.header.lastSeq !== event.seq || event.header.planStepId !== event.identity.planStepId
     || identityKeys.some(key => key !== 'runId' && event.header![key] !== event.identity[key]))) return invalid('Subagent creation header mismatch')
   const header = { ...(existing ?? event.header!), ...patch, schemaVersion: 2 as const, view: 'summary' as const,
     runId: event.runId, ...event.identity, lastSeq: event.seq }

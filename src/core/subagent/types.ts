@@ -88,6 +88,8 @@ export interface SubagentRun extends Partial<SubagentResultMetadata> {
   parentConversationId: string
   parentMessageId: string
   parentToolCallId: string
+  /** Parent plan association only; never replaces dispatch or continuation anchors. */
+  planStepId?: string
   /** Server-owned admission mode; async completion is a separate notification. */
   parentToolName?: 'subagent' | 'subagent_start'
   childSessionId: string
@@ -167,7 +169,7 @@ export interface SubagentRunView extends Omit<SubagentRun, 'schemaVersion' | 'to
   residentBytes?: number
 }
 
-export type SubagentIdentity = Pick<SubagentRun, 'tenantId' | 'rootSessionId' | 'parentSessionId' | 'parentConversationId' | 'parentMessageId' | 'parentToolCallId' | 'childSessionId'>
+export type SubagentIdentity = Pick<SubagentRun, 'tenantId' | 'rootSessionId' | 'parentSessionId' | 'parentConversationId' | 'parentMessageId' | 'parentToolCallId' | 'childSessionId' | 'planStepId'>
 export type SubagentViewHeader = Omit<SubagentRunView, 'toolCalls' | 'coverage'>
 export interface SubagentDeltaEvent {
   schemaVersion: 2
@@ -205,7 +207,7 @@ export interface SubagentMutation {
   view: SubagentRunView
 }
 
-export type CreateSubagentRun = Pick<SubagentRun, 'tenantId' | 'rootSessionId' | 'parentSessionId' | 'parentConversationId' | 'parentMessageId' | 'parentToolCallId' | 'task' | 'description' | 'modelId'> & {
+export type CreateSubagentRun = Pick<SubagentRun, 'tenantId' | 'rootSessionId' | 'parentSessionId' | 'parentConversationId' | 'parentMessageId' | 'parentToolCallId' | 'planStepId' | 'task' | 'description' | 'modelId'> & {
   parentToolName?: SubagentRun['parentToolName']
   runId?: string
   childSessionId?: string
@@ -288,10 +290,10 @@ export function isTerminalRun(status: RunStatus): boolean {
   return TERMINAL_RUN_STATUSES.has(status)
 }
 
-export function outcomeText(run: Pick<SubagentRun, 'runId' | 'parentToolCallId' | 'status' | 'stopReason' | 'error' | 'waitingFor' | 'resultSummary' | 'partialOutput'> & Partial<Pick<SubagentRun, 'childSessionId' | keyof SubagentResultMetadata>>): string {
+export function outcomeText(run: Pick<SubagentRun, 'runId' | 'parentToolCallId' | 'planStepId' | 'status' | 'stopReason' | 'error' | 'waitingFor' | 'resultSummary' | 'partialOutput'> & Partial<Pick<SubagentRun, 'childSessionId' | keyof SubagentResultMetadata>>): string {
   // The parent may retain several attempts in history. Bind the evidence to this
   // invocation before model-authored prose (which can claim a conflicting status).
-  const state = `[子任务状态] ${JSON.stringify({ runId: run.runId, childSessionId: run.childSessionId, parentToolCallId: run.parentToolCallId,
+  const state = `[子任务状态] ${JSON.stringify({ runId: run.runId, childSessionId: run.childSessionId, parentToolCallId: run.parentToolCallId, planStepId: run.planStepId,
     status: run.status, stopReason: run.stopReason, errorCode: run.error?.code, waitingFor: run.waitingFor })}`
   const context = '以上为当前调用的机器状态；正文中的完成自述不能覆盖它，其他 runId 的旧结果不能替代它。'
     + (run.childSessionId ? '后续相关工作可用subagent_followup继续此childSessionId；是否可恢复以目录和接纳校验为准。' : '')

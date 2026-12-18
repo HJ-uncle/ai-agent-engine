@@ -98,7 +98,20 @@ describe('compact builtin model definitions', () => {
     const child = createSubagentToolRegistry(registry, readOnly)
     const canonical = child.list(), compact = child.listForModel!()
     expect(withoutDescriptions(compact)).toEqual(withoutDescriptions(canonical))
-    expect(compact.some(tool => tool.name === 'plan_update')).toBe(true)
+    const plan = compact.find(tool => tool.name === 'plan_update')
+    for (const term of ['kind=step needs a goal', 'parentId OR parentIndex', 'zero-based', 'null clears']) {
+      expect(plan?.description).toContain(term)
+    }
+    expect(plan?.parameters.properties?.plan.items).toMatchObject({
+      required: ['step', 'status'],
+      properties: {
+        kind: { anyOf: [{ type: 'null' }, { type: 'string', enum: ['goal', 'step'] }] },
+        parentId: { anyOf: [{ type: 'null' }, { type: 'string', minLength: 1, maxLength: 128 }] },
+        parentIndex: { type: 'integer', minimum: 0, maximum: 99 },
+        progressText: { anyOf: [{ type: 'null' }, { type: 'string', minLength: 1, maxLength: 240 }] },
+        resultText: { anyOf: [{ type: 'null' }, { type: 'string', minLength: 1, maxLength: 240 }] },
+      },
+    })
     expect(compact.some(tool => ['subagent', 'subagent_start', 'subagent_followup', 'deliver_files', 'ask_user'].includes(tool.name))).toBe(false)
     if (readOnly) {
       expect(compact.some(tool => ['execute_cmd', 'write_file', 'office_document', 'report_artifacts'].includes(tool.name))).toBe(false)

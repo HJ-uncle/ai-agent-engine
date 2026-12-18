@@ -3,12 +3,26 @@ import { persistedTurnProjection } from '../chat-snapshot.js'
 import type { Message } from '../../../core/agent-context/types.js'
 import type { RootRun } from '../../../storage/root-runs/index.js'
 
-const run = { runId: 'run-1', turnId: 'turn-1', userMessageId: 'user-1', actualModelId: 'model-a' } as RootRun
+const run: RootRun = {
+  schemaVersion: 1, runId: 'run-1', sessionId: 'session-1', turnId: 'turn-1',
+  userMessageId: 'user-1', assistantMessageId: 'assistant-1', seq: 1, version: 1,
+  status: 'running', modelId: 'model-a', actualModelId: 'model-a',
+  workspacePaths: [], createdAt: 1, updatedAt: 1, pending: [],
+}
 const assistant = (id: string, usage: Record<string, number>): Message => ({
   id, role: 'assistant', content: '', conversationId: run.turnId, usage,
 }) as Message
 
 describe('persisted context and billing snapshots', () => {
+  it('replays the stored plan association on both tool frames', () => {
+    const metadata = { planStepId: 'step-1' }
+    const projection = persistedTurnProjection([
+      { ...assistant('a', {}), toolCall: { id: 'call', name: 'read_file', args: {} }, metadata },
+      { role: 'tool', toolCallId: 'call', toolName: 'read_file', content: 'ok', conversationId: run.turnId, metadata },
+    ], run)
+    expect(projection.slice(0, 2)).toMatchObject([{ toolStart: { ...metadata, toolCallId: 'call' } },
+      { toolResult: { ...metadata, toolCallId: 'call' } }])
+  })
   it('keeps legacy untagged rows on the immutable original attempt after repeated continuation', () => {
     const continuedRun = { ...run, attemptId: 'third', assistantMessageId: 'third-segment', createdAt: 1,
       serverAdmissionReceipt: { attemptId: 'first' },

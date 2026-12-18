@@ -677,6 +677,8 @@ export class ReActStrategy implements LoopStrategy {
       ...(result.change ? { change: { ...result.change, toolCallId: call.id } } : {}),
       ...(fileChanges.length > 1 || result.changes ? { changes: fileChanges } : {}) }
     // Reserved evidence fields are minted here, never accepted from extensions.
+    if (call.planStepId) metadata.planStepId = call.planStepId
+    else if (!call.name.startsWith('subagent_')) delete metadata.planStepId
     delete metadata[CLEARED_TOOL_EVIDENCE_KEY]
     delete metadata[TOOL_FILE_EVIDENCE_KEY]
     delete metadata[TOOL_FILE_BATCH_EVIDENCE_KEY]
@@ -757,7 +759,7 @@ export class ReActStrategy implements LoopStrategy {
     }
     const displayOutput = failedToPersist && internalPlan ? String(result.output) : truncated
     const frame = { toolCallId: call.id, toolName: call.name, name: call.name, args: call.args, messageId,
-      success: result.success, status: result.status, output: displayOutput,
+      planStepId: metadata.planStepId, success: result.success, status: result.status, output: displayOutput,
       // Consumers already prefer output. Repeating image evidence in the
       // optional preview can turn a valid result into an oversized stream frame.
       ...(Buffer.byteLength(displayOutput, 'utf8') <= 16 * 1024 ? { outputPreview: displayOutput } : {}),
@@ -792,6 +794,7 @@ export class ReActStrategy implements LoopStrategy {
           // preserves the original interrupted wire fragment for durable replay.
           metadata: { rootRunId: ctx.rootRunId, turnId: ctx.turnId,
             ...(call._providerId !== undefined ? { providerToolCallId: call._providerId } : {}),
+            ...(call.planStepId ? { planStepId: call.planStepId } : {}),
             ...(call._rawArgs !== undefined ? { interruptedToolArguments: { raw: call._rawArgs, parseError: call._parseError } } : {}) },
           conversationId: ctx.conversationId } as Message, ctx)
       } catch (error) {
@@ -897,6 +900,11 @@ export class ReActStrategy implements LoopStrategy {
     const maxAutoContinueWindows = Math.max(0, Math.floor(this.options.autoContinueWindows ?? 0))
     const maxTotalDurationMs = this.options.maxTotalDurationMs
     let windowNumber = 0
+    // Calls are announced before execution. A committed selection applies to
+    // later batches, never retroactively to already announced siblings.
+    let activeStepId: string | undefined
+    const planLink = (name: string) => activeStepId && name && !name.startsWith('subagent_') && !isTaskPlanControl(name)
+      ? { planStepId: activeStepId } : {}
     let pendingWindowHandoffNotice: string | undefined
     interface PendingPreCompactTask {
       windowGeneration: number
@@ -985,6 +993,7 @@ export class ReActStrategy implements LoopStrategy {
             ...(item.deliveryId ? { deliveryId: item.deliveryId } : {}),
             steer: true,
             steerSource: item.source ?? 'user',
+            ...(item.planStepId ? { planStepId: item.planStepId } : {}),
             ...(item.collaborationKind ? { collaborationKind: item.collaborationKind } : {}),
             ...(ctx.rootRunId ? { rootRunId: ctx.rootRunId } : {}),
             ...(ctx.turnId ? { turnId: ctx.turnId } : {}),
@@ -1091,7 +1100,7 @@ export class ReActStrategy implements LoopStrategy {
           for (const item of registered) {
             if (isTaskPlanControl(item.call.name)) continue
             const frame = { name: item.call.name, toolName: item.call.name, args: item.call.args,
-              toolCallId: item.call.id, messageId: item.messageId, rootRunId: ctx.rootRunId, turnId: ctx.turnId }
+              toolCallId: item.call.id, planStepId: item.call.planStepId, messageId: item.messageId, rootRunId: ctx.rootRunId, turnId: ctx.turnId }
             deferredStartFrames.push(`\x00__tool_start__${JSON.stringify(frame)}`, `\x00__tool_call__${JSON.stringify(frame)}`)
           }
           return coordinator.dispatch(ctx, { kind: 'deferred', items: registered, prior: approvalEvidence }, hasPendingInterrupt)
@@ -1225,6 +1234,7 @@ export class ReActStrategy implements LoopStrategy {
         try {
           const saved = await todoStore.getPlan(ctx.tenantId, ctx.sessionId)
           requestPlanRevision = saved.revision
+          if (activeStepId && !saved.plan.some(step => step.id === activeStepId)) activeStepId = undefined
           if (saved.plan.length || saved.revision) {
             const maxChars = 40_000
             const data = JSON.stringify(saved)
@@ -1855,7 +1865,7 @@ export class ReActStrategy implements LoopStrategy {
             let parseError: string | undefined
             try { JSON.parse(call.args || '{}') }
             catch (error) { parseError = error instanceof Error ? error.message : String(error) }
-            return { id: call.id!, name: call.name!, args: {}, ...(call.thoughtSignature ? { thoughtSignature: call.thoughtSignature } : {}), _rawArgs: call.args, _parseError: parseError, _providerId: call.providerId }
+            return { id: call.id!, name: call.name!, ...planLink(call.name!), args: {}, ...(call.thoughtSignature ? { thoughtSignature: call.thoughtSignature } : {}), _rawArgs: call.args, _parseError: parseError, _providerId: call.providerId }
           })
         const settlement = this.settleUnstarted(announced, ctx, 'Model request ended before this tool could execute')
         const frames: string[] = []
@@ -2011,7 +2021,7 @@ export class ReActStrategy implements LoopStrategy {
               if (!finalizationReason && !existing.started && existing.id && existing.name) {
                 existing.started = true
                 if (!isTaskPlanControl(existing.name)) {
-                  toolFrames.push(`\x00__tool_start__${JSON.stringify({ name: existing.name, toolCallId: existing.id })}`)
+                  toolFrames.push(`\x00__tool_start__${JSON.stringify({ name: existing.name, toolCallId: existing.id, ...planLink(existing.name) })}`)
                 }
               }
 
@@ -2019,7 +2029,7 @@ export class ReActStrategy implements LoopStrategy {
               // until classification so an internal control never leaks a row.
               if (!finalizationReason && existing.id && existing.name && !isTaskPlanControl(existing.name)
                 && existing.args.length > existing.publishedArgs) {
-                toolFrames.push(`\x00__tool_args__${JSON.stringify({ toolCallId: existing.id, name: existing.name, args: existing.args.slice(existing.publishedArgs) })}`)
+                toolFrames.push(`\x00__tool_args__${JSON.stringify({ toolCallId: existing.id, name: existing.name, ...planLink(existing.name), args: existing.args.slice(existing.publishedArgs) })}`)
                 existing.publishedArgs = existing.args.length
               }
             }
@@ -2067,6 +2077,7 @@ export class ReActStrategy implements LoopStrategy {
            tc.id ||= `call_${uuidv4()}`
            return {
              id: tc.id,
+             ...planLink(tc.name),
              _providerId: tc.providerId,
              name: tc.name || '',
              args: parsedArgs,
@@ -2630,6 +2641,7 @@ export class ReActStrategy implements LoopStrategy {
             usage: index === 0 ? currentUsage as unknown as Record<string, number> : undefined,
             modelId: response.model, conversationId,
             metadata: { rootRunId: ctx.rootRunId, turnId: ctx.turnId,
+              ...(call.planStepId ? { planStepId: call.planStepId } : {}),
               ...(call._providerId !== undefined ? { providerToolCallId: call._providerId } : {}),
               ...(index === 0 ? { usageEstimated, contextUsageEstimated: !promptUsageReported,
                 contextUsageProvisional: promptUsageReported && !receivedTerminalChunk, requestInputTokenEstimate } : {}) },
@@ -2637,7 +2649,7 @@ export class ReActStrategy implements LoopStrategy {
           if (index === 0) yield `\x00__usage__${JSON.stringify({ ...cumulativeUsage,
             ...contextSnapshot(), conversationId: messageId })}`
           const frame = { name: call.name, toolName: call.name, args: call.args,
-            toolCallId: call.id, messageId, rootRunId: ctx.rootRunId, turnId: ctx.turnId }
+            toolCallId: call.id, planStepId: call.planStepId, messageId, rootRunId: ctx.rootRunId, turnId: ctx.turnId }
           if (!isTaskPlanControl(call.name)) {
             yield `\x00__tool_start__${JSON.stringify(frame)}`
             yield `\x00__tool_call__${JSON.stringify(frame)}`
@@ -2657,6 +2669,13 @@ export class ReActStrategy implements LoopStrategy {
           block: call => this.turnCodexGuards.checkDeterministicBlock(call.name, call.args),
         }, hasPendingInterrupt)
         const settled = yield* this.settleToolBatch(registered, batch, ctx, checkpoint, emittedOutput || undefined)
+        if (!ctx.parentSessionId && !ctx.runId) {
+          for (const [index, { call }] of registered.entries()) {
+            if (call.name !== 'plan_update' || !batch.results[index]?.success) continue
+            const selected = call.args.activeStepId
+            if (selected === null || typeof selected === 'string') activeStepId = selected ?? undefined
+          }
+        }
         if (ctx.signal?.aborted) return
         if (settled.pendingList.length) return
         const { pendingList, failedToPersist, blocked } = settled

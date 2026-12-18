@@ -15,7 +15,7 @@ export function readThoughtSignature(value: unknown): string | undefined {
   for (const container of [call, call.function, call.extra_content, call.extraContent]) {
     if (!container || typeof container !== 'object') continue
     const record = container as Record<string, unknown>
-    const direct = record.thought_signature ?? record.thoughtSignature
+    const direct = record.thought_signature ?? record.thoughtSignature ?? record.thinking_signature
     if (typeof direct === 'string' && direct) return direct
     const nested = record.extra_content ?? record.extraContent
     if (nested && typeof nested === 'object') {
@@ -30,6 +30,25 @@ export function readThoughtSignature(value: unknown): string | undefined {
       const text = (google as Record<string, unknown>).thought_signature
       if (typeof text === 'string' && text) return text
     }
+  }
+  return undefined
+}
+
+/**
+ * AIGW places the real Gemini signature on the assistant message (streaming: delta)
+ * as `thinking_signature`, not on the individual tool_call. Without reading it the
+ * whole turn falls back to SKIP_THOUGHT_SIGNATURE, which the upstream treats as an
+ * unvalidated call and excludes from its cached prefix.
+ */
+export function readMessageThoughtSignature(message: unknown): string | undefined {
+  if (!message || typeof message !== 'object') return undefined
+  const record = message as Record<string, unknown>
+  const direct = readThoughtSignature(record)
+  if (direct) return direct
+  if (!Array.isArray(record.content)) return undefined
+  for (const part of record.content) {
+    const signature = readThoughtSignature(part)
+    if (signature) return signature
   }
   return undefined
 }

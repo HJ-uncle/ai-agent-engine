@@ -23,6 +23,8 @@ export interface JSONSchema {
 export type MessageRole = 'user' | 'assistant' | 'tool' | 'system'
 
 export interface ToolCall {
+  /** Explicit turn-local association captured at announcement, never a tool argument. */
+  planStepId?: string
   id: string
   name: string
   args: Record<string, unknown>
@@ -125,6 +127,7 @@ export type PendingBatchCommit = (pending: Pending[], deferredToolCalls?: Deferr
 
 /** Durable user interaction. requestId is the original toolCallId. */
 export interface Pending {
+  planStepId?: string
   requestId: string
   toolCallId: string
   toolName: string

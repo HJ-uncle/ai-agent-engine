@@ -3,6 +3,7 @@ import type { AgentContext, Message, ToolCall, ToolResult } from '../../agent-co
 import type { LLMAdapter, LLMAdapterOptions } from '../../llm-adapter/types.js'
 import type { Todo } from '../../../storage/todo/index.js'
 import { TASK_PLAN_EXECUTION_PROMPT } from '../../task-plan-prompt.js'
+import { CurrentTurnProjection, decodeStreamChunk } from '../../stream-pipeline/stream-projection.js'
 import { ReActStrategy, type ReActOptions } from '../react.js'
 
 const storage = vi.hoisted(() => ({ list: vi.fn(), getPlan: vi.fn() }))
@@ -19,7 +20,7 @@ beforeEach(() => {
   storage.getPlan.mockReset().mockResolvedValue({ plan: [{ id: 'step-1', step: 'Verify feature', status: 'in_progress' }], revision: 1, updatedAt: 2 })
 })
 
-function fixture(calls: ToolCall[]) {
+function fixture(calls: ToolCall[], ...later: ToolCall[][]) {
   const history: Message[] = []
   const requests: Array<{ messages: Message[]; options?: LLMAdapterOptions }> = []
   let request = 0
@@ -36,7 +37,8 @@ function fixture(calls: ToolCall[]) {
   const llm: LLMAdapter = { model: 'test', provider: 'test', complete: vi.fn(), countTokens: () => 0,
     stream: vi.fn(async function* (messages: Message[], options?: LLMAdapterOptions) {
       requests.push({ messages: [...messages], options })
-      if (request++ === 0 && calls.length) yield { done: true, toolCalls: calls.map((call, index) => ({ ...call, args: JSON.stringify(call.args), index })) }
+      const batch = [calls, ...later][request++]
+      if (batch?.length) yield { done: true, toolCalls: batch.map((call, index) => ({ ...call, args: JSON.stringify(call.args), index })) }
       else yield { done: true, content: 'Verified.' }
     }) }
   async function run(options: ReActOptions = {}) {
@@ -65,6 +67,43 @@ describe('built-in task-plan transport', () => {
     ])
     expect(f.requests[1].messages.filter(message => message.toolCall || message.role === 'tool').map(message => message.role)).toEqual(['assistant', 'tool'])
     expect(f.ctx.runObserver?.onToolEnd).toHaveBeenCalledWith(expect.objectContaining({ name, success: true }))
+  })
+
+  it('preserves goal links and summaries in SSE, replay and restored model context', async () => {
+    const todos: Todo[] = [
+      { ...snapshot[0], id: 'g', title: 'Ship', kind: 'goal', progressText: 'Checking' },
+      { ...snapshot[0], kind: 'step', parentId: 'g', status: 'done', resultText: 'Tests passed' },
+    ]
+    const saved = { revision: 2, updatedAt: 2, plan: todos.map(({ id, title, status, kind, parentId, progressText, resultText }) => ({
+      id, step: title, status: status === 'done' ? 'completed' : status, kind, parentId, progressText, resultText,
+    })) }
+    storage.list.mockResolvedValue(todos)
+    storage.getPlan.mockResolvedValueOnce({ ...saved, revision: 1 }).mockResolvedValue(saved)
+    const f = fixture([planCall()])
+    const frames = framesOf(await f.run(), 'todo').map(decodeStreamChunk)
+    const expected = { todo: { ...scopedSnapshot, todos } }
+    expect(frames).toEqual([expected, expected])
+    const projection = new CurrentTurnProjection()
+    for (const frame of frames) projection.apply(frame!)
+    expect(new CurrentTurnProjection(projection.snapshot()).snapshot()).toContainEqual(expected)
+    expect(f.requests[0].messages.find(m => m.role === 'user')?.content).toContain(JSON.stringify({ ...saved, revision: 1 }))
+    expect(f.requests[1].options?.requestContext).toContain(JSON.stringify(saved))
+  })
+
+  it('links only ordinary root calls after explicit selection, retains omission and clears on null', async () => {
+    const select = planCall()
+    select.args.activeStepId = 'step-1'
+    const read = (id: string, name = 'read_file') => ({ id, name, args: { path: id } })
+    const f = fixture([select, read('before')], [read('first'), read('peer', 'subagent_directory'), { ...planCall(), id: 'omit' }],
+      [read('second'), { ...planCall(), id: 'clear', args: { ...planCall().args, activeStepId: null } }], [read('after')])
+    const frames = await f.run({ maxIterations: 6 })
+    for (const kind of ['tool_start', 'tool_call', 'tool_result']) {
+      const rows = objectsOf(frames, kind)
+      expect(new Set(rows.filter(row => row.planStepId === 'step-1').map(row => row.toolCallId))).toEqual(new Set(['first', 'second']))
+      expect(rows.filter(row => !row.planStepId).map(row => row.toolCallId)).toEqual(expect.arrayContaining(['before', 'peer', 'after']))
+    }
+    expect(f.history.filter(row => row.metadata?.planStepId).map(row => row.toolCallId)).toEqual(['first', 'first', 'second', 'second'])
+    expect(f.history.find(row => row.toolCall?.id === 'first')?.toolCall).toEqual(expect.objectContaining({ planStepId: 'step-1', args: { path: 'first' } }))
   })
 
   it('mixed commands remain ordinary tool operations without a plan row or missing arguments', async () => {

@@ -11,8 +11,8 @@ export function resultMessage(run: SubagentRunView | SubagentRun): Message & { c
   return { id: 'subagent-result:' + run.runId, role: notification ? 'assistant' : 'tool', content,
     ...(notification ? {} : { toolCallId: run.parentToolCallId, toolName: 'subagent' }), conversationId: run.parentConversationId,
     tokens: estimateTokens(content), createdAt: Math.max(Date.now(), run.finishedAt ?? run.updatedAt ?? 0),
-    metadata: { subagent: run, success: run.status === 'succeeded', error: run.error?.message,
-      ...(notification ? { subagentNotification: { runId: run.runId, parentToolCallId: run.parentToolCallId } } : {}) } }
+    metadata: { subagent: run, ...(run.planStepId ? { planStepId: run.planStepId } : {}), success: run.status === 'succeeded', error: run.error?.message,
+      ...(notification ? { subagentNotification: { runId: run.runId, ...(run.planStepId ? { planStepId: run.planStepId } : {}), parentToolCallId: run.parentToolCallId } } : {}) } }
 }
 
 /** One exact terminal invocation; unrelated tenant queues cannot gate this root. */

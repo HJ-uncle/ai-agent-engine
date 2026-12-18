@@ -46,8 +46,9 @@ describe('subagent-tool / ROLE_VALUES', () => {
     const schema = subagentTool.parameters as any
     expect(schema.properties.role.enum).toEqual([...ROLE_VALUES])
     expect(schema.properties.task.type).toBe('string')
-    expect(schema.required).toContain('task')
-    expect(schema.required).not.toContain('role')
+    expect(schema.properties.planStepId).toMatchObject({ type: 'string', minLength: 1, maxLength: 128 })
+    expect(schema.anyOf).toEqual([{ required: ['task'] }, { required: ['resumeRunId'] }])
+    expect(schema.required ?? []).toEqual([])
   })
 })
 

@@ -1905,7 +1905,8 @@ export async function chatRoutes(fastify: FastifyInstance, options: ChatRouteOpt
             const sourceChoice = resumedPending.pendingAction?.type === 'source_change'
               ? resolveSourceChangeChoice(resumedPending.pendingAction, resumedPending.output) !== undefined : false
             return {
-              toolCall: { id: resumedPending.toolCallId, name: normalizeToolName(resumedPending.toolName), args: resumedPending.args },
+              toolCall: { id: resumedPending.toolCallId, name: normalizeToolName(resumedPending.toolName), args: resumedPending.args,
+                ...('planStepId' in resumedPending && typeof resumedPending.planStepId === 'string' ? { planStepId: resumedPending.planStepId } : {}) },
               messageId: resumedPending.messageId ?? '',
               decision: resumedPending.kind === 'permission' ? (resumedPending.output === 'approved' || sourceChoice ? 'approved' : 'rejected') : 'answered',
               output: resumedPending.output,

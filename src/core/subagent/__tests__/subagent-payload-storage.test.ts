@@ -28,6 +28,30 @@ beforeEach(async () => {
 afterEach(async () => { db.close(); await db.whenClosed(); await fs.rm(directory, { recursive: true, force: true }) })
 
 describe('durable subagent bodies outside SQLite', () => {
+  it('validates exact parent plan links, preserving immutable dispatch and recovery anchors', async () => {
+    await db.execute('CREATE TABLE todos (tenant_id TEXT, session_id TEXT, id TEXT PRIMARY KEY)')
+    await db.execute(`INSERT INTO todos VALUES ('other','parent','foreign'), ('payload-tenant','other','sibling'),
+      ('payload-tenant','parent','one'), ('payload-tenant','parent','two')`)
+    for (const planStepId of ['foreign', 'sibling', 'missing', '', ' one']) {
+      await expect(store.createRunDelta(input({ planStepId }))).rejects.toThrow('planStepId')
+    }
+    const first = await store.createRunDelta(input({ planStepId: 'one' }))
+    const anchor = { parentToolCallId: 'dispatch', parentMessageId: 'message', planStepId: 'one' }
+    expect(first.event).toMatchObject({ identity: anchor, header: anchor })
+    await expect(store.createRunDelta(input({ planStepId: 'two' }))).rejects.toThrow('conflict')
+    await store.appendHeader(tenant, first.header.runId, 'finished', { status: 'succeeded' })
+    await reopen()
+    expect(await store.getRunView(tenant, first.header.runId)).toMatchObject(anchor)
+    expect((await store.listPendingParentProjections(tenant))[0].event).toMatchObject({ view: anchor })
+    const next = await store.createRunDelta(input({ parentToolCallId: 'next', resumeFromRunId: first.header.runId }))
+    expect(next.header).toMatchObject({ planStepId: 'one', parentToolCallId: 'next', childSessionId: first.header.childSessionId })
+    await store.appendHeader(tenant, next.header.runId, 'finished', { status: 'succeeded' })
+    const changed = await store.createRun(input({ parentToolCallId: 'other', resumeFromRunId: next.header.runId, planStepId: 'two' }))
+    expect(changed.snapshot.planStepId).toBe('two')
+    expect((await store.getRun(tenant, first.header.runId))?.planStepId).toBe('one')
+    expect((await store.createRunDelta(input({ parentToolCallId: 'legacy' }))).view).not.toHaveProperty('planStepId')
+  })
+
   it('keeps exact history, details, pagination and continuation across a real database reopen', async () => {
     const first = (await store.createRunDelta(input())).header
     await store.appendHeader(tenant, first.runId, 'started', { status: 'running' })

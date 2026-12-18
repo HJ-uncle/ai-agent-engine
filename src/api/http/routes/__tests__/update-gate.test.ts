@@ -70,7 +70,7 @@ it('checks the migrated desktop database under the gate and pauses scheduled tic
     expect(updateFrozen()).toBe(true)
     const status = await app.inject({ url: '/desktop/update-readiness', headers, remoteAddress: '127.0.0.1' })
     expect(status.statusCode, status.body).toBe(200)
-    expect(status.json().data).toMatchObject({ idle: true, engineSchema: 38, engineProfile: 'coordination-only' })
+    expect(status.json().data).toMatchObject({ idle: true, engineSchema: 46, engineProfile: 'coordination-only' })
     const { CronScheduler } = await import('../../../../scheduler/cron-scheduler.js')
     const reconcile = vi.fn().mockResolvedValue(undefined)
     const scheduler = new CronScheduler(undefined, { reconcile, store: { listEnabled: async () => [] } })

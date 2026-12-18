@@ -83,6 +83,7 @@ function pendingFor(item: RegisteredToolCall, result: ToolResult): Pending {
   const sourceChoices = result.pendingAction?.type === 'source_change' && Array.isArray(result.pendingAction.choices)
     ? result.pendingAction.choices.filter(choice => typeof choice === 'string') : undefined
   return {
+    ...(call.planStepId ? { planStepId: call.planStepId } : {}),
     requestId: call.id, toolCallId: call.id, toolName: call.name, args: call.args,
     messageId, kind: ask ? 'ask' : 'permission', status: 'pending', question,
     options: ask ? (Array.isArray(call.args.options) ? call.args.options : undefined) : sourceChoices ?? ['approved', 'rejected'],

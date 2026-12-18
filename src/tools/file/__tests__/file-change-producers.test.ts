@@ -68,11 +68,12 @@ describe('file mutation producers', () => {
   })
   it('retains child producer identity while grouping actual writes and deletes under the parent', async () => {
     const child = { ...ctx, sessionId: 'child', parentSessionId: 'parent', rootSessionId: 'parent', rootRunId: 'root-run', runId: 'child-run' }
-    const written = await writeFileTool.execute({ path: 'owned.txt', data: 'child output' }, child)
+    const written = await writeFileTool.execute({ path: 'owned.txt', data: 'child output' }, { ...child, currentToolCallId: 'write-call' })
     expect(written.success).toBe(true)
-    const removed = await deleteFileTool.execute({ path: path.join(root, 'owned.txt') }, child)
+    const removed = await deleteFileTool.execute({ path: path.join(root, 'owned.txt') }, { ...child, currentToolCallId: 'delete-call' })
     expect(removed.success).toBe(true)
     expect(records).toHaveLength(2)
+    expect(records.map(change => change.toolCallId)).toEqual(['write-call', 'delete-call'])
     for (const change of records) expect(change).toMatchObject({ sessionId: 'parent', runId: 'root-run', producerChildSessionId: 'child', producerRunId: 'child-run' })
   })
   it('records the actual JSON formatter output and preserves prior UTF-8/CRLF bytes', async () => {
