@@ -903,6 +903,14 @@ export class ReActStrategy implements LoopStrategy {
     // Calls are announced before execution. A committed selection applies to
     // later batches, never retroactively to already announced siblings.
     let activeStepId: string | undefined
+    let activeStepCleared = false
+    const inferUniqueInProgressStepId = (plan: ReadonlyArray<{ id?: unknown; status?: unknown; kind?: unknown }>): string | undefined => {
+      const inProgress = plan.filter(item => item.status === 'in_progress' && typeof item.id === 'string' && item.id)
+      const steps = inProgress.filter(item => item.kind === 'step')
+      if (steps.length === 1) return steps[0].id as string
+      if (inProgress.length === 1) return inProgress[0].id as string
+      return undefined
+    }
     const planLink = (name: string) => activeStepId && name && !name.startsWith('subagent_') && !isTaskPlanControl(name)
       ? { planStepId: activeStepId } : {}
     let pendingWindowHandoffNotice: string | undefined
@@ -2673,7 +2681,21 @@ export class ReActStrategy implements LoopStrategy {
           for (const [index, { call }] of registered.entries()) {
             if (call.name !== 'plan_update' || !batch.results[index]?.success) continue
             const selected = call.args.activeStepId
-            if (selected === null || typeof selected === 'string') activeStepId = selected ?? undefined
+            if (selected === null) {
+              activeStepId = undefined
+              activeStepCleared = true
+            } else if (typeof selected === 'string') {
+              activeStepId = selected
+              activeStepCleared = false
+            } else if (!activeStepCleared) {
+              try {
+                const parsed = JSON.parse(batch.results[index]?.output ?? '{}') as { plan?: Array<{ id?: unknown; status?: unknown; kind?: unknown }> }
+                if (Array.isArray(parsed.plan)) {
+                  if (activeStepId && !parsed.plan.some(item => item.id === activeStepId)) activeStepId = undefined
+                  if (!activeStepId) activeStepId = inferUniqueInProgressStepId(parsed.plan)
+                }
+              } catch { /* ignore malformed output */ }
+            }
           }
         }
         if (ctx.signal?.aborted) return

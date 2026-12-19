@@ -106,6 +106,29 @@ describe('built-in task-plan transport', () => {
     expect(f.history.find(row => row.toolCall?.id === 'first')?.toolCall).toEqual(expect.objectContaining({ planStepId: 'step-1', args: { path: 'first' } }))
   })
 
+  it('auto-links ordinary root calls to the unique in_progress step when activeStepId is omitted', async () => {
+    const createPlan = {
+      id: 'plan-auto',
+      name: 'plan_update',
+      args: {
+        plan: [
+          { id: 'goal-a', step: '目标 A', kind: 'goal', status: 'in_progress' },
+          { id: 'step-1', step: '步骤 A1', kind: 'step', parentId: 'goal-a', status: 'in_progress' },
+          { id: 'step-a2', step: '步骤 A2', kind: 'step', parentId: 'goal-a', status: 'pending' },
+        ]
+      }
+    }
+    const read = (id: string) => ({ id, name: 'read_file', args: { path: id } })
+    const f = fixture([createPlan], [read('auto-linked')])
+    vi.mocked(f.ctx.tools.execute).mockImplementation(async name => ({
+      success: true,
+      output: name === 'plan_update' ? JSON.stringify({ plan: createPlan.args.plan, revision: 2 }) : 'ok'
+    }))
+    const frames = await f.run({ maxIterations: 4 })
+    const results = objectsOf(frames, 'tool_result')
+    expect(results.find(r => r.toolCallId === 'auto-linked')?.planStepId).toBe('step-1')
+  })
+
   it('mixed commands remain ordinary tool operations without a plan row or missing arguments', async () => {
     const f = fixture([planCall(), { id: 'cmd-1', name: 'execute_cmd', args: { command: 'node --version' } }])
     const frames = await f.run()

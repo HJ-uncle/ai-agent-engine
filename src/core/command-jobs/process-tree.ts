@@ -35,16 +35,32 @@ export async function stopCommandProcessTree(child: ChildProcess, startedAt: num
   // The original ChildProcess owns only its original process identity. A reused PID
   // is not authority to inspect or kill the new process's descendants.
   if (leaderExited() && alive(pid)) throw new Error('Original command PID has been reused; refusing to infer or stop an unrelated process tree')
+  // Fast path: while the leader process is still alive, `taskkill /PID <pid> /T /F`
+  // terminates the entire process tree directly without spawning PowerShell/WMI
+  // (which can add 1.5-8s of latency on Windows).
+  if (!leaderExited()) {
+    if (alive(pid)) {
+      try { await execute(taskkill, ['/PID', String(pid), '/T', '/F']) }
+      catch (error) {
+        try { process.kill(pid, 'SIGTERM') } catch (fallbackError) {
+          if (alive(pid)) throw new Error(`Could not stop command process tree: ${String(error)}; fallback: ${String(fallbackError)}`)
+        }
+      }
+      for (let attempt = 0; attempt < 20 && alive(pid); attempt++) await pause(25)
+      if (alive(pid)) throw new Error('Command process tree did not exit after taskkill')
+    }
+    return
+  }
   // A leader may already have exited while descendants retain its output pipes. Windows
   // still reports their parent PID; collect that tree before asking taskkill to stop it.
   // Creation time prevents adopting a process that predates this command's launch.
   const query = 'Get-CimInstance Win32_Process | Select-Object ProcessId,ParentProcessId,@{Name="Created";Expression={$_.CreationDate.ToUniversalTime().ToString("o")}} | ConvertTo-Json -Compress'
-  let targets = [pid]
+  let targets: number[] = []
   try {
     const raw = await execute(path.join(system32, 'WindowsPowerShell', 'v1.0', 'powershell.exe'), ['-NoProfile', '-NonInteractive', '-Command', query])
     const parsed = JSON.parse(raw)
     const processes = (Array.isArray(parsed) ? parsed : [parsed]) as Array<{ ProcessId: number; ParentProcessId: number; Created: string }>
-    if (leaderExited() && (alive(pid) || processes.some(process => process.ProcessId === pid))) {
+    if (alive(pid) || processes.some(process => process.ProcessId === pid)) {
       throw new Error('Exited command PID is present in the process snapshot; refusing to infer an unrelated process tree')
     }
     const found = new Set<number>([pid])
@@ -57,12 +73,10 @@ export async function stopCommandProcessTree(child: ChildProcess, startedAt: num
         }
       }
     }
-    targets = [...found].reverse()
     // Never send a stale leader PID to taskkill after its ChildProcess exit event.
-    if (leaderExited()) targets = targets.filter(target => target !== pid)
+    targets = [...found].reverse().filter(target => target !== pid)
   } catch (error) {
-    if (leaderExited()) throw new Error(`Cannot inspect descendants of exited command: ${String(error)}`)
-    // taskkill /T can still discover the tree while the original leader is alive.
+    throw new Error(`Cannot inspect descendants of exited command: ${String(error)}`)
   }
   for (const target of targets) {
     if (!alive(target)) continue

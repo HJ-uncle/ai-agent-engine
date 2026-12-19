@@ -582,9 +582,10 @@ export async function chatRoutes(fastify: FastifyInstance, options: ChatRouteOpt
   const agentStore = new SQLiteAgentStore()
 
   // ── 取消正在运行的会话 ────────────────────────────────────────────────────
-  // POST /chat/cancel  body: { sessionId }
+  // POST /chat/cancel  body: { sessionId, runId?, waitForCleanup? }
   // 即使前端 SSE 连接异常未触发 close，前端也可主动调用此接口终止后端运行。
-  fastify.post<{ Body: { sessionId: string; runId?: string } }>('/chat/cancel', {
+  // waitForCleanup=false 时立即触发中断并在短宽限期后返回，不阻塞界面等待后台进程/落盘清理。
+  fastify.post<{ Body: { sessionId: string; runId?: string; waitForCleanup?: boolean } }>('/chat/cancel', {
     schema: {
       body: {
         type: 'object',
@@ -592,22 +593,39 @@ export async function chatRoutes(fastify: FastifyInstance, options: ChatRouteOpt
         properties: {
           sessionId: { type: 'string', minLength: 1 },
           runId: { type: 'string', minLength: 1 },
+          waitForCleanup: { type: 'boolean' },
         },
       },
     },
   }, async (request, reply) => {
-    const { sessionId, runId } = request.body
+    const { sessionId, runId, waitForCleanup = true } = request.body
     const tenantId = getTenantId(request)
     const browserAuthority = browserAuthorityFromRequest(request)
-    let cancelled = false
-    if (runId) {
-      cancelled = await stopOwnedRoot(tenantId, sessionId, runId, new UserChatStop('Owned run cancelled'))
-      if (cancelled && browserAuthority) browserBridge.hostDemands.releaseRoot(browserAuthority, sessionId, runId)
-    } else {
-      cancelled = await stopOwnedSession(tenantId, sessionId, new UserChatStop('Cancelled by user via /chat/cancel'), run => {
-        if (browserAuthority) browserBridge.hostDemands.releaseRoot(browserAuthority, sessionId, run)
-      })
+    const stopPromise = runId
+      ? stopOwnedRoot(tenantId, sessionId, runId, new UserChatStop('Owned run cancelled')).then(cancelled => {
+          if (cancelled && browserAuthority) browserBridge.hostDemands.releaseRoot(browserAuthority, sessionId, runId)
+          return cancelled
+        })
+      : stopOwnedSession(tenantId, sessionId, new UserChatStop('Cancelled by user via /chat/cancel'), run => {
+          if (browserAuthority) browserBridge.hostDemands.releaseRoot(browserAuthority, sessionId, run)
+        })
+    if (!waitForCleanup) {
+      let timer: ReturnType<typeof setTimeout> | undefined
+      const outcome = await Promise.race([
+        stopPromise.then(cancelled => ({ done: true as const, cancelled })),
+        new Promise<{ done: false }>(resolve => { timer = setTimeout(() => resolve({ done: false }), 400) }),
+      ]).finally(() => { if (timer) clearTimeout(timer) })
+      if (!outcome.done) {
+        void stopPromise.catch(err => {
+          request.log.warn({ err, sessionId, runId }, 'Background chat cancellation cleanup failed')
+        })
+        return reply.code(200).send({ code: 200, message: 'OK',
+          data: { sessionId, ...(runId ? { runId } : {}), cancelled: true, settled: false }, timestamp: Date.now() })
+      }
+      return reply.code(200).send({ code: 200, message: outcome.cancelled ? 'OK' : 'No active owned run',
+        data: { sessionId, ...(runId ? { runId } : {}), cancelled: outcome.cancelled, settled: outcome.cancelled }, timestamp: Date.now() })
     }
+    const cancelled = await stopPromise
     return reply.code(200).send({ code: 200, message: cancelled ? 'OK' : 'No active owned run',
       data: { sessionId, ...(runId ? { runId } : {}), cancelled, settled: cancelled }, timestamp: Date.now() })
   })
