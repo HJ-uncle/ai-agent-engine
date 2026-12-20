@@ -93,29 +93,40 @@ async function untrackedStats(root: string, relativePath: string): Promise<{ add
   } finally { await handle.close() }
 }
 
+const UNTRACKED_CONCURRENCY = 8
+
 export async function fillUntrackedStats(cwd: string, files: StatusStatFile[]): Promise<void> {
+  const untracked = files.filter(file => file.changeType === 'untracked')
+  if (!untracked.length) return
   const root = await realpath(cwd)
-  for (const file of files) {
-    if (file.changeType !== 'untracked') continue
-    try {
-      const stats = await untrackedStats(root, file.path)
-      if (!stats) continue
-      file.binary = stats.binary
-      file.unstagedAdditions = stats.additions
-      file.unstagedDeletions = 0
-      file.additions = stats.additions
-      file.deletions = 0
-    } catch {
-      // Disappearing/unreadable files retain their status; no guessed line count.
+  let nextIndex = 0
+  const workerCount = Math.min(UNTRACKED_CONCURRENCY, untracked.length)
+  await Promise.all(Array.from({ length: workerCount }, async () => {
+    while (nextIndex < untracked.length) {
+      const file = untracked[nextIndex++]
+      try {
+        const stats = await untrackedStats(root, file.path)
+        if (!stats) continue
+        file.binary = stats.binary
+        file.unstagedAdditions = stats.additions
+        file.unstagedDeletions = 0
+        file.additions = stats.additions
+        file.deletions = 0
+      } catch {
+        // Disappearing/unreadable files retain their status; no guessed line count.
+      }
     }
-  }
+  }))
 }
 
 /** Two repository-wide Git reads; untracked files are absent from both diffs. */
 export async function fillStatusStats(cwd: string, files: StatusStatFile[], run: (args: string[]) => Promise<string>): Promise<void> {
-  for (const side of ['unstaged', 'staged'] as const) {
-    const args = ['diff', '--numstat', '-z', '--relative', '--no-ext-diff', '--no-textconv', ...(side === 'staged' ? ['--cached'] : []), '--']
-    applyStatusNumstat(await run(args), files, side)
+  const sides = ['unstaged', 'staged'] as const
+  const outputs = await Promise.all(sides.map(side =>
+    run(['diff', '--numstat', '-z', '--relative', '--no-ext-diff', '--no-textconv', ...(side === 'staged' ? ['--cached'] : []), '--'])
+  ))
+  for (let i = 0; i < sides.length; i++) {
+    applyStatusNumstat(outputs[i], files, sides[i])
   }
   for (const file of files) {
     file.additions = (file.stagedAdditions ?? 0) + (file.unstagedAdditions ?? 0)

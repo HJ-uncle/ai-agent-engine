@@ -1,4 +1,9 @@
 import { loadCodeGraph, loadCodeGraphSdk } from './codegraph-module.js'
+import {
+  CodeGraphWorkerLockUnavailableError,
+  CodeGraphWorkerUnavailableError,
+  runCodeGraphSyncWorker,
+} from './codegraph-worker.js'
 
 type SyncResult = { filesChanged: number; durationMs: number }
 type Watcher = new (
@@ -30,6 +35,17 @@ export async function loadWatcher(): Promise<Watcher> {
 }
 
 export async function syncGraph(root: string, paths?: string[]): Promise<SyncResult> {
+  try {
+    return await runCodeGraphSyncWorker(root, paths)
+  } catch (error) {
+    if (error instanceof CodeGraphWorkerLockUnavailableError) {
+      const LockUnavailableError = await sdkConstructor<new () => Error>('LockUnavailableError')
+      throw new LockUnavailableError()
+    }
+    if (!(error instanceof CodeGraphWorkerUnavailableError)) {
+      throw error
+    }
+  }
   const sdk = await loadCodeGraph()
   if (!sdk.isInitialized(root)) throw new Error('代码图尚未初始化')
   const graph = sdk.openSync(root)

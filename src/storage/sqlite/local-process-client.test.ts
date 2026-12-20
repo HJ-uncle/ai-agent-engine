@@ -357,3 +357,42 @@ it('survives forced native GC across 1200 interleaved transactions on one physic
     await bounded(exited)
   }
 }, 15_000)
+
+describe('local SQLite read-only connection separation', () => {
+  it('serves non-transactional SELECT queries without blocking on an active write transaction in WAL mode', async () => {
+    const { db } = setup()
+    await db.execute('CREATE TABLE items(id INTEGER PRIMARY KEY, val TEXT)')
+    await db.execute("INSERT INTO items VALUES(1, 'committed')")
+
+    const tx = await db.transaction('write')
+    await tx.execute("INSERT INTO items VALUES(2, 'uncommitted')")
+
+    // Non-transactional read must resolve immediately via the dedicated read-only connection,
+    // seeing the committed WAL snapshot rather than blocking on the active write transaction.
+    const snapshot = await bounded(db.execute('SELECT id, val FROM items ORDER BY id'))
+    expect(snapshot.rows.map(row => [row.id, row.val])).toEqual([[1, 'committed']])
+
+    // Transactional read still runs on the write connection and sees uncommitted changes.
+    const inTx = await bounded(tx.execute('SELECT id, val FROM items ORDER BY id'))
+    expect(inTx.rows.map(row => [row.id, row.val])).toEqual([[1, 'committed'], [2, 'uncommitted']])
+
+    // CTE read-only query also bypasses the active write transaction.
+    const cte = await bounded(db.execute('WITH c AS (SELECT count(*) AS n FROM items) SELECT n FROM c'))
+    expect(cte.rows[0].n).toBe(1)
+
+    await bounded(tx.commit())
+
+    // After commit, the read-only connection sees the newly committed row.
+    const afterCommit = await bounded(db.execute('SELECT id, val FROM items ORDER BY id'))
+    expect(afterCommit.rows.map(row => [row.id, row.val])).toEqual([[1, 'committed'], [2, 'uncommitted']])
+  })
+
+  it('falls back safely to the main connection for :memory: databases', async () => {
+    const db = new LocalSqliteProcessClient({ url: 'file::memory:' })
+    clients.push(db)
+    await db.execute('CREATE TABLE mem(id INTEGER PRIMARY KEY)')
+    await db.execute('INSERT INTO mem VALUES(42)')
+    expect((await db.execute('SELECT id FROM mem')).rows[0].id).toBe(42)
+  })
+})
+

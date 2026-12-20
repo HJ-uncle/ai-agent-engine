@@ -86,7 +86,7 @@ it('actual Git child holds session and physical repository through close; other 
   expect(git(a,['log','-1','--format=%s']).trim()).toBe('held commit');expect(manager.bind(ctx(),b)).toBe(fs.realpathSync(b))
   expect((await mutation('stage',{path:'peer.txt'},'peer')).data.success).toBe(true)
 },40000)
-it('metadata reads do not take a session lease, while status and scratch still do', async () => {
+it('metadata reads and status do not take a session lease, while scratch still does', async () => {
   const manager = holder.manager!, lease = vi.spyOn(manager, 'withBindingLease')
   const read = async (op: string, id = 'session') => (await app.inject({ method: 'GET', url: `/git/${op}?sessionId=${id}` })).json().data
   expect(await read('branch-info')).toMatchObject({ success: true, info: { branch: 'main' } })
@@ -98,11 +98,11 @@ it('metadata reads do not take a session lease, while status and scratch still d
   expect(fs.readdirSync(empty)).toEqual([])
   expect(lease).not.toHaveBeenCalled()
   expect(await read('status')).toMatchObject({ success: true, isRepo: true })
-  expect(lease).toHaveBeenCalledTimes(1)
+  expect(lease).not.toHaveBeenCalled()
   const scratch = manager.getScratchDirectory(ctx('scratch'))
   expect(await read('branch-info', 'scratch')).toMatchObject({ success: true, isRepo: false })
-  expect(lease).toHaveBeenCalledTimes(2)
-  expect(lease.mock.calls[1][3]).toMatchObject({ leaseKind: 'repository-child' })
+  expect(lease).toHaveBeenCalledTimes(1)
+  expect(lease.mock.calls[0][3]).toMatchObject({ leaseKind: 'repository-child' })
   expect(fs.existsSync(scratch)).toBe(false)
 }, 15000)
 

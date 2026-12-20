@@ -57,7 +57,7 @@ import { getSessionToolkits } from '../../../storage/session/toolkits.js'
 import { resolveOSMMode } from '../../../core/osm.js'
 import { success, fail } from '../response.js'
 import { mainAgentToolkitTools } from '../../../core/builtin-agents.js'
-import { withHistoryLock, isSessionHistoryMutating } from '../../../storage/conversation/serialization.js'
+import { withHistoryLock, withSessionHistoryLock, isSessionHistoryMutating } from '../../../storage/conversation/serialization.js'
 import { rootRunStore, type RootRun, type RootPending } from '../../../storage/root-runs/index.js'
 import { readPluginRootProvenance } from '../../../storage/root-admission/plugin-owner.js'
 import { persistedTurnProjection } from '../chat-snapshot.js'
@@ -2626,7 +2626,7 @@ export async function chatRoutes(fastify: FastifyInstance, options: ChatRouteOpt
         }
       }
       await Promise.all(pendingAdmissions.get(key) ?? [])
-      const result = await withHistoryLock(tenantId, async () => {
+      const result = await withSessionHistoryLock(tenantId, sessionId, async () => {
         // An admission can begin while this reader was queued for the history lock.
         if (pendingAdmissions.get(key)?.size) return null
         await projectTerminalAdmissionUsers(await rootRunStore.admissionDatabase(), snapshotHistory, { tenantId, sessionId })

@@ -67,7 +67,6 @@ export async function withGitBinding<T>(context: { tenantId: string; sessionId: 
     const allowExternalCommonDir = externalCommonDirAuthorizer(context, binding.snapshot.root)
     let workspace = await resolveGitWorkspace(binding.snapshot.root, cwd, { allowExternalCommonDir })
     check()
-    if (snapshotRead && query?.op === 'status' && workspace.repository) return exclusive(binding.snapshot)
     // A new task's private root is lazy. Scanning reports no repository without
     // creating that directory (even a repository lease would create it).
     if (workspace.unavailable === 'missing' && !cwdRelative && (access === 'read' || prepareInit) &&

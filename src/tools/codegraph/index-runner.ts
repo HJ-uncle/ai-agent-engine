@@ -11,6 +11,7 @@
  */
 import { suspendGraph } from './codegraph-sync-manager.js'
 import { loadCodeGraph } from './codegraph-module.js'
+import { CodeGraphWorkerUnavailableError, runCodeGraphIndexWorker } from './codegraph-worker.js'
 
 export interface IndexRunState {
   root: string
@@ -95,20 +96,28 @@ async function run(CodeGraph: Awaited<ReturnType<typeof loadCodeGraph>>, root: s
       if (!current || current.root !== root) return
       current.progress = { phase: p.phase, current: p.current, total: p.total, currentFile: p.currentFile }
     }
-    // create：init({index:true}) 一步建库+索引；rebuild：recreate 删库得空实例后再 indexAll
-    // 注意 indexAll 在文件锁被占时不抛异常而是返回 success:false，需显式判定
-    const cg = rebuild
-      ? await CodeGraph.recreate(root)
-      : await CodeGraph.init(root, { index: true, onProgress })
+    // 优先在独立 worker_threads 中执行全量/重建索引，避免阻塞 Fastify 主事件循环；
+    // worker 不可用或通过 AETHER_CODEGRAPH_WORKER=0 禁用时，安全回退到进程内执行。
     let filesIndexed: number | undefined
     try {
-      if (rebuild) {
-        const result = await cg.indexAll({ onProgress })
-        if (result?.success === false) throw new Error(result.errors?.[0]?.message ?? '重新索引失败')
+      const workerResult = await runCodeGraphIndexWorker(root, rebuild, onProgress)
+      filesIndexed = workerResult.filesIndexed
+    } catch (workerError) {
+      if (!(workerError instanceof CodeGraphWorkerUnavailableError)) throw workerError
+      // create：init({index:true}) 一步建库+索引；rebuild：recreate 删库得空实例后再 indexAll
+      // 注意 indexAll 在文件锁被占时不抛异常而是返回 success:false，需显式判定
+      const cg = rebuild
+        ? await CodeGraph.recreate(root)
+        : await CodeGraph.init(root, { index: true, onProgress })
+      try {
+        if (rebuild) {
+          const result = await cg.indexAll({ onProgress })
+          if (result?.success === false) throw new Error(result.errors?.[0]?.message ?? '重新索引失败')
+        }
+        try { filesIndexed = cg.getStats().fileCount } catch { /* 统计可选 */ }
+      } finally {
+        cg.close()
       }
-      try { filesIndexed = cg.getStats().fileCount } catch { /* 统计可选 */ }
-    } finally {
-      cg.close()
     }
     current = {
       ...state,
