@@ -1,8 +1,12 @@
 import fs from 'node:fs'
+import fsPromises from 'node:fs/promises'
 import path from 'node:path'
 import { createHash } from 'node:crypto'
-import { execFileSync, spawn, type ChildProcessWithoutNullStreams } from 'node:child_process'
+import { execFile, execFileSync, spawn, type ChildProcessWithoutNullStreams } from 'node:child_process'
+import { promisify } from 'node:util'
 import { StringDecoder } from 'node:string_decoder'
+
+const execFileAsync = promisify(execFile)
 import { resolveDistPath } from '../runtime/dist-paths.js'
 import { repositoryProtocol, validRepositoryJobName } from './repository-platform.js'
 
@@ -13,7 +17,9 @@ const packagedSha256 = process.platform === 'win32'
     ? fs.readFileSync(resolveDistPath(import.meta.url, 'workspace/assets/repository-supervisor-linux-amd64.sha256'), 'utf8').trim().split(/\s+/, 1)[0]
     : ''
 let executable: string | undefined
+let executablePromise: Promise<string> | undefined
 let identity: ProcessIdentity | undefined
+let identityPromise: Promise<ProcessIdentity> | undefined
 export interface ProcessIdentity { pid: number; birth: string; alive: boolean }
 export interface NativeAudit { ownerAlive: boolean; supervisorAlive: boolean; jobExists: boolean; activeProcesses: number; empty: boolean; verified: boolean }
 export interface RunAudit { jobName: string; empty: boolean; activeProcesses: number; killed: boolean; members: ProcessIdentity[][] }
@@ -35,16 +41,77 @@ function supervisorExecutable(): string {
   return executable = packagedExecutable
 }
 
+async function supervisorExecutableAsync(): Promise<string> {
+  if (executable) return executable
+  if (executablePromise) return executablePromise
+  executablePromise = (async () => {
+    if (process.platform !== 'win32' && (process.platform !== 'linux' || process.arch !== 'x64')) {
+      throw new Error('Audited Git process containment is unavailable on this platform')
+    }
+    let lstat: fs.Stats
+    try {
+      lstat = await fsPromises.lstat(packagedExecutable)
+    } catch {
+      throw new Error('Packaged Git process supervisor is missing or its integrity check failed')
+    }
+    if (!lstat.isFile() || lstat.isSymbolicLink()) {
+      throw new Error('Packaged Git process supervisor is missing or its integrity check failed')
+    }
+    if (process.platform === 'linux') {
+      const stat = await fsPromises.stat(packagedExecutable)
+      if (!(stat.mode & 0o111)) {
+        throw new Error('Packaged Git process supervisor is missing or its integrity check failed')
+      }
+    }
+    const bytes = await fsPromises.readFile(packagedExecutable)
+    if (createHash('sha256').update(bytes).digest('hex') !== packagedSha256) {
+      throw new Error('Packaged Git process supervisor is missing or its integrity check failed')
+    }
+    return executable = packagedExecutable
+  })().catch(error => {
+    executablePromise = undefined
+    throw error
+  })
+  return executablePromise
+}
+
 function nativeQuery<T>(args: string[]): T {
   const output = execFileSync(supervisorExecutable(), args, { windowsHide:true, encoding:'utf8', timeout:15_000, maxBuffer:128*1024 })
   return JSON.parse(output.trim()) as T
 }
+
+async function nativeQueryAsync<T>(args: string[]): Promise<T> {
+  const execPath = await supervisorExecutableAsync()
+  const { stdout } = await execFileAsync(execPath, args, { windowsHide:true, encoding:'utf8', timeout:15_000, maxBuffer:128*1024 })
+  return JSON.parse(stdout.trim()) as T
+}
+
 export function repositoryOwnerIdentity(): Readonly<ProcessIdentity> {
   return identity ??= nativeQuery<ProcessIdentity>(['identity', String(process.pid)])
 }
+
+export async function repositoryOwnerIdentityAsync(): Promise<Readonly<ProcessIdentity>> {
+  if (identity) return identity
+  if (!identityPromise) {
+    identityPromise = nativeQueryAsync<ProcessIdentity>(['identity', String(process.pid)]).then(
+      value => (identity = value),
+      error => {
+        identityPromise = undefined
+        throw error
+      }
+    )
+  }
+  return identityPromise
+}
+
 export function auditRepositoryJob(jobName: string, owner: ProcessIdentity, supervisor?: ProcessIdentity): NativeAudit {
   if (!validRepositoryJobName(jobName) || !Number.isSafeInteger(owner.pid) || !/^\d{15,20}$/.test(owner.birth)) throw new Error('Untrusted Git lease process identity')
   return nativeQuery<NativeAudit>(['audit',jobName,String(owner.pid),owner.birth,String(supervisor?.pid ?? 0),supervisor?.birth ?? '0'])
+}
+
+export async function auditRepositoryJobAsync(jobName: string, owner: ProcessIdentity, supervisor?: ProcessIdentity): Promise<NativeAudit> {
+  if (!validRepositoryJobName(jobName) || !Number.isSafeInteger(owner.pid) || !/^\d{15,20}$/.test(owner.birth)) throw new Error('Untrusted Git lease process identity')
+  return nativeQueryAsync<NativeAudit>(['audit',jobName,String(owner.pid),owner.birth,String(supervisor?.pid ?? 0),supervisor?.birth ?? '0'])
 }
 
 export function recoverRepositoryProcess(jobName: string, owner: ProcessIdentity, supervisor: ProcessIdentity, receipt: string): void {
@@ -65,11 +132,30 @@ export function recoverRepositoryProcess(jobName: string, owner: ProcessIdentity
   }
 }
 
+export async function recoverRepositoryProcessAsync(jobName: string, owner: ProcessIdentity, supervisor: ProcessIdentity, receipt: string): Promise<void> {
+  const before = await auditRepositoryJobAsync(jobName, owner, supervisor)
+  if (before.ownerAlive || before.supervisorAlive) {
+    throw new Error('Refusing to recover a live Git process scope')
+  }
+  const reply = await nativeQueryAsync<Reply>([
+    'recover', jobName, String(owner.pid), owner.birth,
+    String(supervisor.pid), supervisor.birth, receipt
+  ])
+  if (reply.kind !== 'closed' || reply.empty !== true) {
+    throw new Error(reply.message || 'Native Git scope recovery was not confirmed')
+  }
+  const after = await auditRepositoryJobAsync(jobName, owner, supervisor)
+  if (after.jobExists || after.supervisorAlive || !after.empty) {
+    throw new Error('Recovered Git process scope remains unverified')
+  }
+}
+
 export async function openRepositoryProcessScope(jobName: string, receipt: string, onReady: (supervisor: ProcessIdentity) => void): Promise<RepositoryProcessScope> {
-  const owner = repositoryOwnerIdentity()
+  const owner = await repositoryOwnerIdentityAsync()
+  const execPath = await supervisorExecutableAsync()
   // The helper must survive Node's own kill-on-close child job long enough to
   // audit and persist closure. Its parent birth handle is the watchdog gate.
-  const child: ChildProcessWithoutNullStreams = spawn(supervisorExecutable(), ['serve',jobName,String(owner.pid),owner.birth,receipt], {windowsHide:true,detached:true,stdio:'pipe'})
+  const child: ChildProcessWithoutNullStreams = spawn(execPath, ['serve',jobName,String(owner.pid),owner.birth,receipt], {windowsHide:true,detached:true,stdio:'pipe'})
   const audits: RunAudit[] = []
   let closed = false, closing = false, acknowledgedClose = false, sequence = 0, stdout = '', diagnostic = ''
   let queue: Promise<void> = Promise.resolve()
@@ -158,7 +244,7 @@ export async function openRepositoryProcessScope(jobName: string, receipt: strin
       const deadline=setTimeout(()=>child.kill(),12_000)
       let completionDeadline: ReturnType<typeof setTimeout> | undefined
       await Promise.race([exited,new Promise<void>((_,reject)=>{completionDeadline=setTimeout(()=>reject(new Error('Git supervisor exit was not confirmed')),15_000)})]).finally(()=>{clearTimeout(deadline);clearTimeout(completionDeadline)})
-      const final=auditRepositoryJob(jobName,owner,supervisor)
+      const final=await auditRepositoryJobAsync(jobName,owner,supervisor)
       if((final.jobExists || !final.empty) && process.platform === 'linux') {
         // An unexpected supervisor exit is recovered only by the generation-
         // fenced lease recovery action. Never race the independent watcher from
@@ -170,7 +256,7 @@ export async function openRepositoryProcessScope(jobName: string, receipt: strin
       if (!acknowledgedClose && process.platform === 'linux') {
         throw new Error('Git supervisor closed without a native close acknowledgement; repository lease is retained')
       }
-      const closedAudit=auditRepositoryJob(jobName,owner,supervisor)
+      const closedAudit=await auditRepositoryJobAsync(jobName,owner,supervisor)
       if(closedAudit.jobExists || closedAudit.supervisorAlive || !closedAudit.empty) throw new Error('Git process group remains unverified; repository lease is retained')
       const receiptStat=fs.lstatSync(receipt)
       if(receiptStat.isSymbolicLink() || receiptStat.size>16*1024)throw new Error('Native Git closure receipt is untrusted')

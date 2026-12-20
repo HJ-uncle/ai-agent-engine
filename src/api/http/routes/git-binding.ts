@@ -1,7 +1,7 @@
 import path from 'node:path'
 import fs from 'node:fs'
 import { workspaceManager } from '../../../workspace/index.js'
-import { withRepositoryLease, repositoryLeaseStatus, recoverRepositoryLease, recoveredRepositoryOwner, activeCloneRepositoryLease, rejectBusyRepositoryLease } from '../../../workspace/repository-lease.js'
+import { withRepositoryLease, repositoryLeaseStatusAsync, recoverRepositoryLeaseAsync, recoveredRepositoryOwnerAsync, activeCloneRepositoryLease, rejectBusyRepositoryLease } from '../../../workspace/repository-lease.js'
 import type { WorkspaceBindingSnapshot, WorkspaceBindingGuard, WorkspaceBindingLease } from '../../../workspace/manager.js'
 import type { ExternalCommonDirAuthorizer } from '../../../workspace/git-worktree.js'
 import { resolveGitWorkspace, type GitWorkspace } from './git-workspace.js'
@@ -154,15 +154,15 @@ async function inspectGitBinding(context: {tenantId:string;sessionId:string},cwd
   return workspace
 }
 export async function gitLeaseStatus(context:{tenantId:string;sessionId:string},cwdRelative:string,expected:WorkspaceBindingSnapshot|undefined) {
-  return repositoryLeaseStatus(inspectCloneBinding(context,cwdRelative,expected)??repositoryLock(await inspectGitBinding(context,cwdRelative,expected)))
+  return repositoryLeaseStatusAsync(inspectCloneBinding(context,cwdRelative,expected)??repositoryLock(await inspectGitBinding(context,cwdRelative,expected)))
 }
 export async function recoverGitLease(context:{tenantId:string;sessionId:string},cwdRelative:string,expected:WorkspaceBindingSnapshot|undefined,generation:string) {
   if(!expected)throw new Error('Recovery requires the current binding snapshot')
   const file=inspectCloneBinding(context,cwdRelative,expected)??repositoryLock(await inspectGitBinding(context,cwdRelative,expected))
-  let state=repositoryLeaseStatus(file)
+  let state=await repositoryLeaseStatusAsync(file)
   if(!state.busy) {
-    state={busy:true,recoverable:true,generation,owner:recoveredRepositoryOwner(file,generation)}
-  } else recoverRepositoryLease(file,generation)
+    state={busy:true,recoverable:true,generation,owner:await recoveredRepositoryOwnerAsync(file,generation)}
+  } else await recoverRepositoryLeaseAsync(file,generation)
   // Repository recovery is independently fenced by the native audit.  A
   // binding receipt from an old engine/session is retained when it cannot be
   // proven to belong to this request; only an exact current-session match is

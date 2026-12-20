@@ -1,7 +1,7 @@
 import fs from 'node:fs'
 import path from 'node:path'
 import { randomUUID } from 'node:crypto'
-import { auditRepositoryJob, repositoryOwnerIdentity } from './repository-process.js'
+import { auditRepositoryJob, auditRepositoryJobAsync, repositoryOwnerIdentity, repositoryOwnerIdentityAsync } from './repository-process.js'
 import { repositoryJobName } from './repository-platform.js'
 
 export type LeaseKind = 'in-process' | 'repository-child'
@@ -71,6 +71,26 @@ export function acquireResourceRecoveryLease(file: string, context: { tenantId: 
     fs.renameSync(guard, archive)
   }
   const identity = repositoryOwnerIdentity()
+  return acquireResourceLease(guard, 'workspace session recovery', context, { recoveryKind: 'workspace-binding-metadata', birth: identity.birth })
+}
+
+export async function acquireResourceRecoveryLeaseAsync(file: string, context: { tenantId: string; sessionId: string }): Promise<ResourceLease> {
+  const guard = file + '.recovery.lock'
+  const held = current(guard)
+  if (held) {
+    if (held.recoveryKind !== 'workspace-binding-metadata' || held.tenantId !== context.tenantId || held.sessionId !== context.sessionId
+      || typeof held.birth !== 'string' || !/^\d{15,20}$/.test(held.birth))
+      throw new Error('Workspace recovery guard identity is unverifiable')
+    const proof = await auditRepositoryJobAsync(repositoryJobName(held.generation), { pid: held.pid, birth: held.birth, alive: true })
+    if (!proof.verified) throw new Error('Workspace recovery is still running')
+    const latest = current(guard)
+    if (!latest || latest.generation !== held.generation || latest.pid !== held.pid || latest.birth !== held.birth)
+      throw new Error('Workspace recovery guard ownership changed')
+    const archive = `${guard}.recovered-${held.generation}.json`
+    if (fs.existsSync(archive)) throw new Error('Workspace recovery guard archive already exists')
+    fs.renameSync(guard, archive)
+  }
+  const identity = await repositoryOwnerIdentityAsync()
   return acquireResourceLease(guard, 'workspace session recovery', context, { recoveryKind: 'workspace-binding-metadata', birth: identity.birth })
 }
 
@@ -150,6 +170,32 @@ export function recoverOrphanInProcessLease(file: string, context?: { tenantId?:
   } finally { recovery.release() }
 }
 
+export async function recoverOrphanInProcessLeaseAsync(file: string, context?: { tenantId?: string; sessionId?: string }): Promise<boolean> {
+  if (!fs.existsSync(file) && !fs.existsSync(file + '.recovery.lock')) return false
+  const guardContext = { tenantId: context?.tenantId ?? '*', sessionId: context?.sessionId ?? '*' }
+  let recovery: ResourceLease
+  try { recovery = await acquireResourceRecoveryLeaseAsync(file, guardContext) }
+  catch { return false }
+  try {
+    const initial = readResourceLease(file)
+    if (!initial || initial.leaseKind !== 'in-process' || typeof initial.birth !== 'string' || !/^\d{15,20}$/.test(initial.birth)) return false
+    if (context?.tenantId !== undefined && initial.tenantId !== context.tenantId) return false
+    if (context?.sessionId !== undefined && initial.sessionId !== context.sessionId) return false
+    const proof = await auditRepositoryJobAsync(repositoryJobName(initial.generation), { pid: initial.pid, birth: initial.birth, alive: true })
+    if (!proof.verified) return false
+    const latest = readResourceLease(file)
+    if (!latest || latest.pid !== initial.pid || latest.generation !== initial.generation
+      || latest.birth !== initial.birth || latest.leaseKind !== 'in-process') return false
+    const archived = `${file}.recovered-${latest.generation}.json`
+    if (fs.existsSync(archived)) return false
+    recovery.assertOwned()
+    fs.renameSync(file, archived)
+    return true
+  } catch {
+    return false
+  } finally { recovery.release() }
+}
+
 /** Startup sweep: archive verified orphan in-process session/state locks beside
  * the bindings file so an earlier crash cannot block the next engine boot. */
 export function sweepOrphanInProcessLeases(bindingsFile: string): string[] {
@@ -195,6 +241,9 @@ export async function acquireResourceLeaseAsync(
     console.warn('[workspace] slow lease', { operation, acquired: acquired !== undefined, waitMs: Math.round(waited), holdMs: Math.round(held) })
   }
   try {
+    if (options?.leaseKind === 'in-process') {
+      await repositoryOwnerIdentityAsync()
+    }
     for (;;) {
       signal?.throwIfAborted()
       try {
@@ -207,7 +256,7 @@ export async function acquireResourceLeaseAsync(
         const local = hasLocalLease(file)
         if (!local && !triedRecovery) {
           triedRecovery = true
-          if (recoverOrphanInProcessLease(file, context)) continue
+          if (await recoverOrphanInProcessLeaseAsync(file, context)) continue
         }
         const remaining = deadline - performance.now()
         if (remaining <= 0) throw error

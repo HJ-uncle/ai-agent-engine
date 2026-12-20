@@ -254,8 +254,8 @@ export async function conversationRoutes(fastify: FastifyInstance) {
   fastify.get<{ Querystring: { sessionId?: string; anchorMessageId?: string; limit?: string; groupRootFollowups?: string; groupSteers?: string; initialDisplay?: string } }>('/conversation/display', async (request, reply) => {
     const { sessionId, anchorMessageId } = request.query
     const limit = request.query.limit === undefined ? 2 : Number(request.query.limit)
-    if (!sessionId || !Number.isSafeInteger(limit) || limit < 1 || limit > 10 || anchorMessageId === '')
-      return reply.code(400).send(fail(40001, 'sessionId 不能为空，limit 必须是 1 到 10 的整数'))
+    if (!sessionId || !Number.isSafeInteger(limit) || limit < 1 || limit > 20 || anchorMessageId === '')
+      return reply.code(400).send(fail(40001, 'sessionId 不能为空，limit 必须是 1 到 20 的整数'))
     const flagValues = request.query.initialDisplay === '1' ? ['true', 'false', '1'] : ['true', 'false']
     if (request.query.groupRootFollowups !== undefined && !flagValues.includes(request.query.groupRootFollowups))
       return reply.code(400).send(fail(40001, 'groupRootFollowups 必须是 true 或 false'))

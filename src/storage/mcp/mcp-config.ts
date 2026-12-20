@@ -44,6 +44,32 @@ interface MCPConfigFile {
   mcpServers: Record<string, Omit<McpServerRecord, 'id'>>
 }
 
+// ─── 内存短缓存（mtimeMs + size）──────────────────────────────────────────────
+interface CachedConfigEntry {
+  mtimeMs: number
+  size: number
+  config: MCPConfigFile
+}
+
+const MAX_CONFIG_CACHE_ENTRIES = 64
+const configCache = new Map<string, CachedConfigEntry>()
+
+function cloneConfig(config: MCPConfigFile): MCPConfigFile {
+  return structuredClone(config)
+}
+
+function cacheConfig(configPath: string, mtimeMs: number, size: number, config: MCPConfigFile): void {
+  if (configCache.size >= MAX_CONFIG_CACHE_ENTRIES && !configCache.has(configPath)) {
+    const oldestKey = configCache.keys().next().value
+    if (oldestKey !== undefined) configCache.delete(oldestKey)
+  }
+  configCache.set(configPath, { mtimeMs, size, config })
+}
+
+function invalidateConfigCache(configPath: string): void {
+  configCache.delete(configPath)
+}
+
 /** Explicit deployment paths stay authoritative; generated project config lives in .ae. */
 export function resolveConfigPath(projectRoot?: string): string {
   return process.env.MCP_CONFIG_PATH
@@ -67,24 +93,26 @@ export function resolveGlobalConfigPath(): string {
 
 /** 读全局层配置（不存在或解析失败返回空表） */
 function readGlobalConfig(): MCPConfigFile {
-  const p = resolveGlobalConfigPath()
-  if (!fs.existsSync(p)) return { mcpServers: {} }
-  try {
-    const raw = JSON.parse(fs.readFileSync(p, 'utf-8')) as MCPConfigFile
-    return { mcpServers: raw.mcpServers ?? {} }
-  } catch (err) {
-    logger.warn({ err, path: p }, 'mcp-config: failed to parse global mcp.json, ignored')
-    return { mcpServers: {} }
-  }
+  return readOneConfig(resolveGlobalConfigPath())
 }
 
 function getConfigPath(projectRoot?: string): string {
   return resolveConfigPath(projectRoot)
 }
 
-/** 单文件读取 + 旧格式兼容 */
+/** 单文件读取 + 旧格式兼容（基于 mtimeMs + size 内存缓存） */
 function readOneConfig(configPath: string): MCPConfigFile {
-  if (!fs.existsSync(configPath)) return { mcpServers: {} }
+  let stat: fs.Stats
+  try {
+    stat = fs.statSync(configPath)
+  } catch {
+    invalidateConfigCache(configPath)
+    return { mcpServers: {} }
+  }
+  const cached = configCache.get(configPath)
+  if (cached && cached.mtimeMs === stat.mtimeMs && cached.size === stat.size) {
+    return cloneConfig(cached.config)
+  }
   try {
     const raw = JSON.parse(fs.readFileSync(configPath, 'utf-8')) as MCPConfigFile
     raw.mcpServers = raw.mcpServers ?? {}
@@ -110,8 +138,10 @@ function readOneConfig(configPath: string): MCPConfigFile {
       if (!e['createdAt']) e['createdAt'] = Math.floor(Date.now() / 1000)
       if (!e['updatedAt']) e['updatedAt'] = Math.floor(Date.now() / 1000)
     }
-    return raw
+    cacheConfig(configPath, stat.mtimeMs, stat.size, raw)
+    return cloneConfig(raw)
   } catch (err) {
+    invalidateConfigCache(configPath)
     logger.warn({ err, configPath }, 'Failed to parse mcp config file')
     return { mcpServers: {} }
   }
@@ -135,6 +165,7 @@ function writeConfigAt(config: MCPConfigFile, configPath = getConfigPath()): voi
   const tmp = `${configPath}.${process.pid}.${Date.now()}.tmp`
   fs.writeFileSync(tmp, JSON.stringify(config, null, 2), 'utf-8')
   fs.renameSync(tmp, configPath)
+  invalidateConfigCache(configPath)
   logger.info({ configPath }, 'MCP config file updated')
 }
 
@@ -145,6 +176,7 @@ function writeGlobalConfig(config: MCPConfigFile): void {
   const tmp = `${p}.${process.pid}.${Date.now()}.tmp`
   fs.writeFileSync(tmp, JSON.stringify(config, null, 2), 'utf-8')
   fs.renameSync(tmp, p)
+  invalidateConfigCache(p)
   logger.info({ path: p }, 'MCP global config file updated')
 }
 

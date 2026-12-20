@@ -1,7 +1,7 @@
 import fs from 'node:fs'
 import path from 'node:path'
 import { randomUUID, createHash } from 'node:crypto'
-import { repositoryOwnerIdentity, openRepositoryProcessScope, auditRepositoryJob, recoverRepositoryProcess, type ProcessIdentity, type RepositoryProcessScope, type NativeAudit } from './repository-process.js'
+import { repositoryOwnerIdentity, repositoryOwnerIdentityAsync, openRepositoryProcessScope, auditRepositoryJob, auditRepositoryJobAsync, recoverRepositoryProcess, recoverRepositoryProcessAsync, type ProcessIdentity, type RepositoryProcessScope, type NativeAudit } from './repository-process.js'
 import { repositoryJobName, repositoryProtocol, type RepositoryProtocol } from './repository-platform.js'
 
 export interface RepositoryLeaseOwner {
@@ -59,6 +59,13 @@ export function recoveredRepositoryOwner(file: string, generation: string): Repo
   if(owner.supervisor)nativeClosure(owner)
   return owner
 }
+export async function recoveredRepositoryOwnerAsync(file: string, generation: string): Promise<RepositoryLeaseOwner> {
+  if(!/^[0-9a-f-]{36}$/i.test(generation))throw new Error('Recovery requires the current lease generation')
+  const owner=readOwner(`${file}.recovered-${generation}.json`,file)
+  if(!owner || owner.generation!==generation || !(await auditRepositoryJobAsync(owner.jobName,owner.owner,owner.supervisor)).verified)throw new Error('Archived Git recovery is unverified')
+  if(owner.supervisor)nativeClosure(owner)
+  return owner
+}
 export function repositoryLeaseStatus(file: string): RepositoryLeaseState {
   let owner: RepositoryLeaseOwner | undefined
   try {owner=readOwner(file)} catch(error) {return{busy:true,recoverable:false,reason:error instanceof Error?error.message:String(error)}}
@@ -69,8 +76,24 @@ export function repositoryLeaseStatus(file: string): RepositoryLeaseState {
     return{busy:true,recoverable:verified,generation:owner.generation,owner,native,reason:verified?'Original owner and supervisor have ended; native closure recorded zero members and the named job no longer exists.':'The original operation is still running or its process group has not been verified closed.'}
   } catch(error) {return{busy:true,recoverable:false,generation:owner.generation,owner,reason:error instanceof Error?error.message:String(error)}}
 }
+export async function repositoryLeaseStatusAsync(file: string): Promise<RepositoryLeaseState> {
+  let owner: RepositoryLeaseOwner | undefined
+  try {owner=readOwner(file)} catch(error) {return{busy:true,recoverable:false,reason:error instanceof Error?error.message:String(error)}}
+  if(!owner) return{busy:false,recoverable:false}
+  try {
+    const native=await auditRepositoryJobAsync(owner.jobName,owner.owner,owner.supervisor)
+    const verified=native.verified && (!owner.supervisor || !!nativeClosure(owner))
+    return{busy:true,recoverable:verified,generation:owner.generation,owner,native,reason:verified?'Original owner and supervisor have ended; native closure recorded zero members and the named job no longer exists.':'The original operation is still running or its process group has not been verified closed.'}
+  } catch(error) {return{busy:true,recoverable:false,generation:owner.generation,owner,reason:error instanceof Error?error.message:String(error)}}
+}
 function busy(file: string): Error {
   const state=repositoryLeaseStatus(file)
+  const error=new Error(state.recoverable?'Git operation left a verified orphan lease. Recover the interrupted operation, then retry.':`Git repository is busy. Retry after the current operation ends. ${state.reason??''}`)
+  Object.assign(error,{code:'GIT_REPOSITORY_BUSY',errorCode:state.recoverable?'git-orphan':'git-busy',executionDisposition:'not_started',leaseFile:file,leaseState:state})
+  return error
+}
+async function busyAsync(file: string): Promise<Error> {
+  const state=await repositoryLeaseStatusAsync(file)
   const error=new Error(state.recoverable?'Git operation left a verified orphan lease. Recover the interrupted operation, then retry.':`Git repository is busy. Retry after the current operation ends. ${state.reason??''}`)
   Object.assign(error,{code:'GIT_REPOSITORY_BUSY',errorCode:state.recoverable?'git-orphan':'git-busy',executionDisposition:'not_started',leaseFile:file,leaseState:state})
   return error
@@ -120,7 +143,8 @@ export async function acquireRepositoryLease(file: string, waitMs=0, bindingLeas
     // before creating anything, never during the native cleanup protocol.
     assertAdmission?.()
     if(fs.existsSync(file+'.recovery.lock')) {if(Date.now()>=deadline)throw new Error('Git recovery is in progress; retry after it completes');await new Promise(resolve=>setTimeout(resolve,25));continue}
-    const owner: RepositoryLeaseOwner={schema:3,protocol:repositoryProtocol,generation:randomUUID(),acquiredAt:new Date().toISOString(),resource:path.resolve(file),owner:{...repositoryOwnerIdentity()},jobName:'',phase:'reserved',access,...(bindingLease?{bindingLease}:{})}
+    const ownerIdentity = await repositoryOwnerIdentityAsync()
+    const owner: RepositoryLeaseOwner={schema:3,protocol:repositoryProtocol,generation:randomUUID(),acquiredAt:new Date().toISOString(),resource:path.resolve(file),owner:{...ownerIdentity},jobName:'',phase:'reserved',access,...(bindingLease?{bindingLease}:{})}
     owner.jobName=repositoryJobName(owner.generation)
     fs.mkdirSync(path.dirname(file),{recursive:true})
     let descriptor: number
@@ -136,10 +160,10 @@ export async function acquireRepositoryLease(file: string, waitMs=0, bindingLeas
       const now = Date.now()
       if (now >= nextOrphanAudit) {
         nextOrphanAudit = now + 250
-        const state = repositoryLeaseStatus(file)
-        if (state.recoverable) throw busy(file)
+        const state = await repositoryLeaseStatusAsync(file)
+        if (state.recoverable) throw await busyAsync(file)
       }
-      if(Date.now()>=until) throw busy(file)
+      if(Date.now()>=until) throw await busyAsync(file)
       await new Promise(resolve=>setTimeout(resolve,Math.min(25,until-Date.now())));continue
     }
     try {fs.writeFileSync(descriptor,JSON.stringify(owner)+'\n');fs.fsyncSync(descriptor)} finally {fs.closeSync(descriptor)}
@@ -184,6 +208,29 @@ export function recoverRepositoryLease(file: string, expectedGeneration: string)
   } finally {fs.closeSync(descriptor);fs.unlinkSync(recoveryFile)}
 }
 
+export async function recoverRepositoryLeaseAsync(file: string, expectedGeneration: string): Promise<RepositoryLeaseState> {
+  if(!/^[0-9a-f-]{36}$/i.test(expectedGeneration)) throw new Error('Recovery requires the current lease generation')
+  const recoveryFile=file+'.recovery.lock';let descriptor: number
+  try {descriptor=fs.openSync(recoveryFile,'wx',0o600)} catch(error) {if((error as NodeJS.ErrnoException).code==='EEXIST')throw new Error('Git recovery is already running');throw error}
+  try {
+    fs.writeFileSync(descriptor,JSON.stringify({pid:process.pid,generation:expectedGeneration})+'\n');fs.fsyncSync(descriptor)
+    const state=await repositoryLeaseStatusAsync(file)
+    if(!state.busy || state.generation!==expectedGeneration || !state.owner || state.native?.ownerAlive || state.native?.supervisorAlive) throw new Error(`Git lease recovery was refused: ${state.reason??'generation changed'}`)
+    if(state.owner.supervisor && process.platform==='linux') {
+      await recoverRepositoryProcessAsync(state.owner.jobName,state.owner.owner,state.owner.supervisor,`${state.owner.resource}.native-close-${state.owner.generation}.json`)
+    }
+    const recovered=await repositoryLeaseStatusAsync(file)
+    if(!recovered.owner || !recovered.recoverable || !recovered.native?.verified) throw new Error(`Git lease recovery was refused: ${recovered.reason??'native closure is unverified'}`)
+    const current=readOwner(file)
+    if(current?.generation!==expectedGeneration || !(await auditRepositoryJobAsync(current.jobName,current.owner,current.supervisor)).verified) throw new Error('Git lease recovery identity changed')
+    const archive=`${file}.recovered-${expectedGeneration}.json`
+    if(fs.existsSync(archive))throw new Error('Recovery archive already exists')
+    fs.renameSync(file,archive)
+    fs.writeFileSync(archive+'.audit.json',JSON.stringify({recoveredAt:new Date().toISOString(),state},null,2)+'\n',{flag:'wx',mode:0o600})
+    return{busy:false,recoverable:false}
+  } finally {fs.closeSync(descriptor);fs.unlinkSync(recoveryFile)}
+}
+
 export async function withRepositoryLease<T>(file: string, action: (scope: RepositoryProcessScope, assertOwned:()=>void)=>Promise<T>, waitMs=0, bindingLease?: RepositoryLeaseOwner['bindingLease'], access: 'read' | 'write' = 'write', assertAdmission?: () => void): Promise<T> {
   const lease=await acquireRepositoryLease(file,waitMs,bindingLease,access,assertAdmission)
   let scope: RepositoryProcessScope | undefined, result: T | undefined, failure: unknown
@@ -199,7 +246,7 @@ export async function withRepositoryLease<T>(file: string, action: (scope: Repos
   let cleanupFailure: unknown
   try {
     if(scope) await scope.close()
-    const proof=auditRepositoryJob(lease.owner.jobName,lease.owner.owner,lease.owner.supervisor)
+    const proof=await auditRepositoryJobAsync(lease.owner.jobName,lease.owner.owner,lease.owner.supervisor)
     if(proof.jobExists || proof.supervisorAlive || !proof.empty) throw new Error('Git process scope cleanup is unconfirmed')
     const closure=lease.owner.supervisor?nativeClosure(lease.owner):undefined
     // An empty, absent scope can also mean that containment never started.
