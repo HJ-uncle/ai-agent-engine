@@ -86,7 +86,7 @@ export async function autoCompactSession(tenantId: string, sessionId: string, lo
       logger.info({ model: llm.model }, 'Starting background auto-compaction')
       const compressionContext = { tenantId, sessionId, signal: options.signal }
       const result = await history.compress(compressionContext, buildCompactSummarizeFn(llm, {
-        archiveAvailable: history.retainsArchive === true, contextWindow: effectiveContextWindow(resolved.capabilities.contextWindow), signal: options.signal,
+        archiveAvailable: history.retainsArchive === true, contextWindow: effectiveContextWindow(resolved.capabilities.contextWindow, undefined, { modelWindowConfigured: resolved.contextWindowConfigured }), signal: options.signal,
       }), 6)
       await notify({ phase: 'succeeded', startedAt, finishedAt: Date.now(), beforeTokens: result.preTokens, afterTokens: result.postTokens })
       return result

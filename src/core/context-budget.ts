@@ -1,19 +1,49 @@
 /** Per-request context policy, separate from provider capabilities and cumulative run budgets. */
 export const DEFAULT_CONTEXT_WINDOW_BUDGET = 268_000
 
+export interface EffectiveContextWindowOptions {
+  /** Model contextWindow explicitly configured by user/request overrides (not inferred defaults). */
+  modelWindowConfigured?: boolean
+}
+
 export function parseContextWindowBudget(value: unknown): number | undefined {
   if (typeof value !== 'number' && (typeof value !== 'string' || !/^\d+$/.test(value.trim()))) return undefined
   const tokens = Number(value)
   return Number.isSafeInteger(tokens) && tokens > 0 ? tokens : undefined
 }
 
-export function configuredContextWindowBudget(value: unknown = process.env.CONTEXT_WINDOW_BUDGET): number {
-  return parseContextWindowBudget(value) ?? DEFAULT_CONTEXT_WINDOW_BUDGET
+export function explicitContextWindowBudget(value: unknown = process.env.CONTEXT_WINDOW_BUDGET): number | undefined {
+  return parseContextWindowBudget(value)
 }
 
-/** Small models and explicit child budgets remain authoritative; OSM never expands this window. */
-export function effectiveContextWindow(modelWindow?: number, explicitBudget?: number): number {
-  return Math.min(configuredContextWindowBudget(),
-    parseContextWindowBudget(modelWindow) ?? Number.POSITIVE_INFINITY,
-    parseContextWindowBudget(explicitBudget) ?? Number.POSITIVE_INFINITY)
+export function configuredContextWindowBudget(value: unknown = process.env.CONTEXT_WINDOW_BUDGET): number {
+  return explicitContextWindowBudget(value) ?? DEFAULT_CONTEXT_WINDOW_BUDGET
+}
+
+export function hasConfiguredContextWindow(capabilities?: unknown): boolean {
+  if (typeof capabilities !== 'object' || capabilities === null) return false
+  return parseContextWindowBudget((capabilities as { contextWindow?: unknown }).contextWindow) !== undefined
+}
+
+/**
+ * Small models and explicit child budgets remain authoritative; OSM never expands this window.
+ * When global CONTEXT_WINDOW_BUDGET is not explicitly configured, an explicit model contextWindow
+ * override is honored without being capped by DEFAULT_CONTEXT_WINDOW_BUDGET.
+ */
+export function effectiveContextWindow(
+  modelWindow?: number,
+  explicitBudget?: number,
+  options?: EffectiveContextWindowOptions,
+): number {
+  const globalBudget = explicitContextWindowBudget()
+  const modelLimit = parseContextWindowBudget(modelWindow)
+  const explicitLimit = parseContextWindowBudget(explicitBudget)
+  const policyLimit = globalBudget ?? (options?.modelWindowConfigured && modelLimit !== undefined
+    ? Number.POSITIVE_INFINITY
+    : DEFAULT_CONTEXT_WINDOW_BUDGET)
+  return Math.min(
+    policyLimit,
+    modelLimit ?? Number.POSITIVE_INFINITY,
+    explicitLimit ?? Number.POSITIVE_INFINITY,
+  )
 }

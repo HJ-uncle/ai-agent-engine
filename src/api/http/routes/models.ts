@@ -12,7 +12,7 @@ import { success, fail } from '../response.js'
 import { createConnectionTestAdapter } from '../../../core/llm-adapter/factory.js'
 import { resolveCapabilities, type ModelCapabilities } from '../../../core/model-capabilities/index.js'
 import { capabilityPatchFromInput, GATEWAY_CHAT_CAPABILITY_OVERRIDE_KEYS, mergeCapabilityOverrides, type CapabilityOverridePatch } from '../../../core/model-capabilities/overrides.js'
-import { effectiveContextWindow } from '../../../core/context-budget.js'
+import { effectiveContextWindow, hasConfiguredContextWindow } from '../../../core/context-budget.js'
 import { normalizeApiFormat, usesNativeOllama, type ApiFormat } from '../../../core/llm-adapter/protocol.js'
 import { ModelGatewayStore, resolveModelGatewayCredential } from '../../../storage/models/model-gateways.js'
 import { ModelGatewayError } from '../../../core/model-gateways/contract.js'
@@ -38,7 +38,9 @@ function presentCatalogModel({ apiKeyHint, ...model }: ModelCatalogEntry, verifi
     resolvedCapabilities,
     // Runtime policy is independent of a provider's true capability and must
     // never be persisted as a manual capability override by model editors.
-    effectiveContextWindow: effectiveContextWindow(resolvedCapabilities.contextWindow),
+    effectiveContextWindow: effectiveContextWindow(resolvedCapabilities.contextWindow, undefined, {
+      modelWindowConfigured: hasConfiguredContextWindow(model.capabilities),
+    }),
     // Read alias for existing chat consumers; never write resolved values back as overrides.
     capabilities: resolvedCapabilities,
     ...(declaredMediaCapabilities ? { declaredMediaCapabilities } : {}),

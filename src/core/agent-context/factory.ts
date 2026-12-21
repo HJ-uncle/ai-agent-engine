@@ -87,6 +87,7 @@ export function createAgentContext(options: CreateAgentContextOptions): AgentCon
     inheritContext: options.inheritContext,
     modelName: options.modelName,
     modelCaps: options.modelCaps,
+    modelContextWindowConfigured: options.modelContextWindowConfigured ?? options.resolvedModel?.contextWindowConfigured,
     resolvedModel: options.resolvedModel,
     subagentModel: options.subagentModel,
     utilityModel: options.utilityModel,

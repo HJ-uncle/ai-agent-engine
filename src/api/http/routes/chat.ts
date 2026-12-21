@@ -32,7 +32,7 @@ import { browserBridge } from '../../../tools/browser/browser-bridge.js'
 
 import { v4 as uuidv4 } from 'uuid'
 import { ReActStrategy } from '../../../core/agent-loop/index.js'
-import { effectiveContextWindow } from '../../../core/context-budget.js'
+import { effectiveContextWindow, hasConfiguredContextWindow } from '../../../core/context-budget.js'
 import { isDisableReasoningEffort, normalizeReasoningEffort } from '../../../core/model-capabilities/overrides.js'
 import { createPipeline, sseStream } from '../../../core/stream-pipeline/index.js'
 import { createAgentContext, Message } from '../../../core/agent-context/index.js'
@@ -802,9 +802,11 @@ export async function chatRoutes(fastify: FastifyInstance, options: ChatRouteOpt
     try {
     await workspaceRebindEntered
     // Matching receipts replay before collaborator, memory or model resolution.
+    const wantsJsonAdmission = typeof request.headers.accept === 'string' && request.headers.accept.includes('application/json') && !request.headers.accept.includes('text/event-stream')
     if (continuation) {
       const previous = await rootRunStore.findContinuation(getTenantId(request), continuation.sessionId, continuation, continuationSubject)
       if (previous) {
+        if (wantsJsonAdmission) return reply.send({ ok: true, data: { protocolVersion: 1, status: 'accepted', run: previous.run, receipt: previous.receipt } })
         async function* duplicateContinuation() { yield '\x00__run__' + JSON.stringify(previous!.run) }
         await sseStream(duplicateContinuation(), reply)
         return
@@ -814,6 +816,7 @@ export async function chatRoutes(fastify: FastifyInstance, options: ChatRouteOpt
       const previous = await rootRunStore.findUserAdmission(getTenantId(request), keyedAdmission.sessionId, keyedAdmission)
       if (previous) {
         await projectTerminalAdmissionUsers(await rootRunStore.admissionDatabase(), snapshotHistory, { tenantId: getTenantId(request), sessionId: keyedAdmission.sessionId }, previous.run.runId)
+        if (wantsJsonAdmission) return reply.send({ ok: true, data: { protocolVersion: 1, status: 'accepted', run: rootRunStore.public(previous.run), receipt: previous.receipt } })
         async function* duplicateAdmission() { yield '\x00__run__' + JSON.stringify(rootRunStore.public(previous!.run)) }
         await sseStream(duplicateAdmission(), reply)
         return
@@ -1558,6 +1561,7 @@ export async function chatRoutes(fastify: FastifyInstance, options: ChatRouteOpt
     // ── 统一能力检测（vision/thinking/toolCalling/...） ────────────────────
     // 优先级：request.capabilities > db (models 表 capabilities 列 + system_config) > 内置规则
     const dbCapOverrides = gatewayModel?.capabilities ?? modelInfo?.capabilities ?? await loadDbCapabilityOverrides(currentModelName)
+    const modelWindowConfigured = hasConfiguredContextWindow(requestedCapabilities) || hasConfiguredContextWindow(dbCapOverrides)
     const modelCaps = resolveCapabilities({
       model: currentModelName,
       baseUrl: effectiveBaseUrl,
@@ -1572,6 +1576,7 @@ export async function chatRoutes(fastify: FastifyInstance, options: ChatRouteOpt
     // 把模型名 + 能力注入 ctx，让下游工具（smart-read 等）按能力分支
     ctx.modelName = currentModelName
     ctx.modelCaps = modelCaps
+    ctx.modelContextWindowConfigured = modelWindowConfigured
     if (!imageModel && modelCaps.toolCalling !== false && request.body.imageGenerationModelRef) {
       const ref = request.body.imageGenerationModelRef
       const connection = await resolveDelegatedImageConnection(tenantId, ref)
@@ -1742,7 +1747,7 @@ export async function chatRoutes(fastify: FastifyInstance, options: ChatRouteOpt
       })(),
       enableMemory ? buildMemoryRecallBlock(tenantId, plainTextQuery, {
         model: resolvedModel,
-        contextWindow: effectiveContextWindow(modelCaps.contextWindow),
+        contextWindow: effectiveContextWindow(modelCaps.contextWindow, undefined, { modelWindowConfigured }),
         apiKey: modelApiKey,
         baseUrl: modelBaseUrl,
         provider: modelProvider,
@@ -1789,7 +1794,7 @@ export async function chatRoutes(fastify: FastifyInstance, options: ChatRouteOpt
       : ''
     const { fullSystemPrompt, pureSystemPrompt, requestContext: memoryRequestContext } = buildChatSystemPrompts({
       base: baseSystemPrompt, rag: ragPrompt, memory: memoryRecallBlock, modelName: currentModelName,
-      inlineMemories: inlineMemoriesBlock, contextWindow: effectiveContextWindow(modelCaps.contextWindow),
+      inlineMemories: inlineMemoriesBlock, contextWindow: effectiveContextWindow(modelCaps.contextWindow, undefined, { modelWindowConfigured }),
       download: buildWorkspaceDownloadPrompt(sessionId, toolProfile === 'general' && registry.has('deliver_files') ? 'cards' : 'links'),
       mediaTools: mediaToolPrompt, attachments: attachmentPrompt,
       mode: '', office: officeExecutionPrompt,
@@ -2128,11 +2133,19 @@ export async function chatRoutes(fastify: FastifyInstance, options: ChatRouteOpt
     preparingWorkspace.assertCurrent()
     releaseWorkspaceRebind()
     if (admission === 'receipt') {
+      if (wantsJsonAdmission) {
+        cleanupRequestListeners({ clearDisconnectTimeout: true })
+        return reply.send({ ok: true, data: { protocolVersion: 1, status: 'accepted', run: rootRun, receipt: continuation ? rootRun.continuationReceipt : rootRun.admissionReceipt } })
+      }
       async function* receipt() { yield '\x00__run__' + JSON.stringify(rootRun) }
       try { await sseStream(receipt(), reply) } finally { cleanupRequestListeners() }
       return
     }
     if (admission === 'stopped') {
+      if (wantsJsonAdmission) {
+        cleanupRequestListeners({ clearDisconnectTimeout: true })
+        return reply.send({ ok: true, data: { protocolVersion: 1, status: 'accepted', run: rootRun, receipt: continuation ? rootRun.continuationReceipt : rootRun.admissionReceipt } })
+      }
       try { await sseStream(subagentProtocolStream(busToIterable(streamBus), { protocol: subagentProtocol, tenantId, store: snapshotSubagents }), reply) } finally { cleanupRequestListeners() }
       return
     }
@@ -2338,7 +2351,7 @@ export async function chatRoutes(fastify: FastifyInstance, options: ChatRouteOpt
               memoryScopes: effectiveMemoryScopes,
               llm: {
                 model: resolvedModel,
-                contextWindow: effectiveContextWindow(modelCaps.contextWindow),
+                contextWindow: effectiveContextWindow(modelCaps.contextWindow, undefined, { modelWindowConfigured }),
                 apiKey: modelApiKey,
                 baseUrl: modelBaseUrl,
                 provider: modelProvider,
@@ -2366,7 +2379,8 @@ export async function chatRoutes(fastify: FastifyInstance, options: ChatRouteOpt
         const autoCompactRatio = parseFloat(process.env.AUTO_COMPACT_THRESHOLD_RATIO ?? '0.92')
         const contextWindow = effectiveContextWindow(modelCaps?.contextWindow
           ?? parseInt(process.env.AUTO_COMPACT_TOKEN_LIMIT ?? '500000', 10),
-          ctx.tokenBudget)
+          ctx.tokenBudget,
+          { modelWindowConfigured })
         const currentPromptTokens = (finalUsage as any)?.currentPromptTokens ?? 0
         if (!abortController.signal.aborted && currentPromptTokens > Math.floor(contextWindow * autoCompactRatio)) {
           reqLogger.info({ currentPromptTokens, contextWindow }, 'Context usage exceeded, triggering auto-compaction')
@@ -2472,6 +2486,11 @@ export async function chatRoutes(fastify: FastifyInstance, options: ChatRouteOpt
     })()
     if (executionOwner) serviceForOwner(executionOwner).registerCompletion(executionOwner, producer)
     finishPreparation()
+
+    if (wantsJsonAdmission) {
+      cleanupRequestListeners({ clearDisconnectTimeout: true })
+      return reply.send({ ok: true, data: { protocolVersion: 1, status: 'accepted', run: rootRun, receipt: continuation ? rootRun.continuationReceipt : rootRun.admissionReceipt } })
+    }
 
     try {
       await sseStream(subagentProtocolStream(busToIterable(streamBus), { protocol: subagentProtocol, tenantId, store: snapshotSubagents }), reply)

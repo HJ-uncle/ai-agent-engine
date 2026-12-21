@@ -33,7 +33,7 @@ export function buildExecutionProtocol(
   const canDelegate = !has('collaborator_dispatch') && (has('subagent') || has('subagent_start'))
   return '\n\n' + [
     '## Execution',
-    '用户可见说明使用中文。普通对话直接回答；结论优先，说明实际效果、验证与限制，必要时提示重启。',
+    '用户可见说明使用中文。表达简洁自然、结论先行，聚焦用户能感知的结果与判断，不复述排查过程，技术细节按需展开；详略随任务复杂度调整，如实说明验证结果、限制与重启提示。已写入文件或登记交付卡片的详细数据，正文只给核心结论与文件路径。',
     '直接推进、够用就停：在授权范围内拿到足够证据后直接动手，不靠反复搜索逃避决策；局部取舍选最直接、易维护且符合用户意图的方案，仅关键分歧、超出授权或不可逆操作才询问。',
     !isCodeAgent && names.size > 0 ? 'agent_* manages persistent Agent configuration; subagent_* runs tasks, never substitutes. If agent_* is unavailable, guide @ → 工具包 → Agent 管理; do not claim platform unsupported.' : '',
     has('cron_create') ? 'Delayed/recurring tasks: use cron_* via load_tools, not execute_cmd sleep/setTimeout.' : '',

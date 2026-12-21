@@ -86,7 +86,7 @@ async function compress(parent?: ResolvedModelConfig, selectedTenant = tenantId)
 }
 
 describe('compaction uses the selected model connection', () => {
-  it('passes the runtime budget to post-turn summarization while preserving the model capability', async () => {
+  it('honors an explicit model context window when global budget is unset and applies explicit global policy caps', async () => {
     vi.stubEnv('CONTEXT_WINDOW_BUDGET', '')
     await new ModelsStore().createModel({ tenantId, modelId: 'budget-model', provider: 'custom',
       baseUrl: 'https://budget-fixture.invalid/v1', apiKey: 'synthetic-budget-key', isEnabled: true,
@@ -95,9 +95,27 @@ describe('compaction uses the selected model connection', () => {
     const parent = await resolveModelConfig({ tenantId, model: 'budget-model' })
     const summarize = vi.spyOn(compactPrompt, 'buildCompactSummarizeFn')
     await compress(parent)
-    expect(summarize).toHaveBeenCalledWith(expect.anything(), expect.objectContaining({ contextWindow: 268_000 }))
+    expect(summarize).toHaveBeenCalledWith(expect.anything(), expect.objectContaining({ contextWindow: 1_000_000 }))
     expect(parent.capabilities.contextWindow).toBe(1_000_000)
     expect(requests).toHaveLength(1)
+
+    vi.stubEnv('CONTEXT_WINDOW_BUDGET', '192000')
+    await prepareHistory('budget-model')
+    await compress(parent)
+    expect(summarize).toHaveBeenLastCalledWith(expect.anything(), expect.objectContaining({ contextWindow: 192_000 }))
+    expect(parent.capabilities.contextWindow).toBe(1_000_000)
+  })
+
+  it('caps an inferred 1M catalog window to the default budget when neither model window nor global budget is configured', async () => {
+    vi.stubEnv('CONTEXT_WINDOW_BUDGET', '')
+    await new ModelsStore().createModel({ tenantId, modelId: 'gemini-2.5-pro', provider: 'openai',
+      baseUrl: 'https://budget-fixture.invalid/v1', apiKey: 'synthetic-gemini-key', isEnabled: true })
+    await prepareHistory('gemini-2.5-pro')
+    const parent = await resolveModelConfig({ tenantId, model: 'gemini-2.5-pro' })
+    const summarize = vi.spyOn(compactPrompt, 'buildCompactSummarizeFn')
+    await compress(parent)
+    expect(parent.capabilities.contextWindow).toBe(1_000_000)
+    expect(summarize).toHaveBeenCalledWith(expect.anything(), expect.objectContaining({ contextWindow: 268_000 }))
   })
 
   it('decrypts the tenant DeepSeek model and preserves its Anthropic-compatible endpoint and headers without OPENAI_API_KEY', async () => {

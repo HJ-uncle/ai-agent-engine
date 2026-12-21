@@ -428,7 +428,9 @@ async function requestHistory(ctx: VisualRun, recoveryToolInRequest: boolean, pr
       adaptiveScope: ctx.inheritContext !== false && anchor?.metadata?.visualScope === ctx.visualScope ? ctx.visualScope : undefined,
       currentUserMissing: Boolean(ctx.visualScope && ctx.visualUserId && !anchor),
       currentTurnId: ctx.turnId,
-      retentionWindow: ctx.modelCaps?.vision === true ? effectiveContextWindow(ctx.modelCaps.contextWindow, ctx.tokenBudget) : 0,
+      retentionWindow: ctx.modelCaps?.vision === true
+        ? effectiveContextWindow(ctx.modelCaps.contextWindow, ctx.tokenBudget, { modelWindowConfigured: ctx.modelContextWindowConfigured })
+        : 0,
       forceUnloadToolCallIds: rejectedAnchors.toolCallIds,
       forceUnloadMessageIds: rejectedAnchors.messageIds,
     },
@@ -1418,7 +1420,8 @@ export class ReActStrategy implements LoopStrategy {
       // per-request context window. Legacy TOKEN_BUDGET and OSM multipliers do
       // not change this policy or the model's capability metadata.
       const effectiveBudget = effectiveContextWindow(ctx.modelCaps?.contextWindow,
-        unboundedCode ? undefined : ctx.tokenBudget)
+        unboundedCode ? undefined : ctx.tokenBudget,
+        { modelWindowConfigured: ctx.modelContextWindowConfigured })
       // All profiles use the remaining context unless the caller explicitly
       // limits output. Tool permissions and run budgets are independent of
       // this per-request allowance; adapters still enforce provider limits.
@@ -1453,6 +1456,39 @@ export class ReActStrategy implements LoopStrategy {
         rawTokens = lastObservedPromptTokens !== undefined
           ? Math.max(projectedRawTokens, lastObservedPromptTokens + outputReservation)
           : projectedRawTokens
+      }
+      const READONLY_EXPLORE_TOOLS = new Set([
+        'read_file', 'grep', 'glob', 'list_files', 'codegraph',
+        'execute_cmd', 'wait_command', 'wait_commands', 'command_output',
+        'web_fetch', 'http_request', 'search_history',
+      ])
+      let consecutiveReadonlyTools = 0
+      for (let i = messages.length - 1; i >= 0; i--) {
+        const msg = messages[i]
+        if (msg.role === 'user') break
+        if (msg.role === 'tool') {
+          const toolName = msg.toolName ?? msg.toolCall?.name
+          if (toolName && READONLY_EXPLORE_TOOLS.has(toolName)) {
+            consecutiveReadonlyTools++
+          } else {
+            break
+          }
+        }
+      }
+      if (consecutiveReadonlyTools >= 16 && typeof ctx.history.microCompactToolResults === 'function') {
+        try {
+          const micro = await maintainHistory(() => ctx.history.microCompactToolResults!(ctx, { keepRecent: 6, maxChars: getToolOutputMaxChars() }))
+          if (micro.cleared > 0) {
+            messages = await readCurrentModelHistory()
+            rawTokens = estimateRequestInput(messages, baseSystemPrompt, effectiveTools, requestContext) + outputReservation
+          }
+        } catch (err: any) {
+          ctx.logger.warn({ err: err?.message }, 'Readonly micro-compact failed, continuing')
+        }
+      }
+      if (consecutiveReadonlyTools >= 20) {
+        const nudge = `\n\n[只读排查提示] 当前已连续执行 ${consecutiveReadonlyTools} 次只读排查，若已定位主要原因请直接给出结论或动手修改，避免继续发散。`
+        requestContext = requestContext ? `${requestContext}${nudge}` : nudge.trim()
       }
       const forcedContextRecovery = pendingContextWindowExceeded
       pendingContextWindowExceeded = undefined

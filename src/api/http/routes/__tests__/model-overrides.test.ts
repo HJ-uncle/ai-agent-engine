@@ -58,15 +58,27 @@ async function patch(body: unknown) {
 }
 
 describe('D1 model capability updates', () => {
-  it('presents runtime policy separately from the stored 1M capability and applies policy changes on read', async () => {
+  it('honors an explicit model contextWindow when global budget is unset and applies explicit policy changes on read', async () => {
     vi.stubEnv('CONTEXT_WINDOW_BUDGET', '')
     await store.updateModel(id, 'default', { capabilities: { contextWindow: 1_000_000 } })
     const read = async () => (await app.inject('/api/v1/models')).json().data[0]
     expect(await read()).toMatchObject({ capabilities: { contextWindow: 1_000_000 }, resolvedCapabilities: { contextWindow: 1_000_000 },
-      capabilityOverrides: { contextWindow: 1_000_000 }, effectiveContextWindow: 268_000 })
+      capabilityOverrides: { contextWindow: 1_000_000 }, effectiveContextWindow: 1_000_000 })
     vi.stubEnv('CONTEXT_WINDOW_BUDGET', '192000')
     expect((await read()).effectiveContextWindow).toBe(192_000)
     expect((await store.getModelById(id, 'default'))?.capabilities?.contextWindow).toBe(1_000_000)
+  })
+
+  it('caps an inferred 1M contextWindow to 268K when neither model override nor global budget is configured', async () => {
+    vi.stubEnv('CONTEXT_WINDOW_BUDGET', '')
+    const gemini = await store.createModel({ tenantId: 'default', provider: 'openai', modelId: 'gemini-2.5-pro',
+      apiKey: 'synthetic-key-only-5678', baseUrl: 'https://example.com/v1', displayName: 'Gemini', isEnabled: true })
+    const listed = (await app.inject('/api/v1/models')).json().data.find((item: any) => item.id === gemini.id)
+    expect(listed).toMatchObject({
+      capabilityOverrides: null,
+      resolvedCapabilities: { contextWindow: 1_000_000 },
+      effectiveContextWindow: 268_000,
+    })
   })
 
   it('renames without writing inferred capabilities or losing persisted overrides', async () => {

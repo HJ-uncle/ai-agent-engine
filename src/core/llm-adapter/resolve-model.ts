@@ -6,6 +6,7 @@ import type { LLMAdapter } from './types.js'
 import { resolveThinkingFamily } from './thinking-family.js'
 import { ModelGatewayStore, resolveModelGatewayCredential } from '../../storage/models/model-gateways.js'
 import { modelKindOf } from '../model-kind.js'
+import { hasConfiguredContextWindow } from '../context-budget.js'
 
 /** This object holds credentials by memory reference. Never put it in history, events or logs. */
 export interface ResolvedModelConfig extends CreateAdapterOptions {
@@ -14,6 +15,7 @@ export interface ResolvedModelConfig extends CreateAdapterOptions {
   readonly connectionId?: string
   readonly provider: string
   readonly capabilities: ModelCapabilities
+  readonly contextWindowConfigured?: boolean
   readonly reasoningEffort?: string
   readonly thinkingEnabled?: boolean
   readonly thinkingConfig?: Record<string, unknown> | null
@@ -45,13 +47,14 @@ export async function resolveModelConfig({tenantId, model, parent, overrides}: R
       model: parent.model, provider: parent.provider, baseUrl: parent.baseUrl, apiFormat: parent.apiFormat,
       dbOverrides: parent.capabilities, overrides: overrides.capabilities,
     }) : parent.capabilities
+    const contextWindowConfigured = parent.contextWindowConfigured || hasConfiguredContextWindow(overrides.capabilities)
     const thinkingEnabled = overrides.thinkingEnabled ?? parent.thinkingEnabled
     const reasoningEffort = thinkingEnabled === false || !capabilities.thinking
       ? undefined
       : overrides.reasoningEffort ?? parent.reasoningEffort ?? capabilities.defaultReasoningEffort
     const deepseek = resolveThinkingFamily(parent.model, parent.provider, parent.baseUrl) === 'deepseek'
     return Object.freeze({
-      ...parent, capabilities, thinkingEnabled, reasoningEffort,
+      ...parent, capabilities, contextWindowConfigured, thinkingEnabled, reasoningEffort,
       thinkingConfig: thinkingEnabled === false ? null : overrides.thinkingConfig !== undefined ? overrides.thinkingConfig
         : overrides.reasoningEffort !== undefined && deepseek ? { reasoning_effort: reasoningEffort } : parent.thinkingConfig,
       responseThinkingField: thinkingEnabled === false ? null : overrides.responseThinkingField !== undefined
@@ -93,9 +96,11 @@ export async function resolveModelConfig({tenantId, model, parent, overrides}: R
   })
   const resolvedModel = resolved.model ?? requested ?? 'gpt-4o-mini'
   const provider = resolved.provider ?? 'openai'
+  const dbOverrides = gatewayRecord?.capabilities ?? record?.capabilities ?? await loadDbCapabilityOverrides(resolvedModel)
+  const contextWindowConfigured = hasConfiguredContextWindow(overrides?.capabilities) || hasConfiguredContextWindow(dbOverrides)
   const capabilities = resolveCapabilities({
     model: resolvedModel, provider, baseUrl: resolved.baseUrl, apiFormat: resolved.apiFormat,
-    dbOverrides: gatewayRecord?.capabilities ?? record?.capabilities ?? await loadDbCapabilityOverrides(resolvedModel),
+    dbOverrides,
     overrides: overrides?.capabilities,
   })
   // Preserve intent across model changes without copying another provider's wire parameters.
@@ -105,7 +110,7 @@ export async function resolveModelConfig({tenantId, model, parent, overrides}: R
     : overrides?.reasoningEffort ?? parent?.reasoningEffort ?? capabilities.defaultReasoningEffort
   const whitelist = capabilities.thinking ? (await store.getWhitelists()).find(value => value.modelId === resolvedModel && value.thinkingMode) : undefined
   return Object.freeze({
-    ...resolved, model: resolvedModel, connectionId: selected?.id, provider, capabilities, thinkingEnabled, reasoningEffort,
+    ...resolved, model: resolvedModel, connectionId: selected?.id, provider, capabilities, contextWindowConfigured, thinkingEnabled, reasoningEffort,
     thinkingConfig: thinkingEnabled === false ? null : overrides?.thinkingConfig !== undefined ? overrides.thinkingConfig : (reasoningEffort && resolveThinkingFamily(resolvedModel, provider, resolved.baseUrl) === 'deepseek' ? { reasoning_effort: reasoningEffort } : whitelist?.thinkingConfig),
     responseThinkingField: thinkingEnabled === false ? null : overrides?.responseThinkingField !== undefined ? overrides.responseThinkingField : whitelist?.responseThinkingField,
   })

@@ -250,7 +250,7 @@ export async function autoProcessAttachments(
   const textBlocks: string[] = []
   const processed: string[] = []
   const visual = opts.autoVisionInput && opts.isVisionModel
-    ? new VisualInput(messageText, !!opts.deferVisionImageInlining, ctx.modelCaps?.contextWindow) : undefined
+    ? new VisualInput(messageText, !!opts.deferVisionImageInlining, ctx.modelCaps?.contextWindow, ctx.modelContextWindowConfigured) : undefined
 
   for (const name of uniqueNames) {
     const file = metadata.get(name) ?? { name }

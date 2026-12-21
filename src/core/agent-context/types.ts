@@ -483,6 +483,8 @@ export interface AgentContext {
   modelName?: string
   /** 当前模型的能力集（来自 model-capabilities 注册表） */
   modelCaps?: import('../model-capabilities/index.js').ModelCapabilities
+  /** 模型上下文窗口是否由用户/请求显式配置（全局预算未显式配置时不被默认预算压制） */
+  modelContextWindowConfigured?: boolean
   /** 按用途指派：子代理默认模型（客户端设置下发；空 = 跟随 modelName） */
   subagentModel?: string
   /** 按用途指派：轻任务模型（vision-proxy 等旁路调用；空 = env/主模型回退） */
@@ -538,6 +540,7 @@ export interface CreateAgentContextOptions {
   runId?: string
   modelName?: string
   modelCaps?: import('../model-capabilities/index.js').ModelCapabilities
+  modelContextWindowConfigured?: boolean
   subagentModel?: string
   utilityModel?: string
   sessionId: string

@@ -41,7 +41,7 @@ export class VisualInput {
   private tokens = 0
   private bytes = 0
 
-  constructor(message: string, private readonly reader: boolean, contextWindow?: number) {
+  constructor(message: string, private readonly reader: boolean, contextWindow?: number, modelWindowConfigured?: boolean) {
     // The desktop client's appended delivery instructions aren't user intent.
     const text = message.split('<!--aether-delivery:v1-->', 1)[0].normalize('NFKC')
       .replace(/【图\d+\s*[(（]文件[：:][^】]*】/g, '')
@@ -52,7 +52,7 @@ export class VisualInput {
     this.exact = this.stable && /原图|不要压缩|无损|像素级|\b(?:original|lossless|exact pixel|pixel-level|don't compress|do not compress)\b/i.test(text)
     if (this.exact) this.preferredPrecision = 'original'
     this.selected = requestedImages(text)
-    const window = effectiveContextWindow(contextWindow)
+    const window = effectiveContextWindow(contextWindow, undefined, { modelWindowConfigured })
     const limits = imageLimits(window)
     this.limits = this.stable ? limits : {
       ...limits, hardTokens: reader ? Math.min(8192, Math.floor(window / 10)) : Infinity,

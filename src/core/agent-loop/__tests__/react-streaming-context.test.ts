@@ -565,6 +565,38 @@ describe('D5 complete request context admission', () => {
     expect(f.outcomes.at(-1)).toMatchObject({ status: 'succeeded' })
   })
 
+  it('honors an explicitly configured model contextWindow when global budget is unset, and caps it when global budget is configured', async () => {
+    vi.stubEnv('CONTEXT_WINDOW_BUDGET', '')
+    vi.stubEnv('COMPRESS_THRESHOLD_RATIO', '0.92')
+    const f = fixture([{ id: 'old', role: 'assistant', content: 'old context '.repeat(100_000) }])
+    f.ctx.toolProfile = 'general'
+    f.ctx.tokenBudget = undefined
+    f.ctx.modelCaps = { contextWindow: 512_000 }
+    f.ctx.modelContextWindowConfigured = true
+    f.ctx.history.compress = vi.fn(async () => ({ preTokens: 300_000, postTokens: 100 }))
+    f.llm.stream = vi.fn(async function* () {
+      yield { done: true, content: 'done', contextWindow: 512_000, promptTokens: 100, completionTokens: 4 }
+    })
+    const frames = await f.run()
+    expect(f.ctx.history.compress).not.toHaveBeenCalled()
+    const [, options] = vi.mocked(f.llm.stream).mock.calls[0]
+    expect(options?.contextWindow).toBe(512_000)
+    expect(usage(frames).every(frame => frame.contextWindow === 512_000)).toBe(true)
+
+    vi.stubEnv('CONTEXT_WINDOW_BUDGET', '400000')
+    const capped = fixture([])
+    capped.ctx.toolProfile = 'general'
+    capped.ctx.tokenBudget = undefined
+    capped.ctx.modelCaps = { contextWindow: 512_000 }
+    capped.ctx.modelContextWindowConfigured = true
+    capped.llm.stream = vi.fn(async function* () {
+      yield { done: true, content: 'done', contextWindow: 512_000, promptTokens: 100, completionTokens: 4 }
+    })
+    const cappedFrames = await capped.run()
+    expect(vi.mocked(capped.llm.stream).mock.calls[0][1]?.contextWindow).toBe(400_000)
+    expect(usage(cappedFrames).every(frame => frame.contextWindow === 400_000)).toBe(true)
+  })
+
   it('admits a Qwen code request with large replay/diff metadata while preserving the complete stored evidence', async () => {
     const metadata = { change: { oldContent: 'old source '.repeat(30_000), newContent: 'new source '.repeat(30_000) },
       subagent: { events: [{ output: 'child replay '.repeat(20_000) }] }, outputPreview: 'tool preview '.repeat(10_000) }
