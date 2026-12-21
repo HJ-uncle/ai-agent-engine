@@ -276,7 +276,7 @@ const MANAGED_ENV_ALLOWED_KEYS = new Set([
   'DASHSCOPE_API_KEY', 'QWEN_API_KEY', 'EMBEDDING_API_KEY',
   // Operator-owned integrations and diagnostics.
   'MCP_CONFIG_PATH', 'BASH_PATH', 'LOG_LEVEL', 'QA_LOG_ENABLED', 'QA_LOG_DIR',
-  'KNOWLEDGE_DATA_DIR', 'KNOWLEDGE_OCR_LANGUAGE', 'KNOWLEDGE_PDF_OCR_PAGES',
+  'KNOWLEDGE_DATA_DIR',
 ])
 
 export function isFileConfigEnvKeyAllowed(key: string): boolean {

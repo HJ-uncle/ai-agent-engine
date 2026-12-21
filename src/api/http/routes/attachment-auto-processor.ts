@@ -105,7 +105,7 @@ const imageHandler: FileHandler = {
                 : '该图同时超过了生图参考图 32 MiB 上限，无法直接传入 generate_image，请提示用户提供不超过 32 MiB 的图片。'
               : ''
             return {
-              text: `图片附件已就绪（路径：${fileName}，类型：${mime}${sizeLabel}，约 ${sizeMiB} MiB）。该原图超过聊天视觉单图 9 MiB 上限，无法通过 read_file 直接向聊天模型发送原图像素；未对原图做压缩。若只需提取图内文字，可调用 read_file({ path: ${JSON.stringify(fileName)}, mode: "ocr" })。${imageGenHint}`,
+              text: `图片附件已就绪（路径：${fileName}，类型：${mime}${sizeLabel}，约 ${sizeMiB} MiB）。该原图超过聊天视觉单图 9 MiB 上限，无法通过 read_file 直接向聊天模型发送原图像素；未对原图做压缩。${imageGenHint}`,
             }
           }
           const generateHint = canBindToImageGen
@@ -176,27 +176,21 @@ const imageHandler: FileHandler = {
       } catch { return null }
     }
     if (editable && opts.imageEditing === 'with-reader') return {
-      text: '当前只提供附件名称，不附像素或文字描述。用户要求编辑或合成时，调用 generate_image 读取并校验原图；需要识图或提取文字时，再用 read_file（auto 或 ocr）。',
+      text: '当前只提供附件名称，不附像素或文字描述。用户要求编辑或合成时，调用 generate_image 读取并校验原图；需要识图时，再用 read_file（auto）。',
     }
 
-    // 主模型无视觉能力：优先请视觉子模型代看（结构化描述），否则退回 OCR。
-    // 转录实证：直接走 OCR 只能拿到零散文字，模型无法理解布局，进而反复
-    // 怀疑「我到底能不能看到图片」。视觉代理能给出布局/间距/对齐描述。
+    // 主模型无视觉能力：优先请视觉子模型代看（结构化描述）。
     if (isVisionProxyConfigured(ctx)) {
       const proxyResult = await describeImageWithVisionProxy(safePath, ctx)
       if (proxyResult.success && proxyResult.output.trim()) {
         return { text: proxyResult.output }
       }
-      ctx.logger.warn(`[vision-proxy] 回退到 OCR：${proxyResult.output}`)
+      ctx.logger.warn(`[vision-proxy] 视觉代理失败：${proxyResult.output}`)
     }
 
-    const ocrResult = await readFileTool.execute(
-      { path: fileName, mode: 'ocr', language: 'eng+chi_sim' },
-      ctx
-    )
-    if (!ocrResult.success || !ocrResult.output.trim()) return editable
-      ? { text: '这张图片没有可用的文字描述。用户要求编辑或合成时，仍可调用 generate_image 读取并校验原图。' } : null
-    return { text: ocrResult.output }
+    return editable
+      ? { text: '当前模型不支持视觉且未配置可用的视觉代理，无法读取图片内容。用户要求编辑或合成时，仍可调用 generate_image 读取并校验原图。' }
+      : { text: '当前模型不支持视觉且未配置可用的视觉代理，无法直接查看图片内容。请切换多模态模型，或配置轻任务视觉代理模型。' }
   }
 }
 

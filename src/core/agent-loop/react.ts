@@ -56,6 +56,7 @@ import { imageDimensions, imageDocumentPage, imageFileVersion, imageToolFramePay
 import { captureFileEvidence, captureFileBatchEvidence, captureOfficeEvidence, captureScreenshotEvidence, clearedToolModelContent, isClearedToolMessage, TOOL_FILE_EVIDENCE_KEY, TOOL_FILE_BATCH_EVIDENCE_KEY, TOOL_OFFICE_EVIDENCE_KEY, TOOL_SCREENSHOT_EVIDENCE_KEY, CLEARED_TOOL_EVIDENCE_KEY, CLEARED_TOOL_RESULT } from '../utils/tool-evidence.js'
 import { buildRuntimeCapabilitiesContext, buildRuntimeCapabilitiesContextState, RUNTIME_CAPABILITIES_GUIDANCE } from '../runtime-capabilities.js'
 import { prepareCodegraphRequestContext } from '../codegraph-prompt.js'
+import { BUILTIN_DEVELOPER_AGENT_ID } from '../builtin-agents.js'
 import { attachTurnRuntimeContext, requestContextMessage } from '../llm-adapter/request-context.js'
 import { buildExecutionProtocol, buildDelegationRequestContext } from '../execution-protocol.js'
 import { isContextOverflowError, isRetryable } from '../llm-adapter/retry.js'
@@ -351,7 +352,7 @@ function formatPayloadTooLargeMessage(stats: RequestImageStats): string {
     const sizeInfo = stats.estimatedRawBytes > 0
       ? `，原图约 ${formatMiB(stats.estimatedRawBytes)}（base64 约 ${formatMiB(stats.totalBase64Chars)}）`
       : ''
-    return `本次请求携带了 ${stats.totalImages} 张图片${pathPreview}${sizeInfo}，超出当前模型网关的请求体大小上限（HTTP 413）；原文件未修改。后续续跑会自动卸载这批超限图像素以避免重复失败。建议单张分批查看、纯识字改用 OCR、跳过读图直接将路径传给 generate_image（referencePaths），或切换请求体上限更高的网关。`
+    return `本次请求携带了 ${stats.totalImages} 张图片${pathPreview}${sizeInfo}，超出当前模型网关的请求体大小上限（HTTP 413）；原文件未修改。后续续跑会自动卸载这批超限图像素以避免重复失败。建议单张分批查看、跳过读图直接将路径传给 generate_image（referencePaths），或切换请求体上限更高的网关。`
   }
   return '当前对话请求体超出模型网关的大小上限（HTTP 413）。建议先压缩对话上下文、减少单次附带内容，或开启新会话后重试。'
 }
@@ -699,7 +700,7 @@ export class ReActStrategy implements LoopStrategy {
     // base64/minified text whose provider token count is far above our cheap
     // character estimate; persisting it verbatim makes the next request fail
     // before the loop has a chance to compact the history.
-    const outputLimit = ctx.toolProfile === 'code' ? getCodeToolOutputMaxChars() : getToolOutputMaxChars()
+    const outputLimit = getToolOutputMaxChars()
     const vision = resolveCapabilities({ model: ctx.modelName, overrides: ctx.modelCaps ?? ctx.resolvedModel?.capabilities }).vision === true
     const commandPresentation = commandOutputPresentation(call.name, output, outputLimit)
     const presentation = commandPresentation === undefined ? browserOutputPresentation(stripSubagentMeta(output), outputLimit, vision) : undefined
@@ -881,7 +882,7 @@ export class ReActStrategy implements LoopStrategy {
 
   private async *runInternal(input: string | any[] | null, ctx: VisualRun, coordinator: ExecutionCoordinator, inbox?: SteerJournal): AsyncIterable<string> {
     if (ctx.executionContinuation && input !== null) throw new Error('EXECUTION_CONTINUATION_REQUIRES_RETAINED_INPUT')
-    const unboundedCode = this.options.unboundedCode === true || ctx.toolProfile === 'code'
+    const unboundedCode = this.options.unboundedCode === true
     // 迭代上限决策顺序（与 agent-context/factory.ts 的 tokenBudget 规则对齐）：
     //   1. this.options.maxIterations 显式传入 → 原样使用（NaN = 调用方声明"不限"）
     //      （内部调用方已经推导过了，例如有界工作流/测试；不应再被
@@ -1243,7 +1244,8 @@ export class ReActStrategy implements LoopStrategy {
           const saved = await todoStore.getPlan(ctx.tenantId, ctx.sessionId)
           requestPlanRevision = saved.revision
           if (activeStepId && !saved.plan.some(step => step.id === activeStepId)) activeStepId = undefined
-          if (saved.plan.length || saved.revision) {
+          const hasActivePlanItems = saved.plan.some(step => step.status === 'pending' || step.status === 'in_progress')
+          if (hasActivePlanItems) {
             const maxChars = 40_000
             const data = JSON.stringify(saved)
             planContext = data.length <= maxChars
@@ -1267,6 +1269,7 @@ export class ReActStrategy implements LoopStrategy {
       let injectedExtras: Array<string | undefined> = []
       let requestContext: string | undefined
       let staticExtras = ''
+      const isCodeAgent = ctx.agentId === BUILTIN_DEVELOPER_AGENT_ID
       const executionPrompt = (finalizing = false) => {
         // Keep system execution guidance invariant across DeliveryCloseout,
         // ask_user caps, and deferred tool loads so the prompt prefix stays
@@ -1274,7 +1277,7 @@ export class ReActStrategy implements LoopStrategy {
         const behavioralTools = finalizing || ctx.modelCaps?.toolCalling === false
           ? []
           : ctx.tools.hasModelToolLoader?.() === true ? ctx.tools.list() : toolList
-        return buildExecutionProtocol({ list: () => behavioralTools }, ctx.toolProfile)
+        return buildExecutionProtocol({ list: () => behavioralTools }, ctx.toolProfile, { isCodeAgent })
       }
       let requestEnvironment = ''
       let requestCodegraphContext = ''
@@ -1297,7 +1300,7 @@ export class ReActStrategy implements LoopStrategy {
         const deliveryPrompt = deliveryCloseout.prompt || staleDeliveryPrompt
         // Discover existing indexes for this execution's current workspace and
         // expose the authorized query definition before selecting request tools.
-        const codegraphContext = await prepareCodegraphRequestContext(ctx)
+        const codegraphContext = isCodeAgent ? await prepareCodegraphRequestContext(ctx) : ''
         // Successful structured load/call history restores request-local tool
         // definitions after restart without promoting arbitrary message text.
         toolList = ctx.modelCaps?.toolCalling === false
@@ -1459,7 +1462,7 @@ export class ReActStrategy implements LoopStrategy {
         // 先做 micro-compact：清理旧工具结果（不调 LLM），省下的空间可能足以
         // 避免全量压缩——按阶梯目标水位一次批处理清理出余量，避免每步反复改写中段历史。
         try {
-          const microOutputLimit = ctx.toolProfile === 'code' ? getCodeToolOutputMaxChars() : getToolOutputMaxChars()
+          const microOutputLimit = getToolOutputMaxChars()
           const microCompactTarget = Math.floor(effectiveBudget * Math.max(0.5, compressRatio - 0.15))
           let totalCleared = 0
           let totalFreedTokens = 0

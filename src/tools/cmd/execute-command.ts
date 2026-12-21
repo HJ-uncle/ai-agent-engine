@@ -81,7 +81,7 @@ export async function preflightCommand(rawArgs: unknown, ctx: AgentContext): Pro
   const decision = await policyEngine.evaluate({ command: args.command, args: args.args ?? [], tenantId: ctx.tenantId,
     // Security mode belongs to the visible root conversation; child agents keep
     // separate sessions for history and job ownership.
-    sessionId: ctx.rootSessionId ?? ctx.sessionId, ignoreSessionApproval: ctx.toolProfile === 'code',
+    sessionId: ctx.rootSessionId ?? ctx.sessionId, ignoreSessionApproval: false,
     approved: Boolean(ctx.currentToolCallId && ctx.currentToolCallId === ctx.approvedToolCallId),
     background: args.background === true, workspaceRoot: workspaceManager.getWorkingDirectory(ctx) })
   if (decision.action === 'allow') return undefined

@@ -17,7 +17,6 @@ import { getProjectContextBlock } from '../../core/project-context.js'
 import { getSecurityMode, setSecurityMode, clearSecurityMode } from '../../security/policy-engine.js'
 import { skillsRegistry, buildSkillsSystemPrompt } from '../../skills/index.js'
 import { resolveOSMMode, OSM_MODE_CONFIG } from '../../core/osm.js'
-import { CODE_AGENT_HANDOFF_PROMPT } from '../../core/code-agent-prompt.js'
 import { normalizeAllowedTools } from '../tool-profile.js'
 import { REMOVED_TOOL_NAMES } from '../tool-exposure.js'
 import { KNOWLEDGE_READ_TOOLS, MANAGEMENT_TOOL_NAMES } from '../toolkits.js'
@@ -340,7 +339,6 @@ export async function executeSubagent(rawArgs: unknown, ctx: AgentContext, optio
       configuredAgent?.developerInstructions,
       configuredAgent?.systemPrompt,
       builtinTemplate?.systemPrompt,
-      ctx.toolProfile === 'code' ? CODE_AGENT_HANDOFF_PROMPT : undefined,
       rolePrompt,
       taskText ? suppliedPrompt : undefined,
     ].filter(Boolean).join('\n\n')
@@ -512,9 +510,7 @@ export async function executeSubagent(rawArgs: unknown, ctx: AgentContext, optio
       const subagentWindow = Math.min(
         ctx.modelCaps?.contextWindow ?? ctx.tokenBudget ?? Number.POSITIVE_INFINITY,
         resolved.capabilities.contextWindow ?? Number.POSITIVE_INFINITY)
-      const subagentTokenBudget = ctx.toolProfile === 'code'
-        ? undefined
-        : Number.isFinite(subagentWindow) ? subagentWindow : undefined
+      const subagentTokenBudget = Number.isFinite(subagentWindow) ? subagentWindow : undefined
       const child = createAgentContext({
         clientCapabilities: ctx.clientCapabilities,
         executionOwner,
@@ -565,7 +561,7 @@ export async function executeSubagent(rawArgs: unknown, ctx: AgentContext, optio
           includeStreamUsage: resolved.capabilities.streamUsage,
           extraParams: resolved.capabilities.extraParams,
           finalizeOnLimit: true,
-          unboundedCode: ctx.toolProfile === 'code',
+          unboundedCode: false,
           thinkingEnabled: resolved.thinkingEnabled,
           reasoningEffort: resolved.reasoningEffort,
           thinkingConfig: resolved.thinkingConfig,

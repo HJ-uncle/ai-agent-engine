@@ -28,19 +28,21 @@ function listFilesErrorInfo(error: unknown): Pick<ToolResult, 'error' | 'metadat
 export const listFilesTool: Tool = {
   name: 'list_files',
   displayName: '列出文件',
-  description: '列出目录文件，默认所有绑定工作区。异步遍历，默认最多500项；截断后请指定更具体的子目录，不跟随符号链接。',
+  description: '列出目录文件（默认所有绑定工作区，最多 500 项，不跟随符号链接）。',
   parameters: {
     type: 'object',
     properties: {
-      path: { type: 'string' },
+      path: { type: 'string', description: '目标目录，默认工作区根目录' },
       recursive: { type: 'boolean' },
-      maxResults: { type: 'integer', minimum: 1, maximum: 2000, description: '本次所有工作区合计的最大条目数，默认500' },
-      includeSizes: { type: 'boolean', description: '显示普通文件的字节大小，用于规划读取批次；默认 false，不跟随符号链接。' },
+      maxResults: { type: 'integer', minimum: 1, maximum: 2000, description: '最大条目数，默认 500（兼容 limit）' },
+      limit: { type: 'integer', minimum: 1, maximum: 2000, description: 'maxResults 的别名' },
+      includeSizes: { type: 'boolean', description: '显示文件字节大小，默认 false' },
     },
     required: [],
   },
   async execute(rawArgs: unknown, ctx: AgentContext): Promise<ToolResult> {
-    const { path: dirPath = '.', recursive = false, maxResults = 500, includeSizes = false } = rawArgs as { path?: string; recursive?: boolean; maxResults?: number; includeSizes?: boolean }
+    const { path: dirPath = '.', recursive = false, maxResults: rawMax, limit, includeSizes = false } = rawArgs as { path?: string; recursive?: boolean; maxResults?: number; limit?: number; includeSizes?: boolean }
+    const maxResults = rawMax ?? limit ?? 500
     try {
       const budget = createListingBudget(maxResults)
       const binding = workspaceManager.bindingReadGuard(ctx)

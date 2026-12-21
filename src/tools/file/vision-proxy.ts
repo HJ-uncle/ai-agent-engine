@@ -73,7 +73,7 @@ export async function describeImageWithVisionProxy(
     return {
       success: false,
       output:
-        '视觉代理未启用（未配置轻任务模型 / VISION_PROXY_MODEL）。无法通过视觉子模型查看图片，请改用 mode: "ocr"。',
+        '视觉代理未启用（未配置轻任务模型 / VISION_PROXY_MODEL），无法通过视觉子模型查看图片。',
     }
   }
 
@@ -97,7 +97,7 @@ export async function describeImageWithVisionProxy(
         success: false,
         output:
           `视觉代理配置的模型 "${config.model}" 经能力注册表判定为**不具备视觉能力**（vision !== true）。\n` +
-          '请改用真正支持视觉的模型（如 qwen-vl-max / qwen-vl-plus / gpt-4o），或改用 mode: "ocr"。',
+          '请改用真正支持视觉的模型（如 qwen-vl-max / qwen-vl-plus / gpt-4o）。',
       }
     }
     const buffer = fs.readFileSync(imagePath)
@@ -122,7 +122,7 @@ export async function describeImageWithVisionProxy(
 
     const description = (response.content || '').trim()
     if (!description) {
-      return { success: false, output: `视觉代理返回空描述（模型 "${config.model}"）。请改用 mode: "ocr"。` }
+      return { success: false, output: `视觉代理返回空描述（模型 "${config.model}"）。` }
     }
 
     ctx.logger.info(`[vision-proxy] 识别完成，输出 ${description.length} 字符`)

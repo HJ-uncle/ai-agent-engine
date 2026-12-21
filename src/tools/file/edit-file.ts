@@ -392,7 +392,7 @@ const singleSchema: JSONSchema = {
 
 export const editFileTool: Tool = {
   name: 'edit_file', displayName: '精确编辑文件',
-  description: '对已有 UTF-8 文本文件做精确替换。使用同一文件最近一次 read_file / write_file / edit_file 成功返回的 expectedHash；已经掌握原文时无需重复读取，不要计算或猜测 hash。原文不确定时先 read_file mode="exact" 获取无行号 content；正文必须逐字匹配，保留 CRLF、Unicode 和 BOM，不自动格式化。所有 edits 都匹配同一原文件：每个 oldText 必须非空且唯一，多项不可重叠。版本不一致、匹配不存在或不唯一时整次修改失败，不猜位置。大文件的改动快照保存到磁盘并可安全撤回。原地修改须改源文件；如还需副本，修改后另复制，保留尾部换行；源与副本最新 expectedHash 必须一致，不一致先纠正，不能声称完成。回执 sha256 即实际完整文件 SHA-256，无需另运行命令。批量使用 files（1–16 项），先全部预检，再顺序编辑；执行中失败不会自动回退已经完成的项目。',
+  description: '对已有 UTF-8 文本文件做精确替换（保留 CRLF/BOM）。传入最新回执 expectedHash；每项 edits.oldText 须非空、唯一且不重叠；支持批量 files（1–16 项）。',
   parameters: { ...fileBatchSchema(singleSchema), additionalProperties: false },
   async execute(rawArgs: unknown, ctx: AgentContext): Promise<ToolResult> {
     if (hasFileBatch(rawArgs)) return executeBatch(rawArgs as Record<string, unknown>, ctx)

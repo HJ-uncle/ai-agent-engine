@@ -22,7 +22,7 @@ export async function getSessionToolkits(tenantId: string, sessionId: string, db
 
 /** Called inside root admission's transaction; rejected/duplicate submissions never change settings. */
 export async function persistSessionToolkits(db: Pick<Client, 'execute'>, tenantId: string, sessionId: string, request: Record<string, unknown>): Promise<void> {
-  if (request.toolkits === undefined || request.automationRunId !== undefined || request.toolProfile === 'code') return
+  if (request.toolkits === undefined || request.automationRunId !== undefined) return
   const selected = normalizeToolkits(request.toolkits)!
   await db.execute({ sql: 'INSERT INTO session_toolkits(tenant_id,session_id,toolkits) VALUES(?,?,?) ON CONFLICT(tenant_id,session_id) DO UPDATE SET toolkits=excluded.toolkits',
     args: [tenantId, sessionId, JSON.stringify(selected)] })

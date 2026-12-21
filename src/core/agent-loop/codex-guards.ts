@@ -83,7 +83,7 @@ export function createTurnCodexGuards(): TurnCodexGuards {
     checkDeterministicBlock(toolName, args) {
       if (toolName === 'read_file' && disabledCapabilities.has('read_file:vision')) {
         if (args?.mode === 'vision') {
-          return 'Vision mode is unavailable for this model in this turn (already reported). Use mode="ocr" or answer without vision.'
+          return 'Vision mode is unavailable for this model in this turn (already reported). Answer without vision or switch to a vision-capable model.'
         }
       }
       return undefined

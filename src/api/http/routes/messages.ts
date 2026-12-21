@@ -23,7 +23,6 @@ import { registerActiveChat, unregisterActiveChat } from './chat.js'
 import { z } from 'zod'
 import { getSessionMemorySettings, setSessionMemoryScope, type MemoryMode } from '../../../storage/memory/settings.js'
 import { buildMemoryRecallBlock, extractAndStoreMemories, reserveMemoryExtraction, maintainMemoryEmbeddings } from '../../../middleware/memory/index.js'
-import { CODE_AGENT_EXECUTION_PROMPT } from '../../../core/code-agent-prompt.js'
 import { buildMemoryRequestContext, MEMORY_REFERENCE_GUIDANCE } from '../../../core/memory-request-context.js'
 import { createMemoryUsageObserver } from '../../../middleware/memory/usage.js'
 import { workspaceManager } from '../../../workspace/index.js'
@@ -220,7 +219,7 @@ export async function messagesRoutes(fastify: FastifyInstance) {
 
     // RAG for new message if provided
     let ragPrompt = ''
-    if (newMessageContent && toolProfile !== 'code') {
+    if (newMessageContent) {
       const { searchChunks } = await import('../../../storage/knowledge/kb-repo.js')
       const ragChunks = await searchChunks(tenantId, newMessageContent, 3)
       if (ragChunks.length > 0) {
@@ -306,8 +305,7 @@ export async function messagesRoutes(fastify: FastifyInstance) {
     const officeExecutionPrompt = buildOfficeExecutionPrompt(toolProfile, registry, externalSkills, {
       text: newMessageContent ?? '', attachments: metadata?.attachments, history: officeHistory,
     })
-    const codeExecutionPrompt = toolProfile === 'code' ? `\n\n${CODE_AGENT_EXECUTION_PROMPT}` : ''
-    const pureSystemPromptForMessages = finalSystemPrompt + '\n\n' + MEMORY_REFERENCE_GUIDANCE + codeExecutionPrompt + officeExecutionPrompt + `
+    const pureSystemPromptForMessages = finalSystemPrompt + '\n\n' + MEMORY_REFERENCE_GUIDANCE + officeExecutionPrompt + `
 ---
 # 智能交互规则
 1. 当你需要澄清用户的意图、确认关键操作或提供选择时，请调用 \`ask_user\` 工具。调用该工具后，系统将自动暂停执行，并向用户展示交互式选择界面，等待用户回复后再继续。
@@ -385,7 +383,7 @@ export async function messagesRoutes(fastify: FastifyInstance) {
           modelMaxOutputTokens: ctx.resolvedModel.capabilities.maxOutputTokens,
           includeStreamUsage: ctx.resolvedModel.capabilities.streamUsage,
           extraParams: ctx.resolvedModel.capabilities.extraParams,
-          unboundedCode: toolProfile === 'code',
+          unboundedCode: false,
           conversationId,
           promptBreakdown: { systemPromptTokens, systemToolsTokens, skillTokens, ragTokens, builtinToolsTokens, mcpToolsTokens },
           thinkingEnabled: effectiveThinkingEnabled,
@@ -456,7 +454,6 @@ export async function messagesRoutes(fastify: FastifyInstance) {
   // 3. 编辑用户消息并重新生成响应
   fastify.put<{ Params: { messageId: string } }>('/messages/:messageId', async (request, reply) => {
     const toolProfile = getRequestToolProfile(request)
-    if (toolProfile === 'code') return reply.code(409).send(fail(40900, 'Code sessions use /conversation/truncate and /chat with stable run identity'))
     const { messageId } = request.params
     const tenantId = getTenantId(request)
 
@@ -509,7 +506,6 @@ export async function messagesRoutes(fastify: FastifyInstance) {
   // 4. 重新生成最后一条 AI 回复
   fastify.post<{ Params: { messageId: string } }>('/messages/:messageId/regenerate', async (request, reply) => {
     const toolProfile = getRequestToolProfile(request)
-    if (toolProfile === 'code') return reply.code(409).send(fail(40900, 'Code sessions use /conversation/truncate and /chat with stable run identity'))
     const { messageId } = request.params
     const tenantId = getTenantId(request)
 

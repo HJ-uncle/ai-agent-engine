@@ -407,6 +407,8 @@ export interface ExecutionContinuation {
 }
 
 export interface AgentContext {
+  /** Active primary Agent ID (e.g., builtin:developer for Aether Code). */
+  agentId?: string
   /** Descriptive UI capabilities; never used to grant execution authority. */
   clientCapabilities?: import('../client-capabilities.js').ClientCapabilityManifest
   /** Trusted server capability; never copied into model metadata or continuation. */
@@ -490,6 +492,7 @@ export interface AgentContext {
 // ─── AgentContext Factory Options ─────────────────────────────────────────────
 
 export interface CreateAgentContextOptions {
+  agentId?: string
   clientCapabilities?: import('../client-capabilities.js').ClientCapabilityManifest
   executionOwner?: import('../collaboration/execution-owner.js').ExecutionOwner
   executionAttemptId?: string

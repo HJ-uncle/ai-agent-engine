@@ -60,6 +60,6 @@ describe('codex-guards', () => {
     })
     const blocked = guards.checkDeterministicBlock('read_file', { mode: 'vision' })
     expect(blocked).toContain('Vision mode is unavailable')
-    expect(guards.checkDeterministicBlock('read_file', { mode: 'ocr' })).toBeUndefined()
+    expect(guards.checkDeterministicBlock('read_file', { mode: 'auto' })).toBeUndefined()
   })
 })

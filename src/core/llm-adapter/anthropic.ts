@@ -202,7 +202,7 @@ function messageToAnthropic(
           ] : `Image pixels were not sent: vision is disabled for the selected model.${imageDimensionsDescription(parsed)}${imageVersionDescription(parsed.fileVersion)}${browserText ? '\n' + browserText : ''}`
         } else if (parsed.dataUrlStripped) {
           toolContent = parsed.hasDataUrl === false
-            ? `图片文件 ${parsed.filename || 'image'} 已读取，但图像内容未写入上下文。需要像素级检查时请改用 OCR 或较小图片。`
+            ? `图片文件 ${parsed.filename || 'image'} 已读取，但图像内容未写入上下文。需要像素级检查时请改用较小图片。`
             : `图片文件 ${parsed.filename || 'image'} 没有保留图像内容；无法确认此前是否发送。需要像素检查时重新读取。`
         } else if (typeof parsed?.dataUrl === 'string') {
           toolContent = 'Image pixels were not sent: the native image payload is invalid or exceeds the byte limit.'

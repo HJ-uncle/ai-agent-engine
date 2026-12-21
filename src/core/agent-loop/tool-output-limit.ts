@@ -27,7 +27,7 @@ export function getCodeToolOutputMaxChars(): number {
 }
 
 /** Shared with structured tools so the next model turn never cuts their JSON in half. */
-export function getToolOutputLimit(profile?: ToolProfile, ctx?: AgentContext): number {
-  const limit = profile === 'code' ? getCodeToolOutputMaxChars() : getToolOutputMaxChars()
+export function getToolOutputLimit(_profile?: ToolProfile, ctx?: AgentContext): number {
+  const limit = getToolOutputMaxChars()
   return Math.min(limit, ctx ? invocationLimits.get(ctx) ?? limit : limit)
 }

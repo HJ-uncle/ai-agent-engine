@@ -60,7 +60,7 @@ async function setup(backend: string) {
     if (scenario==='filtered' && previous) { res.writeHead(200,{'content-type':'text/event-stream'}).end('data: {"choices":[{"index":0,"delta":{},"finish_reason":"content_filter"}]}\n\ndata: [DONE]\n\n'); return }
     if (scenario==='early-cutoff' || ['cutoff','mixed-cutoff'].includes(scenario) && previous) { res.writeHead(200,{'content-type':'text/event-stream'}).end('data: {"choices":[{"index":0,"delta":{"content":"Partial text"},"finish_reason":null}]}\n\n'); return }
     const dispatch = scenario!=='plain' && (!previous || ((scenario==='duplicate' || scenario==='failure') && previous===1))
-    const delta=dispatch?{role:'assistant',tool_calls:[{index:0,id:'image-call-'+previous,type:'function',function:{name:scenario==='read-upload'?'read_file':'generate_image',arguments:JSON.stringify(scenario==='read-upload'?{path:'.ae/attachments/bottle.png',mode:'ocr'}:{prompt:strictText&&scenario==='edit'?'把上传的瓶子放到上一张猫图旁边':'小猫坐在池塘边钓鱼', ...(scenario==='edit'?{useLastImage:true}:{}), ...(['cutoff','filtered'].includes(scenario) ? {onlyRequestedDeliverable:true} : {})})}}]}:{role:'assistant',content:'本地对话模型完成。'}
+    const delta=dispatch?{role:'assistant',tool_calls:[{index:0,id:'image-call-'+previous,type:'function',function:{name:scenario==='read-upload'?'read_file':'generate_image',arguments:JSON.stringify(scenario==='read-upload'?{path:'.ae/attachments/bottle.png',mode:'auto'}:{prompt:strictText&&scenario==='edit'?'把上传的瓶子放到上一张猫图旁边':'小猫坐在池塘边钓鱼', ...(scenario==='edit'?{useLastImage:true}:{}), ...(['cutoff','filtered'].includes(scenario) ? {onlyRequestedDeliverable:true} : {})})}}]}:{role:'assistant',content:'本地对话模型完成。'}
     const chunk={id:'fixture-text',model:body.model,choices:[{index:0,delta,finish_reason:dispatch?'tool_calls':'stop'}]}
     res.writeHead(200,{'content-type':'text/event-stream'}).end(`data: ${JSON.stringify(chunk)}\n\ndata: [DONE]\n\n`)
   }); await new Promise<void>((ok,err)=>upstream.once('error',err).listen(0,'127.0.0.1',ok)); const addr=upstream.address(); if (!addr || typeof addr==='string') throw new Error('invalid loopback'); base=`http://127.0.0.1:${addr.port}`
@@ -150,8 +150,8 @@ for(const backend of ['sqlite','file']) describe(backend+' delegated image',()=>
    const caps={vision:false,toolCalling:true}
    expect((await app.inject({method:'PUT',url:'/api/v1/models/'+chat,payload:{capabilityOverrides:caps}})).json()).toMatchObject({code:200})
    expect((await app.inject('/api/v1/models')).json().data).toContainEqual(expect.objectContaining({id:chat,capabilityOverrides:caps,resolvedCapabilities:expect.objectContaining(caps)}))
-   vi.stubEnv('VISION_PROXY_MODEL','');const ocr=vi.spyOn(await import('../../../../tools/file/ocr.js'),'extractTextWithOCR').mockResolvedValue({success:false,output:'fixture: no OCR text available'})
-   try {
+   vi.stubEnv('VISION_PROXY_MODEL','')
+   {
      strictText=true
      // The exact endpoint under test must really reject a multimodal request; discard this harness probe before exercising the application.
      const probe=await fetch(base+'/chat/chat/completions',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({model:'regular-text',messages:[{role:'user',content:[{type:'image_url',image_url:{url:'data:image/png;base64,'+cat.toString('base64')}}]}]})})
@@ -171,21 +171,21 @@ for(const backend of ['sqlite','file']) describe(backend+' delegated image',()=>
      const thisTurn=edit.data.history.filter((m:{metadata?:{finalResult?:FinalResult}})=>m.metadata?.finalResult?.runId===edit.data.run.runId)
      const edited=await assertPublishedOriginal(session,thisTurn,merged);expect(edited.imageInputs).toHaveLength(2);expect(edited.imageInputs?.[0].sourceImage).toEqual({runId:original.runId,assetId:original.items[0].assetId});expect(edited.imageInputs?.[1].name).toBe('bottle.png')
      expect(textWire[0].messages).not.toContain('附件读取失败')
-     expect(textWire[0].user).toContain('调用 generate_image 读取并校验原图');expect(textWire[0].user).toContain('read_file');expect(ocr).not.toHaveBeenCalled()
-     calls.length=0;textWire.length=0;scenario='read-upload';ocr.mockResolvedValueOnce({success:true,output:'显式读取瓶身编号 RAW-849'})
+     expect(textWire[0].user).toContain('调用 generate_image 读取并校验原图');expect(textWire[0].user).toContain('read_file')
+     calls.length=0;textWire.length=0;scenario='read-upload'
      const read=await conversation(session,chat,image,{message:'读取这个瓶子上的文字，不要修改图片',attachments:[{name,type:'image/png'}]})
-     expect(read.data.run.status).toBe('succeeded');expect(calls[0].tools).toContain('read_file');expect(ocr).toHaveBeenCalledTimes(1);expect(textWire[0].user).not.toContain('RAW-849');expect(textWire.at(-1)?.messages).toContain('RAW-849');expect(textWire.every(r=>!r.pixels)).toBe(true);expect(calls.filter(c=>c.url.startsWith('/image/'))).toHaveLength(0)
+     expect(read.data.run.status).toBe('succeeded');expect(calls[0].tools).toContain('read_file');expect(textWire.at(-1)?.messages).toContain('视觉读取不可用');expect(textWire.every(r=>!r.pixels)).toBe(true);expect(calls.filter(c=>c.url.startsWith('/image/'))).toHaveLength(0)
      calls.length=0;textWire.length=0;scenario='edit'
      const missing=await conversation(session,chat,image,{message:'修改这个已移除的附件',attachments:[{name:'.ae/attachments/missing.png',type:'image/png'}]})
      expect(calls.filter(c=>c.url.startsWith('/image/'))).toHaveLength(0);expect(missing.raw).toContain('无法读取本轮参考图');expect(textWire[0].user).toContain('附件读取失败');expect(textWire[0].user).not.toContain('当前只提供附件名称')
-     // Without a permitted on-demand reader, keep automatic extraction. A blank OCR transcript does not mean a missing file.
+     // Without a permitted on-demand reader, report clearly that vision is unavailable instead of treating the file as missing.
      calls.length=0;textWire.length=0;scenario='plain'
      await conversation(session,chat,image,{message:'看看这个瓶子',attachments:[{name,type:'image/png'}],allowedTools:['generate_image']})
-     expect(ocr).toHaveBeenCalledTimes(2);expect(textWire[0].user).toContain('这张图片没有可用的文字描述');expect(textWire[0].user).not.toContain('附件读取失败')
-     calls.length=0;textWire.length=0;ocr.mockResolvedValue({success:true,output:'瓶身编号 ABC-731'})
+     expect(textWire[0].user).toContain('当前模型不支持视觉且未配置可用的视觉代理');expect(textWire[0].user).not.toContain('附件读取失败')
+     calls.length=0;textWire.length=0
      await conversation(session,chat,undefined,{message:'读取瓶身标签',attachments:[{name,type:'image/png'}]})
-     expect(ocr).toHaveBeenCalledTimes(3);expect(textWire[0].user).toContain('瓶身编号 ABC-731');expect(receivedReferences).toHaveLength(1)
-   } finally {ocr.mockRestore()}
+     expect(textWire[0].user).toContain('当前模型不支持视觉且未配置可用的视觉代理');expect(receivedReferences).toHaveLength(1)
+   }
  },60000)
  it('honors explicit imageEditBase over delegated useLastImage regardless of attachment order and rejects tampered or unrouted bases before admission',async()=>{
    const {chat,image}=await catalog(), session='explicit-base-conflict'

@@ -128,7 +128,7 @@ describe('automatic initial vision input', () => {
 
   it('does not activate automatic native vision on text-only models', async () => {
     const result = await autoProcessAttachments(context, '', '', [{ name: 'first.png' }], { ...options, messageText: '', isVisionModel: false })
-    expect(result.prompt).toContain('text of first.png')
+    expect(result.prompt).toContain('当前模型不支持视觉且未配置可用的视觉代理')
     expect(result.initialVisionImages).toBeUndefined()
   })
 })
@@ -172,7 +172,7 @@ describe('attachment reference labels', () => {
     expect(result.prompt).not.toContain('data:image/')
   })
 
-  it('guides oversized vision attachments (> 9 MiB) to OCR or direct generate_image referencePaths without compression', async () => {
+  it('guides oversized vision attachments (> 9 MiB) to direct generate_image referencePaths without compression', async () => {
     const deferred = await autoProcessAttachments(context, '请用大图做角色参考', '请用大图做角色参考', [
       { name: '.ae/attachments/oversized-12mb.png', type: 'image/png', referenceLabel: '图1' },
       { name: '.ae/attachments/huge-40mb.png', type: 'image/png', referenceLabel: '图2' },
@@ -184,7 +184,7 @@ describe('attachment reference labels', () => {
     })
     expect(deferred.visionInlined).toBe(false)
     expect(deferred.prompt).toContain('超过聊天视觉单图 9 MiB 上限')
-    expect(deferred.prompt).toContain('mode: "ocr"')
+    expect(deferred.prompt).not.toContain('mode: "ocr"')
     expect(deferred.prompt).toContain('未超过生图 32 MiB 上限')
     expect(deferred.prompt).toContain('referencePaths')
     expect(deferred.prompt).toContain('同时超过了生图参考图 32 MiB 上限')
@@ -202,12 +202,12 @@ describe('attachment reference labels', () => {
     expect(nonDeferred.prompt).not.toContain('data:image/')
   })
 
-  it('keeps labels in OCR and ordinary file text when native vision is unavailable', async () => {
+  it('keeps labels in fallback image notice and ordinary file text when native vision is unavailable', async () => {
     const result = await autoProcessAttachments(context, '', '', [
       { name: 'first.png', referenceLabel: '图1' }, { name: 'notes.txt', referenceLabel: '附件1' }
     ], { isVisionModel: false, messageText: '' })
     expect(result.visionInlined).toBe(false)
-    expect(result.prompt).toContain('【图1（文件：first.png） 内容】\ntext of first.png')
+    expect(result.prompt).toContain('【图1（文件：first.png） 内容】\n当前模型不支持视觉且未配置可用的视觉代理')
     expect(result.prompt).toContain('【附件1（文件：notes.txt） 内容】\ntext of notes.txt')
   })
 

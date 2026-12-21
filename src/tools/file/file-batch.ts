@@ -53,7 +53,7 @@ function batchItems(raw: unknown, ctx: AgentContext): { files: Record<string, un
 }
 
 const READ_ARGUMENT_KEYS = ['path', 'mode', 'start_line', 'end_line', 'start_column']
-const READ_MODES = ['auto', 'full', 'summary', 'vision', 'ocr', 'exact']
+const READ_MODES = ['auto', 'full', 'summary', 'vision', 'exact']
 
 /** Return the exact field-level reason a read item is malformed, or undefined when valid. */
 function readItemProblem(item: Record<string, unknown>): string | undefined {
@@ -212,8 +212,8 @@ export async function readFileBatch(raw: unknown, ctx: AgentContext, single: Too
     if (problem !== undefined) return batchFailure(bounded, 'FILE_BATCH_INVALID_ARGUMENTS', `files[${index}]: ${problem}. This item was not read.`)
     readScopes.add(bounded)
     if (ctx.signal?.aborted) return batchFailure(bounded, 'FILE_BATCH_CANCELLED', 'Read cancelled before execution.')
-    if (item.mode === 'vision' || item.mode === 'ocr' || Object.hasOwn(IMAGE_MIME_TYPES, path.extname(String(item.path)).toLowerCase())) {
-      return batchFailure(bounded, 'FILE_BATCH_REQUIRES_SINGLE_READ', 'Images, vision and OCR require a separate single-file read_file call. No pixels or OCR content were read by this batch.')
+    if (item.mode === 'vision' || Object.hasOwn(IMAGE_MIME_TYPES, path.extname(String(item.path)).toLowerCase())) {
+      return batchFailure(bounded, 'FILE_BATCH_REQUIRES_SINGLE_READ', 'Images and vision require a separate single-file read_file call. No pixels were read by this batch.')
     }
     let result: ToolResult
     try { result = await ctx.tools?.preflight?.('read_file', item, bounded) ?? await single.execute(item, bounded) }

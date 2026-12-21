@@ -228,10 +228,7 @@ export async function createToolRegistry(opts: RegistryFactoryOptions = {}): Pro
     // Apply this at insertion so built-in skills and late registrations cannot
     // accidentally restore optional legacy/service tools to ordinary runs.
     if (defaultExposure && !isDefaultTool(tool.name) && !toolkitNames.has(tool.name)) return false
-    return profile === 'code'
-      ? (isCodeProfileTool(tool as Tool & { source?: string }) || commandJobTools.includes(tool) || (memoryEnabled && memoryImplementations.has(tool))) &&
-        (explicitAllowedTools === undefined || explicitAllowedTools.includes(tool.name))
-      : explicitAllowedTools === undefined || explicitAllowedTools.includes(normalizeToolName(tool.name))
+    return explicitAllowedTools === undefined || explicitAllowedTools.includes(normalizeToolName(tool.name))
   })
 
   // ── Tool category tracking ────────────────────────────────────────────
@@ -274,7 +271,7 @@ export async function createToolRegistry(opts: RegistryFactoryOptions = {}): Pro
   //   ON  → 全量工具（undefined，走现有全注册逻辑）
   //   OFF → 仅核心工具（安全省 token）
   // Code capabilities are independent of OSM; an explicit list may only narrow the profile.
-  let effectiveAllowedTools = profile === 'code' || opts.toolExposure === 'catalogue'
+  let effectiveAllowedTools = opts.toolExposure === 'catalogue'
     ? explicitAllowedTools
     : normalizeAllowedTools(resolveDefaultAllowedTools(opts.allowedTools))
 
@@ -442,8 +439,7 @@ export async function createToolRegistry(opts: RegistryFactoryOptions = {}): Pro
   // 16. MCP 工具（动态加载）- 按名称过滤；合并 inlineMcpServers
   const mcpTools = await registerMCPTools(
     registry,
-    (name: string) => (profile !== 'code' || isCodeProfileTool({ name })) &&
-      (explicitAllowedTools === undefined || explicitAllowedTools.includes(name)),
+    (name: string) => explicitAllowedTools === undefined || explicitAllowedTools.includes(name),
     opts.inlineMcpServers,
     opts.securityContext,
     opts.workspaceRoot,

@@ -53,7 +53,7 @@ it('offers imageDetail only on a single read and rejects incompatible arguments'
   expect(properties.imageDetail.enum).toEqual(['auto', 'overview', 'standard', 'high', 'original'])
   expect(properties.files.items).not.toHaveProperty('properties.imageDetail')
   fs.writeFileSync(path.join(root, 'note.txt'), 'note')
-  for (const args of [{ path: 'layout.png', mode: 'ocr' }, { path: 'note.txt' }, { path: 'layout.png', imageDetail: 'bad' }]) {
+  for (const args of [{ path: 'layout.png', mode: 'summary' }, { path: 'note.txt' }, { path: 'layout.png', imageDetail: 'bad' }]) {
     expect(await readFileTool.execute({ imageDetail: 'auto', ...args }, ctx)).toMatchObject({ success: false, error: 'INVALID_IMAGE_DETAIL' })
   }
 })

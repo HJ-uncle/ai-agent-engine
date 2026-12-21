@@ -5,7 +5,7 @@ import type { ImagePrecision } from '../../../core/utils/image-preparation.js'
 export interface ReadOptions {
   imageDetail?: ImagePrecision | 'auto'
   imageSource?: { buffer: Buffer; originalHash: string }
-  mode?: 'auto' | 'full' | 'summary' | 'vision' | 'ocr'
+  mode?: 'auto' | 'full' | 'summary' | 'vision'
   language?: string
   encoding?: string
   startLine?: number

@@ -33,7 +33,6 @@ const EXTERNAL_RUNTIME_DEPENDENCIES = [
   'pdfkit',
   'pdf-parse',
   'pdfjs-dist',
-  'tesseract.js',
   'pino',
   'pino-pretty',
 ]

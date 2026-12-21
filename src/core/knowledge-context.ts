@@ -4,7 +4,7 @@ import * as knowledge from '../storage/knowledge/kb-repo.js'
 export async function buildKnowledgeReadContext(tenantId: string, scope: readonly string[] | null, canRead: boolean): Promise<string> {
   const guidance = '\n\n## 应用知识库\n知识库是应用内资料，不是工作区文件。用户可以通过输入框的资源菜单选择知识库；管理工具包与读取所选资料是两种能力。引用 ID 不能作为文件路径读取，禁止为读取知识库探查应用内部数据库。检索无命中只表示没有相关片段，不能据此断言知识库为空。'
   if (scope === null && canRead) return guidance + '\n本轮未附加特定知识资源，知识读取工具已按当前管理权限开放。可先使用 knowledge_list 查看可用目录，再列文档并按需读取；实际可读范围以工具返回为准。'
-  if (!scope?.length) return guidance + '\n本轮没有显式选择可读知识库。若需要原文或目录，请用户重新选择知识库；不要声称应用没有知识库功能。'
+  if (!scope?.length) return ''
   const lines: string[] = []
   await Promise.all([...new Set(scope)].slice(0, 100).map(async (id, index) => {
     const base = await knowledge.getKnowledgeBase(tenantId, id)

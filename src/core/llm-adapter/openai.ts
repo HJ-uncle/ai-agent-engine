@@ -664,7 +664,7 @@ function messagesToOpenAI(
               role: 'tool',
               tool_call_id: tcId,
               content: payloadOmitted
-                ? `Image "${parsed.filename ?? 'image'}" (${parsed.mimeType ?? ''}, ${parsed.size ?? 0} bytes) was read, but its image payload was omitted from context. Use OCR or a smaller image if pixel-level inspection is needed.`
+                ? `Image "${parsed.filename ?? 'image'}" (${parsed.mimeType ?? ''}, ${parsed.size ?? 0} bytes) was read, but its image payload was omitted from context. Use a smaller image if pixel-level inspection is needed.`
                 : `Image "${parsed.filename ?? 'image'}" (${parsed.mimeType ?? ''}, ${parsed.size ?? 0} bytes) has no retained image payload. Prior delivery is unverified; read it again for pixel-level inspection.`,
             })
             imageInjected = true

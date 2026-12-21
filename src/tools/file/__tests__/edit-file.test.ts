@@ -196,7 +196,7 @@ describe('binary PowerPoint read guidance', () => {
     const { file, expectedHash } = seed(bytes, 'handoff.pptx')
     const tools = { has: (name: string) => available && name === 'office_inspect', execute: vi.fn() }
     const context = { ...ctx, tools } as unknown as AgentContext
-    for (const mode of ['auto', 'summary', 'full', 'ocr']) {
+    for (const mode of ['auto', 'summary', 'full']) {
       // full rejects explicit ranges before reaching the format reader (FULL_READ_RANGE_CONFLICT).
       const range = mode === 'full' ? {} : { start_line: 24, end_line: 160 }
       const result = await readFileTool.execute({ path: file, mode, ...range }, context)

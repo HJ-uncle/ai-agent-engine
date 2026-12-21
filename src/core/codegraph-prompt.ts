@@ -107,14 +107,8 @@ export async function prepareCodegraphRequestContext(ctx: AgentContext): Promise
       ? '单索引工作区可直接省略 path 参数；多工作区查询时传对应绝对 path。'
       : '存在多个已索引工作区，查询时请传入目标项目的绝对 path。'
     return `${BLOCK_HEADER}\n`
-      + '当前工作区代码图索引已就绪，可直接调用 codegraph 查询（无需先跑 status）；索引仅用于定位，关键结论须回源码核对，索引存在不证明最新或完整：\n'
       + summaries.map(formatRootSummary).join('\n')
-      + `\n${pathHint}\n`
-      + '【优先使用 codegraph 定位的场景】\n'
-      + '- 查符号定义与调用链：定位函数/类/接口定义、查「谁调用了 X」「X 调用了谁」时，必须先用 codegraph search/callers/callees，不要用 grep 搜符号名。\n'
-      + '- 跨文件重构与改接口：修改公共函数、类型、接口或 IPC 契约前，先跑 codegraph impact 或 callers 评估影响面。\n'
-      + '- 架构梳理与大项目调研：先读适用且尚未提供的 AGENTS.md/入口说明，再用 codegraph files/search 定位模块与入口，不要用 list_files 递归或全仓 grep 逐层扫目录。\n'
-      + '【边界与降级】纯文本、报错文案、注释与配置检索用 grep；定位结果不足以支撑结论时用 read_file 核对当前源码。若索引报 partial/failed/stale 或查询无结果，回退 grep/read_file，不循环重试。不要仅为调研自动重建索引（index 仅在用户明确要求时调用）；普通聊天或与代码无关的任务无需调用。'
+      + `\n${pathHint} 查符号定义、调用链和重构影响优先用 codegraph（search/callers/callees/impact），纯文本与配置用 grep；关键结论回源码核对，不可用时自动降级。`
   } catch { return '' }
 }
 

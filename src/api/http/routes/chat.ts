@@ -71,7 +71,6 @@ import { TodoStore } from '../../../storage/todo/index.js'
 import { resolveThinkingFamily } from '../../../core/llm-adapter/thinking-family.js'
 import { ChangeStore } from '../../../storage/changes/index.js'
 import { commandJobs, type CommandScopeCapture } from '../../../core/command-jobs/index.js'
-import { CODE_AGENT_EXECUTION_PROMPT } from '../../../core/code-agent-prompt.js'
 import { normalizeClientCapabilities, type ClientCapabilityManifest } from '../../../core/client-capabilities.js'
 import { deferChangeContent, hasUnfinishedRun, lightweightMessages, publicDisplayPage } from '../initial-display.js'
 import { publicSessionHistoryMessages } from '../history-projection.js'
@@ -1286,6 +1285,7 @@ export async function chatRoutes(fastify: FastifyInstance, options: ChatRouteOpt
     preparingWorkspace.assertCurrent()
     // Build agent context
     const ctx = createAgentContext({
+      agentId: effectiveAgentId ?? undefined,
       clientCapabilities: normalizeClientCapabilities(request.body.clientCapabilities),
       browserAuthority: browserAuthorityFromRequest(request),
       browserPrincipal: browserPrincipalFromAuth((request as FastifyRequest & { authContext?: AuthContext }).authContext),
@@ -1318,7 +1318,7 @@ export async function chatRoutes(fastify: FastifyInstance, options: ChatRouteOpt
     ctx.emitRootActivity = run => publishObserved(() => streamBus.publishRunStateOrdered(run))
     ctx.rootSessionId = sessionId
     ctx.resourceScope = { skills: allowedSkills?.length ? allowedSkills : null,
-      mcpServers: allowedMcpServers, knowledgeBases: boundKnowledgeBases ?? (toolProfile === 'code' ? [] : null) }
+      mcpServers: allowedMcpServers, knowledgeBases: boundKnowledgeBases ?? null }
     // Spend accounting is shared by parent/children and independent of context capacity.
     // Code mode must not inherit an operator's cumulative token cap. The
     // provider and the model context window remain the only physical limits.
@@ -1738,7 +1738,7 @@ export async function chatRoutes(fastify: FastifyInstance, options: ChatRouteOpt
     const [ragChunks, memoryRecallBlock] = await Promise.all([
       (async () => {
         if (imageModel) return []
-        return await searchChunks(tenantId, plainTextQuery, ragTopK, boundKnowledgeBases ?? (toolProfile === 'code' ? [] : undefined))
+        return await searchChunks(tenantId, plainTextQuery, ragTopK, boundKnowledgeBases ?? undefined)
       })(),
       enableMemory ? buildMemoryRecallBlock(tenantId, plainTextQuery, {
         model: resolvedModel,
@@ -1792,7 +1792,7 @@ export async function chatRoutes(fastify: FastifyInstance, options: ChatRouteOpt
       inlineMemories: inlineMemoriesBlock, contextWindow: effectiveContextWindow(modelCaps.contextWindow),
       download: buildWorkspaceDownloadPrompt(sessionId, toolProfile === 'general' && registry.has('deliver_files') ? 'cards' : 'links'),
       mediaTools: mediaToolPrompt, attachments: attachmentPrompt,
-      mode: toolProfile === 'code' ? CODE_AGENT_EXECUTION_PROMPT : '', office: officeExecutionPrompt,
+      mode: '', office: officeExecutionPrompt,
       memoryScopes: effectiveMemoryScopes,
     })
 
@@ -2219,7 +2219,7 @@ export async function chatRoutes(fastify: FastifyInstance, options: ChatRouteOpt
           modelMaxOutputTokens: ctx.resolvedModel.capabilities.maxOutputTokens,
           includeStreamUsage: ctx.resolvedModel.capabilities.streamUsage,
           extraParams: ctx.resolvedModel.capabilities.extraParams,
-          unboundedCode: toolProfile === 'code',
+          unboundedCode: false,
           conversationId,
           promptBreakdown: { systemPromptTokens, systemToolsTokens: systemToolsTokens + collaboratorToolTokens, skillTokens, ragTokens, builtinToolsTokens: builtinToolsTokens + collaboratorToolTokens, mcpToolsTokens },
           thinkingEnabled,
@@ -2366,7 +2366,7 @@ export async function chatRoutes(fastify: FastifyInstance, options: ChatRouteOpt
         const autoCompactRatio = parseFloat(process.env.AUTO_COMPACT_THRESHOLD_RATIO ?? '0.92')
         const contextWindow = effectiveContextWindow(modelCaps?.contextWindow
           ?? parseInt(process.env.AUTO_COMPACT_TOKEN_LIMIT ?? '500000', 10),
-          ctx.toolProfile === 'code' ? undefined : ctx.tokenBudget)
+          ctx.tokenBudget)
         const currentPromptTokens = (finalUsage as any)?.currentPromptTokens ?? 0
         if (!abortController.signal.aborted && currentPromptTokens > Math.floor(contextWindow * autoCompactRatio)) {
           reqLogger.info({ currentPromptTokens, contextWindow }, 'Context usage exceeded, triggering auto-compaction')

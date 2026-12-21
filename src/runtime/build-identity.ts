@@ -6,7 +6,7 @@ export interface BuildManifest {
   version: string
   buildId: string
   protocolVersion: 1
-  toolProfiles: ['general', 'code']
+  toolProfiles: ['general']
   subagentSchemaVersion: 1
   dependencyPatchSchemaVersion?: 1
   dependencyPatchDigest?: string
@@ -39,7 +39,7 @@ export function createBuildManifest(root: string): BuildManifest {
     version: pkg.version,
     buildId: `sha256:${hash.digest('hex')}`,
     protocolVersion: 1,
-    toolProfiles: ['general', 'code'],
+    toolProfiles: ['general'],
     subagentSchemaVersion: 1,
     ...(existsSync(path.join(root, 'scripts/patches/node-pty-1.1.0/manifest.json')) ? {
       dependencyPatchSchemaVersion: 1 as const,
@@ -65,14 +65,13 @@ export function readBuildManifest(runtimeDirectory: string): BuildManifest {
   if (typeof manifest.version !== 'string' || !manifest.version ||
       typeof manifest.buildId !== 'string' || !/^sha256:[a-f0-9]{64}$/.test(manifest.buildId) ||
       manifest.protocolVersion !== 1 || manifest.subagentSchemaVersion !== 1 ||
-      !Array.isArray(manifest.toolProfiles) || manifest.toolProfiles.length !== 2 ||
-      manifest.toolProfiles[0] !== 'general' || manifest.toolProfiles[1] !== 'code') {
+      !Array.isArray(manifest.toolProfiles) || !manifest.toolProfiles.includes('general')) {
     throw new Error('Invalid engine build manifest')
   }
   if (manifest.dependencyPatchSchemaVersion !== undefined && (manifest.dependencyPatchSchemaVersion !== 1 ||
       !/^[a-f0-9]{64}$/.test(manifest.dependencyPatchDigest ?? ''))) throw new Error('Invalid engine dependency patch manifest')
   // Publish only the documented fields, never accidental build metadata or local paths.
   return { version: manifest.version, buildId: manifest.buildId, protocolVersion: 1,
-    toolProfiles: ['general', 'code'], subagentSchemaVersion: 1,
+    toolProfiles: ['general'], subagentSchemaVersion: 1,
     ...(manifest.dependencyPatchSchemaVersion === 1 ? { dependencyPatchSchemaVersion: 1 as const, dependencyPatchDigest: manifest.dependencyPatchDigest } : {}) }
 }

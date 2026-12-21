@@ -17,15 +17,16 @@ const COUNT_SCAN_LIMIT = 100_000
 export const globTool: Tool = {
   name: 'glob',
   displayName: 'Glob 文件搜索',
-  description: 'Glob 模式搜索文件路径，如 **/*.ts。只统计项目规模时用 countOnly=true，避免输出大量文件名；读取列表按输出预算分页，继续时必须使用返回的 nextOffset，而非自行按 limit 累加。',
+  description: 'Glob 模式搜索文件路径（如 **/*.ts）；仅统计数量用 countOnly=true，分页续查用返回的 nextOffset。',
   parameters: {
     type: 'object',
     properties: {
       pattern: { type: 'string' },
-      cwd: { type: 'string' },
-      limit: { type: 'integer', minimum: 1, maximum: 2000, description: '每页最多条数，默认100；实际页可能因输出预算更小' },
-      offset: { type: 'integer', minimum: 0, maximum: 100000, description: '使用上一页返回的 nextOffset；文件系统变化后应从0重新查询' },
-      countOnly: { type: 'boolean', description: '仅返回匹配数量，不返回路径；扫描超时或达到100000项时明确返回数量下限，不能当精确总数。不可与非零offset合用。' },
+      cwd: { type: 'string', description: '起始目录（也兼容 path 参数），默认当前工作区' },
+      path: { type: 'string', description: 'cwd 的别名' },
+      limit: { type: 'integer', minimum: 1, maximum: 2000, description: '每页最多条数，默认 100' },
+      offset: { type: 'integer', minimum: 0, maximum: 100000, description: '上一页返回的 nextOffset' },
+      countOnly: { type: 'boolean', description: '仅返回匹配数量，不可与非零 offset 合用' },
     },
     required: ['pattern'],
   },
@@ -33,7 +34,8 @@ export const globTool: Tool = {
     if (!rawArgs || typeof rawArgs !== 'object' || Array.isArray(rawArgs)) {
       return { success: false, output: 'glob: 请提供 pattern 和可选分页参数。' }
     }
-    const { pattern, cwd = '.', limit: rawLimit, offset: rawOffset, countOnly = false } = rawArgs as { pattern: string; cwd?: string; limit?: number; offset?: number; countOnly?: boolean }
+    const { pattern, cwd: rawCwd, path: pathAlias, limit: rawLimit, offset: rawOffset, countOnly = false } = rawArgs as { pattern: string; cwd?: string; path?: string; limit?: number; offset?: number; countOnly?: boolean }
+    const cwd = rawCwd ?? pathAlias ?? '.'
     const pageArgs = normalizeOffsetLimit(rawOffset, rawLimit, { defaultLimit: 100, minLimit: 1, maxLimit: 2000, maxOffset: 100000 })
     if (typeof pattern !== 'string' || !pattern.trim() || typeof cwd !== 'string' || typeof countOnly !== 'boolean'
       || !pageArgs.ok || countOnly && pageArgs.offset !== 0) {

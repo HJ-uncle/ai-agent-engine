@@ -28,16 +28,16 @@ const imageDetails: NonNullable<ReadOptions['imageDetail']>[] = ['auto', 'overvi
 const singleReadFileTool: Tool = {
   name: 'read_file',
   displayName: '读取文件',
-  description: '按确切路径读取支持格式的文件（JSON, CSV, XLSX, PDF, DOCX, 代码, 文本），支持分页。路径不存在则失败，不搜索或替换成其他目录/版本的同名文件；路径不确定时先用 list_files 或搜索工具定位。默认返回行号及完整字节 expectedHash；行号和格式化展示不是源文件原文。精确编辑前使用 mode="exact"：返回 JSON，其 content 为无行号的原始 UTF-8 文本（保留 CRLF/BOM）。逐字节复制优先 write_file copyFrom:{path,expectedHash}，直接保留源文件字节，无需读取并转写全文；仅手动重写时才要求完整 content（contentIsComplete=true），不 trim，不删尾部换行。expectedHash 的 sha256: 后 64 位就是工具实际计算的整文件 SHA-256，可直接报告，无需另运行命令。',
+  description: '按确切路径读取文件（代码/文本/JSON/CSV/XLSX/PDF/DOCX/图片），支持分页与批量 files；返回行号与整文件 expectedHash。精确编辑不确定原文时用 mode="exact" 获取原始 UTF-8；原样复制优先用 write_file.copyFrom。',
   parameters: {
     type: 'object',
     properties: {
-      path: { type: 'string', description: '确切文件路径；相对路径基于当前工作区解析，不按文件名猜测其他目录。' },
-      start_line: { type: 'number', description: '起始行号（从 1 开始），默认 1' },
-      end_line: { type: 'number', description: '结束源行号。Work文本、批量文本/JSON/CSV按预算分页，参考hasMore/nextStartLine/nextStartColumn；续页用mode=auto并保留原end_line。单读JSON/CSV显式范围按源文分页；未指定范围保留格式化展示。full与所有范围参数互斥；exact按原文合同。' },
-      start_column: { type: 'integer', minimum: 1, description: 'auto源文分页的1起UTF-16列偏移，不拆代理对；支持Work文本、批量文本/JSON/CSV及JSON/CSV单读续页。使用回执nextStartLine/nextStartColumn，片段不保证是完整JSON。' },
-      imageDetail: { type: 'string', enum: imageDetails, description: '仅单张图片的 auto/vision 模式。auto 按 standard 分析，original 要求原图；vision 未指定精度时保留原图。' },
-      mode: { type: 'string', enum: ['auto', 'full', 'summary', 'vision', 'ocr', 'exact'], description: 'auto(默认，显式范围及续页用此模式), full(从头读取，不接受start_line/end_line/start_column，仍受输出预算限制；续页切换auto及返回游标), summary(支持代码签名；普通文档保留原文并按预算分页，续页用auto及返回游标), vision(图片预览), ocr(文本提取), exact(原始UTF-8 JSON，含完整expectedHash，可按行分页)' },
+      path: { type: 'string', description: '确切文件路径（相对当前工作区）' },
+      start_line: { type: 'number', description: '起始行号（从 1 开始，默认 1）' },
+      end_line: { type: 'number', description: '结束行号；续页用 mode="auto" 与返回的 nextStartLine/nextStartColumn' },
+      start_column: { type: 'integer', minimum: 1, description: 'auto 分页续读的 UTF-16 列偏移' },
+      imageDetail: { type: 'string', enum: imageDetails, description: '单图 auto/vision 精度' },
+      mode: { type: 'string', enum: ['auto', 'full', 'summary', 'vision', 'exact'], description: 'auto(默认，支持范围/续页), full(从头读，不接受范围参数), summary, vision, exact(原始 UTF-8 JSON)' },
     },
     required: ['path'],
   },
@@ -317,7 +317,7 @@ const singleWriteFileTool: Tool = {
 export const readFileTool: Tool = {
   ...singleReadFileTool,
   parameters: fileBatchSchema(singleReadFileTool.parameters, ['imageDetail']),
-  description: singleReadFileTool.description + ' 已知且互不依赖的多个文件可用 files:[{path,...}] 一次读取并返回合并回执；每项单独分页和版本，总输出受同一预算约束。图片/vision/OCR必须单独调用。',
+  description: singleReadFileTool.description + ' 已知且互不依赖的多个文件可用 files:[{path,...}] 一次读取并返回合并回执；每项单独分页和版本，总输出受同一预算约束。图片/vision必须单独调用。',
   preflight: async (args, ctx) => hasFileBatch(args) ? preflightFileReadBatch(args, ctx) : fullReadRangeFailure(args, ctx),
   execute: (args, ctx) => hasFileBatch(args) ? readFileBatch(args, ctx, singleReadFileTool) : singleReadFileTool.execute(args, ctx),
 }

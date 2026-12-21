@@ -5,7 +5,6 @@ import mammoth from 'mammoth'
 import WordExtractor from 'word-extractor'
 import { PDFParse } from 'pdf-parse'
 import * as XLSX from 'xlsx'
-import Tesseract from 'tesseract.js'
 
 /**
  * Formats that can be indexed by the knowledge base.  Keep this list in the
@@ -17,8 +16,7 @@ export const KNOWLEDGE_TEXT_EXTENSIONS = [
   '.css', '.scss', '.less', '.sh', '.yaml', '.yml', '.toml', '.ini', '.lock', '.log', '.svg'
 ] as const
 export const KNOWLEDGE_BINARY_EXTENSIONS = ['.xlsx', '.xls', '.docx', '.doc', '.pdf'] as const
-export const KNOWLEDGE_OCR_EXTENSIONS = ['.png', '.jpg', '.jpeg', '.gif', '.webp', '.bmp', '.tiff'] as const
-export const KNOWLEDGE_SUPPORTED_EXTENSIONS = [...KNOWLEDGE_TEXT_EXTENSIONS, ...KNOWLEDGE_BINARY_EXTENSIONS, ...KNOWLEDGE_OCR_EXTENSIONS] as const
+export const KNOWLEDGE_SUPPORTED_EXTENSIONS = [...KNOWLEDGE_TEXT_EXTENSIONS, ...KNOWLEDGE_BINARY_EXTENSIONS] as const
 
 export type KnowledgeExtraction = { content: string; contentType: string; warning?: string }
 
@@ -28,7 +26,7 @@ function htmlToText(input: string): string {
     .replace(/[ \t]+/g, ' ').replace(/\n\s*\n+/g, '\n\n').trim()
 }
 
-/** Extract UTF-8, office/PDF formats and OCR-supported images. */
+/** Extract UTF-8 and office/PDF formats. */
 export async function extractKnowledgeContent(filename: string, data: Uint8Array, contentType = ''): Promise<KnowledgeExtraction> {
   const ext = path.extname(filename).toLowerCase()
   if ((KNOWLEDGE_TEXT_EXTENSIONS as readonly string[]).includes(ext)) {
@@ -64,52 +62,14 @@ export async function extractKnowledgeContent(filename: string, data: Uint8Array
       // as extracted content, otherwise image-only scans skip OCR.
       const text = result.pages.map(page => page.text.trim()).filter(Boolean).join('\n\n')
       if (text) return { content: result.text, contentType: contentType || 'application/pdf' }
-
-      // A scanned PDF has no text layer. Render a bounded number of pages with
-      // the production PDF renderer and run the same OCR pipeline used for
-      // image knowledge documents. The page limit keeps uploads predictable;
-      // callers can raise it deliberately for longer scans.
-      const configuredPages = Number.parseInt(process.env.KNOWLEDGE_PDF_OCR_PAGES?.trim() || '3', 10)
-      const pageLimit = Number.isFinite(configuredPages) ? Math.min(Math.max(configuredPages, 1), 10) : 3
-      const language = process.env.KNOWLEDGE_OCR_LANGUAGE?.trim() || 'eng+chi_sim'
-      const screenshots = await parser.getScreenshot({ first: pageLimit, desiredWidth: 1600, imageBuffer: true, imageDataUrl: false })
-      const pages: string[] = []
-      const errors: string[] = []
-      for (const page of screenshots.pages) {
-        if (!page.data?.length) continue
-        try {
-          const ocr = await Tesseract.recognize(Buffer.from(page.data), language, { logger: () => undefined })
-          const pageText = ocr.data.text?.trim() ?? ''
-          if (pageText) pages.push(`## Page ${page.pageNumber}\n${pageText}`)
-        } catch (error) {
-          errors.push(`page ${page.pageNumber}: ${(error as Error).message}`)
-        }
-      }
-      const ocrText = pages.join('\n\n')
-      if (ocrText) return {
-        content: ocrText,
-        contentType: contentType || 'application/pdf',
-        warning: errors.length ? `扫描 PDF OCR 部分页面失败（${errors.join('; ')}）` : undefined
-      }
-      const detail = errors.length ? `；${errors.join('; ')}` : ''
-      return { content: '', contentType: contentType || 'application/pdf', warning: `该 PDF 未提取到文本，扫描件 OCR 未识别到可检索文字${detail}` }
+      return { content: '', contentType: contentType || 'application/pdf', warning: '该 PDF 未提取到可检索文本（可能为纯图片/扫描件）' }
     } finally { await parser.destroy() }
-  }
-  if ((KNOWLEDGE_OCR_EXTENSIONS as readonly string[]).includes(ext)) {
-    const language = process.env.KNOWLEDGE_OCR_LANGUAGE?.trim() || 'eng+chi_sim'
-    const result = await Tesseract.recognize(Buffer.from(data), language, { logger: () => undefined })
-    const text = result.data.text?.trim() ?? ''
-    return {
-      content: text,
-      contentType: contentType || `image/${ext.slice(1)}`,
-      warning: text ? undefined : '图片未识别到可检索文字'
-    }
   }
   throw new Error(`不支持的知识库文件格式：${ext || '无扩展名'}`)
 }
 
 export function supportedKnowledgeFormatsDescription(): string {
-  return '文本/代码：.txt .md .markdown .json .html .htm .xml .csv .ts .tsx .js .jsx .py .go .java .c .cpp .h .hpp .rs .css .scss .less .sh .yaml .yml .toml .ini .lock .log .svg；表格：.xlsx .xls；文档：.docx .doc；PDF：.pdf（扫描件按 OCR 处理）；图片 OCR：.png .jpg .jpeg .gif .webp .bmp .tiff。'
+  return '文本/代码：.txt .md .markdown .json .html .htm .xml .csv .ts .tsx .js .jsx .py .go .java .c .cpp .h .hpp .rs .css .scss .less .sh .yaml .yml .toml .ini .lock .log .svg；表格：.xlsx .xls；文档：.docx .doc；PDF：.pdf。'
 }
 
 // Keep this import alive for environments that tree-shake optional .doc support

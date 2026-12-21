@@ -134,7 +134,7 @@ function unloadedToolImageContent(parsed: Record<string, any>, reason: 'viewed' 
   const { path, payload } = baseToolImageMetadata(parsed)
   const note = reason === 'rejected_413'
     ? path
-      ? `Image pixels for "${path}" were unloaded because the previous request exceeded the upstream gateway's HTTP 413 body size limit. The original file remains untouched; do not re-read the same oversized image as raw pixels on the same gateway. Use read_file({ path: ${JSON.stringify(path)}, mode: "ocr" }) for text, or pass "${path}" directly to generate_image({ referencePaths: [...] }) if you only need it as a generation reference.`
+      ? `Image pixels for "${path}" were unloaded because the previous request exceeded the upstream gateway's HTTP 413 body size limit. The original file remains untouched; do not re-read the same oversized image as raw pixels on the same gateway. Resize/compress a copy if needed, or pass "${path}" directly to generate_image({ referencePaths: [...] }) if you only need it as a generation reference.`
       : 'Image pixels were unloaded because the previous request exceeded the upstream gateway\'s HTTP 413 body size limit. Do not re-read the same oversized image on the same gateway.'
     : 'Image pixels unloaded to reduce request size. Reuse established observations. Reinspect only for missing details, changed content or explicit verification.'
   return JSON.stringify({

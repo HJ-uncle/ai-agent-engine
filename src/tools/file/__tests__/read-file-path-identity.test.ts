@@ -32,7 +32,7 @@ afterEach(() => {
 })
 
 describe('read_file keeps requested path identity in every read mode', () => {
-  it.each(['auto','full','summary','vision','ocr','exact'])('does not replace a missing absolute v002 file with another role/version in %s', async mode => {
+  it.each(['auto','full','summary','vision','exact'])('does not replace a missing absolute v002 file with another role/version in %s', async mode => {
     fixture('sales/evidence/v001/issues.json', '{"owner":"SALES_OLD"}')
     const other = fixture('people/evidence/v002/issues.json', '{"owner":"PEOPLE_PRIVATE"}')
     fs.utimesSync(other, new Date(), new Date(Date.now()+60_000))
