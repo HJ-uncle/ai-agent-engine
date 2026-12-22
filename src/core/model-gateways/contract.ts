@@ -45,6 +45,7 @@ export interface ModelGatewayInput {
     defaultTemperature?: number
     defaultReasoningEffort?: string
     supportedReasoningEfforts?: string[]
+    ultraReasoningEffort?: string
     extraParams?: Record<string, unknown>
   }>
 }
@@ -96,7 +97,7 @@ const objectKeys = {
   root: ['kind', 'schemaVersion', 'gateways'],
   gateway: ['key', 'name', 'apiFormat', 'baseUrl', 'allowInsecureHttp', 'auth', 'models'],
   auth: ['type', 'requiredHeaders'],
-  model: ['modelId', 'displayName', 'modelKind', 'imageHostModel', 'contextWindow', 'maxOutputTokens', 'capabilities', 'defaultTemperature', 'defaultReasoningEffort', 'supportedReasoningEfforts', 'extraParams'],
+  model: ['modelId', 'displayName', 'modelKind', 'imageHostModel', 'contextWindow', 'maxOutputTokens', 'capabilities', 'defaultTemperature', 'defaultReasoningEffort', 'supportedReasoningEfforts', 'ultraReasoningEffort', 'extraParams'],
   modelCapabilities: ['vision', 'thinking', 'toolCalling', 'streamUsage'],
 }
 
@@ -227,6 +228,16 @@ export function normalizeGateway(value: unknown, index = 0): ModelGatewayInput {
       }
       catch { throw new ModelGatewayError('INVALID_GATEWAY_CONFIG', '可选推理档位须为最多 16 项的合法档位数组（每项 1–64 个字母、数字或 . _ : - 字符）。', `${path}.models[${modelIndex}].supportedReasoningEfforts`) }
     }
+    let ultraReasoningEffort: string | undefined
+    if (Object.hasOwn(model, 'ultraReasoningEffort')) {
+      if (modelKindOf({ modelId, modelKind: model.modelKind }) !== 'chat') throw new ModelGatewayError('INVALID_GATEWAY_CONFIG', '只有 chat 模型可以设置 ultra 对应的推理档位。', `${path}.models[${modelIndex}].ultraReasoningEffort`)
+      try {
+        if (model.ultraReasoningEffort === null) throw new Error('Import requires an ultraReasoningEffort value')
+        const parsed = parseCapabilityOverridePatch({ ultraReasoningEffort: model.ultraReasoningEffort })
+        if (parsed?.ultraReasoningEffort) ultraReasoningEffort = parsed.ultraReasoningEffort
+      }
+      catch { throw new ModelGatewayError('INVALID_GATEWAY_CONFIG', 'ultra 对应的推理档位须为 1–64 个字母、数字或 . _ : - 字符，且不能是 ultra、none 或 disabled。', `${path}.models[${modelIndex}].ultraReasoningEffort`) }
+    }
     let extraParams: Record<string, unknown> | undefined
     if (Object.hasOwn(model, 'extraParams')) {
       if (modelKindOf({ modelId, modelKind: model.modelKind }) !== 'chat') throw new ModelGatewayError('INVALID_GATEWAY_CONFIG', '只有 chat 模型可以设置额外请求参数。', `${path}.models[${modelIndex}].extraParams`)
@@ -251,6 +262,7 @@ export function normalizeGateway(value: unknown, index = 0): ModelGatewayInput {
       ...(model.defaultTemperature !== undefined ? { defaultTemperature: model.defaultTemperature as number } : {}),
       ...(defaultReasoningEffort !== undefined ? { defaultReasoningEffort } : {}),
       ...(supportedReasoningEfforts !== undefined ? { supportedReasoningEfforts } : {}),
+      ...(ultraReasoningEffort !== undefined ? { ultraReasoningEffort } : {}),
       ...(extraParams ? { extraParams } : {}),
     }
   })

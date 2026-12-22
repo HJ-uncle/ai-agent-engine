@@ -1,3 +1,4 @@
+import { schedulerFor } from '../../../core/agent-loop/compaction-scheduler.js'
 import type { FastifyInstance, FastifyRequest } from 'fastify'
 import { createConversationHistory } from '../../../storage/conversation/factory.js'
 import { ReActStrategy } from '../../../core/agent-loop/index.js'
@@ -229,7 +230,7 @@ export async function messagesRoutes(fastify: FastifyInstance) {
         ragPrompt = `\n\n---\n# Relevant Knowledge Base Context\n\nUse the following retrieved context to answer the user's question:\n\n${context}\n---`
       }
     }
-    const currentModelName = effectiveModel ?? process.env.LLM_PRIMARY_MODEL ?? process.env.LLM_MODEL ?? '当前配置的AI'
+    let currentModelName = effectiveModel ?? process.env.LLM_PRIMARY_MODEL ?? process.env.LLM_MODEL ?? '当前配置的AI'
     let memoryRecallBlock = ''
 
     let finalThinkingConfig: Record<string, unknown> | null = null
@@ -239,12 +240,22 @@ export async function messagesRoutes(fastify: FastifyInstance) {
     let modelProvider: string | undefined = undefined
     let modelApiFormat: ApiFormat | undefined
 
+    const { ModelGatewayStore, resolveModelGatewayCredential } = await import('../../../storage/models/model-gateways.js')
     const { ModelsStore } = await import('../../../storage/sqlite/models.js')
+    const gatewayStore = new ModelGatewayStore()
     const modelsStore = new ModelsStore()
     const { findModelForUse } = await import('../../../storage/models/credential-view.js')
+    const gatewayModel = await gatewayStore.getModelById(currentModelName, tenantId)
+    if (gatewayModel && !gatewayModel.isEnabled) {
+      reply.code(409).send(fail(40900, '所选网关模型已不可用，请重新选择模型。'))
+      return
+    }
+    let gatewayCredential: Awaited<ReturnType<typeof resolveModelGatewayCredential>> | undefined
     let modelInfo: Awaited<ReturnType<typeof findModelForUse>>
-    try { modelInfo = await findModelForUse(modelsStore, tenantId, currentModelName) }
-    catch (error) {
+    try {
+      if (gatewayModel) gatewayCredential = await resolveModelGatewayCredential(gatewayStore.store, gatewayModel)
+      else modelInfo = await findModelForUse(modelsStore, tenantId, currentModelName)
+    } catch (error) {
       const { ModelCredentialError } = await import('../../../utils/encryption.js')
       if (error instanceof ModelCredentialError) {
         reqLogger.warn({ code: error.code }, 'Selected model credential is unavailable')
@@ -253,10 +264,19 @@ export async function messagesRoutes(fastify: FastifyInstance) {
       }
       throw error
     }
+    const selectedRecord = gatewayModel ?? modelInfo
+    if (selectedRecord?.modelId) {
+      currentModelName = selectedRecord.modelId
+    }
     const whitelists = await modelsStore.getWhitelists()
     const whitelistInfo = whitelists.find(m => m.modelId === currentModelName)
 
-    if (modelInfo) {
+    if (gatewayModel) {
+      if (gatewayCredential?.apiKey) modelApiKey = gatewayCredential.apiKey
+      if (gatewayModel.baseUrl) modelBaseUrl = gatewayModel.baseUrl
+      if (gatewayModel.provider) modelProvider = gatewayModel.provider
+      modelApiFormat = gatewayModel.apiFormat
+    } else if (modelInfo) {
       if (modelInfo.apiKey) modelApiKey = modelInfo.apiKey
       if (modelInfo.baseUrl) modelBaseUrl = modelInfo.baseUrl
       if (modelInfo.provider) modelProvider = modelInfo.provider
@@ -357,11 +377,13 @@ export async function messagesRoutes(fastify: FastifyInstance) {
       // ★ 注册到全局 cancel 表，使 POST /chat/cancel 能中止此流（regenerate/edit 场景）
       registerActiveChat(tenantId, sessionId, abortController)
       try {
-        ctx.resolvedModel = await resolveModelConfig({ tenantId, model: effectiveModel, overrides: {
+        ctx.resolvedModel = await resolveModelConfig({ tenantId, model: selectedRecord?.id ?? effectiveModel, overrides: {
           apiKey: modelApiKey, baseUrl: modelBaseUrl, provider: modelProvider, apiFormat: modelApiFormat,
           thinkingEnabled, reasoningEffort: requestedEffort, thinkingConfig: finalThinkingConfig,
           responseThinkingField: finalResponseThinkingField,
         } })
+        ctx.modelName = ctx.resolvedModel.model
+        ctx.modelCaps = ctx.resolvedModel.capabilities
         const defaultModelEffort = normalizeReasoningEffort(ctx.resolvedModel.capabilities.defaultReasoningEffort)
         const defaultModelEffortDisabled = defaultModelEffort !== undefined && isDisableReasoningEffort(defaultModelEffort)
         const effectiveThinkingEnabled =
@@ -496,6 +518,7 @@ export async function messagesRoutes(fastify: FastifyInstance) {
     await history.updateMessageContent(messageId, tenantId, content, estimatedTokens, metadata ?? message.metadata)
 
     // 硬删除该消息之后的所有消息
+    schedulerFor(fastify.server).invalidate(tenantId, sessionId)
     await history.deleteMessagesAfterId(message.dbId, sessionId, tenantId)
 
     // Then run AI to generate a response for the updated history
@@ -552,6 +575,7 @@ export async function messagesRoutes(fastify: FastifyInstance) {
       await history.deleteMessage(messageId, tenantId)
     }
     
+    schedulerFor(fastify.server).invalidate(tenantId, sessionId)
     await history.deleteMessagesAfterId(message.dbId, sessionId, tenantId)
 
     const requestId = uuidv4()

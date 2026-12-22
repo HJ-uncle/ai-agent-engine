@@ -1,4 +1,5 @@
-import { vi } from 'vitest'
+import { CompactionScheduler } from '../compaction-scheduler.js'
+import { vi, onTestFinished } from 'vitest'
 import { ReActStrategy, truncateToolOutput } from '../react.js'
 import type { AgentContext, Message } from '../../agent-context/index.js'
 import type { LLMAdapter, LLMResponse } from '../../llm-adapter/index.js'
@@ -1119,7 +1120,11 @@ describe('ReAct tiered budget reminders and duration/failure soft-landing', () =
     }))
   })
 
-  it('reuses async background pre-compaction summary during subsequent compress call', async () => {
+  it.each(['stable', 'shorter', 'longer', 'edited', 'archive'])('validates pre-compaction: %s', async mode => {
+    onTestFinished(() => { vi.unstubAllEnvs() })
+    vi.stubEnv('AETHER_PRECOMPACT_ENABLED', '1')
+    vi.stubEnv('AETHER_PRECOMPACT_RATIO', '0.68')
+    vi.stubEnv('AETHER_SESSION_COMPACTION', '0')
     let streamCalls = 0
     const completeMock = vi.fn().mockResolvedValue({
       content: 'Precomputed structured handoff summary.',
@@ -1155,18 +1160,175 @@ describe('ReAct tiered budget reminders and duration/failure soft-landing', () =
         yield { content: 'Done with precomputed compaction.', done: true, promptTokens: 5_000, completionTokens: 10 }
       }),
     }
-    const ctx = makeCtx({ tokenBudget: 100_000 })
+    const ctx = makeCtx({ tokenBudget: 200_000 })
     for (let i = 1; i <= 4; i++) {
       await ctx.history.append({ id: `u-${i}`, role: 'user', content: `question ${i}`, createdAt: i * 2 - 1 }, ctx)
       await ctx.history.append({ id: `a-${i}`, role: 'assistant', content: `answer ${i}`, createdAt: i * 2 }, ctx)
     }
     ctx.tools.execute = vi.fn().mockResolvedValue({ status: 'succeeded', output: 'ok' })
-    const compressSpy = vi.fn().mockResolvedValue({ preTokens: 96_000, postTokens: 8_000 })
-    ctx.history.compress = compressSpy
+    const source = (await ctx.history.getHistory(ctx)).slice(0, 4)
+    ctx.history.previewCompression = async () => ({ source, coverage: 'stable' })
+    const consume = vi.fn()
+    ctx.history.compress = async (_, summarize) => {
+      const current = mode === 'edited' ? [{ ...source[0], content: 'changed' }, ...source.slice(1)] : source
+      consume(await summarize(current, mode === 'archive' ? { systemMessages: [] } : undefined,
+        mode === 'shorter' || mode === 'longer' ? mode : 'stable'))
+      return { preTokens: 96_000, postTokens: 8_000 }
+    }
     const output = await collectYields(new ReActStrategy(llm, { maxIterations: 5 }).run('Continue work', ctx))
-    expect(compressSpy).toHaveBeenCalled()
-    const compressOpts = compressSpy.mock.calls[0]?.[2] as { precomputedSummary?: string } | undefined
-    expect(compressOpts?.precomputedSummary).toContain('Precomputed structured handoff summary.')
+    expect(consume).toHaveBeenCalledWith(expect.stringContaining('Precomputed structured handoff summary.'))
+    expect(completeMock).toHaveBeenCalledTimes(mode === 'stable' ? 1 : 2)
+    expect(vi.mocked(ctx.logger.info).mock.calls).toContainEqual([expect.objectContaining({ compactionEvent: 'commit', candidateId: mode === 'stable' ? '1' : undefined }), 'Compaction metrics'])
     expect(output.join('')).toContain('Done with precomputed compaction.')
+  })
+})
+
+// Opt in to a longer deterministic replay without slowing down the default suite.
+describe('compaction baseline', () => {
+  it.each([true, false])('runs tool turns with pre-generation enabled=%s', async enabled => {
+    vi.stubEnv('AETHER_PRECOMPACT_ENABLED', enabled ? '1' : undefined)
+    try {
+      vi.stubEnv('AETHER_PRECOMPACT_RATIO', '0.68')
+      vi.stubEnv('AETHER_SESSION_COMPACTION', '0')
+      const rounds = process.env.COMPACTION_BASELINE === '1' ? 100 : 2
+      const elapsed: number[] = []
+      let requests = 0, commits = 0, background = 0, input = 0, output = 0
+      for (let i = 0; i < rounds; i++) {
+        const crosses = i % 2 === 1
+        const ctx = makeCtx({ tokenBudget: 100_000 })
+        for (let k = 0; k < 8; k++) await ctx.history.append({ id: 'm' + k, role: k % 2 ? 'assistant' : 'user', content: 'fixture-' + k, createdAt: k }, ctx)
+        ctx.tools.execute = vi.fn().mockResolvedValue({ status: 'succeeded', output: 'ok' })
+        ctx.history.previewCompression = async () => ({ source: (await ctx.history.getHistory(ctx)).slice(0, 4), coverage: 'stable' })
+        ctx.history.compress = async (scope, summarize) => {
+          const source = (await ctx.history.getHistory(ctx)).slice(0, 4)
+          if (scope.compressionReceipt) scope.compressionReceipt.covered = source.length
+          await summarize(source, undefined, 'stable')
+          return { preTokens: 96_000, postTokens: 8000 }
+        }
+        let step = 0
+        const llm: LLMAdapter = {
+          provider: 'openai', model: 'gpt-test', countTokens: vi.fn().mockReturnValue(10),
+          complete: vi.fn(async (_messages, options) => {
+            const id = { requestAttemptId: String(++requests), provider: 'openai', model: 'gpt-test' }
+            const usage = { promptTokens: 50, completionTokens: 20 }
+            await options.onRequestAttempt({ type: 'start', ...id })
+            await options.onRequestAttempt({ type: 'finish', ...id, outcome: 'succeeded', usage })
+            return { content: 'test summary', ...usage, finishReason: 'stop' as const }
+          }),
+          stream: vi.fn().mockImplementation(async function* () {
+            step++
+            if (step === 1 || (crosses && step === 2)) {
+              yield { toolCalls: [{ id: 't' + step, name: 'read_file', args: JSON.stringify({ path: step + '.ts' }), index: 0 }],
+                done: true, promptTokens: step === 1 ? 75_000 : 96_000, completionTokens: 20 }
+            } else yield { content: 'done', done: true, promptTokens: 5000, completionTokens: 10 }
+          }),
+        }
+        const start = performance.now()
+        await collectYields(new ReActStrategy(llm, { maxIterations: 5 }).run('Continue work', ctx))
+        elapsed.push(performance.now() - start)
+        const events = vi.mocked(ctx.logger.info).mock.calls.map(([fields]) => fields as any).filter(x => x?.compactionEvent)
+        const finishes = events.filter(x => x.compactionEvent === 'request_finish')
+        const writes = events.filter(x => x.compactionEvent === 'commit' && x.outcome === 'committed')
+        expect(writes).toHaveLength(crosses ? 1 : 0)
+        expect(finishes.map(x => x.source)).toEqual(enabled ? ['background'] : crosses ? ['foreground'] : [])
+        expect(JSON.stringify(events)).not.toContain('fixture-')
+        for (const x of finishes) { input += x.inputTokens; output += x.outputTokens; if (x.source === 'background') background++ }
+        commits += writes.length
+      }
+      expect(requests).toBe(enabled ? rounds : rounds / 2)
+      if (rounds === 100) console.log('PR1 baseline', JSON.stringify({ enabled, rounds, requests, commits, background, input, output,
+        turnP95ms: elapsed.sort((a,b) => a-b)[94] }))
+    } finally { vi.unstubAllEnvs() }
+  })
+})
+
+describe('session precompaction', () => {
+  it('reuses one completed candidate across ten strategies and consumes it once', async () => {
+    vi.stubEnv('AETHER_SESSION_COMPACTION', '1')
+    vi.stubEnv('AETHER_PRECOMPACT_ENABLED', '1')
+    try {
+      const compactionScheduler = new CompactionScheduler()
+      const complete = vi.fn().mockResolvedValue({ content: 'summary' })
+      const consumed = vi.fn()
+      for (let i = 0; i < 11; i++) {
+        const ctx = makeCtx({ managementPrincipal: { tenantId: 'tenant-1', method: 'none' } })
+        for (let n = 0; n < 8; n++) await ctx.history.append({ id: String(n), role: 'user', content: 'row' + n, createdAt: n }, ctx)
+        const source = (await ctx.history.getHistory(ctx)).slice(0, 4)
+        ctx.history.previewCompression = async () => ({ source, coverage: 'prefix' })
+        ctx.history.compress = async (_, summarize) => {
+          consumed(await summarize(source, undefined, 'prefix'))
+          return { preTokens: 96000, postTokens: 8000 }
+        }
+        ctx.tools.execute = vi.fn(async () => {
+          // Hold the first tool open until the background summary has actually settled.
+          if (i === 0) await vi.waitFor(() => expect(vi.mocked(ctx.logger.info).mock.calls).toContainEqual([
+            expect.objectContaining({ compactionEvent: 'pre_finish', outcome: 'ready' }), 'Compaction metrics']))
+          return { success: true, status: 'succeeded' as const, output: 'ok' }
+        })
+        let step = 0
+        const llm: LLMAdapter = { provider: 'openai', model: 'gpt-test', complete, countTokens: vi.fn().mockReturnValue(10),
+          stream: vi.fn().mockImplementation(async function* () {
+            if (!step++) yield { toolCalls: [{ id: 't', name: 'read_file', args: JSON.stringify({ path: 'example.ts' }), index: 0 }], done: true,
+              promptTokens: i === 10 ? 96000 : 82000, completionTokens: 20 }
+            else yield { content: 'done', done: true, promptTokens: 5000, completionTokens: 10 }
+          }) }
+        await collectYields(new ReActStrategy(llm, { compactionScheduler }).run('Continue work', ctx))
+        expect(complete).toHaveBeenCalledTimes(1)
+        if (i === 10) expect(vi.mocked(ctx.logger.info).mock.calls).toContainEqual([expect.objectContaining({ compactionEvent: 'session_hit' }), 'Compaction metrics'])
+      }
+      expect(consumed).toHaveBeenCalledTimes(1)
+    } finally { vi.unstubAllEnvs() }
+  })
+
+  it('cancels unfinished work, holds the slot until settlement and rejects stale completions', async () => {
+    const scheduler = new CompactionScheduler()
+    const ctx = makeCtx({ managementPrincipal: { tenantId: 'tenant-1', method: 'none' } })
+    const first = scheduler.open(ctx, 'model', true)!
+    let resolve!: (value: string) => void
+    const deferred = new Promise<string>(r => { resolve = r })
+    const report = vi.fn()
+    const prepare = async () => ({ key: 'a', generate: () => deferred })
+    first.start(75, 100, '1', prepare, report)
+    await Promise.resolve()
+    first.release()
+    const second = scheduler.open(ctx, 'model', true)!
+    second.start(75, 100, '2', prepare, report)
+    expect(report).toHaveBeenCalledWith('busy')
+    resolve('late')
+    await deferred
+    expect(report).toHaveBeenCalledWith('cancelled')
+    expect(second.take('a')).toBeUndefined()
+  })
+
+  it('bounds failures and isolates ready results by model, identity, TTL and history', async () => {
+    let now = 0
+    const scheduler = new CompactionScheduler(() => now)
+    const ctx = makeCtx({ managementPrincipal: { tenantId: 'tenant-1', method: 'jwt', userId: 'u' } })
+    const open = () => scheduler.open(ctx, 'model', true)!
+    const start = (lease: ReturnType<typeof open>, fail = false) => new Promise<string>(resolve =>
+      lease.start(75, 100, 'id', async () => ({ key: 'a', generate: async () => fail ? '' : 'summary' }), resolve))
+    const first = open()
+    expect(await start(first, true)).toBe('failed')
+    expect(await start(first)).toBe('cooldown')
+    now += 60001
+    expect(await start(first, true)).toBe('failed')
+    now += 60001
+    expect(await start(first)).toBe('duplicate')
+    first.clear()
+    expect(await start(first)).toBe('ready')
+    first.release()
+    expect(scheduler.open(ctx, 'other', true)!.take('a')).toBeUndefined()
+    for (const mode of ['identity', 'ttl', 'coverage', 'delete', 'disabled']) {
+      const lease = open()
+      expect(await start(lease)).toBe('ready')
+      lease.release()
+      if (mode === 'identity') ctx.managementPrincipal = { tenantId: 'tenant-1', method: 'jwt', userId: 'v' }
+      if (mode === 'ttl') now += 600001
+      if (mode === 'delete') scheduler.invalidate(ctx.tenantId, ctx.sessionId)
+      if (mode === 'disabled') scheduler.open(ctx, 'model', false)
+      const reader = open()
+      expect(reader.take(mode === 'coverage' ? 'b' : 'a')).toBeUndefined()
+      reader.release()
+    }
   })
 })

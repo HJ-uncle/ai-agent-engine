@@ -1,3 +1,4 @@
+import { schedulerFor } from '../../../core/agent-loop/compaction-scheduler.js'
 import type { FastifyInstance, FastifyRequest } from 'fastify'
 import { createConversationHistory, routeConversationHistory } from '../../../storage/conversation/factory.js'
 import { forkLineageStore } from '../../../storage/session/fork-lineage.js'
@@ -49,6 +50,8 @@ async function resolveSessionCompactionModel(tenantId: string, sessionId: string
 }
 
 export async function autoCompactSession(tenantId: string, sessionId: string, logger: any, parent?: ResolvedModelConfig, options: {
+  onCommit?: () => void
+  runId?: string
   onCompaction?: (state: CompactionState) => void | Promise<void>
   signal?: AbortSignal
 } = {}) {
@@ -70,6 +73,9 @@ export async function autoCompactSession(tenantId: string, sessionId: string, lo
     return compressionSplitIndex(currentMessages, 6) !== 0 ? currentMessages : null
   })
   if (!eligible) return
+  const { CompactionMetrics } = await import('../../../core/agent-loop/compaction-metrics.js')
+  const metrics = new CompactionMetrics(logger, options.runId)
+  const commit = metrics.commit('post_turn')
   const stats = await (async () => {
     const startedAt = Date.now()
     const notify = async (state: CompactionState) => {
@@ -84,13 +90,17 @@ export async function autoCompactSession(tenantId: string, sessionId: string, lo
       const resolved = summarizeModel ? await resolveModelConfig({ tenantId, model: summarizeModel, parent: mainModel }) : mainModel
       const llm = createAdapterFromResolved(resolved)
       logger.info({ model: llm.model }, 'Starting background auto-compaction')
-      const compressionContext = { tenantId, sessionId, signal: options.signal }
+      const compressionContext = { tenantId, sessionId, signal: options.signal, compressionReceipt: commit.receipt }
       const result = await history.compress(compressionContext, buildCompactSummarizeFn(llm, {
+        onRequestAttempt: metrics.attempts('post_turn'),
         archiveAvailable: history.retainsArchive === true, contextWindow: effectiveContextWindow(resolved.capabilities.contextWindow, undefined, { modelWindowConfigured: resolved.contextWindowConfigured }), signal: options.signal,
       }), 6)
+      commit.end(result)
+      if (commit.receipt.covered) options.onCommit?.()
       await notify({ phase: 'succeeded', startedAt, finishedAt: Date.now(), beforeTokens: result.preTokens, afterTokens: result.postTokens })
       return result
     } catch (error) {
+      commit.end(undefined, undefined, (error as { code?: string } | null)?.code === 'HISTORY_COMPRESSION_CONFLICT')
       await notify({ phase: 'failed', startedAt, finishedAt: Date.now(), error: error instanceof Error ? error.message : String(error) })
       throw error
     }
@@ -171,6 +181,7 @@ export async function conversationRoutes(fastify: FastifyInstance) {
         return interruptSession(tenantId, sessionId, reason)
       })
       if (initial === null) return null
+      schedulerFor(fastify.server).invalidate(tenantId, sessionId)
       await stopOwnedSession(tenantId, sessionId, reason)
       await getSubagentRunner().cancelRunsForParent(tenantId, sessionId)
       await commandJobs.cancelScope({ tenantId, sessionId }, reason)

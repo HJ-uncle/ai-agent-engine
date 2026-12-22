@@ -1,3 +1,5 @@
+import { compressionCoverage } from './compression.js'
+import type { CompressionPreview } from '../../core/agent-context/types.js'
 import type { ConversationArchive, ConversationConditionalAppend, ConversationHistory, ConversationToolCallAnchor, Message, AgentContext } from '../../core/agent-context/index.js'
 import { getDb } from '../sqlite/db.js'
 import type { VisualReceipt } from '../../core/agent-loop/visual-receipt.js'
@@ -850,22 +852,7 @@ export class SQLiteConversationHistory implements ConversationHistory {
     return row ? Number(row['total']) : 0
   }
 
-  /**
-   * Compress stored history by LLM-summarising older messages.
-   *
-   * 保留策略（对齐 Claude Code）：
-   * - 数值参数 `keepRecent`（旧）：按条数保留最近 N 条原文
-   * - `{ keepRecentTokens }`：按模型输入预算保留完整工具交换
-   *
-   * 重建包在事务里：clear + append 任一失败整体回滚，不留「历史已删摘要未写」的半重建状态。
-   */
-  async compress(
-    ctx: Ctx & { signal?: AbortSignal },
-    summarizeFn: (messages: Message[]) => Promise<string>,
-    keepRecent: number | CompressionOptions = 6,
-  ): Promise<{ preTokens: number; postTokens: number }> {
-    return withSessionHistoryCompression(ctx, async signal => {
-    ctx = { ...ctx, signal }
+  private async readCompression(ctx: Ctx & { signal?: AbortSignal }, keepRecent: number | CompressionOptions) {
     const db = getDb()
     await ensureSQLiteDeliverySchema(db)
     const maintenance = currentHistoryMaintenance(db, ctx, 'sqlite')
@@ -888,17 +875,44 @@ export class SQLiteConversationHistory implements ConversationHistory {
       const pinned = maintenance ? await maintenancePinnedIds(allMessages, maintenance) : new Set<string>()
       const agentIds = Object.hasOwn(result.rows[0] ?? {}, 'agent_id')
         ? new Map(result.rows.map(row => [String(row.message_id ?? ''), row.agent_id])) : undefined
-      return { tokensBefore, olderMessages: allMessages.slice(0, splitIdx).filter(message => !pinned.has(message.id ?? '')),
+      return { pinned: [...pinned], tokensBefore, olderMessages: allMessages.slice(0, splitIdx).filter(message => !pinned.has(message.id ?? '')),
         recentMessages: allMessages.filter((message, index) => index >= splitIdx || pinned.has(message.id ?? '')),
         retiredRows: result.rows.filter((row, index) => index < splitIdx && !pinned.has(String(row.message_id))),
         revision: digest(result.rows), agentIds }
     })
+    const preview = {
+      source: maintenanceSummaryEvidence(prepared.olderMessages, maintenance),
+      coverage: compressionCoverage(ctx, 'sqlite', prepared.olderMessages, prepared.pinned),
+    }
+    return { db, maintenance, digest, readStatement, prepared, preview }
+  }
+
+  async previewCompression(ctx: Ctx & { signal?: AbortSignal }, options: CompressionOptions) {
+    return (await this.readCompression(ctx, options)).preview
+  }
+
+
+  /**
+   * Compress stored history by LLM-summarising older messages.
+   *
+   * 保留策略（对齐 Claude Code）：
+   * - 数值参数 `keepRecent`（旧）：按条数保留最近 N 条原文
+   * - `{ keepRecentTokens }`：按模型输入预算保留完整工具交换
+   *
+   * 重建包在事务里：clear + append 任一失败整体回滚，不留「历史已删摘要未写」的半重建状态。
+   */
+  async compress(
+    ctx: Ctx & { signal?: AbortSignal; compressionReceipt?: { covered?: number } },
+    summarizeFn: (messages: Message[], evidence?: CompressionPreview['evidence'], coverage?: string) => Promise<string>,
+    keepRecent: number | CompressionOptions = 6,
+  ): Promise<{ preTokens: number; postTokens: number }> {
+    return withSessionHistoryCompression(ctx, async signal => {
+    ctx = { ...ctx, signal }
+    const { db, maintenance, digest, readStatement, prepared, preview } = await this.readCompression(ctx, keepRecent)
     const { tokensBefore, recentMessages } = prepared
+    if (ctx.compressionReceipt) ctx.compressionReceipt.covered = prepared.olderMessages.length
     if (!prepared.olderMessages.length) return { preTokens: tokensBefore, postTokens: tokensBefore }
-    const precomputed = typeof keepRecent === 'object' && typeof keepRecent?.precomputedSummary === 'string' && keepRecent.precomputedSummary.trim()
-      ? keepRecent.precomputedSummary.trim()
-      : undefined
-    const digestText = precomputed ?? await awaitCompressionSummary(() => summarizeFn(maintenanceSummaryEvidence(prepared.olderMessages, maintenance)), ctx.signal)
+    const digestText = await awaitCompressionSummary(() => summarizeFn(preview.source, undefined, preview.coverage), ctx.signal)
     const { summary: summaryContent, visualEvidence } = withVisualEvidence(digestText, prepared.olderMessages)
     const summaryTokens = estimateTokens(summaryContent)
     return withHistoryLock(ctx.tenantId, async () => {

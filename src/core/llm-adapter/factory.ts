@@ -1,5 +1,6 @@
 import { OpenAIAdapter } from './openai.js'
 import { OpenAIResponsesAdapter } from './openai-responses.js'
+import type { ReasoningEffortCatalog } from './thinking.js'
 import { AnthropicAdapter } from './anthropic.js'
 import { GoogleAdapter } from './google.js'
 import { OllamaAdapter } from './ollama.js'
@@ -9,7 +10,7 @@ import { RetryingAdapter, FallbackAdapter } from './retry.js'
 import type { LLMAdapter } from './types.js'
 import { systemConfigStore } from '../../storage/sqlite/system-config.js'
 import { usesAnthropicProtocol, usesNativeOllama, type ApiFormat } from './protocol.js'
-import { resolveCapabilities } from '../model-capabilities/index.js'
+import { resolveCapabilities, type ModelCapabilities } from '../model-capabilities/index.js'
 
 export interface CreateAdapterOptions {
   provider?: string
@@ -59,15 +60,18 @@ function shouldUseQwen(provider: string, model: string, baseUrl?: string): boole
  */
 function createBaseAdapter(provider: string, model: string, options?: CreateAdapterOptions): LLMAdapter {
   const eh = options?.extraHeaders
+  const effortCatalog: ReasoningEffortCatalog | undefined = options?.capabilities
+    ? pickReasoningEffortCatalog(options.capabilities)
+    : undefined
   if (options?.apiFormat === 'google') {
     return new GoogleAdapter(model, options.apiKey, options.baseUrl, eh, options.capabilities?.vision)
   }
   if (options?.apiFormat === 'openai-responses') {
-    return new OpenAIResponsesAdapter(model, options.apiKey, options.baseUrl, options.capabilities?.vision, eh)
+    return new OpenAIResponsesAdapter(model, options.apiKey, options.baseUrl, options.capabilities?.vision, eh, effortCatalog)
   }
   // Manual formats must also override provider/family-specific adapters.
   if (options?.apiFormat === 'openai') {
-    return new OpenAIAdapter(model, options.apiKey, options.baseUrl, options.capabilities?.vision, eh)
+    return new OpenAIAdapter(model, options.apiKey, options.baseUrl, options.capabilities?.vision, eh, effortCatalog)
   }
   // Anthropic 协议端点显式声明优先：模型名不参与判断，避免被劫持到 DeepSeek/Qwen 适配器
   if (usesAnthropicProtocol(provider, options?.baseUrl, options?.apiFormat)) {
@@ -93,7 +97,7 @@ function createBaseAdapter(provider: string, model: string, options?: CreateAdap
 
   switch (provider) {
     case 'openai':
-      return new OpenAIAdapter(model, options?.apiKey, options?.baseUrl, options?.capabilities?.vision, eh)
+      return new OpenAIAdapter(model, options?.apiKey, options?.baseUrl, options?.capabilities?.vision, eh, effortCatalog)
     case 'anthropic':
       return new AnthropicAdapter(model, options?.apiKey, options?.baseUrl, eh, options?.capabilities?.vision)
     case 'google':
@@ -101,9 +105,18 @@ function createBaseAdapter(provider: string, model: string, options?: CreateAdap
     case 'ollama':
       return new OllamaAdapter(model, options?.baseUrl)
     case 'custom':
-      return new OpenAIAdapter(model, options?.apiKey, options?.baseUrl, options?.capabilities?.vision, eh)
+      return new OpenAIAdapter(model, options?.apiKey, options?.baseUrl, options?.capabilities?.vision, eh, effortCatalog)
     default:
-      return new OpenAIAdapter(model, options?.apiKey, options?.baseUrl, options?.capabilities?.vision, eh)
+      return new OpenAIAdapter(model, options?.apiKey, options?.baseUrl, options?.capabilities?.vision, eh, effortCatalog)
+  }
+}
+
+/** Adapters only need the effort catalog, never the full capability set. */
+function pickReasoningEffortCatalog(capabilities: ModelCapabilities): ReasoningEffortCatalog | undefined {
+  if (capabilities.supportedReasoningEfforts === undefined && capabilities.ultraReasoningEffort === undefined) return undefined
+  return {
+    ...(capabilities.supportedReasoningEfforts !== undefined ? { supportedReasoningEfforts: capabilities.supportedReasoningEfforts } : {}),
+    ...(capabilities.ultraReasoningEffort !== undefined ? { ultraReasoningEffort: capabilities.ultraReasoningEffort } : {}),
   }
 }
 

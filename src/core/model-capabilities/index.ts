@@ -64,6 +64,11 @@ export interface ModelCapabilities {
   defaultReasoningEffort?: string
   /** 模型可选推理档位列表（如 Codex 导入的 supported_reasoning_levels 或用户扩展档位）。 */
   supportedReasoningEfforts?: string[]
+  /**
+   * 选择 ultra 档位时实际发送的推理档位（对应 Codex 目录的 multi_agent_reasoning_effort）。
+   * 仅在该值出现在 supportedReasoningEfforts 中且不是 ultra 自身时生效，否则按降级链回落。
+   */
+  ultraReasoningEffort?: string
   /** 透传给对话协议请求体的额外自定义 JSON 参数（受保留字段和体积白名单校验）。 */
   extraParams?: Record<string, unknown>
 }

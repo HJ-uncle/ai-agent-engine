@@ -2,6 +2,43 @@ import type { LLMAdapterOptions } from './types.js'
 
 type ThinkingPreference = Pick<LLMAdapterOptions, 'thinkingEnabled' | 'thinkingConfig'>
 
+/** Per-model effort catalog used to resolve client-only tiers before they reach the wire. */
+export interface ReasoningEffortCatalog {
+  supportedReasoningEfforts?: readonly string[]
+  ultraReasoningEffort?: string
+}
+
+const ULTRA_EFFORT = 'ultra'
+
+function sameEffort(a: string, b: string): boolean {
+  return a.toLowerCase() === b.toLowerCase()
+}
+
+/**
+ * Resolve a selected effort to the value sent on the wire, mirroring Codex's
+ * `ModelInfo::resolve_reasoning_effort`. Only `ultra` is a client-only tier
+ * (Codex: "Maximum reasoning with automatic task delegation"); every other
+ * value, including custom vendor tiers, is forwarded verbatim.
+ *
+ * Fallback order: the model's declared ultra target (when it is a listed,
+ * non-ultra effort) → `max` → the last listed non-ultra effort → `medium`.
+ */
+export function resolveWireReasoningEffort(
+  effort: string | undefined,
+  catalog: ReasoningEffortCatalog | undefined,
+): string | undefined {
+  if (!effort || !sameEffort(effort, ULTRA_EFFORT)) return effort
+  const supported = catalog?.supportedReasoningEfforts ?? []
+  const isListed = (candidate: string | undefined): candidate is string =>
+    candidate !== undefined && !sameEffort(candidate, ULTRA_EFFORT) && supported.some(item => sameEffort(item, candidate))
+  const declared = catalog?.ultraReasoningEffort
+  if (isListed(declared)) return declared
+  const max = supported.find(item => sameEffort(item, 'max'))
+  if (max) return max
+  const lastNonUltra = [...supported].reverse().find(item => !sameEffort(item, ULTRA_EFFORT))
+  return lastNonUltra ?? 'medium'
+}
+
 /** A non-empty configuration can explicitly disable thinking; object truthiness is insufficient. */
 export function isThinkingDisabled(options?: ThinkingPreference): boolean {
   if (options?.thinkingEnabled !== undefined) return options.thinkingEnabled === false

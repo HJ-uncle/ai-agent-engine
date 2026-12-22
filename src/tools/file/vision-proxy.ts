@@ -96,7 +96,7 @@ export async function describeImageWithVisionProxy(
       return {
         success: false,
         output:
-          `视觉代理配置的模型 "${config.model}" 经能力注册表判定为**不具备视觉能力**（vision !== true）。\n` +
+          `视觉代理配置的模型 "${resolved.model}" 经能力注册表判定为**不具备视觉能力**（vision !== true）。\n` +
           '请改用真正支持视觉的模型（如 qwen-vl-max / qwen-vl-plus / gpt-4o）。',
       }
     }
@@ -105,7 +105,7 @@ export async function describeImageWithVisionProxy(
 
     const adapter = createAdapterFromResolved(resolved)
 
-    ctx.logger.info(`[vision-proxy] 使用 "${config.model}" 代理识别图片: ${path.basename(imagePath)}`)
+    ctx.logger.info(`[vision-proxy] 使用 "${resolved.model}" 代理识别图片: ${path.basename(imagePath)}`)
 
     const response = await adapter.complete(
       [
@@ -117,12 +117,12 @@ export async function describeImageWithVisionProxy(
           ],
         } as any,
       ],
-      { model: config.model, temperature: 0.2 },
+      { model: resolved.model, temperature: 0.2 },
     )
 
     const description = (response.content || '').trim()
     if (!description) {
-      return { success: false, output: `视觉代理返回空描述（模型 "${config.model}"）。` }
+      return { success: false, output: `视觉代理返回空描述（模型 "${resolved.model}"）。` }
     }
 
     ctx.logger.info(`[vision-proxy] 识别完成，输出 ${description.length} 字符`)
@@ -130,7 +130,7 @@ export async function describeImageWithVisionProxy(
     return {
       success: true,
       output: [
-        `📷 **图片视觉描述**（由视觉代理模型 \`${config.model}\` 生成，主模型本身无视觉能力）`,
+        `📷 **图片视觉描述**（由视觉代理模型 \`${resolved.model}\` 生成，主模型本身无视觉能力）`,
         '',
         `**文件名**: ${path.basename(imagePath)}`,
         '',

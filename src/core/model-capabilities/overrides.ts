@@ -86,6 +86,7 @@ export const GATEWAY_CHAT_CAPABILITY_OVERRIDE_KEYS = new Set<keyof ModelCapabili
   'defaultTemperature',
   'defaultReasoningEffort',
   'supportedReasoningEfforts',
+  'ultraReasoningEffort',
   'extraParams',
 ])
 
@@ -170,6 +171,17 @@ export function parseCapabilityOverridePatch(value: unknown): CapabilityOverride
       }
       const efforts = validateSupportedReasoningEfforts(item)
       normalized.supportedReasoningEfforts = efforts.length > 0 ? efforts : null
+    } else if (key === 'ultraReasoningEffort') {
+      if (item === null) {
+        normalized.ultraReasoningEffort = null
+        continue
+      }
+      // The wire mapping would ignore "ultra" or an off switch here; reject them at the boundary.
+      const effort = normalizeReasoningEffort(item)
+      if (!effort || effort.toLowerCase() === 'ultra' || isDisableReasoningEffort(effort)) {
+        throw new Error('ultraReasoningEffort must be a reasoning effort other than ultra/none/disabled, or null')
+      }
+      normalized.ultraReasoningEffort = effort
     } else if (key === 'extraParams') {
       if (item === null) {
         normalized.extraParams = null

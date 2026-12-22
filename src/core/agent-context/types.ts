@@ -264,10 +264,13 @@ export interface ConversationHistory {
    * 返回值：压缩前后历史 token 估算（供自动压缩状态与审计日志使用）
    */
   compress(
-    ctx: Pick<AgentContext, 'tenantId' | 'sessionId'> & Pick<Partial<AgentContext>, 'signal'>,
-    summarizeFn: (messages: Message[], evidence?: CompactionArchiveEvidence) => Promise<string>,
+    ctx: Pick<AgentContext, 'tenantId' | 'sessionId'> & Pick<Partial<AgentContext>, 'signal'> & { compressionReceipt?: { covered?: number } },
+    summarizeFn: (messages: Message[], evidence?: CompactionArchiveEvidence, coverage?: string) => Promise<string>,
     keepRecent?: number | { keepRecentTokens?: number; force?: boolean },
   ): Promise<{ preTokens: number; postTokens: number }>
+  /** Read-only snapshot. Only the subsequent compress callback can authorize reuse. */
+  previewCompression?(ctx: Pick<AgentContext, 'tenantId' | 'sessionId' | 'signal'>,
+    retention: { keepRecentTokens: number; force: boolean }): Promise<CompressionPreview>
   /**
    * Micro-compact：把最近 keepRecent 条消息之前的 tool 结果内容替换为占位符，
    * 不动对话结构、不调 LLM，通常在全量压缩前先跑一次（对齐 Claude Code 的清理策略）。
@@ -292,6 +295,12 @@ export interface ConversationConditionalAppend {
 }
 
 /** Storage-authenticated original messages covered by the next archive summary. */
+export interface CompressionPreview {
+  source: Message[]
+  evidence?: CompactionArchiveEvidence
+  coverage?: string
+}
+
 export interface CompactionArchiveEvidence {
   /** Actual system rows after edits/deletions; excludes generated summaries. */
   systemMessages: readonly Message[]

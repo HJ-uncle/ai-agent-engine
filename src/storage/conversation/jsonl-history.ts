@@ -1,3 +1,5 @@
+import { compressionCoverage } from './compression.js'
+import type { CompressionPreview } from '../../core/agent-context/types.js'
 /**
  * JSONL 会话历史存储（Claude Code 格式）
  *
@@ -1972,13 +1974,8 @@ export class JSONLConversationHistory implements ConversationHistory {
     return { sessionUsage: { ...totals.session }, turnUsage: turn ? { ...turn } : emptyBillingUsage() }
   }
 
-  async compress(
-    ctx: Ctx & { signal?: AbortSignal },
-    summarizeFn: (messages: Message[], evidence?: CompactionArchiveEvidence) => Promise<string>,
-    keepRecentOrOpts?: number | CompressionOptions,
-  ): Promise<{ preTokens: number; postTokens: number }> {
-    return withSessionHistoryCompression(ctx, async signal => {
-    ctx = { ...ctx, signal }
+
+  private async readCompression(ctx: Ctx & { signal?: AbortSignal }, keepRecentOrOpts: number | CompressionOptions) {
     const prepared = await withSessionHistoryLock(ctx.tenantId, ctx.sessionId, async () => {
       assertCompressionContext(ctx)
       const state = await this.loadSession(ctx)
@@ -2002,13 +1999,31 @@ export class JSONLConversationHistory implements ConversationHistory {
       return { preTokens, older, recent, revision: this.fileRevision(state), nextSeq: state.nextSeq,
         leafUuid: leaf.id, leafSeq, retainedUuids: [...pinned], systemMessages }
     })
-    if (!prepared.older.length) return { preTokens: prepared.preTokens, postTokens: prepared.preTokens }
     const ledger = this.existingProjectionDb()
     const maintenance = ledger ? currentHistoryMaintenance(ledger, ctx, 'jsonl') : undefined
-    const precomputed = typeof keepRecentOrOpts === 'object' && typeof keepRecentOrOpts?.precomputedSummary === 'string' && keepRecentOrOpts.precomputedSummary.trim()
-      ? keepRecentOrOpts.precomputedSummary.trim()
-      : undefined
-    const digestText = precomputed ?? await awaitCompressionSummary(() => summarizeFn(maintenanceSummaryEvidence(prepared.older, maintenance), { systemMessages: prepared.systemMessages }), ctx.signal)
+    const preview = {
+      source: maintenanceSummaryEvidence(prepared.older, maintenance),
+      coverage: compressionCoverage(ctx, 'jsonl', prepared.older, prepared.retainedUuids),
+      evidence: { systemMessages: prepared.systemMessages },
+    }
+    return { prepared, preview }
+  }
+
+  async previewCompression(ctx: Ctx & { signal?: AbortSignal }, options: CompressionOptions) {
+    return (await this.readCompression(ctx, options)).preview
+  }
+
+  async compress(
+    ctx: Ctx & { signal?: AbortSignal; compressionReceipt?: { covered?: number } },
+    summarizeFn: (messages: Message[], evidence?: CompressionPreview['evidence'], coverage?: string) => Promise<string>,
+    keepRecentOrOpts?: number | CompressionOptions,
+  ): Promise<{ preTokens: number; postTokens: number }> {
+    return withSessionHistoryCompression(ctx, async signal => {
+    ctx = { ...ctx, signal }
+    const { prepared, preview } = await this.readCompression(ctx, keepRecentOrOpts ?? {})
+    if (ctx.compressionReceipt) ctx.compressionReceipt.covered = prepared.older.length
+    if (!prepared.older.length) return { preTokens: prepared.preTokens, postTokens: prepared.preTokens }
+    const digestText = await awaitCompressionSummary(() => summarizeFn(preview.source, preview.evidence, preview.coverage), ctx.signal)
     const { summary, visualEvidence } = withVisualEvidence(digestText, prepared.older)
     return withSessionHistoryLock(ctx.tenantId, ctx.sessionId, async () => {
       assertCompressionContext(ctx)

@@ -1,3 +1,4 @@
+import { schedulerFor } from '../../../core/agent-loop/compaction-scheduler.js'
 import { IMAGE_TURN_CANNOT_CONTINUE, INVALID_IMAGE_EDIT_BASE, modelKindOf, requireImageEditBaseAttachment, requireImageEditBaseRoute, storedImageEditBase, type ImageEditBase } from '../../../core/model-kind.js'
 import { ImageGenerationError, MAX_IMAGE_REFERENCES } from '../../../core/image-generation/client.js'
 import { createDelegatedImageTool, resolveDelegatedImageConnection } from '../../../core/image-generation/delegated-tool.js'
@@ -562,6 +563,8 @@ export interface ChatRouteOptions {
 }
 
 export async function chatRoutes(fastify: FastifyInstance, options: ChatRouteOptions = {}) {
+  const compactionScheduler = schedulerFor(fastify.server)
+  fastify.addHook('onClose', async () => compactionScheduler.close())
   await rootRunStore.initialize()
   fastify.addHook('preClose', async () => { cancelSourceChangeContinuations(fastify) })
   // Reuse bounded revision caches across frequent snapshot refreshes.
@@ -1406,7 +1409,7 @@ export async function chatRoutes(fastify: FastifyInstance, options: ChatRouteOpt
     const gatewayRef = continuation?.model ?? requestedModelRef
     const gatewayModel = gatewayRef ? await gatewayStore.getModelById(gatewayRef, tenantId) : null
     if (continuation?.model && gatewayModel && !gatewayModel.isEnabled) return rejectContinuationModel()
-    const currentModelName = gatewayModel?.modelId ?? effectiveModel ?? process.env.LLM_PRIMARY_MODEL ?? process.env.LLM_MODEL ?? '当前配置 of AI'
+    let currentModelName = gatewayModel?.modelId ?? effectiveModel ?? process.env.LLM_PRIMARY_MODEL ?? process.env.LLM_MODEL ?? '当前配置 of AI'
     if (requestedModelRef && (gatewayModel && !gatewayModel.isEnabled || !gatewayModel && !directMedia)) return reply.code(409).send(fail(40900, '所选网关模型已不可用，请重新选择模型。'))
     // Check thinking mode support
     let finalThinkingConfig: Record<string, unknown> | null = null
@@ -1434,6 +1437,9 @@ export async function chatRoutes(fastify: FastifyInstance, options: ChatRouteOpt
       throw error
     }
     const selectedRecord = gatewayModel ?? modelInfo
+    if (selectedRecord?.modelId) {
+      currentModelName = selectedRecord.modelId
+    }
     const selectedKind = selectedRecord ? modelKindOf(selectedRecord) : undefined
     if (continuation?.model) {
       if (!selectedRecord?.isEnabled) return rejectContinuationModel()
@@ -1540,7 +1546,7 @@ export async function chatRoutes(fastify: FastifyInstance, options: ChatRouteOpt
 
     // ── 模型 provider 自动路由（仅决定走哪个 LLM Adapter） ──────────────────
     const effectiveBaseUrl = modelBaseUrl || process.env.OPENAI_BASE_URL || ''
-    const thinkingFamily = resolveThinkingFamily(gatewayModel?.modelId ?? resolvedModel ?? currentModelName, modelProvider, effectiveBaseUrl)
+    const thinkingFamily = resolveThinkingFamily(selectedRecord?.modelId ?? resolvedModel ?? currentModelName, modelProvider, effectiveBaseUrl)
     const isQwenModel = thinkingFamily === 'qwen'
     const isDeepSeekModel = thinkingFamily === 'deepseek'
 
@@ -1738,6 +1744,7 @@ export async function chatRoutes(fastify: FastifyInstance, options: ChatRouteOpt
       } catch { return rejectContinuationModel() }
     }
 
+    const memoryLlmModel = selectedRecord?.modelId ?? resolvedModel
     // 并行执行 RAG 和 记忆检索
     const enableMemory = !imageModel && effectiveMemoryScopes.length > 0
     const [ragChunks, memoryRecallBlock] = await Promise.all([
@@ -1746,7 +1753,7 @@ export async function chatRoutes(fastify: FastifyInstance, options: ChatRouteOpt
         return await searchChunks(tenantId, plainTextQuery, ragTopK, boundKnowledgeBases ?? undefined)
       })(),
       enableMemory ? buildMemoryRecallBlock(tenantId, plainTextQuery, {
-        model: resolvedModel,
+        model: memoryLlmModel,
         contextWindow: effectiveContextWindow(modelCaps.contextWindow, undefined, { modelWindowConfigured }),
         apiKey: modelApiKey,
         baseUrl: modelBaseUrl,
@@ -2223,6 +2230,7 @@ export async function chatRoutes(fastify: FastifyInstance, options: ChatRouteOpt
         const measuredSystemPrompt = pureSystemPrompt
         const systemPromptTokens = Math.max(0, estimateTokens(measuredSystemPrompt) - skillTokens)
         const strategy = new ReActStrategy(llm, {
+          compactionScheduler,
           delegatedTools: collaboration.delegatedTools,
           takeDelegatedTools: collaboration.takeDelegatedTools,
           hasPendingDelegations: collaboration.hasPendingDelegations,
@@ -2350,7 +2358,7 @@ export async function chatRoutes(fastify: FastifyInstance, options: ChatRouteOpt
               tenantId,
               memoryScopes: effectiveMemoryScopes,
               llm: {
-                model: resolvedModel,
+                model: memoryLlmModel,
                 contextWindow: effectiveContextWindow(modelCaps.contextWindow, undefined, { modelWindowConfigured }),
                 apiKey: modelApiKey,
                 baseUrl: modelBaseUrl,
@@ -2387,6 +2395,8 @@ export async function chatRoutes(fastify: FastifyInstance, options: ChatRouteOpt
           try {
             const { autoCompactSession } = await import('./conversation.js')
             await autoCompactSession(tenantId, sessionId, reqLogger, ctx.resolvedModel, {
+              onCommit: () => compactionScheduler.invalidate(tenantId, sessionId),
+              runId: ctx.runId ?? ctx.rootRunId,
               onCompaction: ctx.runObserver?.onCompaction, signal: abortController.signal,
             })
           } catch (err) { reqLogger.error({ err }, 'Auto-compaction failed; original history was preserved') }

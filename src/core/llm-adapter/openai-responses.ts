@@ -12,6 +12,7 @@ import { mergeRawUsageObservation, rawOpenAIResponsesUsage } from './cache-diagn
 import { preserveProviderStreamErrors } from './anthropic-stream-error.js'
 import { DataInspectionError, inspectionPayload } from './data-inspection.js'
 import { isAbortError } from '../utils/abort.js'
+import { resolveWireReasoningEffort, type ReasoningEffortCatalog } from './thinking.js'
 import { estimateTokens } from '../utils/tokens.js'
 import { modelMessageContent } from '../utils/model-context.js'
 import { imageDimensionsDescription, imageToolPayload, imageVersionDescription } from '../utils/multimodal-context.js'
@@ -636,7 +637,8 @@ export class OpenAIResponsesAdapter implements LLMAdapter {
   private readonly baseUrl: string
   private readonly headers: Record<string, string>
 
-  constructor(readonly model: string, private readonly apiKey?: string, baseUrl?: string, private readonly supportsVision = false, headers?: Record<string, string>) {
+  constructor(readonly model: string, private readonly apiKey?: string, baseUrl?: string, private readonly supportsVision = false, headers?: Record<string, string>,
+    private readonly effortCatalog?: ReasoningEffortCatalog) {
     if (!apiKey) throw new Error('Responses 网关未配置 Bearer 凭据，请在网关设置中补充。')
     const url = responsesBaseUrl(baseUrl)
     if (!url) throw new Error('Responses 网关必须配置明确的 API 前缀。')
@@ -719,7 +721,7 @@ export class OpenAIResponsesAdapter implements LLMAdapter {
     const reasoningInInput = inputItems.some(item => (item as { type?: unknown })?.type === 'reasoning')
     const reasoningParam = options?.reasoningEffort
       ? {
-          effort: options.reasoningEffort,
+          effort: resolveWireReasoningEffort(options.reasoningEffort, this.effortCatalog) ?? options.reasoningEffort,
           ...(dropReasoningSummary ? {} : { summary: 'auto' as const }),
         }
       : options?.thinkingEnabled === false && !dropReasoningOff

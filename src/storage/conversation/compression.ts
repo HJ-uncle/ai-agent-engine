@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto'
 import type { Message } from '../../core/agent-context/types.js'
 import { estimateModelMessageTokens } from '../../core/utils/model-context.js'
 
@@ -5,8 +6,13 @@ export interface CompressionOptions {
   keepRecentTokens?: number
   /** An over-threshold request must make progress even when fixed prompts dominate. */
   force?: boolean
-  /** Optional precomputed summary produced by async background pre-compaction. */
-  precomputedSummary?: string
+}
+
+// A version check at commit protects against concurrent writes, not stale candidates.
+export function compressionCoverage(scope: { tenantId: string; sessionId: string }, backend: string,
+  older: Message[], pinned: string[]): string | undefined {
+  if (!older.length || older.some(m => !m.id) || new Set(older.map(m => m.id)).size !== older.length) return
+  return createHash('sha256').update(JSON.stringify([backend, scope.tenantId, scope.sessionId, pinned, older])).digest('hex')
 }
 
 /** Keep complete tool exchanges, with the same model-input accounting as admission. */

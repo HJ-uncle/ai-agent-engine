@@ -1144,4 +1144,79 @@ describe('browser screenshot settlement', () => {
     const observed = vi.mocked(f.ctx.runObserver!.onToolEnd!).mock.calls[0][0]
     expect(JSON.parse(observed.output!).screenshot.dataUrl).toBe(dataUrl)
   })
+
+  it('keeps read_file display receipts intact while applying model compaction and repeated-read reminders only to modelInputContent', async () => {
+    const f = fixture()
+    const receipt = {
+      path: 'D:\\dev\\aether-code\\package.json',
+      expectedHash: `sha256:${'a'.repeat(64)}`,
+      encoding: 'utf-8',
+      lineEnding: 'CRLF',
+      utf8Bom: false,
+      byteLength: 42,
+      totalLines: 2,
+      requestedEndLine: 2,
+      startLine: 1,
+      startColumn: 1,
+      endLine: 2,
+      endColumn: 1,
+      columnUnit: 'utf16',
+      partialLine: false,
+      hasMore: false,
+      nextStartLine: null,
+      nextStartColumn: null,
+      rangeIsComplete: true,
+      contentIsComplete: true,
+      numberedContent: '1 | {\n2 | }',
+    }
+    const rawOutput = JSON.stringify(receipt)
+    vi.mocked(f.ctx.tools.execute).mockResolvedValue({ success: true, output: rawOutput })
+    let step = 0
+    f.llm.stream = vi.fn(async function* () {
+      if (step < 3) {
+        const idx = ++step
+        yield { done: true, toolCalls: [{ id: `read-${idx}`, name: 'read_file', args: JSON.stringify({ path: 'package.json', start_line: idx }), index: 0 }] }
+      } else {
+        yield { done: true, content: 'Done reading.' }
+      }
+    })
+
+    const frames = await f.run({ maxIterations: 5 })
+    const toolMessages = f.history.filter(message => message.role === 'tool')
+    expect(toolMessages).toHaveLength(3)
+
+    for (const stored of toolMessages) {
+      expect(stored.content).toBe(rawOutput)
+      expect(JSON.parse(stored.content as string)).toEqual(receipt)
+      expect(stored.metadata?.outputTruncated).toBeUndefined()
+    }
+
+    // First two calls: compacted JSON in modelInputContent, no repeated-read reminder.
+    const firstModel = JSON.parse(String(toolMessages[0].modelInputContent))
+    expect(firstModel.hasMore).toBeUndefined()
+    expect(firstModel.encoding).toBeUndefined()
+    expect(firstModel.numberedContent).toBe('1 | {\n2 | }')
+
+    // Third call: compacted JSON + trailing reminder in modelInputContent only.
+    const thirdModelText = String(toolMessages[2].modelInputContent)
+    expect(thirdModelText).toContain('[System Note: You have already read unchanged file(s) package.json (3x)')
+    expect(String(toolMessages[2].content)).not.toContain('[System Note:')
+
+    // Next LLM call sees modelInputContent (compacted + reminder).
+    const finalModelMessages = vi.mocked(f.llm.stream).mock.calls[3][0]
+    const thirdToolInRequest = finalModelMessages.find(message => message.role === 'tool' && message.toolCallId === 'read-3')!
+    expect(String(thirdToolInRequest.content)).toContain('[System Note: You have already read unchanged file(s) package.json (3x)')
+
+    // Streamed frames and observer outputs remain valid untouched JSON receipts.
+    const resultFrames = frames.filter(value => value.startsWith('\x00__tool_result__'))
+    expect(resultFrames).toHaveLength(3)
+    for (const frame of resultFrames) {
+      expect(JSON.parse(JSON.parse(frame.slice('\x00__tool_result__'.length)).output)).toEqual(receipt)
+    }
+    const observedCalls = vi.mocked(f.ctx.runObserver!.onToolEnd!).mock.calls
+    expect(observedCalls).toHaveLength(3)
+    for (const [observed] of observedCalls) {
+      expect(JSON.parse(observed.output!)).toEqual(receipt)
+    }
+  })
 })

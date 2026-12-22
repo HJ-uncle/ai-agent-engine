@@ -13,6 +13,23 @@ const history: Message[] = [
 const frame = (delta: unknown) => `data: ${JSON.stringify({ choices: [{ index: 0, delta, finish_reason: null }] })}\n\n`
 
 describe('AIGW Gemini tool thought signatures', () => {
+  it.each([1, 2])('places %i image messages after all signed tool results', async count => {
+    let messages: any[] = []
+    vi.stubEnv('LLM_PROVIDER', 'aigw')
+    vi.stubGlobal('fetch', vi.fn(async (_url: unknown, init?: RequestInit) => {
+      messages = JSON.parse(String(init?.body)).messages
+      return Response.json({ choices: [{ finish_reason: 'stop', message: { content: 'ok' } }] })
+    }))
+    const urls = ['data:image/png;base64,AAAA', 'data:image/png;base64,BBBB'].slice(0, count)
+    const adapter = new OpenAIAdapter('gemini-4-neon', 'test-key', gateway, true)
+    await adapter.complete(history.map((msg, i) => i >= 2 && urls[i - 2]
+      ? { ...msg, content: JSON.stringify({ dataUrl: urls[i - 2] }) } : msg))
+    expect(messages.map(m => m.role)).toEqual(['assistant', 'tool', 'tool', ...urls.map(() => 'user')])
+    expect(messages[0].tool_calls.map((call: any) => call.id)).toEqual(['first', 'second'])
+    expect(messages.slice(1, 3).map(m => m.tool_call_id)).toEqual(['first', 'second'])
+    expect(messages.slice(3).map(m => m.content[1].image_url.url)).toEqual(urls)
+  })
+
   it('roundtrips non-streaming calls and preserves a parallel assistant batch', async () => {
     const requests: any[] = []
     vi.stubGlobal('fetch', vi.fn(async (_url: unknown, init?: RequestInit) => {

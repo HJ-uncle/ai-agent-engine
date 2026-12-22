@@ -733,4 +733,34 @@ describe('OpenAI Responses wire fidelity', () => {
     expect(bodies[1].reasoning).toEqual({ effort: 'high', summary: 'auto' })
     expect(bodies[1].include).toEqual(['reasoning.encrypted_content'])
   })
+
+  it('sends the catalog-declared effort when the user selects the client-only ultra tier', async () => {
+    const bodies: Array<Record<string, unknown>> = []
+    vi.stubGlobal('fetch', vi.fn(async (_url: string, init?: RequestInit) => {
+      bodies.push(JSON.parse(String(init?.body)) as Record<string, unknown>)
+      return wire([completed()])
+    }))
+
+    const catalog = { supportedReasoningEfforts: ['low', 'medium', 'high', 'xhigh', 'max', 'ultra'], ultraReasoningEffort: 'xhigh' }
+    const adapter = new OpenAIResponsesAdapter('gpt-6.3-astra', 'fixture-key', 'https://fixture.invalid/ultra/v1', false, undefined, catalog)
+    for await (const _chunk of adapter.stream([{ role: 'user', content: '试试 ultra' }], { model: 'gpt-6.3-astra', reasoningEffort: 'ultra' })) {
+      // consume
+    }
+    expect(bodies[0].reasoning).toEqual({ effort: 'xhigh', summary: 'auto' })
+    expect(bodies[0].include).toEqual(['reasoning.encrypted_content'])
+
+    // Without a declared target the fallback is max, and a model without a catalog still resolves.
+    const fallbackAdapter = new OpenAIResponsesAdapter('gpt-6-sol', 'fixture-key', 'https://fixture.invalid/ultra/v1', false, undefined,
+      { supportedReasoningEfforts: ['low', 'high', 'max', 'ultra'] })
+    for await (const _chunk of fallbackAdapter.stream([{ role: 'user', content: '试试 ultra' }], { model: 'gpt-6-sol', reasoningEffort: 'ultra' })) {
+      // consume
+    }
+    expect(bodies[1].reasoning).toEqual({ effort: 'max', summary: 'auto' })
+
+    const bareAdapter = new OpenAIResponsesAdapter('gpt-6-sol', 'fixture-key', 'https://fixture.invalid/ultra/v1')
+    for await (const _chunk of bareAdapter.stream([{ role: 'user', content: '试试 ultra' }], { model: 'gpt-6-sol', reasoningEffort: 'ultra' })) {
+      // consume
+    }
+    expect(bodies[2].reasoning).toEqual({ effort: 'medium', summary: 'auto' })
+  })
 })

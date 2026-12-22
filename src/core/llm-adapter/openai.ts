@@ -25,6 +25,7 @@ class GatewayOpenAI extends OpenAI {
 import http from 'node:http'
 import https from 'node:https'
 import type { LLMAdapter, LLMResponse, LLMAdapterOptions, EmbedOptions, LLMStreamChunk, RequestAttemptUsage } from './types.js'
+import { resolveWireReasoningEffort, type ReasoningEffortCatalog } from './thinking.js'
 
 const httpAgent = new http.Agent({ keepAlive: true, maxSockets: 100 })
 const httpsAgent = new https.Agent({ keepAlive: true, maxSockets: 100 })
@@ -590,35 +591,32 @@ function messagesToOpenAI(
     const first = pendingSignedCalls.find(msg => msg.role === 'assistant' && msg.toolCall)
     return first ? toolThoughtSignature(first) : undefined
   }
-  const emitToolResult = (msg: Message): void => {
-    const previous = result.length
-    convertMessage({ ...msg, role: 'tool' })
-    pendingSignedCalls.push(...result.splice(previous).map((item): Message => ({ role: 'tool', content: (item as {content?: string}).content ?? '', toolCallId: (item as {tool_call_id?: string}).tool_call_id })))
-  }
+  const pendingResults: typeof result = []
+  const pendingImages: typeof result = []
   const flushSignedCalls = (): void => {
     const first = pendingSignedCalls[0]
     if (!first?.toolCall || !preserveThoughtSignatures) return
-    const calls = pendingSignedCalls.filter(msg => msg.role === 'assistant' && msg.toolCall)
-    const results = pendingSignedCalls.filter(msg => msg.role === 'tool')
     result.push({
       role: 'assistant',
       content: contentToString(first.content ?? null),
       ...buildReasoningField(first.reasoningContent, ensureReasoning),
-      tool_calls: calls.map(msg => ({
+      tool_calls: pendingSignedCalls.map(msg => ({
         id: msg.toolCall!.id,
         type: 'function',
         function: { name: msg.toolCall!.name, arguments: JSON.stringify(msg.toolCall!.args) },
         extra_content: { google: { thought_signature: toolThoughtSignature(msg) ?? SKIP_THOUGHT_SIGNATURE } },
       })),
     } as OpenAI.Chat.ChatCompletionMessageParam)
-    for (const msg of results) {
-      if (msg.role === 'tool') result.push({ role: 'tool', tool_call_id: msg.toolCallId!, content: contentToString(msg.content) })
-      else result.push({ role: 'user', content: (msg as Message).content } as OpenAI.Chat.ChatCompletionMessageParam)
-    }
+    // Image follow-ups are user messages and must not interrupt a batch of tool results.
+    result.push(...pendingResults, ...pendingImages)
+    pendingResults.length = 0
+    pendingImages.length = 0
     pendingSignedCalls.length = 0
   }
   const convertMessage = (msg: Message): void => {
     if (msg.role === 'tool') {
+      const toolResults = pendingSignedCalls.length ? pendingResults : result
+      const images = pendingSignedCalls.length ? pendingImages : result
       const tcId = msg.toolCallId ?? ''
       // Drop orphaned tool results (no matching assistant tool_call)
       if (tcId && !validToolCallIds.has(tcId)) {
@@ -638,7 +636,7 @@ function messagesToOpenAI(
           if (imageToolPayload(rawToolContent)) {
             const browserText = browserSnapshotImageText(parsed)
             // 先正常返回 tool result（不含 base64，太大）
-            result.push({
+            toolResults.push({
               role: 'tool',
               tool_call_id: tcId,
               content: `Image "${parsed.filename ?? 'image'}" (${parsed.mimeType ?? ''}, ${parsed.size ?? 0} bytes) loaded.${imageDimensionsDescription(parsed)}${imageVersionDescription(parsed.fileVersion)}${browserText ? '\n' + browserText : ''}${supportsVision ? '' : '\nImage pixels were not sent: vision is disabled for the selected model.'}`,
@@ -654,13 +652,13 @@ function messagesToOpenAI(
                   { type: 'image_url', image_url: { url: parsed.dataUrl } },
                 ] as OpenAI.Chat.ChatCompletionContentPart[],
               }
-              result.push(injectedMsg)
+              images.push(injectedMsg)
             }
             imageInjected = true
           } else if (parsed?.dataUrlStripped) {
             // dataUrl was stripped before saving to history (too large); just emit a summary
             const payloadOmitted = parsed.hasDataUrl === false
-            result.push({
+            toolResults.push({
               role: 'tool',
               tool_call_id: tcId,
               content: payloadOmitted
@@ -669,7 +667,7 @@ function messagesToOpenAI(
             })
             imageInjected = true
           } else if (typeof parsed?.dataUrl === 'string') {
-            result.push({ role: 'tool', tool_call_id: tcId, content: 'Image pixels were not sent: the native image payload is invalid or exceeds the byte limit.' })
+            toolResults.push({ role: 'tool', tool_call_id: tcId, content: 'Image pixels were not sent: the native image payload is invalid or exceeds the byte limit.' })
             imageInjected = true
 
           }
@@ -680,7 +678,7 @@ function messagesToOpenAI(
       }
 
       if (!imageInjected) {
-        result.push({
+        toolResults.push({
           role: 'tool',
           tool_call_id: tcId,
           content: contentToString(msg.content),
@@ -782,10 +780,6 @@ function messagesToOpenAI(
     }
   }
   for (const msg of messages) {
-    if (preserveThoughtSignatures && msg.role === 'tool' && pendingSignedCalls.length) {
-      emitToolResult(msg)
-      continue
-    }
     convertMessage(msg)
   }
   flushSignedCalls()
@@ -999,7 +993,8 @@ export class OpenAIAdapter implements LLMAdapter {
   private readonly headersOnlyAuth: boolean
   private readonly thoughtSignatureRoute: string | undefined
 
-  constructor(readonly model: string = 'gpt-4o-mini', apiKey?: string, baseURL?: string, supportsVision?: boolean, defaultHeaders?: Record<string, string>) {
+  constructor(readonly model: string = 'gpt-4o-mini', apiKey?: string, baseURL?: string, supportsVision?: boolean, defaultHeaders?: Record<string, string>,
+    private readonly effortCatalog?: ReasoningEffortCatalog) {
     const rawBaseURL = baseURL || process.env.OPENAI_BASE_URL
     const hasCustomHeaders = Boolean(defaultHeaders && Object.keys(defaultHeaders).length > 0)
     const hasTokenAuth = Boolean(defaultHeaders && Object.keys(defaultHeaders).some(k => k.toLowerCase() === 'x-access-token'))
@@ -1084,7 +1079,7 @@ export class OpenAIAdapter implements LLMAdapter {
     }
 
     if (options?.reasoningEffort && /(?:^|[\/_-])(o1|o3|o4|gpt-5|gpt-6)(?:[.\-]|$)|-codex(?:[.\-]|$)/i.test(options?.model ?? this.model)) {
-      params.reasoning_effort = options.reasoningEffort
+      params.reasoning_effort = resolveWireReasoningEffort(options.reasoningEffort, this.effortCatalog) ?? options.reasoningEffort
     }
 
     // ── DeepSeek JSON Mode（OpenAI 也兼容此协议） ──────────────────────────
@@ -1198,7 +1193,7 @@ export class OpenAIAdapter implements LLMAdapter {
     }
 
     if (options?.reasoningEffort && /(?:^|[\/_-])(o1|o3|o4|gpt-5|gpt-6)(?:[.\-]|$)|-codex(?:[.\-]|$)/i.test(options?.model ?? this.model)) {
-      params.reasoning_effort = options.reasoningEffort
+      params.reasoning_effort = resolveWireReasoningEffort(options.reasoningEffort, this.effortCatalog) ?? options.reasoningEffort
     }
 
     // stream_options.include_usage：DeepSeek/OpenAI 官方端点及大多数兼容网关支持，

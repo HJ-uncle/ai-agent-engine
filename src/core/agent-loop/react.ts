@@ -1,3 +1,6 @@
+import type { CompactionScheduler } from './compaction-scheduler.js'
+import type { CompressionPreview } from '../agent-context/types.js'
+import { CompactionMetrics } from './compaction-metrics.js'
 import { VisualContext } from './visual-context.js'
 import { VisualJournal } from './visual-receipt.js'
 import { explicit413, imagePrecision, ImageRetry } from './image-retry.js'
@@ -228,6 +231,7 @@ export interface TokenUsage {
 }
 
 export interface ReActOptions {
+  compactionScheduler?: CompactionScheduler
   governanceMode?: GovernanceMode
   /** Server-validated child admissions run before model generation; model arguments cannot create these hooks. */
   delegatedTools?: Array<{
@@ -706,12 +710,12 @@ export class ReActStrategy implements LoopStrategy {
     const vision = resolveCapabilities({ model: ctx.modelName, overrides: ctx.modelCaps ?? ctx.resolvedModel?.capabilities }).vision === true
     const commandPresentation = commandOutputPresentation(call.name, output, outputLimit)
     const presentation = commandPresentation === undefined ? browserOutputPresentation(stripSubagentMeta(output), outputLimit, vision) : undefined
-    const rawTruncated = commandPresentation ?? presentation?.displayOutput ?? truncateToolOutput(stripSubagentMeta(output), outputLimit)
-    const reminder = this.turnCodexGuards.observeResult(call.name, call.args, { success: result.success, output: rawTruncated, error: result.error })
-    const compactedForModel = compactReadFileOutputForModel(call.name, rawTruncated)
-    const truncated = reminder ? `${compactedForModel}${reminder}` : compactedForModel
+    const truncated = commandPresentation ?? presentation?.displayOutput ?? truncateToolOutput(stripSubagentMeta(output), outputLimit)
+    const reminder = this.turnCodexGuards.observeResult(call.name, call.args, { success: result.success, output: truncated, error: result.error })
     const baseModelInputContent = (vision ? presentation?.modelVisionContent : undefined) ?? presentation?.modelInputContent
-    const modelInputContent = baseModelInputContent !== undefined && reminder ? `${baseModelInputContent}${reminder}` : baseModelInputContent
+    const compactedForModel = baseModelInputContent ?? compactReadFileOutputForModel(call.name, truncated)
+    const guardedModelInput = reminder ? `${compactedForModel}${reminder}` : compactedForModel
+    const modelInputContent = baseModelInputContent !== undefined || guardedModelInput !== truncated ? guardedModelInput : undefined
     const outputWasTruncated = truncated.length < output.length
     if (outputWasTruncated) (metadata as Record<string, unknown>).outputTruncated = true
     const nativeImage = imageToolPayload(truncated)
@@ -836,6 +840,7 @@ export class ReActStrategy implements LoopStrategy {
     } }
     const steerSessionId = ctx.sessionId && (ctx.runId ?? ctx.rootRunId) ? ctx.sessionId : undefined
     const steerRunId = steerSessionId ? (ctx.runId ?? ctx.rootRunId)! : undefined
+    const compression = new CompactionMetrics(ctx.logger, ctx.runId ?? ctx.rootRunId)
     try {
       // Arrays here are content blocks. Passing Message[] creates an invalid provider request.
       if (Array.isArray(input) && input.some(part => !part || typeof part !== 'object' || 'role' in part || typeof part.type !== 'string')) {
@@ -854,7 +859,7 @@ export class ReActStrategy implements LoopStrategy {
         }
         registerSteerSession(steerSessionId, steerRunId, inbox, recovered)
       }
-      yield* this.runInternal(input, runCtx, coordinator, inbox)
+      yield* this.runInternal(input, runCtx, coordinator, compression, inbox)
     } catch (error) {
       if (terminal.started) throw error
       const message = error instanceof Error ? error.message : String(error)
@@ -862,6 +867,7 @@ export class ReActStrategy implements LoopStrategy {
         stopReason: ctx.signal?.aborted ? 'cancelled' : 'runtime_error', error: { retryable: false, code: 'RUNTIME_ERROR', message } })
       if (!ctx.signal?.aborted) yield '\n\n[Error: ' + message + ']'
     } finally {
+      compression.finish()
       if (steerSessionId && steerRunId) unregisterSteerSession(steerSessionId, steerRunId)
       const metrics = visual.metrics()
       if (metrics) ctx.logger.debug?.(metrics, 'Task image delivery')
@@ -882,7 +888,7 @@ export class ReActStrategy implements LoopStrategy {
     }
   }
 
-  private async *runInternal(input: string | any[] | null, ctx: VisualRun, coordinator: ExecutionCoordinator, inbox?: SteerJournal): AsyncIterable<string> {
+  private async *runInternal(input: string | any[] | null, ctx: VisualRun, coordinator: ExecutionCoordinator, compression: CompactionMetrics, inbox?: SteerJournal): AsyncIterable<string> {
     if (ctx.executionContinuation && input !== null) throw new Error('EXECUTION_CONTINUATION_REQUIRES_RETAINED_INPUT')
     const unboundedCode = this.options.unboundedCode === true
     // 迭代上限决策顺序（与 agent-context/factory.ts 的 tokenBudget 规则对齐）：
@@ -917,20 +923,26 @@ export class ReActStrategy implements LoopStrategy {
     const planLink = (name: string) => activeStepId && name && !name.startsWith('subagent_') && !isTaskPlanControl(name)
       ? { planStepId: activeStepId } : {}
     let pendingWindowHandoffNotice: string | undefined
+    let candidateSequence = 0
     interface PendingPreCompactTask {
+      candidateId: string
       windowGeneration: number
-      lastMessageId: string | undefined
       controller: AbortController
       cleanupAbort?: () => void
-      promise: Promise<string | undefined>
+      promise: Promise<{ key: string; text: string } | undefined>
     }
     let pendingPreCompact: PendingPreCompactTask | undefined
     const cancelPendingPreCompact = () => {
       if (!pendingPreCompact) return
+      compression.event('discard', { candidateId: pendingPreCompact.candidateId })
       pendingPreCompact.cleanupAbort?.()
       pendingPreCompact.controller.abort()
       pendingPreCompact = undefined
     }
+    const scheduler = this.options.compactionScheduler
+    const sessionMode = process.env.AETHER_SESSION_COMPACTION === '1'
+    const lease = scheduler?.open(ctx, JSON.stringify([this.llm.provider, this.llm.model]), sessionMode && compression.enabled)
+    compression.cleanup = () => { cancelPendingPreCompact(); lease?.release() }
     const { journal: governanceJournal, settle: checkpoint } = coordinator
     const { governor, tracker: toolProgress } = governanceJournal
     let budgetReminder = new TurnBudgetReminder()
@@ -1492,6 +1504,7 @@ export class ReActStrategy implements LoopStrategy {
       }
       const forcedContextRecovery = pendingContextWindowExceeded
       pendingContextWindowExceeded = undefined
+      compression.check(rawTokens)
       const forceCompact = forcedContextRecovery !== undefined
       let forcedCompactionReduced = false
       if ((rawTokens > compressThreshold || forceCompact) && typeof ctx.history.microCompactToolResults === 'function') {
@@ -1521,10 +1534,10 @@ export class ReActStrategy implements LoopStrategy {
           ctx.logger.warn({ err: err?.message }, 'Micro-compact failed, continuing')
         }
       }
-      for (let compressionPass = 0; compressionPass < 4 && (rawTokens > compressThreshold || (forceCompact && compressionPass === 0))
-        && typeof ctx.history.compress === 'function'
-        && (!ctx.requestBudget || ctx.requestBudget.canAfford(rawTokens * 3 + 16_384)); compressionPass++) {
-        ctx.logger.info({ rawTokens, threshold: compressThreshold }, 'Compressing conversation history')
+      const retention = (pass: number) => ({ force: true, keepRecentTokens: Math.floor(Math.min(effectiveBudget * 0.2,
+        Math.max(0, compressThreshold - fixedInputTokens - outputReservation - 8192)) / 2 ** pass) })
+      const summaryInput = async ({ source, coverage, evidence }: CompressionPreview,
+        signal?: AbortSignal, id?: string) => {
         const { buildCompactSummarizeFn } = await import('./compact-prompt.js')
         // 专职模型路由：配置了 LLM_SUMMARIZE_MODEL 时用轻量模型做总结，
         // 否则退回主模型（压缩发生在循环内，失败不可阻断对话）
@@ -1541,63 +1554,61 @@ export class ReActStrategy implements LoopStrategy {
             ctx.logger.warn({ err: err?.message }, 'Summarize model unavailable, falling back to main model')
           }
         }
+        const visible = (await childReview.projectForCompaction(ctx, source)).filter(m => !isReasoningRecoverySegment(m))
+        const contextWindow = Math.min(effectiveBudget, summarizeWindow ?? Infinity)
+        const outputLimit = unboundedCode ? undefined : Math.min(4096, maxOutputTokens ?? 4096)
+        const archiveAvailable = ctx.history.retainsArchive === true
+        const key = coverage && (id || pendingPreCompact || lease) ? createHash('sha256').update(JSON.stringify([
+          coverage, visible, evidence, summarizeLlm.provider, summarizeLlm.model, process.env.LLM_SUMMARIZE_MODEL,
+          contextWindow, outputLimit, archiveAvailable, ctx.resolvedModel?.connectionId,
+        ])).digest('hex') : undefined
+        const summarize = buildCompactSummarizeFn(summarizeLlm, { signal, contextWindow, maxOutputTokens: outputLimit,
+          archiveAvailable, onRequestAttempt: compression.attempts(id ? 'background' : 'foreground', ctx.onRequestAttempt, id),
+          telemetryContext: { rootRunId: ctx.rootRunId, turnId: ctx.turnId ?? ctx.conversationId, sessionId: ctx.sessionId,
+            actor: 'compaction', subagentRunId: ctx.runId, logicalStep: iteration, requestKind: 'compaction' } })
+        return { key, generate: () => summarize(visible, evidence) }
+      }
+      let retriedConflict = false
+      for (let compressionPass = 0; compressionPass < 4 && (rawTokens > compressThreshold || (forceCompact && compressionPass === 0))
+        && typeof ctx.history.compress === 'function'
+        && (!ctx.requestBudget || ctx.requestBudget.canAfford(rawTokens * 3 + 16_384)); compressionPass++) {
+        ctx.logger.info({ rawTokens, threshold: compressThreshold }, 'Compressing conversation history')
         let compaction: CompactionState | undefined
+        const commit = compression.commit('foreground', { compressionPass, forceCompact, rawTokens, effectiveBudget, compressThreshold })
+        let candidateId: string | undefined
         const notifyCompaction = async (state: CompactionState): Promise<void> => {
           try { await ctx.runObserver?.onCompaction?.(state) }
           catch (err) { ctx.logger.warn({ err }, 'Automatic compaction observer failed') }
         }
         try {
-          const summarize = buildCompactSummarizeFn(summarizeLlm, { signal: ctx.signal, onRequestAttempt: ctx.onRequestAttempt,
-            contextWindow: Math.min(effectiveBudget, summarizeWindow ?? Infinity), maxOutputTokens: unboundedCode ? undefined : Math.min(4096, maxOutputTokens ?? 4096),
-            archiveAvailable: ctx.history.retainsArchive === true,
-            telemetryContext: {
-              rootRunId: ctx.rootRunId,
-              turnId: ctx.turnId ?? ctx.conversationId,
-              sessionId: ctx.sessionId,
-              actor: 'compaction',
-              subagentRunId: ctx.runId,
-              logicalStep: iteration,
-              requestKind: 'compaction',
-            } })
           const beforeCompression = rawTokens
-          // Retained exchanges must fit alongside system/tool overhead and the
-          // summary itself. Reduce retention on a second pass if the first
-          // reduction still leaves an inadmissible request.
-          const keepRecentTokens = Math.floor(Math.min(effectiveBudget * 0.2,
-            Math.max(0, compressThreshold - fixedInputTokens - outputReservation - 8192)) / 2 ** compressionPass)
-          let precomputedSummary: string | undefined
-          if (pendingPreCompact) {
-            const task = pendingPreCompact
-            const prefixValid = task.windowGeneration === windowNumber
-              && (!task.lastMessageId || messages.some(m => m.id === task.lastMessageId))
-            if (prefixValid) {
-              pendingPreCompact = undefined
-              try {
-                const candidate = await task.promise
-                if (typeof candidate === 'string' && candidate.trim()) {
-                  precomputedSummary = candidate.trim()
-                }
-              } catch {
-                // Fall back to synchronous summarizeFn below.
-              } finally {
-                task.cleanupAbort?.()
-              }
-            } else {
-              cancelPendingPreCompact()
-            }
-          }
           const stats = await maintainHistory(() => ctx.history.compress!(
-            ctx,
-            async (source, evidence) => {
-              // Storage may decide there is nothing reducible. Publish progress
-              // only when it actually starts the asynchronous summary request.
+            { ...ctx, compressionReceipt: commit.receipt },
+            async (source, evidence, coverage) => {
+              const input = await summaryInput({ source, evidence, coverage }, ctx.signal)
+              const ready = lease?.take(input.key)
+              if (ready) {
+                candidateId = ready.id
+                compression.event('session_hit', { candidateId })
+                return ready.text
+              }
+              const task = pendingPreCompact
+              if (task && input.key && task.windowGeneration === windowNumber) {
+                const candidate = await task.promise
+                if (candidate && candidate.key === input.key && !task.controller.signal.aborted) {
+                  pendingPreCompact = undefined
+                  candidateId = task.candidateId
+                  return candidate.text
+                }
+              }
+              cancelPendingPreCompact()
               compaction ??= { phase: 'running', startedAt: Date.now(), beforeTokens: estimateModelHistoryTokens(messages) }
               await notifyCompaction(compaction)
-              const visibleSource = await childReview.projectForCompaction(ctx, source)
-              return summarize(visibleSource.filter(message => !isReasoningRecoverySegment(message)), evidence)
-            },
-            { keepRecentTokens, force: true, ...(precomputedSummary ? { precomputedSummary } : {}) },
+              return input.generate()
+            }, retention(compressionPass),
           ))
+          lease?.clear()
+          commit.end(stats, candidateId)
           // The history commit has completed; observer errors must never turn
           // durable reduction into a failed reduction or discard its result.
           if (compaction) {
@@ -1614,8 +1625,15 @@ export class ReActStrategy implements LoopStrategy {
           if (rawTokens < beforeCompression) forcedCompactionReduced = true
           if (rawTokens >= beforeCompression) break
         } catch (err: any) {
+          commit.end(undefined, candidateId, err?.code === 'HISTORY_COMPRESSION_CONFLICT')
           if (compaction?.phase === 'running') await notifyCompaction({ ...compaction, phase: 'failed', finishedAt: Date.now(),
             error: typeof err?.message === 'string' ? err.message : 'Automatic compaction failed; original history was preserved' })
+          if (err?.code === 'HISTORY_COMPRESSION_CONFLICT' && !retriedConflict && !ctx.signal?.aborted) {
+            retriedConflict = true
+            cancelPendingPreCompact()
+            compressionPass-- // Re-read the latest snapshot without shrinking the retention budget.
+            continue
+          }
           ctx.logger.error({ err: err?.message, rawTokens }, 'Compression failed; checking the complete request before dispatch')
           break
         }
@@ -2623,43 +2641,72 @@ export class ReActStrategy implements LoopStrategy {
         const preCompactObservedTokens = lastObservedPromptTokens !== undefined
           ? Math.max(rawTokens, lastObservedPromptTokens + outputReservation)
           : rawTokens
-        if (
-          !pendingPreCompact
-          && !finalizationReason
+        if (!compression.enabled) compression.skip('disabled')
+        else if (pendingPreCompact) compression.skip('pending')
+        else if (preCompactObservedTokens <= Math.floor(effectiveBudget * compression.ratio)) compression.skip('below_threshold')
+        else if (
+          !finalizationReason
           && !ctx.signal?.aborted
           && typeof ctx.history.compress === 'function'
           && Number.isFinite(effectiveBudget)
-          && preCompactObservedTokens > Math.floor(effectiveBudget * 0.68)
           && messages.length > 6
         ) {
-          const olderSnapshot = messages.slice(0, -4).filter(message => !isReasoningRecoverySegment(message))
-          if (olderSnapshot.length > 0) {
+          if (sessionMode) {
+            if (!lease || !ctx.history.previewCompression) compression.skip('no_session')
+            else if (compressThreshold < Math.floor(effectiveBudget * (compression.ratio + 0.05)) || preCompactObservedTokens >= compressThreshold) compression.skip('near_limit')
+            else if (ctx.requestBudget && !ctx.requestBudget.canAfford(preCompactObservedTokens * 3 + 16_384)) compression.skip('budget')
+            else {
+              const candidateId = compression.id + ':' + ++candidateSequence
+              const started = performance.now()
+              lease.start(preCompactObservedTokens, effectiveBudget, candidateId, async signal => {
+                const plan = await ctx.history.previewCompression!({ ...ctx, signal }, retention(0))
+                if (!plan.coverage || !plan.source.length || signal.aborted) return
+                const input = await summaryInput(plan, signal, candidateId)
+                return { key: input.key, generate: () => {
+                  compression.event('pre_start', { candidateId, preCompactObservedTokens, effectiveBudget, messages: plan.source.length })
+                  return input.generate()
+                } }
+              }, outcome => {
+                if (['ready', 'failed', 'cancelled'].includes(outcome)) compression.event('pre_finish', {
+                  candidateId, outcome, elapsedMs: performance.now() - started })
+                else compression.skip(outcome)
+              })
+            }
+          } else if (ctx.history.previewCompression) {
             const controller = new AbortController()
             const onParentAbort = () => controller.abort()
             ctx.signal?.addEventListener('abort', onParentAbort, { once: true })
             const cleanupAbort = () => ctx.signal?.removeEventListener('abort', onParentAbort)
-            const { buildCompactSummarizeFn } = await import('./compact-prompt.js')
-            const preSummarize = buildCompactSummarizeFn(this.llm, {
-              signal: controller.signal,
-              onRequestAttempt: ctx.onRequestAttempt,
-              contextWindow: effectiveBudget,
-              maxOutputTokens: unboundedCode ? undefined : Math.min(4096, maxOutputTokens ?? 4096),
-              archiveAvailable: ctx.history.retainsArchive === true,
-            })
+            const candidateId = String(++candidateSequence)
+            const started = performance.now()
             const taskGeneration = windowNumber
-            const promise = preSummarize(olderSnapshot)
-              .then(text => (controller.signal.aborted || taskGeneration !== windowNumber ? undefined : text))
-              .catch(() => undefined)
+            const promise = (async () => {
+              const plan = await ctx.history.previewCompression!({ ...ctx, signal: controller.signal }, retention(0))
+              if (!plan.coverage || !plan.source.length || controller.signal.aborted) return undefined
+              const input = await summaryInput(plan, controller.signal, candidateId)
+              if (!input.key || controller.signal.aborted) return undefined
+              compression.event('pre_start', { candidateId, preCompactObservedTokens, effectiveBudget, messages: plan.source.length })
+              const text = (await input.generate()).trim()
+              const stale = controller.signal.aborted || taskGeneration !== windowNumber
+              compression.event('pre_finish', { candidateId, elapsedMs: performance.now() - started,
+                outcome: stale ? 'cancelled' : text ? 'ready' : 'empty' })
+              return stale || !text ? undefined : { key: input.key, text }
+            })()
+              .catch(() => {
+                compression.event('pre_finish', { candidateId, elapsedMs: performance.now() - started,
+                  outcome: controller.signal.aborted ? 'cancelled' : 'failed' })
+                return undefined
+              })
               .finally(() => cleanupAbort())
             pendingPreCompact = {
+              candidateId,
               windowGeneration: taskGeneration,
-              lastMessageId: olderSnapshot.at(-1)?.id,
               controller,
               cleanupAbort,
               promise,
             }
           }
-        }
+        } else compression.skip('ineligible')
         if (response.content?.trim() && (this.options.governanceMode ?? configuredGovernanceMode()) !== 'observe') {
           coordinator.report()
           if (holdReport) response.content = ''
@@ -2896,6 +2943,7 @@ export class ReActStrategy implements LoopStrategy {
         && !(typeof maxTotalDurationMs === 'number' && Number.isFinite(maxTotalDurationMs) && maxTotalDurationMs > 0 && Date.now() - runStartedAt >= maxTotalDurationMs)
       if (canAutoContinueWindow) {
         cancelPendingPreCompact()
+        lease?.clear()
         windowNumber++
         const handoffContent = ((deferDependencyText ? deferredTextPrefix : '') + (response.content || '')).trim()
         await appendRunHistory({

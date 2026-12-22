@@ -125,6 +125,7 @@ function gatewayImportedCapabilityPatch(input: ModelGatewayInput['models'][numbe
   if (input.defaultTemperature !== undefined) patch.defaultTemperature = input.defaultTemperature
   if (input.defaultReasoningEffort !== undefined) patch.defaultReasoningEffort = input.defaultReasoningEffort
   if (input.supportedReasoningEfforts !== undefined) patch.supportedReasoningEfforts = input.supportedReasoningEfforts
+  if (input.ultraReasoningEffort !== undefined) patch.ultraReasoningEffort = input.ultraReasoningEffort
   if (input.extraParams !== undefined) patch.extraParams = input.extraParams
   return Object.keys(patch).length > 0 ? patch : undefined
 }

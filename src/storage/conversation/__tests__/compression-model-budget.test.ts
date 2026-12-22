@@ -38,6 +38,41 @@ afterEach(() => {
 describe.each(['sqlite', 'jsonl'] as const)('%s model-input compaction', backend => {
   const create = () => backend === 'sqlite' ? new SQLiteConversationHistory() : new JSONLConversationHistory()
 
+  it('replans on append and replaces only the freshly summarized prefix', async () => {
+    const history = create()
+    const options = { keepRecentTokens: 100_000, force: true }
+    for (let i = 0; i < 8; i++) await history.append({ id: 'row-' + i, role: 'user', content: 'value-' + i }, ctx)
+    const before = await history.previewCompression(ctx, options)
+    expect(before.source).toHaveLength(4)
+    await history.append({ id: 'tail', role: 'user', content: 'new' }, ctx)
+    const all = await history.getFullHistory(ctx)
+    const after = await history.previewCompression(ctx, options)
+    expect(after.coverage).not.toBe(before.coverage)
+    expect(after.source).toHaveLength(5)
+    await history.compress(ctx, async (source, _, coverage) => {
+      expect(coverage).toBe(after.coverage)
+      expect(source.map(m => m.id)).toEqual(all.slice(0, 5).map(m => m.id))
+      return 'fresh'
+    }, options)
+    expect((await history.getFullHistory(ctx)).slice(1).map(m => m.id)).toEqual(all.slice(5).map(m => m.id))
+  })
+
+  it('distinguishes no-op, actual coverage and the PR1 mismatched candidate fixture', async () => {
+    const history = create()
+    const compressionReceipt: { covered?: number } = {}
+    const scope = { ...ctx, compressionReceipt }
+    await history.compress(scope, async () => 'unused', 6)
+    expect(compressionReceipt.covered).toBe(0)
+    for (let i = 1; i <= 24; i++) await history.append({ role: i % 2 ? 'user' : 'assistant', content: 'fixture-' + i }, ctx)
+    const oldOptions = { keepRecentTokens: 0, precomputedSummary: 'covers 1-16 only' }
+    const preview = await history.previewCompression(scope, oldOptions)
+    const summarize = vi.fn(async () => 'live')
+    await history.compress(scope, summarize, oldOptions)
+    expect(preview.coverage).toBeTruthy()
+    expect(summarize).toHaveBeenCalledWith(preview.source, 'evidence' in preview ? preview.evidence : undefined, preview.coverage)
+    expect(compressionReceipt.covered).toBeGreaterThan(16)
+  })
+
   it('keeps bounded comparison anchors in the prompt and metadata across failure, reload and precomputed compaction', async () => {
     vi.stubEnv('AETHER_IMAGE_CONTEXT_POLICY', undefined)
     const history = create()
@@ -63,7 +98,11 @@ describe.each(['sqlite', 'jsonl'] as const)('%s model-input compaction', backend
     expect(summary.content).toContain('messageId=img-9 part=1 page=10')
     if (backend === 'jsonl') expect(JSON.parse(String(summary.content).split('AETHER_ARCHIVED_SUMMARY_V1\n')[1]).digest).toBe('Comparison requested.')
     expect(JSON.stringify([summary.content, summary.metadata?.visualEvidence])).not.toMatch(/private|secret|base64|cGl4ZWxz/)
-    await history.compress(ctx, async () => { throw new Error('unexpected') }, { keepRecentTokens: 0, precomputedSummary: 'Cached' })
+    const plan = await history.previewCompression(ctx, { keepRecentTokens: 0 })
+    await history.compress(ctx, async (_, __, coverage) => {
+      expect(coverage).toBe(plan.coverage)
+      return 'Cached'
+    }, { keepRecentTokens: 0 })
     const [again] = await create().getFullHistory(ctx)
     expect(again.metadata?.visualEvidence).toEqual(summary.metadata?.visualEvidence)
     expect(String(again.content).match(/Visual refs v1/g)).toHaveLength(1)
