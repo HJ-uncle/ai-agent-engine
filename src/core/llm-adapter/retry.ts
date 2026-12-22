@@ -15,7 +15,7 @@ function azureChunkKind(value: { message?: unknown; error?: { message?: unknown 
     const code = /\bazureai_error_chunk\s+code:\s*([\w.-]+)/i.exec(message)?.[1]?.toLowerCase()
     if (!code) continue
     if (code === 'capacity_exceeded' || code === 'no_capacity') return 'capacity'
-    return /^(?:server_error|internal_error|internal_server_error|service_unavailable|timeout|timeout_error|rate_limit_exceeded|upstream_stream_error|model_overloaded)$/.test(code) ? 'transient' : 'terminal'
+    return /^(?:server_error|internal_error|internal_server_error|service_unavailable|timeout|timeout_error|rate_limit_exceeded|upstream_error|upstream_stream_error|model_overloaded)$/.test(code) ? 'transient' : 'terminal'
   }
 }
 
@@ -29,7 +29,7 @@ export function isRetryable(error: unknown): boolean {
   if (error instanceof AnthropicConnectionError || error instanceof OpenAIConnectionError) return true
   const status = value.status ?? value.statusCode ?? value.httpStatus
   if (status !== undefined) return status === 408 || status === 429 || status >= 500 && status <= 599
-  return kind !== undefined || value.retryable === true || /^(ECONNRESET|ECONNREFUSED|ETIMEDOUT|EPIPE|UND_ERR_SOCKET|ERR_STREAM_PREMATURE_CLOSE)$/.test(value.code ?? '') || /timeout|network|fetch failed|socket hang up|other side closed|terminated|rate limit|overload|upstream[_ ]stream[_ ]error|error decoding response body/i.test(value.message ?? '')
+  return kind !== undefined || value.retryable === true || /^(ECONNRESET|ECONNREFUSED|ETIMEDOUT|EPIPE|UND_ERR_SOCKET|ERR_STREAM_PREMATURE_CLOSE)$/.test(value.code ?? '') || /timeout|network|fetch failed|socket hang up|other side closed|terminated|rate limit|overload|upstream[_ ](?:stream[_ ])?error|upstream request failed|error decoding response body/i.test(value.message ?? '')
 }
 
 /**

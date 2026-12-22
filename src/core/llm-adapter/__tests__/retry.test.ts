@@ -6,6 +6,8 @@ describe('isRetryable', () => {
     expect(isRetryable(Object.assign(new Error('socket closed'), { code: 'UND_ERR_SOCKET' }))).toBe(true)
     expect(isRetryable(Object.assign(new Error('premature close'), { code: 'ERR_STREAM_PREMATURE_CLOSE' }))).toBe(true)
     expect(isRetryable(new Error('TypeError: terminated: other side closed'))).toBe(true)
+    expect(isRetryable(new Error('Responses gateway failed (upstream_error): Upstream request failed'))).toBe(true)
+    expect(isRetryable(Object.assign(new Error('Upstream request failed'), { status: 400 }))).toBe(false)
   })
 })
 

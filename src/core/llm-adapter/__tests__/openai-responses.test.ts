@@ -416,7 +416,7 @@ describe('OpenAI Responses wire fidelity', () => {
     vi.stubGlobal('fetch', retryBeforeOutputFetch)
     const retrying = new RetryingAdapter(
       new OpenAIResponsesAdapter('fixture-model', 'fixture-key', 'https://fixture.invalid/tenant/v1'),
-      { maxRetries: 1, baseDelayMs: 1, maxDelayMs: 1 },
+      { maxRetries: 1, baseDelayMs: 1, maxDelayMs: 1, connectionBaseDelayMs: 1, connectionMaxDelayMs: 1 },
     )
     const recovered: LLMStreamChunk[] = []
     for await (const chunk of retrying.stream([{ role: 'user', content: '测试' }], { model: 'fixture-model' })) {
@@ -465,6 +465,56 @@ describe('OpenAI Responses wire fidelity', () => {
     }).rejects.toThrow('upstream stream error: error decoding response body')
     expect(fallbackAfterOutputFetch).toHaveBeenCalledTimes(1)
     expect(deliveredBeforeFail.map(chunk => chunk.content ?? '').join('')).toBe('主模型已输出')
+  })
+
+  it('marks upstream_error as retryable and retries only before delivering output', async () => {
+    const upstreamErrorFrame: Frame = {
+      type: 'error',
+      error: {
+        code: 'upstream_error',
+        message: 'Upstream request failed',
+      },
+    }
+
+    let caught: unknown
+    try {
+      await consume([upstreamErrorFrame])
+    } catch (err) {
+      caught = err
+    }
+    expect(caught).toMatchObject({
+      providerErrorCode: 'upstream_error',
+      retryable: true,
+      message: 'Responses gateway failed (upstream_error): Upstream request failed',
+    })
+    expect(isRetryable(caught)).toBe(true)
+
+    const retryBeforeOutputFetch = vi.fn()
+      .mockResolvedValueOnce(wire([upstreamErrorFrame]))
+      .mockResolvedValueOnce(wire([{ type: 'response.output_text.delta', delta: '上游恢复' }, completed()]))
+    vi.stubGlobal('fetch', retryBeforeOutputFetch)
+    const retrying = new RetryingAdapter(
+      new OpenAIResponsesAdapter('fixture-model', 'fixture-key', 'https://fixture.invalid/tenant/v1'),
+      { maxRetries: 1, baseDelayMs: 1, maxDelayMs: 1 },
+    )
+    const recovered: LLMStreamChunk[] = []
+    for await (const chunk of retrying.stream([{ role: 'user', content: '测试' }], { model: 'fixture-model' })) {
+      recovered.push(chunk)
+    }
+    expect(retryBeforeOutputFetch).toHaveBeenCalledTimes(2)
+    expect(recovered.map(chunk => chunk.content ?? '').join('')).toBe('上游恢复')
+
+    const retryAfterOutputFetch = vi.fn()
+      .mockResolvedValueOnce(wire([{ type: 'response.output_text.delta', delta: '已输出片段' }, upstreamErrorFrame]))
+    vi.stubGlobal('fetch', retryAfterOutputFetch)
+    const partialChunks: LLMStreamChunk[] = []
+    await expect(async () => {
+      for await (const chunk of retrying.stream([{ role: 'user', content: '测试' }], { model: 'fixture-model' })) {
+        partialChunks.push(chunk)
+      }
+    }).rejects.toThrow('Responses gateway failed (upstream_error): Upstream request failed')
+    expect(retryAfterOutputFetch).toHaveBeenCalledTimes(1)
+    expect(partialChunks.map(chunk => chunk.content ?? '').join('')).toBe('已输出片段')
   })
 
   it('captures and replays plaintext reasoning_text items without encrypted_content', async () => {

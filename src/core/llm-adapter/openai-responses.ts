@@ -323,6 +323,7 @@ function sanitizeGatewayErrorDetail(value: unknown, apiKey: string | undefined, 
 }
 
 const RETRYABLE_RESPONSES_GATEWAY_CODES = new Set([
+  'upstream_error',
   'upstream_stream_error',
   'server_error',
   'internal_error',
@@ -382,7 +383,7 @@ function buildResponsesGatewayError(errorLike: unknown, fallback: string, apiKey
         : fallback
   const retryable = Boolean(
     (code && RETRYABLE_RESPONSES_GATEWAY_CODES.has(code.toLowerCase()))
-    || (message && /upstream[_ ]stream[_ ]error|error decoding response body/i.test(message)),
+    || (message && /upstream[_ ](?:stream[_ ])?error|upstream request failed|error decoding response body/i.test(message)),
   )
   return Object.assign(
     new Error(text),
