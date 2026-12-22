@@ -17,6 +17,7 @@ import { withHistoryLock, invalidateSessionHistory, withSessionHistoryMutation, 
 import type { Message } from '../../../core/agent-context/types.js'
 import { commandJobs } from '../../../core/command-jobs/index.js'
 import { mediaJobs } from '../../../core/media-jobs/index.js'
+import { mcpSessionPool } from '../../../tools/mcp/session-pool.js'
 import { hasUnfinishedRun, publicDisplayPage } from '../initial-display.js'
 import { activeStreams } from '../../../core/stream-pipeline/stream-bus.js'
 import { publicSessionHistoryMessages } from '../history-projection.js'
@@ -436,6 +437,7 @@ export async function conversationRoutes(fastify: FastifyInstance) {
 
     await mutateHistory(tenantId, sessionId, 'Session deleted by user',
       () => history.getFullHistory({ tenantId, sessionId }), async () => {
+        await mcpSessionPool.disconnectSession(tenantId, sessionId)
         await removeChildRuns(tenantId, sessionId)
         await history.clear({ tenantId, sessionId })
         await rootRunStore.deleteTurns(tenantId, sessionId)

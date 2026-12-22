@@ -246,6 +246,24 @@ export class StreamBus {
   endOrdered(): Promise<void> { return this.orderedTerminal() }
   errorOrdered(error: unknown): Promise<void> { return this.orderedTerminal(error) }
 
+  /**
+   * Best-effort live delivery for transient streaming frames (e.g. commandOutputDelta).
+   * Bypasses durable SQLite publication barriers and replay buffers so high-frequency
+   * output never stalls turns or consumes maxReplayEvents, while keeping live projection bounded.
+   */
+  publishTransient(chunk: string): boolean {
+    if (this.finished || this.publicationClosing || this.publicationRecovery) return false
+    if (Buffer.byteLength(chunk, 'utf8') > Math.min(this.maxSubscriberBytes, 64 * 1024)) return false
+    try {
+      const envelope = decodeStreamChunk(chunk)
+      if (envelope) this.projection.apply(envelope)
+      this.notifyObservers('data', { id: '', chunk })
+      return true
+    } catch {
+      return false
+    }
+  }
+
   private append(chunk: string): SseEventPayload {
     const envelope = decodeStreamChunk(chunk)
     if (envelope) this.projection.apply(envelope)

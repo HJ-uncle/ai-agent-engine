@@ -1,5 +1,62 @@
 import type { AgentContext, Tool, ToolResult } from '../core/agent-context/index.js'
-import { getSecurityMode } from './policy-engine.js'
+import { getSecurityMode, type SecurityMode } from './policy-engine.js'
+
+export interface OsSandboxCapabilities {
+  platform: NodeJS.Platform
+  mechanism: 'windows-restricted-token-low-il-job' | 'none'
+  /** Windows Low IL (S-1-16-4096) + MIC NO_WRITE_UP genuinely blocks writes to Medium/High IL paths and registry. */
+  readOnlyFsEnforced: boolean
+  /** Restricted Token (DISABLE_MAX_PRIVILEGE | LUA_TOKEN) + Job Object (KILL_ON_JOB_CLOSE, ACTIVE_PROCESS_LIMIT, UILIMIT_ALL). */
+  processAndUiIsolated: boolean
+  /** Workspace ACLs are never mutated; selective workspace-write FS enforcement is intentionally false. */
+  workspaceWriteFsEnforced: boolean
+  /** OS sandbox does not enforce network namespace or firewall isolation. */
+  networkIsolated: boolean
+  integrityLevel?: 'low'
+  integritySid?: string
+}
+
+export type CommandSandboxPolicyMode =
+  | 'require-readonly-for-auto-allow'
+  | 'optional-readonly'
+  | 'none'
+
+export interface SecurityModeSandboxPolicy {
+  commandSandbox: CommandSandboxPolicyMode
+}
+
+export const SECURITY_MODE_SANDBOX_POLICY: Readonly<Record<SecurityMode, SecurityModeSandboxPolicy>> = {
+  safe: { commandSandbox: 'require-readonly-for-auto-allow' },
+  standard: { commandSandbox: 'optional-readonly' },
+  'full-access': { commandSandbox: 'none' },
+}
+
+export function getCommandSandboxPolicy(mode: SecurityMode): CommandSandboxPolicyMode {
+  return SECURITY_MODE_SANDBOX_POLICY[mode].commandSandbox
+}
+
+export function getOsSandboxCapabilities(platform: NodeJS.Platform = process.platform): OsSandboxCapabilities {
+  if (platform === 'win32') {
+    return {
+      platform,
+      mechanism: 'windows-restricted-token-low-il-job',
+      readOnlyFsEnforced: true,
+      processAndUiIsolated: true,
+      workspaceWriteFsEnforced: false,
+      networkIsolated: false,
+      integrityLevel: 'low',
+      integritySid: 'S-1-16-4096',
+    }
+  }
+  return {
+    platform,
+    mechanism: 'none',
+    readOnlyFsEnforced: false,
+    processAndUiIsolated: false,
+    workspaceWriteFsEnforced: false,
+    networkIsolated: false,
+  }
+}
 
 /** Trust attaches to implementations, not model-supplied or extension-supplied names. */
 const trustedModes = new WeakMap<Tool, 'readonly' | 'subagent' | 'serial'>()
@@ -24,8 +81,18 @@ export function toolExecutionMode(tool: Tool): 'readonly' | 'subagent' | 'serial
 
 export function extensionPolicy(ctx: Pick<AgentContext, 'tenantId' | 'sessionId'>): ToolResult | undefined {
   if (getSecurityMode(ctx.tenantId, ctx.sessionId) !== 'safe') return undefined
-  return { success: false, output: '安全模式无法约束此扩展的文件、命令或网络副作用，因此当前不可执行。',
-    metadata: { blocked: true, policy: 'uncontained_extension', securityMode: 'safe' } }
+  const osSandboxCapabilities = getOsSandboxCapabilities()
+  return {
+    success: false,
+    output: '安全模式当前 OS 沙箱仅强制只读文件系统与进程/UI 隔离（不隔离网络或选择性工作区写入），无法约束此扩展的副作用，因此当前不可执行。',
+    metadata: {
+      blocked: true,
+      policy: 'uncontained_extension',
+      securityMode: 'safe',
+      commandSandbox: SECURITY_MODE_SANDBOX_POLICY.safe.commandSandbox,
+      osSandboxCapabilities,
+    },
+  }
 }
 
 export async function preflightTool(tool: Tool, args: unknown, ctx: AgentContext): Promise<ToolResult | undefined> {

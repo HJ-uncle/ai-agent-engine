@@ -44,6 +44,8 @@ export async function ensurePublicationOwner(tx: Transaction, scope: Publication
 }
 
 const identityFields = ['tenantId', 'runId', 'rootSessionId', 'parentSessionId', 'parentConversationId', 'parentMessageId', 'parentToolCallId', 'childSessionId', 'modelId', 'createdAt', 'agentId', 'agentName', 'planStepId'] as const
+// modelId is updated at runtime by usage.updated when the resolved model reports start; keep it in published identity rows but exclude it from immutable identity checks.
+const immutableIdentityFields = ['tenantId', 'runId', 'rootSessionId', 'parentSessionId', 'parentConversationId', 'parentMessageId', 'parentToolCallId', 'childSessionId', 'createdAt'] as const
 const identitySelect = (record: string, header: string) => identityFields.map(key => `coalesce(json_extract(${header},'$.${key}'),json_extract(${record},'$.${key}')) AS ${key}`).join(',')
 const metricSelect = (source: string) => `json_extract(${source},'$.usage.totalTokens') AS tokens,json_extract(${source},'$.usage.inputTokens') AS input_tokens,json_extract(${source},'$.usage.outputTokens') AS output_tokens,json_extract(${source},'$.usage.unknown') AS unknown,json_extract(${source},'$.finishedAt') AS finished_at`
 async function exactEvidence(q: RecoveryQuery, scope: PublicationScope, runId: string, atSeq: number) {
@@ -78,7 +80,7 @@ export async function admitPublishedChild(tx: Transaction, scope: PublicationSco
   const previous = (await tx.execute({ sql: 'SELECT * FROM parent_published_child_versions WHERE tenant_id=? AND parent_session_id=? AND stream_id=? AND run_id=? AND valid_to IS NULL', args: [...ownerArgs(scope), runId] })).rows[0]
   if (previous) {
     const old = JSON.parse(String(previous.identity)) as PublishedChildIdentity
-    for (const key of ['tenantId','runId','rootSessionId','parentSessionId','parentConversationId','parentMessageId','parentToolCallId','childSessionId','createdAt'] as const)
+    for (const key of immutableIdentityFields)
       if (old[key] !== evidence.identity[key]) requireChildRecovery('identity_changed')
   }
   if (previous && Number(previous.at_seq) > atSeq) requireChildRecovery('child_sequence_regression')

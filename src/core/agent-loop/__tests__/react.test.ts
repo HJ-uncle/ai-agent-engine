@@ -1186,7 +1186,7 @@ describe('ReAct tiered budget reminders and duration/failure soft-landing', () =
 // Opt in to a longer deterministic replay without slowing down the default suite.
 describe('compaction baseline', () => {
   it.each([true, false])('runs tool turns with pre-generation enabled=%s', async enabled => {
-    vi.stubEnv('AETHER_PRECOMPACT_ENABLED', enabled ? '1' : undefined)
+    vi.stubEnv('AETHER_PRECOMPACT_ENABLED', enabled ? '1' : '0')
     try {
       vi.stubEnv('AETHER_PRECOMPACT_RATIO', '0.68')
       vi.stubEnv('AETHER_SESSION_COMPACTION', '0')

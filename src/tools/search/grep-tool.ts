@@ -128,19 +128,88 @@ interface GrepRunResult {
 /** Keep the fallback search cooperative when ripgrep is unavailable. */
 const yieldToEventLoop = (): Promise<void> => new Promise(resolve => setImmediate(resolve))
 
-async function hasRipgrep(): Promise<boolean> {
-  try {
-    await execFileAsync('rg', ['--version'], { timeout: 3000 })
-    return true
-  } catch {
-    return false
-  }
+let cachedRgKey: string | undefined
+let cachedRgBinary: string | null | undefined
+
+export function resetRipgrepCache(): void {
+  cachedRgKey = undefined
+  cachedRgBinary = undefined
 }
 
-function grepWithRipgrep(args: string[], maxResults: number, signal?: AbortSignal, timeoutMs?: number): Promise<GrepRunResult> {
+function buildRipgrepEnv(): NodeJS.ProcessEnv {
+  const env: NodeJS.ProcessEnv = { ...process.env }
+  delete env.RIPGREP_CONFIG_PATH
+  if (process.platform === 'win32') {
+    env.NoDefaultCurrentDirectoryInExePath = '1'
+  }
+  return env
+}
+
+function isStrictAbsolutePath(candidate: string): boolean {
+  if (!candidate || /[\0-\x1f]/.test(candidate)) return false
+  if (!path.isAbsolute(candidate)) return false
+  if (process.platform === 'win32') {
+    return /^[a-zA-Z]:[\\/]/.test(candidate) || /^[\\/]{2}[^\\/]+[\\/][^\\/]+/.test(candidate)
+  }
+  return true
+}
+
+function getPathEnvValue(): string {
+  const key = Object.keys(process.env).find((k) => k.toUpperCase() === 'PATH') ?? 'PATH'
+  return process.env[key] ?? ''
+}
+
+export async function resolveRipgrepBinary(): Promise<string | null> {
+  const overrideRaw = (process.env.AETHER_RG_PATH ?? '').trim()
+  const cacheKey = `${overrideRaw}\0${getPathEnvValue()}`
+  if (cachedRgKey === cacheKey && cachedRgBinary !== undefined) {
+    return cachedRgBinary
+  }
+
+  const env = buildRipgrepEnv()
+  let resolved: string | null = null
+
+  if (overrideRaw && isStrictAbsolutePath(overrideRaw)) {
+    try {
+      const stat = await fsPromises.lstat(overrideRaw)
+      if (stat.isFile() && !stat.isSymbolicLink()) {
+        await execFileAsync(overrideRaw, ['--version'], { timeout: 3000, windowsHide: true, env })
+        resolved = overrideRaw
+      }
+    } catch {
+      // Invalid or non-runnable AETHER_RG_PATH falls through safely to PATH lookup.
+    }
+  }
+
+  if (!resolved) {
+    try {
+      await execFileAsync('rg', ['--version'], { timeout: 3000, windowsHide: true, env })
+      resolved = 'rg'
+    } catch {
+      resolved = null
+    }
+  }
+
+  cachedRgKey = cacheKey
+  cachedRgBinary = resolved
+  return resolved
+}
+
+function grepWithRipgrep(
+  rgBinary: string,
+  args: string[],
+  maxResults: number,
+  options?: { cwd?: string; signal?: AbortSignal; timeoutMs?: number },
+): Promise<GrepRunResult> {
+  const { cwd, signal, timeoutMs } = options ?? {}
   return new Promise((resolve, reject) => {
     if (signal?.aborted) { reject(signal.reason ?? new Error('Search cancelled')); return }
-    const child = spawn('rg', args, { windowsHide: true })
+    const child = spawn(rgBinary, args, {
+      cwd,
+      env: buildRipgrepEnv(),
+      windowsHide: true,
+      stdio: ['ignore', 'pipe', 'pipe'],
+    })
     const reader = createInterface({ input: child.stdout, crlfDelay: Infinity })
     const lines: string[] = []
     let stderr = ''
@@ -371,19 +440,33 @@ export const grepTool: Tool = {
     try {
       assertSearchAvailable(ctx.signal)
       const basePath = workspaceManager.resolveReadPath(ctx, searchPath)
-      const rgAvailable = await hasRipgrep()
+      const rgBinary = await resolveRipgrepBinary()
 
       const effectiveTimeoutMs = timeoutMs === undefined ? DEFAULT_GREP_TIMEOUT_MS : timeoutMs > 0 ? timeoutMs : undefined
-      if (rgAvailable) {
+      if (rgBinary) {
         // 使用 ripgrep
         const fetchCount = offset + maxResults + 1
         backend = 'ripgrep'
-        const args = ['--line-number', '--no-heading', '--color=never', '--sort=path', '--max-count', String(fetchCount)]
+        const baseStat = await fsPromises.stat(basePath).catch(() => null)
+        const isDir = Boolean(baseStat?.isDirectory())
+        const args = ['--no-config', '--line-number', '--no-heading', '--color=never', '--sort=path', '--max-count', String(fetchCount)]
         if (!caseSensitive) args.push('--ignore-case')
+        // Positive filePattern must precede negative SKIPPED_DIRS globs so skipped directories remain excluded.
         if (filePattern) args.push('--glob', filePattern)
-        args.push('--', pattern, basePath)
+        if (isDir) {
+          for (const dir of SKIPPED_DIRS) {
+            args.push('--glob', `!${dir}`, '--glob', `!${dir}/**`, '--glob', `!**/${dir}/**`)
+          }
+          args.push('--', pattern, '.')
+        } else {
+          args.push('--', pattern, basePath)
+        }
 
-        const { lines, timedOut } = await grepWithRipgrep(args, fetchCount, ctx.signal, effectiveTimeoutMs)
+        const { lines, timedOut } = await grepWithRipgrep(rgBinary, args, fetchCount, {
+          cwd: isDir ? basePath : undefined,
+          signal: ctx.signal,
+          timeoutMs: effectiveTimeoutMs,
+        })
         return searchPage(lines, pattern, backend, offset, maxResults, timedOut, effectiveTimeoutMs)
       }
 

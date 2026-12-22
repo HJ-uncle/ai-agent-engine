@@ -299,4 +299,18 @@ describe('authoritative child usage and exact published prefix P1',()=>{
     expect(sql.filter(statement=>statement.includes('subagent_usage_parent_state')||statement.includes('subagent_usage_contributions'))).toEqual([])
     expect(await sa.captureChildUsage(scope.tenantId,scope.parentSessionId)).toEqual(fence)
   })
+  it('allows runtime modelId resolution across published child versions while keeping immutable identity checks strict',async()=>{
+    const created=(await sa.createRunDelta(input('resolved-model',scope.parentTurnId,{modelId:'fb54ee5a-7add-419a-a66c-5ff466e3ebb8'}))).header
+    await admit(1,'resolved-model',created.lastSeq)
+    const before=await capture()
+    expect((await tx(a,'read',q=>lookupPublishedChild(q,before,'resolved-model')))?.identity.modelId).toBe('fb54ee5a-7add-419a-a66c-5ff466e3ebb8')
+
+    await sa.appendHeader(scope.tenantId,'resolved-model','usage.updated',{modelId:'gemini-4-neon'})
+    const finished=(await sa.appendHeader(scope.tenantId,'resolved-model','finished',{status:'succeeded',finishedAt:500}))!.header
+    await admit(2,'resolved-model',finished.lastSeq)
+
+    const after=await capture()
+    const latest=await tx(a,'read',q=>lookupPublishedChild(q,after,'resolved-model'))
+    expect(latest).toMatchObject({atSeq:finished.lastSeq,identity:{runId:'resolved-model',modelId:'gemini-4-neon'}})
+  })
 })

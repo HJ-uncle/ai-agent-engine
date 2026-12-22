@@ -1,6 +1,6 @@
 /** Fixed operational labels only; paths, queries and tool output are never stage names. */
 export const SHUTDOWN_STAGES = [
-  'engine.shutdown', 'engine.consolidator.stop', 'engine.skills.stop',
+  'engine.shutdown', 'engine.consolidator.stop', 'engine.mcp.stop', 'engine.skills.stop',
   'http.server.close', 'http.owned.stop', 'http.cron.stop', 'http.executions.stop',
   'http.terminals.stop', 'http.commands.stop', 'http.media.stop', 'http.onClose', 'sqlite.knowledge.close',
   'maintenance.audit.stop', 'maintenance.history.stop', 'sqlite.memory.close', 'sqlite.main.close',

@@ -28,8 +28,10 @@ if (typeof (Promise as any).withResolvers === 'undefined') {
 // -------------------------------------------
 
 import { buildServer } from './api/http/index.js'
+import { startLocalRpcServerFromEnv } from './api/rpc/index.js'
 import { logger, observeShutdownStage } from './observability/index.js'
 import { skillsRegistry } from './skills/index.js'
+import { mcpSessionPool } from './tools/mcp/session-pool.js'
 import { initDb, closeDb, getDb } from './storage/sqlite/db.js'
 import { initMemoryDb, closeMemoryDb, MEMORY_SCHEMA, MemoryConsolidator } from './storage/memory/index.js'
 import { systemConfigStore, isTrustedStartupSetting } from './storage/sqlite/system-config.js'
@@ -149,10 +151,23 @@ async function main() {
     }
     console.log()
 
+    const localRpcServer = await startLocalRpcServerFromEnv(server, { logger })
+    if (localRpcServer) {
+      logger.info({ pipePath: localRpcServer.pipePath, instanceId: localRpcServer.instanceId }, 'Local JSON-RPC control server started')
+    }
+
     // 优雅关闭：停止文件监听
     let shutdownPromise: Promise<void> | undefined
     const shutdown = (): Promise<void> => shutdownPromise ??= observeShutdownStage(logger, 'engine.shutdown', async () => {
+      if (localRpcServer) {
+        try {
+          await localRpcServer.close()
+        } catch (err) {
+          logger.warn({ err }, 'Failed to close local JSON-RPC server cleanly')
+        }
+      }
       await observeShutdownStage(logger, 'engine.consolidator.stop', () => consolidator?.stopDaemon())
+      await observeShutdownStage(logger, 'engine.mcp.stop', () => mcpSessionPool.disconnectAll())
       await observeShutdownStage(logger, 'engine.skills.stop', () => skillsRegistry.stop())
       await observeShutdownStage(logger, 'http.server.close', () => server.close())
       await observeShutdownStage(logger, 'maintenance.audit.stop', () => auditMaintenance.stop())

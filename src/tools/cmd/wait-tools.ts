@@ -70,7 +70,29 @@ export const waitCommandTool: Tool = {
       return failure(ctx, `Expected jobId, optional nonnegative integer cursor/cursorOffset and waitMs from 0 to ${MAX_WAIT_MS}.`, 'COMMAND_INVALID_ARGUMENTS')
     }
     const args = rawArgs as JobRequest & { waitMs?: number }
-    const failures = await waitTogether([args], args.waitMs ?? DEFAULT_WAIT_MS, ctx)
+    const waitMs = args.waitMs ?? DEFAULT_WAIT_MS
+    let unsubscribeOutput: (() => void) | undefined
+    if (waitMs > 0 && ctx.emitCommandOutputDelta) {
+      const emit = ctx.emitCommandOutputDelta
+      try {
+        unsubscribeOutput = commandJobs.subscribeOutput(
+          args.jobId,
+          event => {
+            try { emit(event) } catch {}
+          },
+          commandJobScope(ctx),
+          { toolCallId: ctx.currentToolCallId },
+        )
+      } catch {
+        // Missing/unauthorized job is surfaced by waitTogether below.
+      }
+    }
+    let failures: Map<string, CommandError>
+    try {
+      failures = await waitTogether([args], waitMs, ctx)
+    } finally {
+      unsubscribeOutput?.()
+    }
     const failed = failures.get(args.jobId)
     if (failed) return failure(ctx, failed.error === 'COMMAND_JOB_NOT_FOUND' ? 'Command job not found in this session.' : 'Could not observe command completion; retry this jobId.', failed.error)
     throwIfAborted(ctx.signal)

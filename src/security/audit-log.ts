@@ -1,10 +1,22 @@
 import { getDb } from '../storage/sqlite/db.js'
 import type { Client, InStatement, Row } from '@libsql/client'
-import { AUDIT_BATCH_BYTES, AUDIT_PAYLOAD_VERSION, auditEvidenceJoins, auditEvidenceSelect, boundedAuditIds, encodeAuditEvidence, hydrateAuditEvidence, migrateAuditPayloadBatch } from './audit-payloads.js'
+import { AUDIT_BATCH_BYTES, AUDIT_PAYLOAD_VERSION, auditEvidenceJoins, auditEvidenceSelect, boundedAuditIds, buildGuardianAuditDetails, encodeAuditEvidence, hydrateAuditEvidence, migrateAuditPayloadBatch } from './audit-payloads.js'
 import { defaultAuditArchiveDirectory, readAuditArchive, writeAuditArchive, type AuditArchiveReceipt } from './audit-archive.js'
 
 export type AuditCategory = 'cmd' | 'network' | 'fs' | 'lsp'
 export type AuditDecision = 'allow' | 'ask' | 'deny' | 'error'
+export type GuardianAuditEvent =
+  | 'guardian_config_updated'
+  | 'guardian_approved'
+  | 'guardian_escalated'
+  | 'guardian_fallback'
+
+export const GUARDIAN_AUDIT_TARGETS: readonly GuardianAuditEvent[] = [
+  'guardian_config_updated',
+  'guardian_approved',
+  'guardian_escalated',
+  'guardian_fallback',
+] as const
 
 export interface AuditEntry {
   id?: number
@@ -150,7 +162,7 @@ export class AuditLogStore {
         if (count < batchSize) break
       }
       const now = Math.floor(Date.now() / 1000), clauses: string[] = [], args: number[] = []
-      const important = `(a.decision<>'allow' OR a.target IN ('security-mode-change','security-audit-archive'))`
+      const important = `(a.decision<>'allow' OR a.target IN ('security-mode-change','security-audit-archive','guardian_config_updated','guardian_approved','guardian_escalated','guardian_fallback'))`
       if (policy.allowDays > 0) { clauses.push(`(NOT ${important} AND a.created_at<?)`); args.push(now - policy.allowDays * 86400) }
       if (policy.importantDays > 0) { clauses.push(`(${important} AND a.created_at<?)`); args.push(now - policy.importantDays * 86400) }
       const archived = clauses.length && !options.signal?.aborted
@@ -232,3 +244,36 @@ function safeParse(s: string): unknown {
 }
 
 export const auditLogStore = new AuditLogStore()
+
+export interface RecordAuditPayload extends Record<string, unknown> {
+  tenantId?: string
+  sessionId?: string | null
+  category?: AuditCategory
+  decision?: AuditDecision | 'approve' | 'escalate'
+  reason?: string
+}
+
+const GUARDIAN_EVENT_DECISION: Record<GuardianAuditEvent, AuditDecision> = {
+  guardian_config_updated: 'allow',
+  guardian_approved: 'allow',
+  guardian_escalated: 'ask',
+  guardian_fallback: 'ask',
+}
+
+export async function recordAudit(
+  event: GuardianAuditEvent,
+  payload: RecordAuditPayload = {},
+): Promise<void> {
+  const { tenantId, sessionId, category, reason, ...rest } = payload
+  const details = buildGuardianAuditDetails({ event, ...rest, ...(reason ? { reason } : {}) })
+  await auditLogStore.append({
+    tenantId: tenantId ?? 'default',
+    sessionId: sessionId ?? null,
+    category: category ?? 'cmd',
+    target: event,
+    details,
+    decision: GUARDIAN_EVENT_DECISION[event],
+    ruleId: null,
+    reason: reason ?? event,
+  })
+}

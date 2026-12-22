@@ -113,6 +113,47 @@ for (const name of ['repository-supervisor.exe', 'repository-supervisor.sha256',
   }
 }
 
+const commandSupervisorAssets = path.join(outDir, 'core/command-jobs/assets')
+mkdirSync(commandSupervisorAssets, { recursive: true })
+for (const name of [
+  'command-supervisor.exe',
+  'command-supervisor.sha256',
+  'command-supervisor.cs',
+  'aether-sandbox-runner.exe',
+  'aether-sandbox-runner.sha256',
+  'aether-sandbox-runner.cs',
+]) {
+  const source = path.join(root, 'src/core/command-jobs/assets', name)
+  const destination = path.join(commandSupervisorAssets, name)
+  if (!existsSync(destination) || !readFileSync(destination).equals(readFileSync(source))) {
+    copyFileSync(source, destination)
+  }
+  if (name === 'command-supervisor.exe' || name === 'aether-sandbox-runner.exe') {
+    const actual = createHash('sha256').update(readFileSync(destination)).digest('hex')
+    const expected = readFileSync(path.join(root, 'src/core/command-jobs/assets', name.replace(/\.exe$/, '.sha256')), 'utf8').trim().split(/\s+/, 1)[0]
+    if (actual !== expected) throw new Error(`Windows command asset integrity check failed during bundle: ${name}`)
+  }
+}
+
+const desktopCuaAssets = path.join(outDir, 'tools/desktop/assets')
+mkdirSync(desktopCuaAssets, { recursive: true })
+for (const name of [
+  'aether-desktop-cua.exe',
+  'aether-desktop-cua.sha256',
+  'aether-desktop-cua.cs',
+]) {
+  const source = path.join(root, 'src/tools/desktop/assets', name)
+  const destination = path.join(desktopCuaAssets, name)
+  if (!existsSync(destination) || !readFileSync(destination).equals(readFileSync(source))) {
+    copyFileSync(source, destination)
+  }
+  if (name === 'aether-desktop-cua.exe') {
+    const actual = createHash('sha256').update(readFileSync(destination)).digest('hex')
+    const expected = readFileSync(path.join(root, 'src/tools/desktop/assets', 'aether-desktop-cua.sha256'), 'utf8').trim().split(/\s+/, 1)[0]
+    if (actual !== expected) throw new Error(`Windows desktop CUA asset integrity check failed during bundle: ${name}`)
+  }
+}
+
 cpSync(path.join(root, 'src/skills/builtin'), path.join(outDir, 'skills/builtin'), { recursive: true })
 
 // Verify source immutability during bundling before certifying manifests.
@@ -216,6 +257,15 @@ const bundleManifest = {
     'workspace/assets/repository-supervisor-linux-amd64',
     'workspace/assets/repository-supervisor-linux-amd64.sha256',
     'workspace/assets/repository-supervisor-linux.go',
+    'core/command-jobs/assets/command-supervisor.exe',
+    'core/command-jobs/assets/command-supervisor.sha256',
+    'core/command-jobs/assets/command-supervisor.cs',
+    'core/command-jobs/assets/aether-sandbox-runner.exe',
+    'core/command-jobs/assets/aether-sandbox-runner.sha256',
+    'core/command-jobs/assets/aether-sandbox-runner.cs',
+    'tools/desktop/assets/aether-desktop-cua.exe',
+    'tools/desktop/assets/aether-desktop-cua.sha256',
+    'tools/desktop/assets/aether-desktop-cua.cs',
     'skills/builtin',
     'runtime/build-manifest.json',
     'runtime/dependency-patches.json',

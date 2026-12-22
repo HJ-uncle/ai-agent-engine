@@ -21,6 +21,14 @@ export const OPTIONAL_TOOL_EXPOSURES = {
   task_list: { defaultEnabled: false, reason: '读取旧版后台队列，不是当前命令任务或子代理列表。' },
   task_status: { defaultEnabled: false, reason: '查询旧版后台队列，不适用于 execute_cmd 或子代理的执行身份。' },
   task_cancel: { defaultEnabled: false, reason: '仅能取消旧队列中尚未执行的任务，不能停止运行中的命令或子代理。' },
+  desktop_list_windows: { defaultEnabled: false, reason: '受控 Windows 桌面 CUA 工具，需显式开启 desktopCua.enabled 后按需加载。' },
+  desktop_screenshot: { defaultEnabled: false, reason: '受控 Windows 桌面 CUA 工具，需显式开启 desktopCua.enabled 后按需加载。' },
+  desktop_ui_tree: { defaultEnabled: false, reason: '受控 Windows 桌面 CUA 工具，需显式开启 desktopCua.enabled 后按需加载。' },
+  desktop_focus_window: { defaultEnabled: false, reason: '受控 Windows 桌面 CUA 操控工具，需显式开启 desktopCua.enabled 并受安全护栏约束。' },
+  desktop_click: { defaultEnabled: false, reason: '受控 Windows 桌面 CUA 操控工具，需显式开启 desktopCua.enabled 并受安全护栏约束。' },
+  desktop_type: { defaultEnabled: false, reason: '受控 Windows 桌面 CUA 操控工具，需显式开启 desktopCua.enabled 并受安全护栏约束。' },
+  desktop_hotkey: { defaultEnabled: false, reason: '受控 Windows 桌面 CUA 操控工具，需显式开启 desktopCua.enabled 并受安全护栏约束。' },
+  desktop_scroll: { defaultEnabled: false, reason: '受控 Windows 桌面 CUA 操控工具，需显式开启 desktopCua.enabled 并受安全护栏约束。' },
 } as const satisfies Readonly<Record<string, OptionalToolExposure>>
 
 export type OptionalToolName = keyof typeof OPTIONAL_TOOL_EXPOSURES

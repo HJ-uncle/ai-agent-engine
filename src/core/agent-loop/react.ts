@@ -929,7 +929,9 @@ export class ReActStrategy implements LoopStrategy {
       windowGeneration: number
       controller: AbortController
       cleanupAbort?: () => void
-      promise: Promise<{ key: string; text: string } | undefined>
+      settled?: boolean
+      ready?: { key: string; text: string; preview?: CompressionPreview }
+      promise: Promise<{ key: string; text: string; preview?: CompressionPreview } | undefined>
     }
     let pendingPreCompact: PendingPreCompactTask | undefined
     const cancelPendingPreCompact = () => {
@@ -1487,6 +1489,119 @@ export class ReActStrategy implements LoopStrategy {
           }
         }
       }
+      const forcedContextRecovery = pendingContextWindowExceeded
+      pendingContextWindowExceeded = undefined
+      compression.check(rawTokens)
+      const forceCompact = forcedContextRecovery !== undefined
+      let forcedCompactionReduced = false
+      let sharedCompactionNotice: CompactionState | undefined
+      const notifyCompactionState = async (state: CompactionState): Promise<void> => {
+        try { await ctx.runObserver?.onCompaction?.(state) }
+        catch (err) { ctx.logger.warn({ err }, 'Automatic compaction observer failed') }
+      }
+      const tryInstallPrefixCandidate = async (
+        candidate: { text: string; preview?: CompressionPreview },
+        candidateId: string,
+        sourceTag: 'session_prefix' | 'checkpoint_prefix' | 'inflight_prefix',
+      ): Promise<boolean> => {
+        if (!candidate.preview?.anchor || typeof ctx.history.installPrefixCompaction !== 'function') return false
+        const commit = compression.commit('foreground', { mode: sourceTag, rawTokens, effectiveBudget, compressThreshold })
+        try {
+          const beforeCompression = rawTokens
+          const installed = await maintainHistory(() => ctx.history.installPrefixCompaction!(
+            { ...ctx, compressionReceipt: commit.receipt },
+            { preview: candidate.preview!, summary: candidate.text },
+          ))
+          if (!installed.installed) {
+            commit.end(undefined, candidateId, installed.reason === 'prefix_mutated' || installed.reason === 'maintenance_conflict')
+            compression.event('prefix_rejected', { candidateId, sourceTag, reason: installed.reason })
+            return false
+          }
+          commit.end({ preTokens: installed.preTokens, postTokens: installed.postTokens }, candidateId)
+          compression.event('prefix_splice', {
+            candidateId,
+            sourceTag,
+            suffixCount: installed.suffixCount,
+            preTokens: installed.preTokens,
+            postTokens: installed.postTokens,
+          })
+          if (sharedCompactionNotice) {
+            sharedCompactionNotice = {
+              ...sharedCompactionNotice,
+              phase: 'succeeded',
+              finishedAt: Date.now(),
+              beforeTokens: installed.preTokens,
+              afterTokens: installed.postTokens,
+            }
+            await notifyCompactionState(sharedCompactionNotice)
+            sharedCompactionNotice = undefined
+          }
+          messages = await readCurrentModelHistory()
+          lastObservedPromptTokens = undefined
+          const splicedRequestTokens = estimateRequestInput(messages, baseSystemPrompt, effectiveTools, requestContext) + outputReservation
+          ctx.logger.info({
+            preTokens: installed.preTokens,
+            postTokens: installed.postTokens,
+            suffixCount: installed.suffixCount,
+            preRequestTokens: beforeCompression,
+            postRequestTokens: splicedRequestTokens,
+            sourceTag,
+          }, 'Prefix compaction installed with live suffix retained')
+          rawTokens = splicedRequestTokens
+          if (rawTokens < beforeCompression) forcedCompactionReduced = true
+          return true
+        } catch (err: any) {
+          commit.end(undefined, candidateId, err?.code === 'HISTORY_COMPRESSION_CONFLICT')
+          ctx.logger.warn({ err: err?.message, candidateId, sourceTag }, 'Prefix compaction installation failed; continuing')
+          return false
+        }
+      }
+
+      // Checkpoint silent adoption: if background pre-compaction has already finished with a
+      // storage-authenticated prefix anchor, splice it atomically before micro-compact or foreground
+      // compaction runs so live suffix messages appended while it ran are preserved with zero blocking.
+      if (typeof ctx.history.installPrefixCompaction === 'function' && !ctx.signal?.aborted) {
+        const readyLease = lease?.takeReady()
+        if (readyLease) {
+          await tryInstallPrefixCandidate(readyLease, readyLease.id, 'session_prefix')
+        } else if (
+          pendingPreCompact?.settled
+          && pendingPreCompact.windowGeneration === windowNumber
+          && !pendingPreCompact.controller.signal.aborted
+          && pendingPreCompact.ready?.preview?.anchor
+        ) {
+          const settledTask = pendingPreCompact
+          pendingPreCompact = undefined
+          await tryInstallPrefixCandidate(settledTask.ready!, settledTask.candidateId, 'checkpoint_prefix')
+        }
+      }
+
+      // If we crossed the threshold while a background pre-compaction with a prefix anchor is still
+      // in flight, await and splice it instead of cancelling and paying the full LLM latency again.
+      if (
+        (rawTokens > compressThreshold || forceCompact)
+        && typeof ctx.history.installPrefixCompaction === 'function'
+        && pendingPreCompact
+        && !pendingPreCompact.settled
+        && pendingPreCompact.windowGeneration === windowNumber
+        && !pendingPreCompact.controller.signal.aborted
+        && !ctx.signal?.aborted
+      ) {
+        const inflightTask = pendingPreCompact
+        sharedCompactionNotice = { phase: 'running', startedAt: Date.now(), beforeTokens: estimateModelHistoryTokens(messages) }
+        await notifyCompactionState(sharedCompactionNotice)
+        const candidate = await inflightTask.promise
+        if (pendingPreCompact === inflightTask) pendingPreCompact = undefined
+        if (candidate?.preview?.anchor && !inflightTask.controller.signal.aborted) {
+          await tryInstallPrefixCandidate(candidate, inflightTask.candidateId, 'inflight_prefix')
+        }
+        // If we are now safely under threshold (or no foreground compaction will run), settle any open notice.
+        if (sharedCompactionNotice && !(rawTokens > compressThreshold || forceCompact)) {
+          await notifyCompactionState({ ...sharedCompactionNotice, phase: 'failed', finishedAt: Date.now(), error: 'Pre-compaction candidate was superseded' })
+          sharedCompactionNotice = undefined
+        }
+      }
+
       if (consecutiveReadonlyTools >= 16 && typeof ctx.history.microCompactToolResults === 'function') {
         try {
           const micro = await maintainHistory(() => ctx.history.microCompactToolResults!(ctx, { keepRecent: 6, maxChars: getToolOutputMaxChars() }))
@@ -1502,11 +1617,6 @@ export class ReActStrategy implements LoopStrategy {
         const nudge = `\n\n[只读排查提示] 当前已连续执行 ${consecutiveReadonlyTools} 次只读排查，若已定位主要原因请直接给出结论或动手修改，避免继续发散。`
         requestContext = requestContext ? `${requestContext}${nudge}` : nudge.trim()
       }
-      const forcedContextRecovery = pendingContextWindowExceeded
-      pendingContextWindowExceeded = undefined
-      compression.check(rawTokens)
-      const forceCompact = forcedContextRecovery !== undefined
-      let forcedCompactionReduced = false
       if ((rawTokens > compressThreshold || forceCompact) && typeof ctx.history.microCompactToolResults === 'function') {
         // 先做 micro-compact：清理旧工具结果（不调 LLM），省下的空间可能足以
         // 避免全量压缩——按阶梯目标水位一次批处理清理出余量，避免每步反复改写中段历史。
@@ -1573,13 +1683,11 @@ export class ReActStrategy implements LoopStrategy {
         && typeof ctx.history.compress === 'function'
         && (!ctx.requestBudget || ctx.requestBudget.canAfford(rawTokens * 3 + 16_384)); compressionPass++) {
         ctx.logger.info({ rawTokens, threshold: compressThreshold }, 'Compressing conversation history')
-        let compaction: CompactionState | undefined
+        let compaction: CompactionState | undefined = sharedCompactionNotice
+        sharedCompactionNotice = undefined
         const commit = compression.commit('foreground', { compressionPass, forceCompact, rawTokens, effectiveBudget, compressThreshold })
         let candidateId: string | undefined
-        const notifyCompaction = async (state: CompactionState): Promise<void> => {
-          try { await ctx.runObserver?.onCompaction?.(state) }
-          catch (err) { ctx.logger.warn({ err }, 'Automatic compaction observer failed') }
-        }
+        const notifyCompaction = notifyCompactionState
         try {
           const beforeCompression = rawTokens
           const stats = await maintainHistory(() => ctx.history.compress!(
@@ -1602,8 +1710,10 @@ export class ReActStrategy implements LoopStrategy {
                 }
               }
               cancelPendingPreCompact()
-              compaction ??= { phase: 'running', startedAt: Date.now(), beforeTokens: estimateModelHistoryTokens(messages) }
-              await notifyCompaction(compaction)
+              if (!compaction) {
+                compaction = { phase: 'running', startedAt: Date.now(), beforeTokens: estimateModelHistoryTokens(messages) }
+                await notifyCompaction(compaction)
+              }
               return input.generate()
             }, retention(compressionPass),
           ))
@@ -1637,6 +1747,16 @@ export class ReActStrategy implements LoopStrategy {
           ctx.logger.error({ err: err?.message, rawTokens }, 'Compression failed; checking the complete request before dispatch')
           break
         }
+      }
+      if (sharedCompactionNotice) {
+        // Micro-compact brought tokens under threshold after an inflight pre-compaction was superseded.
+        await notifyCompactionState({
+          ...sharedCompactionNotice,
+          phase: 'succeeded',
+          finishedAt: Date.now(),
+          afterTokens: estimateModelHistoryTokens(messages),
+        })
+        sharedCompactionNotice = undefined
       }
 
       if (forcedContextRecovery && !forcedCompactionReduced) {
@@ -2662,7 +2782,7 @@ export class ReActStrategy implements LoopStrategy {
                 const plan = await ctx.history.previewCompression!({ ...ctx, signal }, retention(0))
                 if (!plan.coverage || !plan.source.length || signal.aborted) return
                 const input = await summaryInput(plan, signal, candidateId)
-                return { key: input.key, generate: () => {
+                return { key: input.key, preview: plan, generate: () => {
                   compression.event('pre_start', { candidateId, preCompactObservedTokens, effectiveBudget, messages: plan.source.length })
                   return input.generate()
                 } }
@@ -2680,6 +2800,14 @@ export class ReActStrategy implements LoopStrategy {
             const candidateId = String(++candidateSequence)
             const started = performance.now()
             const taskGeneration = windowNumber
+            const taskRef: PendingPreCompactTask = {
+              candidateId,
+              windowGeneration: taskGeneration,
+              controller,
+              cleanupAbort,
+              settled: false,
+              promise: Promise.resolve(undefined),
+            }
             const promise = (async () => {
               const plan = await ctx.history.previewCompression!({ ...ctx, signal: controller.signal }, retention(0))
               if (!plan.coverage || !plan.source.length || controller.signal.aborted) return undefined
@@ -2690,21 +2818,21 @@ export class ReActStrategy implements LoopStrategy {
               const stale = controller.signal.aborted || taskGeneration !== windowNumber
               compression.event('pre_finish', { candidateId, elapsedMs: performance.now() - started,
                 outcome: stale ? 'cancelled' : text ? 'ready' : 'empty' })
-              return stale || !text ? undefined : { key: input.key, text }
+              return stale || !text ? undefined : { key: input.key, text, preview: plan }
             })()
               .catch(() => {
                 compression.event('pre_finish', { candidateId, elapsedMs: performance.now() - started,
                   outcome: controller.signal.aborted ? 'cancelled' : 'failed' })
                 return undefined
               })
+              .then(result => {
+                taskRef.settled = true
+                taskRef.ready = result
+                return result
+              })
               .finally(() => cleanupAbort())
-            pendingPreCompact = {
-              candidateId,
-              windowGeneration: taskGeneration,
-              controller,
-              cleanupAbort,
-              promise,
-            }
+            taskRef.promise = promise
+            pendingPreCompact = taskRef
           }
         } else compression.skip('ineligible')
         if (response.content?.trim() && (this.options.governanceMode ?? configuredGovernanceMode()) !== 'observe') {

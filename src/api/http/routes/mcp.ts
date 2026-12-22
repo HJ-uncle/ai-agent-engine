@@ -25,6 +25,7 @@ import {
   exportConfigDocument,
 } from '../../../storage/mcp/mcp-config.js'
 import { HTTPMCPClient } from '../../../tools/mcp/client.js'
+import { mcpElicitationBroker } from '../../../tools/mcp/elicitation-broker.js'
 import { logger } from '../../../observability/index.js'
 import { success, fail, paginateArray } from '../response.js'
 import { z } from 'zod'
@@ -233,12 +234,34 @@ export async function mcpRoutes(fastify: FastifyInstance) {
       if (server.transportType !== 'stdio' && !server.url) {
         return reply.code(200).send(fail(40001, 'Server has no URL configured'))
       }
-      client = new HTTPMCPClient({ id: server.id, name: server.name || server.id, url: server.url, command: server.command, args: server.args, env: server.env, transportType: server.transportType, headers: server.headers, timeoutMs: server.timeoutMs }, { tenantId: getTenantId(req), sessionId: req.query.sessionId ?? '' })
+      client = new HTTPMCPClient(
+        { id: server.id, name: server.name || server.id, url: server.url, command: server.command, args: server.args, env: server.env, transportType: server.transportType, headers: server.headers, timeoutMs: server.timeoutMs },
+        { tenantId: getTenantId(req), sessionId: req.query.sessionId ?? '' },
+        { keepAlive: true },
+      )
       const tools = await client.toTools(controller.signal)
+      const capabilities = client.getServerCapabilities()
+      let resourceCount = 0
+      let promptCount = 0
+      if (capabilities.resources !== undefined) {
+        try {
+          const res = await client.listResources(undefined, controller.signal)
+          resourceCount = res.resources.length
+        } catch { /* best-effort */ }
+      }
+      if (capabilities.prompts !== undefined) {
+        try {
+          const res = await client.listPrompts(undefined, controller.signal)
+          promptCount = res.prompts.length
+        } catch { /* best-effort */ }
+      }
       return reply.code(200).send(success({
         success: true,
         toolCount: tools.length,
         tools: tools.map((t) => ({ name: t.name, description: t.description })),
+        capabilities,
+        resourceCount,
+        promptCount,
       }))
     } catch (err) {
       logger.warn({ id: server.id, err }, 'MCP server test failed')
@@ -248,5 +271,120 @@ export async function mcpRoutes(fastify: FastifyInstance) {
       reply.raw.removeListener('close', disconnected)
       await client?.disconnect()
     }
+  })
+
+  // ── List server resources ─────────────────────────────────────────────────────
+  fastify.get<{ Params: { id: string }; Querystring: ProjectQuery & { cursor?: string } }>('/mcp/servers/:id/resources', async (req, reply) => {
+    const workspace = projectBinding(req)
+    const server = getServer(req.params.id, workspace.projectRoot, req.query.scope)
+    assertWorkspaceRouteBinding(workspace)
+    if (!server) {
+      return reply.code(200).send(fail(40400, `MCP server "${req.params.id}" not found`))
+    }
+    if (server.transportType !== 'stdio' && !server.url) {
+      return reply.code(200).send(fail(40001, 'Server has no URL configured'))
+    }
+    const controller = new AbortController()
+    const disconnected = () => { if (!reply.raw.writableEnded) controller.abort(new DOMException('MCP resource list cancelled', 'AbortError')) }
+    req.raw.once('aborted', disconnected)
+    reply.raw.once('close', disconnected)
+    let client: HTTPMCPClient | undefined
+    try {
+      client = new HTTPMCPClient(
+        { id: server.id, name: server.name || server.id, url: server.url, command: server.command, args: server.args, env: server.env, transportType: server.transportType, headers: server.headers, timeoutMs: server.timeoutMs },
+        { tenantId: getTenantId(req), sessionId: req.query.sessionId ?? '' },
+        { keepAlive: true },
+      )
+      await client.connect(controller.signal)
+      const list = await client.listResources(req.query.cursor, controller.signal)
+      let resourceTemplates: unknown[] = []
+      try {
+        const tpl = await client.listResourceTemplates(req.query.cursor, controller.signal)
+        resourceTemplates = tpl.resourceTemplates
+      } catch { /* optional capability */ }
+      return reply.code(200).send(success({
+        resources: list.resources,
+        resourceTemplates,
+        ...(list.nextCursor ? { nextCursor: list.nextCursor } : {}),
+        capabilities: client.getServerCapabilities(),
+      }))
+    } catch (err) {
+      logger.warn({ id: server.id, err }, 'MCP list resources failed')
+      return reply.code(200).send(fail(50000, err instanceof Error ? err.message : 'Failed to list resources'))
+    } finally {
+      req.raw.removeListener('aborted', disconnected)
+      reply.raw.removeListener('close', disconnected)
+      await client?.disconnect()
+    }
+  })
+
+  // ── List server prompts ───────────────────────────────────────────────────────
+  fastify.get<{ Params: { id: string }; Querystring: ProjectQuery & { cursor?: string } }>('/mcp/servers/:id/prompts', async (req, reply) => {
+    const workspace = projectBinding(req)
+    const server = getServer(req.params.id, workspace.projectRoot, req.query.scope)
+    assertWorkspaceRouteBinding(workspace)
+    if (!server) {
+      return reply.code(200).send(fail(40400, `MCP server "${req.params.id}" not found`))
+    }
+    if (server.transportType !== 'stdio' && !server.url) {
+      return reply.code(200).send(fail(40001, 'Server has no URL configured'))
+    }
+    const controller = new AbortController()
+    const disconnected = () => { if (!reply.raw.writableEnded) controller.abort(new DOMException('MCP prompt list cancelled', 'AbortError')) }
+    req.raw.once('aborted', disconnected)
+    reply.raw.once('close', disconnected)
+    let client: HTTPMCPClient | undefined
+    try {
+      client = new HTTPMCPClient(
+        { id: server.id, name: server.name || server.id, url: server.url, command: server.command, args: server.args, env: server.env, transportType: server.transportType, headers: server.headers, timeoutMs: server.timeoutMs },
+        { tenantId: getTenantId(req), sessionId: req.query.sessionId ?? '' },
+        { keepAlive: true },
+      )
+      await client.connect(controller.signal)
+      const list = await client.listPrompts(req.query.cursor, controller.signal)
+      return reply.code(200).send(success({
+        prompts: list.prompts,
+        ...(list.nextCursor ? { nextCursor: list.nextCursor } : {}),
+        capabilities: client.getServerCapabilities(),
+      }))
+    } catch (err) {
+      logger.warn({ id: server.id, err }, 'MCP list prompts failed')
+      return reply.code(200).send(fail(50000, err instanceof Error ? err.message : 'Failed to list prompts'))
+    } finally {
+      req.raw.removeListener('aborted', disconnected)
+      reply.raw.removeListener('close', disconnected)
+      await client?.disconnect()
+    }
+  })
+
+  // ── Respond to MCP Elicitation ────────────────────────────────────────────────
+  fastify.post<{
+    Params: { requestId: string }
+    Querystring: ProjectQuery
+    Body: { action?: 'accept' | 'decline' | 'cancel'; content?: Record<string, unknown>; sessionId?: string }
+  }>('/mcp/elicitations/:requestId/respond', async (req, reply) => {
+    const body = (req.body && typeof req.body === 'object' ? req.body : {}) as {
+      action?: 'accept' | 'decline' | 'cancel'
+      content?: Record<string, unknown>
+      sessionId?: string
+    }
+    const tenantId = getTenantId(req)
+    const headerSessionId = typeof req.headers['x-session-id'] === 'string' ? req.headers['x-session-id'].trim() : undefined
+    const sessionId = (typeof body.sessionId === 'string' && body.sessionId.trim() ? body.sessionId.trim() : undefined)
+      ?? (typeof req.query.sessionId === 'string' && req.query.sessionId.trim() ? req.query.sessionId.trim() : undefined)
+      ?? (headerSessionId || undefined)
+
+    const outcome = mcpElicitationBroker.respond(
+      req.params.requestId,
+      { tenantId, sessionId },
+      { action: body.action as 'accept' | 'decline' | 'cancel', content: body.content },
+    )
+    if (!outcome.ok) {
+      return reply.code(200).send(fail(outcome.code, outcome.message))
+    }
+    return reply.code(200).send(success({
+      requestId: outcome.requestId,
+      action: outcome.action,
+    }))
   })
 }

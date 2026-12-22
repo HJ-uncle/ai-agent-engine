@@ -1,5 +1,5 @@
-import { compressionCoverage } from './compression.js'
-import type { CompressionPreview } from '../../core/agent-context/types.js'
+import { compressionCoverage, prefixCompactionDigest } from './compression.js'
+import type { CompressionPreview, PrefixCompactionAnchor, PrefixCompactionResult } from '../../core/agent-context/types.js'
 import type { ConversationArchive, ConversationConditionalAppend, ConversationHistory, ConversationToolCallAnchor, Message, AgentContext } from '../../core/agent-context/index.js'
 import { getDb } from '../sqlite/db.js'
 import type { VisualReceipt } from '../../core/agent-loop/visual-receipt.js'
@@ -875,20 +875,192 @@ export class SQLiteConversationHistory implements ConversationHistory {
       const pinned = maintenance ? await maintenancePinnedIds(allMessages, maintenance) : new Set<string>()
       const agentIds = Object.hasOwn(result.rows[0] ?? {}, 'agent_id')
         ? new Map(result.rows.map(row => [String(row.message_id ?? ''), row.agent_id])) : undefined
-      return { pinned: [...pinned], tokensBefore, olderMessages: allMessages.slice(0, splitIdx).filter(message => !pinned.has(message.id ?? '')),
-        recentMessages: allMessages.filter((message, index) => index >= splitIdx || pinned.has(message.id ?? '')),
-        retiredRows: result.rows.filter((row, index) => index < splitIdx && !pinned.has(String(row.message_id))),
-        revision: digest(result.rows), agentIds }
+      const olderMessages = allMessages.slice(0, splitIdx).filter(message => !pinned.has(message.id ?? ''))
+      const recentMessages = allMessages.filter((message, index) => index >= splitIdx || pinned.has(message.id ?? ''))
+      const retiredRows = result.rows.filter((row, index) => index < splitIdx && !pinned.has(String(row.message_id)))
+      const pinnedRows = result.rows.filter(row => pinned.has(String(row.message_id)))
+      const floorSeq = result.rows.reduce((max, row, index) =>
+        allMessages[index]?.metadata?.isCompactSummary ? Math.max(max, Number(row.id)) : max, 0)
+      const leafSeq = retiredRows.reduce((max, row) => Math.max(max, Number(row.id)), 0)
+      return { pinned: [...pinned], tokensBefore, olderMessages, recentMessages, retiredRows, pinnedRows,
+        floorSeq, leafSeq, revision: digest(result.rows), agentIds }
     })
-    const preview = {
+    const coverage = compressionCoverage(ctx, 'sqlite', prepared.olderMessages, prepared.pinned)
+    const leafMessageId = prepared.olderMessages.at(-1)?.id
+    const anchor: PrefixCompactionAnchor | undefined = coverage && leafMessageId && prepared.retiredRows.length
+      ? {
+          backend: 'sqlite',
+          coverage,
+          prefixDigest: prefixCompactionDigest([
+            'sqlite', ctx.tenantId, ctx.sessionId, prepared.floorSeq, prepared.leafSeq,
+            prepared.pinned, prepared.retiredRows, prepared.pinnedRows,
+          ]),
+          leafMessageId,
+          leafSeq: prepared.leafSeq,
+          retainedUuids: prepared.pinned,
+          olderCount: prepared.olderMessages.length,
+          floorSeq: prepared.floorSeq,
+        }
+      : undefined
+    const preview: CompressionPreview = {
       source: maintenanceSummaryEvidence(prepared.olderMessages, maintenance),
-      coverage: compressionCoverage(ctx, 'sqlite', prepared.olderMessages, prepared.pinned),
+      coverage,
+      ...(anchor ? { anchor } : {}),
     }
     return { db, maintenance, digest, readStatement, prepared, preview }
   }
 
   async previewCompression(ctx: Ctx & { signal?: AbortSignal }, options: CompressionOptions) {
     return (await this.readCompression(ctx, options)).preview
+  }
+
+  async installPrefixCompaction(
+    ctx: Ctx & { signal?: AbortSignal; compressionReceipt?: { covered?: number } },
+    input: { preview: CompressionPreview; summary: string },
+  ): Promise<PrefixCompactionResult> {
+    const anchor = input.preview.anchor
+    if (!anchor || anchor.backend !== 'sqlite' || !anchor.olderCount || !anchor.leafMessageId) {
+      return { installed: false, reason: 'empty' }
+    }
+    return withSessionHistoryCompression(ctx, async signal => {
+      ctx = { ...ctx, signal }
+      const db = getDb()
+      await ensureSQLiteDeliverySchema(db)
+      const maintenance = currentHistoryMaintenance(db, ctx, 'sqlite')
+      const readStatement = {
+        sql: `SELECT *
+              FROM conversations
+              WHERE tenant_id = ? AND session_id = ?
+              ORDER BY created_at ASC, id ASC`,
+        args: [ctx.tenantId, ctx.sessionId],
+      }
+      const digest = (rows: Row[]) => createHash('sha256').update(JSON.stringify(rows,
+        (_key, value) => typeof value === 'bigint' ? String(value) : value)).digest('hex')
+      return withHistoryLock(ctx.tenantId, async () => {
+        assertCompressionContext(ctx)
+        await ensureUsageArchive(db)
+        const tx = await db.transaction('write')
+        try {
+          assertCompressionContext(ctx)
+          const currentRows = (await tx.execute(readStatement)).rows
+          const currentMessages = currentRows.map(rowToMessage)
+          const latestSummarySeq = currentRows.reduce((max, row, index) =>
+            currentMessages[index]?.metadata?.isCompactSummary ? Math.max(max, Number(row.id)) : max, 0)
+          if (latestSummarySeq > anchor.floorSeq) {
+            await tx.rollback()
+            return { installed: false, reason: 'already_compacted' }
+          }
+          const currentPinned = maintenance ? [...await maintenancePinnedIds(currentMessages, maintenance)] : []
+          if (currentPinned.length !== anchor.retainedUuids.length
+            || currentPinned.some((id, index) => id !== anchor.retainedUuids[index])) {
+            await tx.rollback()
+            return { installed: false, reason: 'maintenance_conflict' }
+          }
+          const pinnedSet = new Set(anchor.retainedUuids)
+          const currentPrefixRows = currentRows.filter(row => Number(row.id) <= anchor.leafSeq && !pinnedSet.has(String(row.message_id)))
+          const currentPinnedRows = currentRows.filter(row => pinnedSet.has(String(row.message_id)))
+          const currentPrefixMessages = currentPrefixRows.map(rowToMessage)
+          if (!currentPrefixRows.length || currentPrefixRows.length !== anchor.olderCount) {
+            await tx.rollback()
+            return { installed: false, reason: 'prefix_mutated' }
+          }
+          const currentCoverage = compressionCoverage(ctx, 'sqlite', currentPrefixMessages, anchor.retainedUuids)
+          const currentPrefixDigest = prefixCompactionDigest([
+            'sqlite', ctx.tenantId, ctx.sessionId, latestSummarySeq, anchor.leafSeq,
+            anchor.retainedUuids, currentPrefixRows, currentPinnedRows,
+          ])
+          if (currentCoverage !== anchor.coverage || currentPrefixDigest !== anchor.prefixDigest) {
+            await tx.rollback()
+            return { installed: false, reason: 'prefix_mutated' }
+          }
+          if (maintenance) {
+            try { await maintenance.check(tx) } catch {
+              await tx.rollback()
+              return { installed: false, reason: 'maintenance_conflict' }
+            }
+          } else {
+            for (const statement of invalidateSQLiteDeliveryStatements(sqliteHistoryScope(ctx.tenantId, ctx.sessionId))) {
+              await tx.execute(statement)
+            }
+          }
+          const tailRows = currentRows.filter(row => Number(row.id) > anchor.leafSeq || pinnedSet.has(String(row.message_id)))
+          const tailMessages = tailRows.map(rowToMessage)
+          const preTokens = estimateModelHistoryTokens(currentMessages)
+          const { summary: summaryContent, visualEvidence } = withVisualEvidence(input.summary, currentPrefixMessages)
+          const summaryTokens = estimateTokens(summaryContent)
+          const leafCreatedAtSec = Number(currentPrefixRows.at(-1)?.created_at ?? Date.now() / 1000)
+          const firstTailCreatedAtSec = tailRows.length
+            ? Math.min(...tailRows.map(row => Number(row.created_at ?? leafCreatedAtSec)))
+            : undefined
+          const summaryCreatedAtSec = firstTailCreatedAtSec !== undefined
+            ? Math.min(leafCreatedAtSec, firstTailCreatedAtSec - 0.001)
+            : leafCreatedAtSec
+          const summaryMsg: Message = {
+            role: 'system',
+            content: summaryContent,
+            tokens: summaryTokens,
+            metadata: { isCompactSummary: true, ...(visualEvidence && { visualEvidence }) },
+            createdAt: Math.max(0, Math.round(summaryCreatedAtSec * 1000)),
+          }
+          const beforeRevision = digest(currentRows)
+          await tx.execute({ sql: `INSERT INTO conversation_usage_archive
+            (tenant_id, session_id, message_id, conversation_id, row_id, token_usage)
+            SELECT tenant_id, session_id, message_id, conversation_id, id, token_usage FROM conversations
+            WHERE tenant_id=? AND session_id=? AND message_id IS NOT NULL AND token_usage IS NOT NULL
+            ON CONFLICT(tenant_id, session_id, message_id) DO UPDATE SET
+              conversation_id=excluded.conversation_id, row_id=excluded.row_id, token_usage=excluded.token_usage`,
+            args: [ctx.tenantId, ctx.sessionId] })
+          const retiredIds = JSON.stringify(currentPrefixRows.map(row => Number(row.id)))
+          await tx.execute({
+            sql: `DELETE FROM conversations WHERE tenant_id=? AND session_id=? AND id IN (SELECT value FROM json_each(?))`,
+            args: [ctx.tenantId, ctx.sessionId, retiredIds],
+          })
+          const hasAgentId = Object.hasOwn(currentRows[0] ?? {}, 'agent_id')
+          await tx.execute({
+            sql: `INSERT INTO conversations
+                  (tenant_id, session_id, conversation_id, ${hasAgentId ? 'agent_id,' : ''} message_id, role, content, reasoning_content, tool_call_id, tool_call_name, tool_name, tool_args, tokens, token_usage, model_id, metadata, created_at)
+                  VALUES (?, ?, ?, ${hasAgentId ? '?,' : ''} ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+            args: [
+              ctx.tenantId,
+              ctx.sessionId,
+              null,
+              ...(hasAgentId ? [null] : []),
+              uuidv4(),
+              summaryMsg.role,
+              summaryContent,
+              null,
+              null,
+              null,
+              null,
+              null,
+              summaryTokens,
+              null,
+              null,
+              serializeMessageMetadata(summaryMsg),
+              summaryCreatedAtSec,
+            ],
+          })
+          if (maintenance) {
+            await maintenance.check(tx)
+            await reserveHistoryMaintenance(tx, maintenance, {
+              kind: 'summary',
+              before: beforeRevision,
+              after: digest((await tx.execute(readStatement)).rows),
+              retiredRowIds: JSON.parse(retiredIds),
+              retained: tailMessages.map(message => message.id),
+            }, true)
+          }
+          assertCompressionContext(ctx)
+          await tx.commit()
+          if (ctx.compressionReceipt) ctx.compressionReceipt.covered = currentPrefixRows.length
+          const postTokens = estimateModelHistoryTokens([summaryMsg, ...tailMessages])
+          return { installed: true, preTokens, postTokens, suffixCount: tailMessages.length }
+        } catch (e) {
+          await tx.rollback()
+          throw e
+        }
+      })
+    })
   }
 
 

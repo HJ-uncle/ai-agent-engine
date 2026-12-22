@@ -55,6 +55,17 @@ export interface AetherAgentsConfig {
   interruptionMessage?: string
 }
 
+export interface AetherDesktopCuaConfig {
+  /** Enable controlled Windows Desktop CUA tools (default: false; win32 only). */
+  enabled?: boolean
+  /** Optional process name allowlist (e.g. ['notepad.exe', 'code.exe']) for action tools. */
+  allowedProcesses?: string[]
+  /** Minimum interval in milliseconds between desktop action tool calls (default: 250). */
+  minIntervalMs?: number
+  /** Maximum desktop action tool calls per 60s sliding window (default: 30). */
+  maxActionsPerMinute?: number
+}
+
 export interface AetherConfig {
   /** Shared Engine launch profile: full or cli-lite. */
   runtimeProfile?: RuntimeProfile
@@ -84,6 +95,7 @@ export interface AetherConfig {
   skillsPath?: string
   agent?: AetherAgentConfig
   agents?: AetherAgentsConfig
+  desktopCua?: AetherDesktopCuaConfig
   /** 任意额外的环境变量覆盖（常用于企业受管配置强制注入 API_KEY 等） */
   env?: Record<string, string>
 }
@@ -160,7 +172,7 @@ function mergeConfig(base: Partial<AetherConfig>, override: Partial<AetherConfig
   const merged: Partial<AetherConfig> = { ...base }
   for (const [k, v] of Object.entries(override)) {
     if (v === undefined) continue
-    if ((k === 'agent' || k === 'agents') && isPlainObject(v) && isPlainObject(merged[k])) {
+    if ((k === 'agent' || k === 'agents' || k === 'desktopCua') && isPlainObject(v) && isPlainObject(merged[k])) {
       ;(merged as Record<string, unknown>)[k] = { ...(merged[k] as Record<string, unknown>), ...v }
     } else {
       ;(merged as Record<string, unknown>)[k] = v
@@ -240,6 +252,21 @@ export function applyAetherConfigToEnv(cfg: Partial<AetherConfig>, isManaged = f
   setEnv('CONTEXT_WINDOW_BUDGET', cfg.agent?.contextWindowBudget?.toString())
   setEnv('HISTORY_MAX_TOKENS', cfg.agent?.historyMaxTokens?.toString())
   setEnv('TOOL_OUTPUT_MAX_CHARS', cfg.agent?.toolOutputMaxChars?.toString())
+  if (cfg.desktopCua?.enabled !== undefined) {
+    setEnv('AETHER_DESKTOP_CUA_ENABLED', cfg.desktopCua.enabled ? '1' : '0')
+  }
+  if (Array.isArray(cfg.desktopCua?.allowedProcesses)) {
+    const processes = cfg.desktopCua.allowedProcesses
+      .filter((value): value is string => typeof value === 'string' && value.trim().length > 0)
+      .map(value => value.trim().toLowerCase())
+    setEnv('AETHER_DESKTOP_CUA_ALLOWED_PROCESSES', JSON.stringify([...new Set(processes)]))
+  }
+  if (cfg.desktopCua?.minIntervalMs !== undefined && Number.isFinite(cfg.desktopCua.minIntervalMs)) {
+    setEnv('AETHER_DESKTOP_CUA_MIN_INTERVAL_MS', String(Math.min(Math.max(Math.floor(cfg.desktopCua.minIntervalMs), 0), 60_000)))
+  }
+  if (cfg.desktopCua?.maxActionsPerMinute !== undefined && Number.isFinite(cfg.desktopCua.maxActionsPerMinute)) {
+    setEnv('AETHER_DESKTOP_CUA_MAX_ACTIONS_PER_MINUTE', String(Math.min(Math.max(Math.floor(cfg.desktopCua.maxActionsPerMinute), 1), 600)))
+  }
 
   if (cfg.env) {
     for (const [k, v] of Object.entries(cfg.env)) {

@@ -30,6 +30,7 @@ import type { AuthContext } from '../../../auth/types.js'
 import { browserPrincipalFromAuth } from '../../../core/browser-execution.js'
 import { browserAuthorityFromRequest, controllerSubjectFromRequest } from '../middleware.js'
 import { browserBridge } from '../../../tools/browser/browser-bridge.js'
+import { mcpSessionPool } from '../../../tools/mcp/session-pool.js'
 
 import { v4 as uuidv4 } from 'uuid'
 import { ReActStrategy } from '../../../core/agent-loop/index.js'
@@ -1320,6 +1321,28 @@ export async function chatRoutes(fastify: FastifyInstance, options: ChatRouteOpt
     // Shared producers always publish bounded deltas; each viewer negotiates its own conversion.
     ctx.subagentEventVersion = 2
     ctx.emitSubagentEvent = event => publishObserved(() => streamBus.publish('\x00__subagent_event__' + JSON.stringify(event)))
+    ctx.emitCommandOutputDelta = event => {
+      try {
+        streamBus.publishTransient('\x00__command_output_delta__' + JSON.stringify(event))
+      } catch {
+        // Best-effort transient live output must never interrupt a turn.
+      }
+    }
+    ctx.emitMcpElicitation = event => {
+      try {
+        streamBus.publishTransient('\x00__mcp_elicitation__' + JSON.stringify(event))
+      } catch {
+        // Best-effort transient MCP elicitation frame must never interrupt a turn.
+      }
+    }
+    ctx.emitMcpEvent = event => {
+      try {
+        streamBus.publishTransient('\x00__mcp_event__' + JSON.stringify(event))
+      } catch {
+        // Best-effort transient MCP server event must never interrupt a turn.
+      }
+    }
+    mcpSessionPool.bindSessionEventSink(tenantId, sessionId, ctx.emitMcpEvent)
     ctx.emitImageResult = result => publishObserved(() => streamBus.publish('\x00__final_result__' + JSON.stringify(result)))
     ctx.emitRootActivity = run => publishObserved(() => streamBus.publishRunStateOrdered(run))
     ctx.rootSessionId = sessionId

@@ -1,5 +1,10 @@
 import { execFile, type ChildProcess } from 'node:child_process'
 import path from 'node:path'
+import { getSupervisedCommandHandle, type WindowsSupervisedCommandHandle } from './windows-supervisor.js'
+
+export interface StopCommandProcessTreeOptions {
+  supervisor?: WindowsSupervisedCommandHandle
+}
 
 const pause = (ms: number) => new Promise<void>(resolve => setTimeout(resolve, ms))
 const alive = (pid: number): boolean => { try { process.kill(pid, 0); return true } catch { return false } }
@@ -13,8 +18,19 @@ function execute(file: string, args: string[]): Promise<string> {
   })
 }
 
-/** Processes spawned by this manager are isolated in a POSIX group, never a user's PTY. */
-export async function stopCommandProcessTree(child: ChildProcess, startedAt: number): Promise<void> {
+export type StoppableCommandProcess = Pick<ChildProcess, 'pid' | 'exitCode' | 'signalCode'>
+
+/** Processes spawned by this manager are isolated in a POSIX group or Windows Job Object, never a user's PTY. */
+export async function stopCommandProcessTree(
+  child: StoppableCommandProcess,
+  startedAt: number,
+  options?: StopCommandProcessTreeOptions,
+): Promise<void> {
+  const supervisor = options?.supervisor ?? (child instanceof Object && 'spawnargs' in child ? getSupervisedCommandHandle(child as ChildProcess) : undefined)
+  if (supervisor) {
+    await supervisor.terminate()
+    return
+  }
   const pid = child.pid
   if (!pid) return
   if (process.platform !== 'win32') {

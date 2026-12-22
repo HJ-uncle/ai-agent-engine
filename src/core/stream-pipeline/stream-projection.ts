@@ -12,13 +12,18 @@ export type ChildSequenceSource = 'legacy-memory' | 'published-store'
 // for older content when these limits are reached.
 const MAX_PROJECTION_SLOTS = 4096
 const MAX_TEXT_CHARS = 512 * 1024
+const MAX_TOOL_LIVE_OUTPUT_BYTES = 16 * 1024
 const MAX_BROWSER_IMAGE_CHARS = 16 * 1024 * 1024
 const MAX_SUBAGENT_PROJECTION_BYTES = 4 * 1024 * 1024
+const MAX_MCP_EVENT_SLOTS = 32
 const PROJECTION_TRUNCATION_MARKER = '\n[…部分内容已归档，可从历史记录读取…]\n'
 
 const jsonFrames: Record<string, string> = {
   __run__: 'run', __user_message__: 'userMessage', __subagent_event__: 'subagentEvent',
   __capacity_retry__: 'capacityRetry',
+  __command_output_delta__: 'commandOutputDelta',
+  __mcp_elicitation__: 'mcpElicitation',
+  __mcp_event__: 'mcpEvent',
   __usage__: 'usage', __tool_start__: 'toolStart', __tool_args__: 'toolArgs',
   __tool_end__: 'toolEnd', __ask_user__: 'ask_user', __tool_call__: 'toolCall',
   __tool_result__: 'toolResult', __permission_request__: 'permissionRequest',
@@ -51,6 +56,15 @@ const identity = (value: Record<string, unknown> | undefined, ...keys: string[])
   return undefined
 }
 
+interface ToolLiveOutputMeta {
+  jobId: string
+  stream: 'stdout' | 'stderr' | 'pty'
+  offset: number
+  seq: number
+  droppedBytes?: number
+  pty?: boolean
+}
+
 interface ToolProjection {
   kind: 'tool'
   id: string
@@ -60,7 +74,37 @@ interface ToolProjection {
   result?: Record<string, unknown>
   end?: Record<string, unknown>
   pending?: StreamEnvelope
+  mcpElicitation?: Record<string, unknown>
+  liveOutput?: string
+  liveOutputMeta?: ToolLiveOutputMeta
   browserPreviews?: Record<string, { imageChars: number; model: string }>
+}
+
+function appendRollingTailUtf8(existing: string, addition: string, maxBytes: number): string {
+  const combined = existing + addition
+  if (Buffer.byteLength(combined, 'utf8') <= maxBytes) return combined
+  let bytes = 0
+  let cutIndex = combined.length
+  while (cutIndex > 0) {
+    let step = 1
+    let charBytes = 1
+    const code = combined.charCodeAt(cutIndex - 1)
+    if (code >= 0xdc00 && code <= 0xdfff && cutIndex >= 2) {
+      const prev = combined.charCodeAt(cutIndex - 2)
+      if (prev >= 0xd800 && prev <= 0xdbff) {
+        step = 2
+        charBytes = 4
+      } else {
+        charBytes = 3
+      }
+    } else {
+      charBytes = code <= 0x7f ? 1 : code <= 0x7ff ? 2 : 3
+    }
+    if (bytes + charBytes > maxBytes) break
+    bytes += charBytes
+    cutIndex -= step
+  }
+  return combined.slice(cutIndex)
 }
 interface PayloadProjection { kind: 'payload'; payload: StreamEnvelope }
 type ProjectionSlot = ToolProjection | PayloadProjection
@@ -143,6 +187,82 @@ export class CurrentTurnProjection {
       if (event) this.applySubagentEvent(event)
       return
     }
+    if (field === 'mcpElicitation') {
+      const event = record(value)
+      if (!event) return
+      const id = identity(event, 'toolCallId', 'requestId')
+      const requestId = identity(event, 'requestId')
+      const phase = typeof event.phase === 'string' ? event.phase : ''
+      if (phase === 'resolved' || phase === 'cancelled') {
+        if (id) {
+          const slot = this.slots.get(`tool:${id}`)
+          if (slot?.kind === 'tool' && (!requestId || slot.mcpElicitation?.requestId === requestId)) {
+            slot.mcpElicitation = undefined
+          }
+        }
+        if (requestId) {
+          for (const slot of this.slots.values()) {
+            if (slot.kind === 'tool' && slot.mcpElicitation?.requestId === requestId) {
+              slot.mcpElicitation = undefined
+            }
+          }
+        }
+        return
+      }
+      if (!id) return
+      const key = `tool:${id}`
+      let slot = this.slots.get(key) as ToolProjection | undefined
+      if (!slot) { slot = { kind: 'tool', id }; this.slots.set(key, slot) }
+      slot.mcpElicitation = this.boundRecord(event)
+      this.trimSlots()
+      return
+    }
+    if (field === 'mcpEvent') {
+      const event = record(value)
+      if (!event) return
+      const kind = typeof event.kind === 'string' ? event.kind : 'unknown'
+      const serverId = typeof event.serverId === 'string' ? event.serverId : ''
+      let key: string
+      if (kind === 'progress') {
+        const token = event.progressToken !== undefined ? String(event.progressToken) : (identity(event, 'toolCallId') ?? '')
+        key = `mcpEvent:progress:${serverId}:${token}`
+      } else if (kind === 'resource_updated') {
+        key = `mcpEvent:resource_updated:${serverId}:${typeof event.uri === 'string' ? event.uri : ''}`
+      } else if (kind === 'tools_changed' || kind === 'resources_changed' || kind === 'prompts_changed') {
+        key = `mcpEvent:${kind}:${serverId}`
+      } else {
+        key = `mcpEvent:${kind}:${serverId}:${++this.sequence}`
+      }
+      if (this.slots.has(key)) this.slots.delete(key)
+      this.slots.set(key, { kind: 'payload', payload: { mcpEvent: this.boundRecord(event) } })
+      this.trimMcpEventSlots()
+      this.trimSlots()
+      return
+    }
+    if (field === 'commandOutputDelta') {
+      const deltaEvent = record(value)
+      const toolCallId = identity(deltaEvent, 'toolCallId')
+      if (!deltaEvent || !toolCallId) return
+      const key = `tool:${toolCallId}`
+      let slot = this.slots.get(key) as ToolProjection | undefined
+      if (!slot) { slot = { kind: 'tool', id: toolCallId }; this.slots.set(key, slot) }
+      const delta = typeof deltaEvent.delta === 'string' ? deltaEvent.delta : ''
+      if (delta) {
+        slot.liveOutput = appendRollingTailUtf8(slot.liveOutput ?? '', delta, MAX_TOOL_LIVE_OUTPUT_BYTES)
+      }
+      const rawStream = deltaEvent.stream
+      const stream: 'stdout' | 'stderr' | 'pty' = rawStream === 'stderr' || rawStream === 'pty' ? rawStream : 'stdout'
+      slot.liveOutputMeta = {
+        jobId: typeof deltaEvent.jobId === 'string' ? deltaEvent.jobId : (slot.liveOutputMeta?.jobId ?? ''),
+        stream,
+        offset: typeof deltaEvent.offset === 'number' && Number.isFinite(deltaEvent.offset) ? deltaEvent.offset : (slot.liveOutputMeta?.offset ?? 0),
+        seq: typeof deltaEvent.seq === 'number' && Number.isFinite(deltaEvent.seq) ? deltaEvent.seq : (slot.liveOutputMeta?.seq ?? 0),
+        ...(typeof deltaEvent.droppedBytes === 'number' && deltaEvent.droppedBytes > 0 ? { droppedBytes: deltaEvent.droppedBytes } : {}),
+        ...(deltaEvent.pty === true ? { pty: true } : {}),
+      }
+      this.trimSlots()
+      return
+    }
     const raw = record(value)
     if (raw && (field === 'toolEnd' || field === 'toolResult')) {
       for (const child of [record(raw.subagent), record(record(raw.metadata)?.subagent), record(record(raw.meta)?.subagent)])
@@ -175,6 +295,10 @@ export class CurrentTurnProjection {
           slot.result = { ...slot.end, ...slot.result, ...bounded }
           slot.end = undefined
         }
+        slot.liveOutput = undefined
+        slot.liveOutputMeta = undefined
+        slot.mcpElicitation = undefined
+        this.clearToolProgressEvents(slot.id)
         if (data.status !== 'waiting') slot.pending = undefined
       } else {
         // The modern permission envelope supersedes its legacy ask_user alias.
@@ -201,7 +325,10 @@ export class CurrentTurnProjection {
       const terminal = typeof data.status === 'string' && !['running', 'waiting'].includes(data.status)
       const pending = Array.isArray(data.pending) ? data.pending : []
       const answered = new Set(pending.map(record).filter(item => item?.status === 'answered').map(item => identity(item, 'toolCallId', 'requestId')))
-      for (const slot of this.slots.values()) if (slot.kind === 'tool' && (terminal || answered.has(slot.id))) slot.pending = undefined
+      for (const slot of this.slots.values()) if (slot.kind === 'tool' && (terminal || answered.has(slot.id))) {
+        slot.pending = undefined
+        if (terminal) slot.mcpElicitation = undefined
+      }
     }
     const discriminator = field === 'fileChange' ? identity(data, 'id', 'changeId')
       : field === 'assistantSegment' ? `${identity(data, 'runId') ?? ''}:${identity(data, 'attemptId') ?? ''}`
@@ -406,6 +533,25 @@ export class CurrentTurnProjection {
     }
   }
 
+  private trimMcpEventSlots(): void {
+    const keys: string[] = []
+    for (const key of this.slots.keys()) {
+      if (key.startsWith('mcpEvent:')) keys.push(key)
+    }
+    while (keys.length > MAX_MCP_EVENT_SLOTS) {
+      const oldest = keys.shift()
+      if (oldest) this.slots.delete(oldest)
+    }
+  }
+
+  private clearToolProgressEvents(toolCallId: string): void {
+    for (const [key, slot] of Array.from(this.slots.entries())) {
+      if (!key.startsWith('mcpEvent:progress:') || slot.kind !== 'payload') continue
+      const ev = record(slot.payload.mcpEvent)
+      if (ev?.toolCallId === toolCallId) this.slots.delete(key)
+    }
+  }
+
   private trimSlots(): void {
     while (this.slots.size > MAX_PROJECTION_SLOTS) {
       let candidate: string | undefined
@@ -448,8 +594,24 @@ export class CurrentTurnProjection {
       if (slot.call) payloads.push({ toolCall: slot.call })
       else if (slot.start) payloads.push({ toolStart: slot.start })
       if (slot.args) payloads.push({ toolArgs: slot.args })
+      if (slot.liveOutput !== undefined && slot.liveOutput.length > 0) {
+        const meta = slot.liveOutputMeta
+        payloads.push({
+          commandOutputDelta: {
+            toolCallId: slot.id,
+            jobId: meta?.jobId ?? '',
+            stream: meta?.stream ?? 'stdout',
+            delta: slot.liveOutput,
+            offset: meta?.offset ?? 0,
+            seq: meta?.seq ?? 0,
+            ...(meta?.droppedBytes ? { droppedBytes: meta.droppedBytes } : {}),
+            ...(meta?.pty ? { pty: true } : {}),
+          },
+        })
+      }
       if (slot.result) payloads.push({ toolResult: slot.result })
       else if (slot.end) payloads.push({ toolEnd: slot.end })
+      if (slot.mcpElicitation) payloads.push({ mcpElicitation: slot.mcpElicitation })
       if (slot.pending) payloads.push(slot.pending)
     }
     // Callers cannot mutate a captured snapshot or future projection state.

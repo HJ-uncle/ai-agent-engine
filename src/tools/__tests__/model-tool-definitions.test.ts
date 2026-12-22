@@ -176,6 +176,7 @@ describe('compact builtin model definitions', () => {
     const contracts: Record<string, string[]> = {
   "read_file": [
     "exact path",
+    "never guess unverified paths",
     "Missing fails",
     "whole-file expectedHash",
     "CRLF/BOM",

@@ -131,6 +131,33 @@ export interface PolicyDecisionInput {
   dryRun?: boolean
 }
 
+import type { CommandSandboxConfig } from '../core/command-jobs/types.js'
+
+/** Built-in read-only whitelist commands eligible for automatic sandboxed allow. */
+export const SAFE_COMMANDS: ReadonlySet<string> = new Set(['ls', 'dir', 'cat', 'echo', 'grep', 'find'])
+
+function normalizeSafeCommandName(command: string): string {
+  const leaf = command.trim().split(/[/\\]/).pop() ?? command.trim()
+  return leaf.toLowerCase().replace(/\.(?:exe|cmd|bat)$/i, '')
+}
+
+function resolveAutoAllowSandbox(command: string, mode: SecurityMode, action: PolicyAction): CommandSandboxConfig | undefined {
+  if (action !== 'allow') return undefined
+  if (!SAFE_COMMANDS.has(normalizeSafeCommandName(command))) return undefined
+  if (mode === 'safe') return { mode: 'read-only', allowFallback: false }
+  if (mode === 'standard') return { mode: 'read-only', allowFallback: true }
+  return undefined
+}
+
+export type PolicyCategory =
+  | 'hard_delete'
+  | 'injection'
+  | 'explicit_deny'
+  | 'host_interpreter'
+  | 'path_traversal'
+  | 'fallback_ask'
+  | 'explicit_ask'
+
 export interface PolicyDecision {
   action: PolicyAction
   ruleId?: number
@@ -138,7 +165,14 @@ export interface PolicyDecision {
   reason: string
   /** 触发了参数注入检测时，给出具体匹配片段 */
   injectionMatches?: string[]
+  /** Optional OS sandbox requirement/preference derived from security mode & whitelist policy. */
+  sandbox?: CommandSandboxConfig
+  rawRuleAction?: PolicyAction
+  policyCategory?: PolicyCategory
+  guardianEligible: boolean
 }
+
+export type PolicyResult = PolicyDecision
 
 export interface PolicyRuleMatch {
   source: 'project' | 'database'
@@ -398,7 +432,13 @@ export class PolicyEngine {
     const isGitClean = cmdBare === 'git' && args.some(a => /^clean$/i.test(a))
     if (DELETE_COMMANDS.has(cmdBare) || isGitClean || inlineHits.length > 0) {
       const target = isGitClean ? 'git clean' : inlineHits.length > 0 ? `内联删除调用: ${inlineHits.join(' | ')}` : cmd
-      const decision: PolicyDecision = { action: 'deny', reason: DELETE_COMMAND_REDIRECT }
+      const decision: PolicyDecision = {
+        action: 'deny',
+        reason: DELETE_COMMAND_REDIRECT,
+        rawRuleAction: 'deny',
+        policyCategory: 'hard_delete',
+        guardianEligible: false,
+      }
       await appendPolicyAudit(input, {
         tenantId: input.tenantId,
         sessionId: input.sessionId,
@@ -416,6 +456,8 @@ export class PolicyEngine {
       const decision: PolicyDecision = {
         action: 'allow',
         reason: input.approved ? '用户已审批通过当前工具调用' : '用户已在当前会话中审批通过该命令',
+        rawRuleAction: 'allow',
+        guardianEligible: false,
       }
       await appendPolicyAudit(input, {
         tenantId: input.tenantId,
@@ -434,6 +476,8 @@ export class PolicyEngine {
       const decision: PolicyDecision = {
         action: 'allow',
         reason: '安全模式: full-access，跳过策略检查',
+        rawRuleAction: 'allow',
+        guardianEligible: false,
       }
       await appendPolicyAudit(input, {
         tenantId: input.tenantId,
@@ -457,6 +501,9 @@ export class PolicyEngine {
         action,
         reason: `检测到 shell 元字符/命令注入: ${injections.join(' | ')}`,
         injectionMatches: injections,
+        rawRuleAction: 'deny',
+        policyCategory: 'injection',
+        guardianEligible: false,
       }
       await appendPolicyAudit(input, {
         tenantId: input.tenantId,
@@ -483,11 +530,36 @@ export class PolicyEngine {
       const finalAction = effectivePolicyAction(rule.action, mode)
       const reasonSuffix = mode === 'standard' && rule.action !== finalAction ? ' (standard: ' + rule.action + '→' + finalAction + ')' : ''
       const ruleName = projectRule ? 'project:' + rule.name : rule.name
+      const sandbox = resolveAutoAllowSandbox(cmd, mode, finalAction)
+      let policyCategory: PolicyCategory | undefined
+      let guardianEligible = false
+      if (rule.action === 'deny') {
+        policyCategory = 'explicit_deny'
+        guardianEligible = false
+      } else if (finalAction === 'ask') {
+        if (mode === 'safe' && isHostInterpreter(cmd)) {
+          policyCategory = 'host_interpreter'
+          guardianEligible = false
+        } else if (mode === 'safe' && detectPathTraversal(args).length > 0) {
+          policyCategory = 'path_traversal'
+          guardianEligible = false
+        } else if (rule.command === '*') {
+          policyCategory = 'fallback_ask'
+          guardianEligible = true
+        } else {
+          policyCategory = 'explicit_ask'
+          guardianEligible = true
+        }
+      }
       const decision: PolicyDecision = {
         action: finalAction,
         ...(rule.id !== undefined ? { ruleId: rule.id } : {}),
         ruleName,
         reason: '命中' + (projectRule ? '项目' : '') + '规则' + (rule.id !== undefined ? ' #' + rule.id : '') + ' ' + ruleName + reasonSuffix + (rule.justification ? '：' + rule.justification : ''),
+        ...(sandbox ? { sandbox } : {}),
+        rawRuleAction: rule.action,
+        ...(policyCategory ? { policyCategory } : {}),
+        guardianEligible,
       }
       const sourceFile = projectRule && 'sourceFile' in rule ? rule.sourceFile : undefined
       await appendPolicyAudit(input, { tenantId: input.tenantId, sessionId: input.sessionId, category: 'cmd',
@@ -521,6 +593,9 @@ export class PolicyEngine {
       const decision: PolicyDecision = {
         action: 'ask',
         reason: '解释器/包执行器可访问工作区外文件和网络，安全模式需要逐次确认',
+        rawRuleAction: 'ask',
+        policyCategory: 'host_interpreter',
+        guardianEligible: false,
       }
       await appendPolicyAudit(input, {
         tenantId: input.tenantId,
@@ -543,6 +618,9 @@ export class PolicyEngine {
       const decision: PolicyDecision = {
         action,
         reason: `参数疑似路径穿越: ${traversal.join(' | ')}`,
+        rawRuleAction: action,
+        policyCategory: 'path_traversal',
+        guardianEligible: false,
       }
       await appendPolicyAudit(input, {
         tenantId: input.tenantId,
@@ -563,7 +641,13 @@ export class PolicyEngine {
     // 4) 无规则兜底（DEFAULT_RULES 已注入 default-ask，正常不会到达）
     //    standard 下直接放行，safe 下 ask
     const fallbackAction: PolicyAction = mode === 'standard' ? 'allow' : 'ask'
-    const decision: PolicyDecision = { action: fallbackAction, reason: `未命中任何策略，${mode === 'standard' ? '自动放行' : '默认询问'}` }
+    const decision: PolicyDecision = {
+      action: fallbackAction,
+      reason: `未命中任何策略，${mode === 'standard' ? '自动放行' : '默认询问'}`,
+      rawRuleAction: fallbackAction,
+      ...(fallbackAction === 'ask' ? { policyCategory: 'fallback_ask' as const } : {}),
+      guardianEligible: fallbackAction === 'ask',
+    }
     await appendPolicyAudit(input, {
       tenantId: input.tenantId,
       sessionId: input.sessionId,
@@ -633,8 +717,14 @@ type PolicyCandidate = {
   projectRule: boolean
 }
 
+function isBuiltInCatchAllRule(candidate: PolicyCandidate): boolean {
+  return !candidate.projectRule && candidate.rule.name === 'default-ask' && candidate.rule.command === '*'
+}
+
 /** Keep dry-run explanations in the exact order used by execution. */
 function comparePolicyMatches(left: PolicyCandidate, right: PolicyCandidate): number {
+  const catchAllDelta = Number(isBuiltInCatchAllRule(left)) - Number(isBuiltInCatchAllRule(right))
+  if (catchAllDelta !== 0) return catchAllDelta
   const actionDelta = policyActionRank(right.rule.action) - policyActionRank(left.rule.action)
   return actionDelta
     || left.rule.priority - right.rule.priority

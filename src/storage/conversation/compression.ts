@@ -15,6 +15,11 @@ export function compressionCoverage(scope: { tenantId: string; sessionId: string
   return createHash('sha256').update(JSON.stringify([backend, scope.tenantId, scope.sessionId, pinned, older])).digest('hex')
 }
 
+export function prefixCompactionDigest(parts: unknown[]): string {
+  return createHash('sha256').update(JSON.stringify(parts,
+    (_key, value) => typeof value === 'bigint' ? String(value) : value)).digest('hex')
+}
+
 /** Keep complete tool exchanges, with the same model-input accounting as admission. */
 export function compressionSplitIndex(messages: Message[], retention: number | CompressionOptions): number {
   const count = messages.length

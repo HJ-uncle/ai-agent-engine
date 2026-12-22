@@ -3,7 +3,9 @@ import type { AgentContext } from '../agent-context/types.js'
 import type { LLMRequestAttemptEvent } from '../llm-adapter/types.js'
 
 export function preCompactEnabled(): boolean {
-  return /^(1|true|on|yes)$/i.test(process.env.AETHER_PRECOMPACT_ENABLED?.trim() ?? '')
+  const raw = process.env.AETHER_PRECOMPACT_ENABLED?.trim()
+  if (!raw) return true
+  return !/^(0|false|off|no)$/i.test(raw)
 }
 
 export function preCompactRatio(): number {

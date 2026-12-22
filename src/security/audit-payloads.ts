@@ -104,3 +104,32 @@ export async function migrateAuditPayloadBatch(db: Client, batchSize = 250, maxB
   } catch (error) { await tx.rollback(); throw error }
   finally { tx.close() }
 }
+
+export interface GuardianAuditPayloadInput {
+  event: 'guardian_config_updated' | 'guardian_approved' | 'guardian_escalated' | 'guardian_fallback'
+  toolName?: string
+  toolCallId?: string
+  target?: string
+  decision?: string
+  riskLevel?: string
+  reason?: string
+  modelKey?: string
+  durationMs?: number
+  fallback?: boolean
+  fallbackCode?: string
+  reviewedAt?: number
+  actor?: string
+  previous?: unknown
+  next?: unknown
+  [key: string]: unknown
+}
+
+export function buildGuardianAuditDetails(input: GuardianAuditPayloadInput): Record<string, unknown> {
+  const details: Record<string, unknown> = { event: input.event }
+  for (const [key, value] of Object.entries(input)) {
+    if (key === 'event' || value === undefined) continue
+    details[key] = value
+  }
+  return details
+}
+

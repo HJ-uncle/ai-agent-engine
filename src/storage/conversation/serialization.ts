@@ -131,6 +131,11 @@ export function bindHistoryGeneration(history: ConversationHistory, tenantId: st
         if ((generations.get(key) ?? 0) !== generation) throw new Error('History was changed; this run may no longer append')
         return target.appendAdmissionUser!(...args)
       })
+    if (property === 'installPrefixCompaction' && typeof method === 'function')
+      return (...args: Parameters<NonNullable<ConversationHistory['installPrefixCompaction']>>) => {
+        if ((generations.get(key) ?? 0) !== generation) return Promise.resolve({ installed: false as const, reason: 'prefix_mutated' as const })
+        return target.installPrefixCompaction!(...args)
+      }
     return typeof method === 'function' ? method.bind(target) : method
   } }))
 }
@@ -210,7 +215,7 @@ export function serializeConversationHistory(history: ConversationHistory, group
       // Both production backends split compress into prepare/commit critical
       // sections. Keeping this outer lock would still serialize other sessions
       // behind the network call between them.
-      if (property === 'compress') return (...args: unknown[]) => value.apply(target, args)
+      if (property === 'compress' || property === 'previewCompression' || property === 'installPrefixCompaction') return (...args: unknown[]) => value.apply(target, args)
       return (...args: unknown[]) => {
         const candidate = property === 'append' || property === 'appendIfActiveToolCallAnchor' || property === 'appendAdmissionUser' ? args[1] : args[0]
         const ctx = candidate && typeof candidate === 'object' && 'tenantId' in candidate ? candidate as { tenantId: string; sessionId?: string } : undefined

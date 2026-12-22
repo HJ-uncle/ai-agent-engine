@@ -1,8 +1,13 @@
 import { createHash } from 'node:crypto'
-import type { AgentContext } from '../agent-context/types.js'
+import type { AgentContext, CompressionPreview } from '../agent-context/types.js'
 
-type Candidate = { key: string; text: string; id: string }
+type Candidate = { key: string; text: string; id: string; preview?: CompressionPreview }
 type Entry = { scope: string; key: string; tokens: number; time: number; failures: number; ready?: Candidate }
+const DEFAULT_PRECOMPACT_TIMEOUT_MS = 180_000
+function preCompactTimeoutMs(): number {
+  const raw = Number.parseInt(process.env.AETHER_PRECOMPACT_TIMEOUT_MS?.trim() ?? '', 10)
+  return Number.isFinite(raw) && raw > 0 ? raw : DEFAULT_PRECOMPACT_TIMEOUT_MS
+}
 const hosts = new WeakMap<object, CompactionScheduler>()
 export function schedulerFor(host: object) {
   let scheduler = hosts.get(host)
@@ -78,8 +83,15 @@ export class CompactionScheduler {
         clear()
         return result && result.key === key ? result : undefined
       },
+      takeReady: () => {
+        this.prune()
+        const result = valid() ? this.entries.get(session)?.ready : undefined
+        if (!result?.preview?.anchor) return undefined
+        clear()
+        return result
+      },
       start: (tokens: number, budget: number, id: string,
-        prepare: (signal: AbortSignal) => Promise<{ key?: string; generate: () => Promise<string> } | undefined>,
+        prepare: (signal: AbortSignal) => Promise<{ key?: string; preview?: CompressionPreview; generate: () => Promise<string> } | undefined>,
         report: (reason: string) => void) => {
         this.prune()
         if (!valid() || this.active) return report('busy')
@@ -88,7 +100,7 @@ export class CompactionScheduler {
         if (old?.failures && this.now() - old.time < 60_000) return report('cooldown')
         const controller = new AbortController()
         this.active = { session, controller }
-        const timeout = setTimeout(() => controller.abort(), 60_000)
+        const timeout = setTimeout(() => controller.abort(), preCompactTimeoutMs())
         timeout.unref()
         const current = () => valid() && !controller.signal.aborted
         const save = (entry: Entry) => {
@@ -107,7 +119,7 @@ export class CompactionScheduler {
             const text = (await input.generate()).trim()
             if (!current()) return report('cancelled')
             if (!text || Buffer.byteLength(text) > 4 * 1024 ** 2) throw new Error('Invalid summary')
-            save({ scope, key, time: this.now(), tokens, failures: 0, ready: { key, id, text } })
+            save({ scope, key, time: this.now(), tokens, failures: 0, ready: { key, id, text, preview: input.preview } })
             report('ready')
           } catch {
             if (current()) save({ scope, key, time: this.now(), tokens, failures: old?.key === key ? old.failures + 1 : 1 })

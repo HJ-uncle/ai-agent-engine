@@ -10,6 +10,12 @@ import { requireRoles } from '../../../auth/guards.js'
 import { canUseDesktopSessionFullAccess } from '../middleware.js'
 import { workspaceManager } from '../../../workspace/index.js'
 import { loadSourceChangeProtection, saveSourceChangeProtection } from '../../../security/source-change-policy.js'
+import {
+  GuardianConfigValidationError,
+  loadGuardianConfig,
+  saveGuardianConfig,
+  type GuardianConfig,
+} from '../../../security/guardian-config.js'
 
 // ── Helpers ──────────────────────────────────────────────────────────────────
 const getTenantId = (req: FastifyRequest) => (req as any).authContext?.tenantId ?? 'default'
@@ -30,6 +36,32 @@ export async function securityRoutes(fastify: FastifyInstance) {
       }
       const enabled = await saveSourceChangeProtection(request.body.enabled)
       return reply.code(200).send(success({ enabled }))
+    },
+  )
+
+  // ── Guardian semantic auto-approval configuration ────────────────────
+  fastify.get('/security/guardian', async (_request, reply) => {
+    const config = await loadGuardianConfig()
+    return reply.code(200).send(success(config))
+  })
+
+  fastify.put<{ Body: Partial<GuardianConfig> }>(
+    '/security/guardian',
+    { preHandler: requireRoles('admin') },
+    async (request, reply) => {
+      try {
+        const actor = (request as any).authContext?.userId ?? 'api'
+        const saved = await saveGuardianConfig(request.body ?? {}, {
+          tenantId: getTenantId(request),
+          actor,
+        })
+        return reply.code(200).send(success(saved))
+      } catch (err) {
+        if (err instanceof GuardianConfigValidationError) {
+          return reply.code(400).send(fail(40001, err.message))
+        }
+        throw err
+      }
     },
   )
 

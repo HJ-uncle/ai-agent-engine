@@ -451,6 +451,35 @@ async function main() {
     fs.copyFileSync(shellAssetSrc, shellAssetDst)
   }
 
+  const commandSupervisorDstDir = path.join(binDistDir, 'core', 'command-jobs', 'assets')
+  for (const assetName of [
+    'command-supervisor.exe',
+    'command-supervisor.sha256',
+    'command-supervisor.cs',
+    'aether-sandbox-runner.exe',
+    'aether-sandbox-runner.sha256',
+    'aether-sandbox-runner.cs',
+  ]) {
+    const srcPath = path.join(agentEngineRoot, 'src', 'core', 'command-jobs', 'assets', assetName)
+    if (fs.existsSync(srcPath)) {
+      fs.mkdirSync(commandSupervisorDstDir, { recursive: true })
+      fs.copyFileSync(srcPath, path.join(commandSupervisorDstDir, assetName))
+    }
+  }
+
+  const desktopCuaDstDir = path.join(binDistDir, 'tools', 'desktop', 'assets')
+  for (const assetName of [
+    'aether-desktop-cua.exe',
+    'aether-desktop-cua.sha256',
+    'aether-desktop-cua.cs',
+  ]) {
+    const srcPath = path.join(agentEngineRoot, 'src', 'tools', 'desktop', 'assets', assetName)
+    if (fs.existsSync(srcPath)) {
+      fs.mkdirSync(desktopCuaDstDir, { recursive: true })
+      fs.copyFileSync(srcPath, path.join(desktopCuaDstDir, assetName))
+    }
+  }
+
   // ==================== 复制并裁剪 node_modules → bin/node_modules ====================
 
   fs.mkdirSync(binNodeModules, { recursive: true })

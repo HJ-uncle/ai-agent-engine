@@ -130,9 +130,12 @@ export async function appendDiscoveryLifecycle(tx: Transaction, run: Lifecycle):
   const prior = await tx.execute({ sql: 'SELECT created_revision,status,identity,deleted FROM subagent_discovery_versions WHERE tenant_id=? AND parent_session_id=? AND generation=? AND run_id=? ORDER BY revision DESC LIMIT 1', args: [run.tenantId, run.parentSessionId, state.generation, run.runId] })
   const old = prior.rows[0]
   // SQL bootstrap omits no identity but may contain nullable optional fields.
+  // modelId is updated at runtime by usage.updated; exclude it from immutable identity comparison.
   const priorIdentity = old ? Object.fromEntries(Object.entries(JSON.parse(String(old.identity)) as Record<string, unknown>).filter(([, value]) => value !== null)) : undefined
-  const sameIdentity = priorIdentity && Object.keys(priorIdentity).length === Object.keys(identity).length
-    && Object.entries(identity).every(([key, value]) => priorIdentity[key] === value)
+  const immutableKeys = (obj: Record<string, unknown>): string[] => Object.keys(obj).filter(key => key !== 'modelId')
+  const sameIdentity = Boolean(priorIdentity)
+    && immutableKeys(priorIdentity!).length === immutableKeys(identity as unknown as Record<string, unknown>).length
+    && immutableKeys(identity as unknown as Record<string, unknown>).every(key => priorIdentity![key] === (identity as unknown as Record<string, unknown>)[key])
   if (old && !Number(old.deleted) && old.status === run.status && sameIdentity) return
   if (old && Number(old.deleted)) throw new DiscoveryRecoveryError('invalid_identity', 'Deleted run identity cannot be reused inside its generation')
   const revision = safeInteger(state.revision + 1, 'next revision', 1)

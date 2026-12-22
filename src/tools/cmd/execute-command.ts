@@ -2,8 +2,10 @@ import fs from 'node:fs'
 import path from 'node:path'
 import { throwIfAborted } from '../../core/utils/abort.js'
 import type { Tool, AgentContext, ToolResult } from '../../core/agent-context/index.js'
-import { commandJobs, type CommandJobScope } from '../../core/command-jobs/index.js'
-import { policyEngine, getSecurityMode } from '../../security/policy-engine.js'
+import { COMMAND_PTY_MAX_COLS, COMMAND_PTY_MAX_ROWS, COMMAND_PTY_MIN_COLS, COMMAND_PTY_MIN_ROWS, commandJobs, type CommandJobScope } from '../../core/command-jobs/index.js'
+import { getWorkspaceRuntimeMode } from '../../runtime/workspace-runtime.js'
+import { policyEngine, getSecurityMode, type PolicyDecision } from '../../security/policy-engine.js'
+import { resolveWindowsSandboxRunner } from '../../core/command-jobs/windows-sandbox-runner.js'
 import { workspaceManager } from '../../workspace/index.js'
 import { commandLooksLikeShellLine, createCommandLaunchPlan } from '../../core/command-jobs/launch-plan.js'
 import { createCommandChangeObserver } from './command-change-observer.js'
@@ -15,7 +17,7 @@ import { isSourceChangeProtectionEnabled } from '../../security/source-change-po
 import { getSourceChangeWaitStatus, SOURCE_CHANGE_WAIT_DEFAULTS } from '../../runtime/source-change-wait.js'
 
 export interface CMDToolOptions { timeoutMs?: number; allowedCommands?: string[] }
-interface CommandArgs { command: string; args?: string[]; cwd?: string; timeoutMs?: number; background?: boolean; interactive?: boolean }
+interface CommandArgs { command: string; args?: string[]; cwd?: string; timeoutMs?: number; background?: boolean; interactive?: boolean; pty?: boolean; cols?: number; rows?: number }
 
 function isBuildInvocation(command: string, args: readonly string[]): boolean {
   const name = path.basename(command).toLowerCase().replace(/\.cmd$|\.exe$/i, '')
@@ -53,43 +55,135 @@ export function commandJobScope(ctx: AgentContext): CommandJobScope {
     ...(ctx.rootSessionId && ctx.rootSessionId !== ctx.sessionId ? { ownerSessionId: ctx.sessionId, ownerRunId: ctx.runId } : {}) }
 }
 
-export async function preflightCommand(rawArgs: unknown, ctx: AgentContext): Promise<ToolResult | undefined> {
+function sandboxUnavailableConfirmation(
+  args: CommandArgs,
+  decision: PolicyDecision,
+  sandboxErrorCode: string,
+  detail?: string,
+): ToolResult {
+  const reason = `OS 只读沙箱不可用（${sandboxErrorCode}），安全模式已 Fail-Closed 退回人工确认${detail ? `：${detail}` : ''}`
+  return {
+    success: false,
+    needsConfirmation: true,
+    pendingAction: {
+      type: 'confirm_command',
+      command: args.command,
+      args: args.args ?? [],
+      cwd: args.cwd,
+      background: args.background ?? false,
+      timeoutMs: args.timeoutMs,
+      reason,
+      ruleId: decision.ruleId,
+      ruleName: decision.ruleName,
+    },
+    metadata: {
+      sandboxUnavailable: true,
+      sandboxErrorCode,
+    },
+    output: `该命令需要用户确认: ${reason}`,
+  }
+}
+
+async function evaluateCommandPreflight(
+  rawArgs: unknown,
+  ctx: AgentContext,
+  options?: { consumeGuardianApproval?: boolean },
+): Promise<{ blocked?: ToolResult; decision?: PolicyDecision }> {
   const args = rawArgs as CommandArgs
   if (!args || typeof args.command !== 'string' || !args.command.trim() || args.command.includes('\0') ||
     (args.args !== undefined && (!Array.isArray(args.args) || args.args.some(value => typeof value !== 'string' || value.includes('\0')))) ||
     (args.cwd !== undefined && (typeof args.cwd !== 'string' || !args.cwd || args.cwd.includes('\0'))) ||
     (args.background !== undefined && typeof args.background !== 'boolean') ||
     (args.interactive !== undefined && typeof args.interactive !== 'boolean') ||
+    (args.pty !== undefined && typeof args.pty !== 'boolean') ||
+    (args.cols !== undefined && (typeof args.cols !== 'number' || !Number.isFinite(args.cols))) ||
+    (args.rows !== undefined && (typeof args.rows !== 'number' || !Number.isFinite(args.rows))) ||
     (args.timeoutMs !== undefined && (typeof args.timeoutMs !== 'number' || !Number.isFinite(args.timeoutMs) || args.timeoutMs <= 0))) {
-    return { success: false, output: '命令参数无效：command/cwd 必须为字符串，args 为字符串数组，background/interactive 为布尔值，timeoutMs 为正数', error: 'COMMAND_INVALID_ARGUMENTS' }
+    return { blocked: { success: false, output: '命令参数无效：command/cwd 必须为字符串，args 为字符串数组，background/interactive/pty 为布尔值，cols/rows/timeoutMs 为有效数字', error: 'COMMAND_INVALID_ARGUMENTS' } }
+  }
+  if (args.pty === true) {
+    let runtimeMode: string | undefined
+    try { runtimeMode = getWorkspaceRuntimeMode(process.env) } catch { runtimeMode = undefined }
+    if (runtimeMode === 'docker') {
+      return {
+        blocked: {
+          success: false,
+          error: 'COMMAND_PTY_UNSUPPORTED_IN_DOCKER',
+          output: '当前处于 Docker 隔离运行时（AETHER_WORKSPACE_RUNTIME=docker），暂未验证容器 -t/PTY 兼容性，不支持 pty=true；请将 pty 设为 false 后重试。',
+        },
+      }
+    }
   }
   const cwd = path.resolve(workspaceManager.getWorkingDirectory(ctx), args.cwd ?? '.')
   if (commandLooksLikeShellLine(args.command, cwd)) {
-    return { success: false, error: 'COMMAND_INVALID_ARGUMENTS',
-      output: 'command 必须是可执行文件名或路径，不能填写整行 shell 命令；参数逐项放入 args，文件路径本身不要加引号。' +
-        '\n示例：{"command":"node","args":["-v"]}；{"command":"where","args":["python"]}。' +
-        '\n运行脚本直接使用 {"command":"node","args":["-e","你的 JavaScript 源码"]}，无需嵌套 cmd 或手工转义源码。' +
-        '\n确需 Windows 管道/重定向时使用 {"command":"cmd.exe","args":["/d","/s","/c","完整 shell 脚本"]}。' }
+    return {
+      blocked: {
+        success: false, error: 'COMMAND_INVALID_ARGUMENTS',
+        output: 'command 必须是可执行文件名或路径，不能填写整行 shell 命令；参数逐项放入 args，文件路径本身不要加引号。' +
+          '\n示例：{"command":"node","args":["-v"]}；{"command":"where","args":["python"]}。' +
+          '\n运行脚本直接使用 {"command":"node","args":["-e","你的 JavaScript 源码"]}，无需嵌套 cmd 或手工转义源码。' +
+          '\n确需 Windows 管道/重定向时使用 {"command":"cmd.exe","args":["/d","/s","/c","完整 shell 脚本"]}。',
+      },
+    }
   }
   try { createCommandLaunchPlan(args.command, args.args ?? [], cwd, process.env) }
   catch (error) {
     if (error instanceof Error && 'code' in error && error.code === 'COMMAND_INVALID_ARGUMENTS') {
-      return { success: false, error: 'COMMAND_INVALID_ARGUMENTS', output: error.message }
+      return { blocked: { success: false, error: 'COMMAND_INVALID_ARGUMENTS', output: error.message } }
     }
     throw error
   }
+  const guardianApproved = Boolean(ctx.currentToolCallId && ctx.guardianApprovedCallIds?.has(ctx.currentToolCallId))
   const decision = await policyEngine.evaluate({ command: args.command, args: args.args ?? [], tenantId: ctx.tenantId,
     // Security mode belongs to the visible root conversation; child agents keep
     // separate sessions for history and job ownership.
     sessionId: ctx.rootSessionId ?? ctx.sessionId, ignoreSessionApproval: false,
-    approved: Boolean(ctx.currentToolCallId && ctx.currentToolCallId === ctx.approvedToolCallId),
+    approved: Boolean(ctx.currentToolCallId && ctx.currentToolCallId === ctx.approvedToolCallId) || guardianApproved,
     background: args.background === true, workspaceRoot: workspaceManager.getWorkingDirectory(ctx) })
-  if (decision.action === 'allow') return undefined
-  if (decision.action === 'deny') return { success: false, output: `命令被策略拒绝: ${decision.reason}`, metadata: { blocked: true } }
-  return { success: false, needsConfirmation: true,
-    pendingAction: { type: 'confirm_command', command: args.command, args: args.args ?? [], cwd: args.cwd,
-      background: args.background ?? false, timeoutMs: args.timeoutMs, reason: decision.reason, ruleId: decision.ruleId, ruleName: decision.ruleName },
-    output: `该命令需要用户确认: ${decision.reason}` }
+  if (guardianApproved && options?.consumeGuardianApproval && ctx.currentToolCallId) {
+    ctx.guardianApprovedCallIds?.delete(ctx.currentToolCallId)
+  }
+  if (decision.action === 'allow') {
+    if (decision.sandbox && decision.sandbox.mode !== 'none' && decision.sandbox.allowFallback !== true) {
+      if (args.pty === true) {
+        return {
+          blocked: {
+            success: false,
+            error: 'COMMAND_SANDBOX_PTY_UNSUPPORTED',
+            output: 'OS 沙箱模式与 PTY（pty=true）互斥；请将 pty 设为 false 后重试，或由用户确认后在非沙箱下运行。',
+          },
+          decision,
+        }
+      }
+      try {
+        resolveWindowsSandboxRunner()
+      } catch (error) {
+        const sandboxErrorCode = error instanceof Error && 'code' in error && typeof (error as { code?: unknown }).code === 'string'
+          ? (error as { code: string }).code
+          : 'SANDBOX_UNAVAILABLE'
+        return {
+          blocked: sandboxUnavailableConfirmation(args, decision, sandboxErrorCode, error instanceof Error ? error.message : undefined),
+          decision,
+        }
+      }
+    }
+    return { decision }
+  }
+  if (decision.action === 'deny') return { blocked: { success: false, output: `命令被策略拒绝: ${decision.reason}`, metadata: { blocked: true } }, decision }
+  return {
+    blocked: {
+      success: false, needsConfirmation: true,
+      pendingAction: { type: 'confirm_command', command: args.command, args: args.args ?? [], cwd: args.cwd,
+        background: args.background ?? false, timeoutMs: args.timeoutMs, reason: decision.reason, ruleId: decision.ruleId, ruleName: decision.ruleName,
+        guardianEligible: decision.guardianEligible, policyCategory: decision.policyCategory },
+      output: `该命令需要用户确认: ${decision.reason}`,
+    },
+    decision,
+  }
+}
+
+export async function preflightCommand(rawArgs: unknown, ctx: AgentContext): Promise<ToolResult | undefined> {
+  return (await evaluateCommandPreflight(rawArgs, ctx, { consumeGuardianApproval: false })).blocked
 }
 
 export const cmdTool: Tool = {
@@ -105,6 +199,9 @@ export const cmdTool: Tool = {
       timeoutMs: { type: 'number', description: '可选正数毫秒；省略则直到退出或取消' },
       background: { type: 'boolean', description: '默认false（构建/测试等有限命令保持false前台直等）；仅watch/常驻服务设true启动后返回jobId' },
       interactive: { type: 'boolean', description: '默认false（关闭stdin，零额外开销）；仅需向运行中的后台进程写入stdin时设为true，随后用write_command_stdin发送输入' },
+      pty: { type: 'boolean', description: '默认false；设为true时通过伪终端（Windows ConPTY / POSIX PTY）运行并隐式开启interactive=true' },
+      cols: { type: 'integer', minimum: COMMAND_PTY_MIN_COLS, maximum: COMMAND_PTY_MAX_COLS, description: '可选：PTY 初始列宽（默认120，范围20..500），仅在pty=true时生效' },
+      rows: { type: 'integer', minimum: COMMAND_PTY_MIN_ROWS, maximum: COMMAND_PTY_MAX_ROWS, description: '可选：PTY 初始行高（默认30，范围5..200），仅在pty=true时生效' },
     }, required: ['command'],
   },
   async execute(rawArgs: unknown, ctx: AgentContext): Promise<ToolResult> {
@@ -115,9 +212,10 @@ export const cmdTool: Tool = {
     // if reading logs fails. Reject before side effects when that cannot fit.
     if (maxChars < 1024) return { success: false, error: 'COMMAND_OUTPUT_BUDGET_TOO_SMALL',
       output: 'Command not started. Retry execute_cmd alone with an output allowance of at least 1024 characters.'.slice(0, maxChars) }
-    const blocked = await preflightCommand(rawArgs, ctx)
-    if (blocked) return blocked
-    const { command, args = [], cwd: cwdArg, timeoutMs, background = false, interactive = false } = rawArgs as CommandArgs
+    const preflight = await evaluateCommandPreflight(rawArgs, ctx, { consumeGuardianApproval: true })
+    if (preflight.blocked) return preflight.blocked
+    const decision = preflight.decision
+    const { command, args = [], cwd: cwdArg, timeoutMs, background = false, interactive = false, pty = false, cols, rows } = rawArgs as CommandArgs
     const mode = getSecurityMode(ctx.tenantId, ctx.rootSessionId ?? ctx.sessionId)
     workspaceManager.init(ctx)
     const cwd = fs.realpathSync(workspaceManager.resolveSafePath(ctx, cwdArg ?? workspaceManager.getWorkingDirectory(ctx)))
@@ -136,20 +234,66 @@ export const cmdTool: Tool = {
     const timeout = timeoutMs === undefined ? undefined
       : (Number.isFinite(timeoutMs) && timeoutMs > 0 ? Math.max(1, Math.floor(timeoutMs)) : undefined)
     const scope = commandJobScope(ctx)
-    const launched = await commandJobs.start({ ...scope, ownerSessionId: ctx.sessionId,
-      runId: ctx.rootRunId, ownerRunId: ctx.runId, turnId: ctx.turnId ?? ctx.parentConversationId ?? ctx.conversationId, toolCallId: ctx.currentToolCallId,
-      command, args, cwd, background, interactive, timeoutMs: timeout, signal: ctx.signal,
-      workspacePaths: ctx.workspacePaths,
-      observeChanges: job => createCommandChangeObserver(ctx, cwd, job),
-      env: createCommandEnvironment(mode, cwd),
-    })
+    const sandboxConfig = pty && decision?.sandbox?.allowFallback === true ? undefined : decision?.sandbox
+    let launched: Awaited<ReturnType<typeof commandJobs.start>>
+    try {
+      launched = await commandJobs.start({ ...scope, ownerSessionId: ctx.sessionId,
+        runId: ctx.rootRunId, ownerRunId: ctx.runId, turnId: ctx.turnId ?? ctx.parentConversationId ?? ctx.conversationId, toolCallId: ctx.currentToolCallId,
+        command, args, cwd, background, interactive, pty, cols, rows, timeoutMs: timeout, signal: ctx.signal,
+        sandbox: sandboxConfig,
+        workspacePaths: ctx.workspacePaths,
+        observeChanges: job => createCommandChangeObserver(ctx, cwd, job),
+        env: createCommandEnvironment(mode, cwd),
+      })
+    } catch (error) {
+      const code = error instanceof Error && 'code' in error && typeof (error as { code?: unknown }).code === 'string'
+        ? (error as { code: string }).code
+        : undefined
+      if (code === 'COMMAND_SANDBOX_UNAVAILABLE' && decision && sandboxConfig && sandboxConfig.allowFallback !== true) {
+        const sandboxErrorCode = error instanceof Error && 'sandboxErrorCode' in error && typeof (error as { sandboxErrorCode?: unknown }).sandboxErrorCode === 'string'
+          ? (error as { sandboxErrorCode: string }).sandboxErrorCode
+          : code
+        return sandboxUnavailableConfirmation(rawArgs as CommandArgs, decision, sandboxErrorCode, error instanceof Error ? error.message : undefined)
+      }
+      if (code === 'COMMAND_SANDBOX_PTY_UNSUPPORTED') {
+        return {
+          success: false,
+          error: 'COMMAND_SANDBOX_PTY_UNSUPPORTED',
+          output: error instanceof Error ? error.message : 'OS 沙箱模式与 PTY 互斥。',
+        }
+      }
+      throw error
+    }
     if (background) {
       const receipt = formatCommandReceipt(launched, { maxChars })
       return { success: !receipt.error && (launched.status === 'running' || launched.status === 'succeeded'),
         output: receipt.output, error: receipt.error ?? (launched.status === 'failed' ? launched.error?.code : undefined),
-        changes: launched.changes, metadata: { commandJob: launched }, durationMs: Date.now() - startedAt }
+        changes: launched.changes,
+        metadata: { commandJob: launched, ...(launched.sandbox ? { sandbox: launched.sandbox } : {}) },
+        durationMs: Date.now() - startedAt }
     }
-    const finished = (await commandJobs.wait(scope, launched.jobId))!
+    let unsubscribeOutput: (() => void) | undefined
+    if (ctx.emitCommandOutputDelta) {
+      const emit = ctx.emitCommandOutputDelta
+      try {
+        unsubscribeOutput = commandJobs.subscribeOutput(
+          launched.jobId,
+          event => {
+            try { emit(event) } catch {}
+          },
+          scope,
+          { toolCallId: ctx.currentToolCallId },
+        )
+      } catch {
+        // Best-effort live output subscription must never fail command execution.
+      }
+    }
+    let finished: NonNullable<Awaited<ReturnType<typeof commandJobs.wait>>>
+    try {
+      finished = (await commandJobs.wait(scope, launched.jobId))!
+    } finally {
+      unsubscribeOutput?.()
+    }
     // Preserve the foreground abort contract; the durable job retains all available output.
     throwIfAborted(ctx.signal)
     // Read one budgeted page in reception order. Full output remains durable;
@@ -202,6 +346,7 @@ export const cmdTool: Tool = {
       error: receipt.error ?? (finished.status === 'succeeded' ? undefined : finished.error?.code),
       changes: finished.changes,
       metadata: { commandJob: finished, exitCode: finished.exitCode, signal: finished.signal,
+        ...(finished.sandbox ? { sandbox: finished.sandbox } : {}),
         outputTruncated: receipt.receipt?.truncated ?? true, ...(outputError ? { commandOutputError: outputError } : {}), ...(sourceChange ? { sourceChange } : {}) },
       durationMs: Date.now() - startedAt }
   },

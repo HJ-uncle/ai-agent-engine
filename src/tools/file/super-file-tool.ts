@@ -28,7 +28,7 @@ const imageDetails: NonNullable<ReadOptions['imageDetail']>[] = ['auto', 'overvi
 const singleReadFileTool: Tool = {
   name: 'read_file',
   displayName: '读取文件',
-  description: '按确切路径读取文件（代码/文本/JSON/CSV/XLSX/PDF/DOCX/图片），支持分页与批量 files；返回行号与整文件 expectedHash。精确编辑不确定原文时用 mode="exact" 获取原始 UTF-8；原样复制优先用 write_file.copyFrom。',
+  description: '按确切路径读取已确认存在的文件（代码/文本/JSON/CSV/XLSX/PDF/DOCX/图片），不要盲猜未确认的路径（请先用 glob/list_files 确认文件存在），支持分页与批量 files；返回行号与整文件 expectedHash。精确编辑不确定原文时用 mode="exact" 获取原始 UTF-8；原样复制优先用 write_file.copyFrom。',
   parameters: {
     type: 'object',
     properties: {
@@ -317,7 +317,7 @@ const singleWriteFileTool: Tool = {
 export const readFileTool: Tool = {
   ...singleReadFileTool,
   parameters: fileBatchSchema(singleReadFileTool.parameters, ['imageDetail']),
-  description: singleReadFileTool.description + ' 已知且互不依赖的多个文件可用 files:[{path,...}] 一次读取并返回合并回执；每项单独分页和版本，总输出受同一预算约束。图片/vision必须单独调用。',
+  description: singleReadFileTool.description + ' 已确认存在且互不依赖的多个文件可用 files:[{path,...}] 一次读取并返回合并回执；不要把未确认或猜测的路径混入批量读取。每项单独分页和版本，总输出受同一预算约束。图片/vision必须单独调用。',
   preflight: async (args, ctx) => hasFileBatch(args) ? preflightFileReadBatch(args, ctx) : fullReadRangeFailure(args, ctx),
   execute: (args, ctx) => hasFileBatch(args) ? readFileBatch(args, ctx, singleReadFileTool) : singleReadFileTool.execute(args, ctx),
 }

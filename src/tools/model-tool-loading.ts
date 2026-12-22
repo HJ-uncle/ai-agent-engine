@@ -1,5 +1,6 @@
 import type { IToolRegistry, Message, Tool } from '../core/agent-context/types.js'
 import { SKILL_MANAGEMENT_TOOLS, KNOWLEDGE_MANAGEMENT_TOOLS, KNOWLEDGE_READ_TOOLS, AUTOMATION_TOOLS, MCP_MANAGEMENT_TOOLS } from './toolkits.js'
+import { MCP_CAPABILITY_TOOL_NAMES } from './mcp/capability-tools.js'
 
 type Definition = ReturnType<IToolRegistry['list']>[number]
 /** Exposure only, never execution permission. All other trusted builtins remain discoverable. */
@@ -26,10 +27,12 @@ const groups: ReadonlyArray<readonly [string, readonly string[]]> = [
   ['Knowledge', KNOWLEDGE_READ_TOOLS],
   ['Knowledge management', KNOWLEDGE_MANAGEMENT_TOOLS],
   ['MCP management', MCP_MANAGEMENT_TOOLS],
+  ['MCP capabilities', MCP_CAPABILITY_TOOL_NAMES],
   ['Subagents', ['subagent', 'subagent_start', 'subagent_directory', 'subagent_followup', 'subagent_send', 'subagent_wait', 'subagent_cancel', 'subagent_participants', 'subagent_inbox', 'subagent_request_input', 'subagent_read_result']],
   ['Web/history', ['web_fetch', 'http_request', 'search_history']],
   ['Code', ['code_diagnose', 'codegraph']],
   ['Browser', ['browser_tabs', 'browser_open', 'browser_navigate', 'browser_snapshot', 'browser_screenshot', 'browser_save_screenshot', 'browser_click', 'browser_fill', 'browser_scroll', 'browser_press_key', 'browser_wait', 'browser_console', 'browser_network', 'browser_network_request', 'browser_set_viewport', 'browser_close']],
+  ['Desktop', ['desktop_list_windows', 'desktop_screenshot', 'desktop_ui_tree', 'desktop_focus_window', 'desktop_click', 'desktop_type', 'desktop_hotkey', 'desktop_scroll']],
   ['Workbench/results', ['workbench_context', 'workbench_open', 'workbench_render', 'deliver_files', 'report_artifacts']],
   ['Media', ['generate_image', 'generate_video', 'generate_audio', 'transcribe_audio', 'generate_music']],
   ['Agent configuration', ['agent_list', 'agent_get', 'agent_create', 'agent_update', 'agent_delete']],

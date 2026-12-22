@@ -6,12 +6,76 @@ import type { Client, Transaction, Row } from '@libsql/client'
 import { getDb } from '../../storage/sqlite/db.js'
 import { ExecutionParkError, throwIfAborted } from '../utils/abort.js'
 import { stopCommandProcessTree } from './process-tree.js'
-import { createCommandLaunchPlan } from './launch-plan.js'
+import { buildPtySpawnArgs, createCommandLaunchPlan } from './launch-plan.js'
+import {
+  createSupervisedStopTarget,
+  resolveWindowsCommandSupervisor,
+  spawnSupervisedWindowsCommand,
+  type WindowsSupervisedCommandHandle,
+  type WindowsSupervisorResolveOptions,
+} from './windows-supervisor.js'
+import {
+  resolveWindowsSandboxRunner,
+  spawnSandboxedWindowsCommand,
+  type WindowsSandboxResolveOptions,
+} from './windows-sandbox-runner.js'
 import { getCommandOutputFiles, type CommandOutputReader } from './output-files.js'
+import { CommandOutputSubscriber, type CommandOutputDeltaListener } from './output-stream.js'
+import { verifyTerminalDependencyPatch } from '../../runtime/dependency-patches.js'
 import { workspaceManager } from '../../workspace/index.js'
 import type { WorkspaceBindingGuard, WorkspaceBindingSnapshot } from '../../workspace/manager.js'
-import { COMMAND_OUTPUT_BYTES, COMMAND_PAGE_BYTES, COMMAND_STDIN_MAX_BYTES, commandJobIsTerminal,
-  type CommandJobLaunch, type CommandJobOutput, type CommandJobScope, type CommandJobSnapshot, type CommandOutputEntry, type CommandOutputOptions, type CommandScopeCapture, type CommandChangeObserver, type CommandStdinWriteOptions, type CommandStdinWriteResult } from './types.js'
+import { COMMAND_OUTPUT_BYTES, COMMAND_PAGE_BYTES, COMMAND_STDIN_MAX_BYTES, clampPtyCols, clampPtyRows, commandJobIsTerminal,
+  type CommandJobLaunch, type CommandJobOutput, type CommandJobScope, type CommandJobSnapshot, type CommandOutputEntry, type CommandOutputOptions, type CommandOutputSubscriptionOptions, type CommandResizeResult, type CommandSandboxMode, type CommandSandboxStatus, type CommandScopeCapture, type CommandChangeObserver, type CommandStdinWriteOptions, type CommandStdinWriteResult } from './types.js'
+
+const PTY_KILL_GRACE_MS = 1_200
+
+interface PtyDisposable { dispose(): void }
+interface PtyProcessLike {
+  readonly pid: number
+  readonly cols: number
+  readonly rows: number
+  onData(listener: (data: string) => void): PtyDisposable
+  onExit(listener: (event: { exitCode: number; signal?: number }) => void): PtyDisposable
+  onCleanup?: (listener: () => void) => PtyDisposable
+  write(data: string): void
+  resize(columns: number, rows: number): void
+  pause(): void
+  resume(): void
+  kill(signal?: string): void
+}
+interface NodePtyModuleLike {
+  spawn(
+    file: string,
+    args: string[] | string,
+    options: {
+      name?: string
+      cols?: number
+      rows?: number
+      cwd?: string
+      env?: Record<string, string>
+      useConpty?: boolean
+      useConptyDll?: boolean
+    },
+  ): PtyProcessLike
+}
+
+async function loadNodePtyModule(): Promise<NodePtyModuleLike> {
+  verifyTerminalDependencyPatch()
+  const imported = await import('node-pty') as { default?: NodePtyModuleLike } & Partial<NodePtyModuleLike>
+  const resolved = (imported.default ?? imported) as Partial<NodePtyModuleLike>
+  if (typeof resolved?.spawn !== 'function') {
+    throw new Error('node-pty module does not expose spawn()')
+  }
+  return resolved as NodePtyModuleLike
+}
+
+function toStringEnv(env: NodeJS.ProcessEnv): Record<string, string> {
+  const result: Record<string, string> = {}
+  for (const [key, value] of Object.entries(env)) {
+    if (typeof value === 'string') result[key] = value
+  }
+  return result
+}
 
 const schemas = new WeakMap<Client, Promise<void>>()
 const writeGates = new WeakMap<Client, Promise<void>>()
@@ -20,7 +84,16 @@ interface StoredJob { tenantId: string; job: CommandJobSnapshot; entries: Comman
 interface LiveJob extends StoredJob {
   db: Client
   child?: ChildProcess
+  supervisor?: WindowsSupervisedCommandHandle
+  pty?: PtyProcessLike
+  ptyPid?: number
+  ptyExited?: boolean
+  ptyExitPromise?: Promise<void>
+  resolvePtyExit?: () => void
+  ptyDisposables?: PtyDisposable[]
   retainedBytes: number
+  streamBytes: number
+  outputSubscribers: Set<CommandOutputSubscriber>
   completion: Promise<CommandJobSnapshot>
   resolve: (job: CommandJobSnapshot) => void
   completionWaiters?: Set<(job: CommandJobSnapshot) => void>
@@ -60,6 +133,9 @@ export interface CommandJobManagerOptions {
   retentionMs?: number
   /** Only for an injected :memory: fixture; durable stores derive their real SQLite path. */
   isolatedOutputRoot?: string
+  /** Optional override for Windows command supervisor binary resolution/integrity checks (primarily for tests). */
+  windowsSupervisor?: WindowsSupervisorResolveOptions
+  windowsSandbox?: WindowsSandboxResolveOptions
 }
 
 interface Admission { input: CommandJobLaunch; db: Client; cancelled: boolean; done: Promise<void>; live?: LiveJob }
@@ -450,7 +526,8 @@ export class CommandJobManager {
               finally { tx.close() }
               if (output.length) live.pendingOutputBytes -= output.reduce((sum, entry) => sum + Buffer.byteLength(entry.text), 0)
               if (live.outputPaused && live.pendingOutputBytes <= this.pendingOutputLimit / 2) {
-                live.child?.stdout?.resume(); live.child?.stderr?.resume(); live.outputPaused = false
+                live.child?.stdout?.resume(); live.child?.stderr?.resume(); try { live.pty?.resume() } catch {}
+                live.outputPaused = false
               }
             } catch (error) {
               live.pendingOutput.unshift(...output)
@@ -504,19 +581,26 @@ export class CommandJobManager {
     // Split on Unicode code points, keeping each entry bounded and independently readable.
     let part = ''
     let size = 0
+    const deltaStream: 'stdout' | 'stderr' | 'pty' = live.job.pty ? 'pty' : stream
     const push = () => {
       if (!part) return
+      const chunkOffset = live.streamBytes
+      live.streamBytes += size
       live.entries.push({ seq: ++live.job.cursor, stream, text: part })
       live.pendingOutput.push({ seq: live.job.cursor, stream, text: part })
       live.pendingOutputBytes += size
       if (!live.outputPaused && live.pendingOutputBytes > this.pendingOutputLimit) {
-        live.child?.stdout?.pause(); live.child?.stderr?.pause(); live.outputPaused = true
+        live.child?.stdout?.pause(); live.child?.stderr?.pause(); try { live.pty?.pause() } catch {}
+        live.outputPaused = true
       }
       live.retainedBytes += size
       while ((live.retainedBytes > this.outputLimit || live.entries.length > 2048) && live.entries.length) {
         const removed = live.entries.shift()!
         live.retainedBytes -= Buffer.byteLength(removed.text)
         // The durable output table retains every chunk; this eviction only bounds memory.
+      }
+      for (const subscriber of live.outputSubscribers) {
+        subscriber.push(deltaStream, part, chunkOffset, live.job.cursor)
       }
       part = ''; size = 0
     }
@@ -555,20 +639,40 @@ export class CommandJobManager {
     if (this.active.size + this.starting >= this.concurrentLimit) throw Object.assign(new Error('Too many active command jobs'), { code: 'COMMAND_CAPACITY', statusCode: 429 })
     if (!input.tenantId || !input.sessionId || !input.ownerSessionId ||
       (input.timeoutMs !== undefined && (!Number.isFinite(input.timeoutMs) || input.timeoutMs <= 0))) throw new Error('Invalid command ownership or timeout')
+    const requestedSandboxMode: CommandSandboxMode = input.sandbox?.mode ?? 'none'
+    if (requestedSandboxMode !== 'none' && input.pty === true) {
+      throw Object.assign(
+        new Error('OS sandbox mode is mutually exclusive with PTY execution; disable pty or run outside sandbox'),
+        { code: 'COMMAND_SANDBOX_PTY_UNSUPPORTED', statusCode: 400 },
+      )
+    }
     this.starting++
     const now = Date.now()
+    const usePty = input.pty === true
+    const cols = usePty ? clampPtyCols(input.cols) : undefined
+    const rows = usePty ? clampPtyRows(input.rows) : undefined
+    const interactive = usePty || input.interactive === true
+    const initialSandbox: CommandSandboxStatus | undefined = input.sandbox
+      ? {
+          requestedMode: requestedSandboxMode,
+          effectiveMode: 'none',
+          enforced: false,
+          mechanism: 'none',
+        }
+      : undefined
     const job: CommandJobSnapshot = {
       schemaVersion: 1, jobId: randomUUID(), sessionId: input.sessionId, ownerSessionId: input.ownerSessionId,
       runId: input.runId, ownerRunId: input.ownerRunId, turnId: input.turnId, toolCallId: input.toolCallId,
       version: 1, status: 'running', command: input.command, args: [...input.args], cwd: input.cwd,
       workspaceRoot: binding.root, workspaceBindingEpoch: binding.epoch,
-      background: input.background, ...(input.interactive === true ? { interactive: true } : {}),
+      background: input.background, ...(interactive ? { interactive: true } : {}),
+      ...(usePty ? { pty: true, cols, rows } : {}),
+      ...(initialSandbox ? { sandbox: initialSandbox } : {}),
       createdAt: now, updatedAt: now, exitCode: null, signal: null, cursor: 0, earliestCursor: 0,
     }
     let resolve!: (value: CommandJobSnapshot) => void
     const completion = new Promise<CommandJobSnapshot>(done => { resolve = done })
-    const interactive = input.interactive === true
-    const live: LiveJob = { db: admission.db, tenantId: input.tenantId, job, entries: [], outputStorageVersion: 1, retainedBytes: 0, completion, resolve, persistedVersion: 0,
+    const live: LiveJob = { db: admission.db, tenantId: input.tenantId, job, entries: [], outputStorageVersion: 1, retainedBytes: 0, streamBytes: 0, outputSubscribers: new Set(), completion, resolve, persistedVersion: 0,
       closed: false, cleanupSignal: () => {}, writes: Promise.resolve(), pendingOutput: [], pendingOutputBytes: 0, outputPaused: false, binding, bindingGuard,
       interactive, stdinClosed: !interactive }
     admission.live = live
@@ -591,12 +695,157 @@ export class CommandJobManager {
         live.launchErrorCode = 'COMMAND_WORKSPACE_CHANGED'
         throw workspaceConflict(error instanceof Error ? error.message : undefined)
       }
-      this.active.set(job.jobId, live)
       const windows = process.platform === 'win32'
       const plan = createCommandLaunchPlan(input.command, input.args, input.cwd, input.env)
-      const child = spawn(plan.command, plan.args,
-        { cwd: input.cwd, shell: false, windowsHide: true, windowsVerbatimArguments: plan.windowsVerbatimArguments,
-          detached: !windows, env: input.env, stdio: [interactive ? 'pipe' : 'ignore', 'pipe', 'pipe'] })
+      const attachLifecycle = () => {
+        if (input.timeoutMs !== undefined) this.armTimeout(live, input.timeoutMs)
+        const abort = () => {
+          // Parking revokes model/tool dispatch while awaiting approval, but a
+          // launched background job retains its own deadline and stop controls.
+          // Explicit root/session cancellation still captures these jobs directly.
+          if (input.background && input.signal?.reason instanceof ExecutionParkError) return
+          void this.stop(live, 'cancelled', 'Command cancelled with its owner').catch(() => undefined)
+        }
+        input.signal?.addEventListener('abort', abort, { once: true })
+        live.cleanupSignal = () => input.signal?.removeEventListener('abort', abort)
+        if (input.signal?.aborted) abort()
+        if (this.stopping || admission.cancelled) {
+          void this.stop(live, 'cancelled', 'Command service or owner is stopping').catch(() => undefined)
+        }
+      }
+
+      if (usePty) {
+        let ptyModule: NodePtyModuleLike
+        try {
+          ptyModule = await loadNodePtyModule()
+        } catch (error) {
+          live.launchErrorCode = 'COMMAND_SPAWN_FAILED'
+          throw Object.assign(
+            new Error(`Failed to initialize PTY runtime: ${error instanceof Error ? error.message : String(error)}`),
+            { code: 'COMMAND_SPAWN_FAILED' },
+          )
+        }
+        this.active.set(job.jobId, live)
+        let ptyProcess: PtyProcessLike
+        try {
+          // Windows ConPTY red line: NEVER nest PTY inside command-supervisor.exe,
+          // and ALWAYS set useConpty: true, useConptyDll: false.
+          ptyProcess = ptyModule.spawn(plan.command, buildPtySpawnArgs(plan), {
+            name: 'xterm-256color',
+            cols: cols!,
+            rows: rows!,
+            cwd: input.cwd,
+            env: toStringEnv(input.env),
+            ...(windows ? { useConpty: true, useConptyDll: false } : {}),
+          })
+        } catch (error) {
+          this.active.delete(job.jobId)
+          live.launchErrorCode = 'COMMAND_SPAWN_FAILED'
+          throw Object.assign(
+            new Error(`Failed to spawn PTY command: ${error instanceof Error ? error.message : String(error)}`),
+            { code: 'COMMAND_SPAWN_FAILED' },
+          )
+        }
+        live.pty = ptyProcess
+        live.ptyPid = ptyProcess.pid
+        live.ptyExited = false
+        live.wasSpawned = true
+        live.ptyExitPromise = new Promise<void>(resolveExit => { live.resolvePtyExit = resolveExit })
+        const disposables: PtyDisposable[] = []
+        disposables.push(ptyProcess.onData(data => {
+          this.append(live, 'stdout', data)
+        }))
+        disposables.push(ptyProcess.onExit(({ exitCode, signal }) => {
+          live.ptyExited = true
+          live.resolvePtyExit?.()
+          if (live.closed) return
+          live.closed = true
+          const signalValue = typeof signal === 'number' && signal > 0 ? String(signal) : null
+          void this.finish(live, typeof exitCode === 'number' ? exitCode : null, signalValue, undefined)
+        }))
+        if (typeof ptyProcess.onCleanup === 'function') {
+          disposables.push(ptyProcess.onCleanup(() => {
+            live.resolvePtyExit?.()
+          }))
+        }
+        live.ptyDisposables = disposables
+        attachLifecycle()
+        return clone(job)
+      }
+
+      let sandboxRunnerPath: string | null = null
+      if (requestedSandboxMode !== 'none') {
+        try {
+          sandboxRunnerPath = resolveWindowsSandboxRunner(this.options.windowsSandbox)
+          job.sandbox = {
+            requestedMode: requestedSandboxMode,
+            effectiveMode: requestedSandboxMode,
+            enforced: true,
+            mechanism: 'windows-restricted-token-low-il-job',
+            integrityLevel: 'low',
+            integritySid: 'S-1-16-4096',
+          }
+          job.version++; job.updatedAt = Date.now()
+          await this.persist(live)
+        } catch (error) {
+          const sandboxErrorCode = error instanceof Error && 'code' in error && typeof (error as { code?: unknown }).code === 'string'
+            ? (error as { code: string }).code
+            : 'SANDBOX_UNAVAILABLE'
+          const reason = error instanceof Error ? error.message : String(error)
+          if (input.sandbox?.allowFallback === true) {
+            job.sandbox = {
+              requestedMode: requestedSandboxMode,
+              effectiveMode: 'none',
+              enforced: false,
+              mechanism: 'none',
+              fallbackReason: `${sandboxErrorCode}: ${reason}`,
+            }
+            job.version++; job.updatedAt = Date.now()
+            await this.persist(live)
+          } else {
+            live.launchErrorCode = 'COMMAND_SANDBOX_UNAVAILABLE'
+            throw Object.assign(
+              new Error(`OS sandbox (${requestedSandboxMode}) is unavailable (${sandboxErrorCode}): ${reason}`),
+              { code: 'COMMAND_SANDBOX_UNAVAILABLE', sandboxErrorCode, statusCode: 503, cause: error },
+            )
+          }
+        }
+      }
+
+      const supervisorPath = !sandboxRunnerPath && windows ? resolveWindowsCommandSupervisor(this.options.windowsSupervisor) : null
+      this.active.set(job.jobId, live)
+      let child: ChildProcess
+      let supervised: WindowsSupervisedCommandHandle | undefined
+      if (sandboxRunnerPath) {
+        // Peer replacement for command-supervisor.exe: never double-nest supervisor and sandbox runner.
+        const sandboxHandle = spawnSandboxedWindowsCommand({
+          runnerPath: sandboxRunnerPath,
+          plan,
+          originalCommand: input.command,
+          cwd: input.cwd,
+          env: input.env,
+          interactive,
+          sandbox: input.sandbox!,
+        })
+        supervised = sandboxHandle
+        live.supervisor = sandboxHandle
+        child = sandboxHandle.child
+      } else if (supervisorPath) {
+        supervised = await spawnSupervisedWindowsCommand({
+          supervisorPath,
+          plan,
+          originalCommand: input.command,
+          cwd: input.cwd,
+          env: input.env,
+          interactive,
+        })
+        live.supervisor = supervised
+        child = supervised.child
+      } else {
+        child = spawn(plan.command, plan.args,
+          { cwd: input.cwd, shell: false, windowsHide: true, windowsVerbatimArguments: plan.windowsVerbatimArguments,
+            detached: !windows, env: input.env, stdio: [interactive ? 'pipe' : 'ignore', 'pipe', 'pipe'] })
+      }
       live.child = child
       if (interactive && child.stdin) {
         child.stdin.on('error', () => { live.stdinClosed = true })
@@ -611,24 +860,21 @@ export class CommandJobManager {
       child.once('close', (code, signal) => {
         this.append(live, 'stdout', stdout.end()); this.append(live, 'stderr', stderr.end())
         live.closed = true
-        void this.finish(live, code, signal, spawnError)
+        const effectiveSpawnError = spawnError ?? live.supervisor?.getSpawnError()
+        live.supervisor?.dispose()
+        void this.finish(live, effectiveSpawnError ? null : code, effectiveSpawnError ? null : signal, effectiveSpawnError)
       })
-      if (input.timeoutMs !== undefined) this.armTimeout(live, input.timeoutMs)
-      const abort = () => {
-        // Parking revokes model/tool dispatch while awaiting approval, but a
-        // launched background job retains its own deadline and stop controls.
-        // Explicit root/session cancellation still captures these jobs directly.
-        if (input.background && input.signal?.reason instanceof ExecutionParkError) return
-        void this.stop(live, 'cancelled', 'Command cancelled with its owner').catch(() => undefined)
-      }
-      input.signal?.addEventListener('abort', abort, { once: true })
-      live.cleanupSignal = () => input.signal?.removeEventListener('abort', abort)
-      if (input.signal?.aborted) abort()
-      const launched = await new Promise<boolean>(done => { child.once('spawn', () => { live.wasSpawned = true; done(true) }); child.once('error', () => done(false)) })
+      attachLifecycle()
+      const launched = supervised
+        ? await supervised.started.then(ok => { if (ok) live.wasSpawned = true; return ok })
+        : await new Promise<boolean>(done => { child.once('spawn', () => { live.wasSpawned = true; done(true) }); child.once('error', () => done(false)) })
       return launched ? clone(job) : await completion
     } catch (error) {
-      if (!live.child) {
+      if (!live.child && !live.pty) {
         live.closed = true
+        if (!live.launchErrorCode && error instanceof Error && 'code' in error && typeof (error as { code?: unknown }).code === 'string') {
+          live.launchErrorCode = (error as { code: string }).code
+        }
         if (admission.cancelled || this.stopping || input.signal?.aborted) {
           live.stopReason = 'cancelled'
           live.job.error = { code: 'COMMAND_CANCELLED', message: 'Command owner stopped before process launch' }
@@ -645,7 +891,14 @@ export class CommandJobManager {
     await live.termination
     // The child has emitted `close`; do not keep its stdio handles alive while
     // a terminal persistence retry waits for a database to recover.
+    live.supervisor?.dispose()
+    live.supervisor = undefined
     live.child = undefined
+    for (const disposable of live.ptyDisposables ?? []) {
+      try { disposable.dispose() } catch {}
+    }
+    live.ptyDisposables = undefined
+    live.pty = undefined
     const job = live.job
     if (live.changeObserver) {
       try {
@@ -671,8 +924,11 @@ export class CommandJobManager {
     }
     await this.prune(live.db).catch(() => undefined)
     this.active.delete(job.jobId)
-    live.resolve(clone(job))
-    for (const notify of live.completionWaiters ?? []) notify(clone(job))
+    const finalSnapshot = clone(job)
+    for (const subscriber of live.outputSubscribers) subscriber.finish(finalSnapshot)
+    live.outputSubscribers.clear()
+    live.resolve(finalSnapshot)
+    for (const notify of live.completionWaiters ?? []) notify(clone(finalSnapshot))
     live.completionWaiters?.clear()
   }
 
@@ -684,7 +940,46 @@ export class CommandJobManager {
       live.job.error = { code: status === 'timed_out' ? 'COMMAND_TIMEOUT' : 'COMMAND_CANCELLED', message: reason }
       void this.persist(live).catch(() => undefined)
       live.termination = (async () => {
-        try { if (live.child) await stopCommandProcessTree(live.child, live.job.createdAt) }
+        try {
+          if (live.pty) {
+            const ptyProc = live.pty
+            const ptyPid = live.ptyPid ?? ptyProc.pid
+            try { ptyProc.kill() } catch {}
+            if (!live.ptyExited && live.ptyExitPromise) {
+              let graceTimer: ReturnType<typeof setTimeout> | undefined
+              await Promise.race([
+                live.ptyExitPromise,
+                new Promise<void>(resolve => {
+                  graceTimer = setTimeout(resolve, PTY_KILL_GRACE_MS)
+                  graceTimer.unref?.()
+                }),
+              ])
+              if (graceTimer) clearTimeout(graceTimer)
+            }
+            if (!live.ptyExited && ptyPid) {
+              await stopCommandProcessTree({ pid: ptyPid, exitCode: null, signalCode: null }, live.job.createdAt)
+            }
+            if (!live.ptyExited && live.ptyExitPromise) {
+              let settleTimer: ReturnType<typeof setTimeout> | undefined
+              await Promise.race([
+                live.ptyExitPromise,
+                new Promise<void>(resolve => {
+                  settleTimer = setTimeout(resolve, 600)
+                  settleTimer.unref?.()
+                }),
+              ])
+              if (settleTimer) clearTimeout(settleTimer)
+            }
+            if (!live.closed) {
+              live.ptyExited = true
+              live.closed = true
+              void this.finish(live, null, null, undefined)
+            }
+          } else if (live.child) {
+            const stopTarget = live.supervisor ? createSupervisedStopTarget(live.supervisor) : live.child
+            await stopCommandProcessTree(stopTarget, live.job.createdAt)
+          }
+        }
         catch (error) {
           live.stopError = error instanceof Error ? error : new Error(String(error))
           live.job.error = { code: 'COMMAND_TERMINATION_FAILED', message: live.stopError.message }
@@ -982,6 +1277,8 @@ export class CommandJobManager {
     // A restart is a new top-level user action, never a continuation of the old run/tool ownership.
     return this.start({ tenantId: scope.tenantId, sessionId: scope.sessionId, ownerSessionId: scope.sessionId,
       command: stored.job.command, args: [...stored.job.args], cwd: launch.cwd, background: stored.job.background, env: { ...launch.env },
+      ...(stored.job.interactive ? { interactive: true } : {}),
+      ...(stored.job.pty ? { pty: true, cols: stored.job.cols, rows: stored.job.rows } : {}),
       ...(binding ? { workspaceRoot: binding.root, workspaceBindingEpoch: binding.epoch } : {}) })
   }
 
@@ -1029,12 +1326,31 @@ export class CommandJobManager {
     if (!live.interactive) {
       throw Object.assign(new Error('Command job was not started with interactive=true'), { statusCode: 409, code: 'COMMAND_STDIN_NOT_INTERACTIVE' })
     }
+    const closeStdin = options.closeStdin === true
+    if (live.pty) {
+      try {
+        if (bytesWritten > 0) live.pty.write(input)
+      } catch (error) {
+        throw Object.assign(
+          new Error(`Failed to write command PTY input: ${error instanceof Error ? error.message : String(error)}`),
+          { statusCode: 409, code: 'COMMAND_STDIN_WRITE_FAILED' },
+        )
+      }
+      let notice: string | undefined
+      if (closeStdin) {
+        try { live.pty.write('\x04') } catch {}
+        notice = process.platform === 'win32'
+          ? 'PTY mode cannot half-close stdin independently on Windows ConPTY; sent EOF (\\x04).'
+          : 'PTY mode cannot half-close stdin independently; sent EOF (\\x04).'
+      }
+      this.assertBindingCurrent(stored)
+      return { job: clone(live.job), bytesWritten, stdinClosed: false, ...(notice ? { notice } : {}) }
+    }
     const stdin = live.child?.stdin
     if (!stdin || live.stdinClosed || stdin.destroyed || stdin.writableEnded) {
       live.stdinClosed = true
       throw Object.assign(new Error('Command job stdin is already closed'), { statusCode: 409, code: 'COMMAND_STDIN_CLOSED' })
     }
-    const closeStdin = options.closeStdin === true
     await new Promise<void>((resolve, reject) => {
       const cleanup = () => {
         stdin.off('error', onError)
@@ -1075,6 +1391,119 @@ export class CommandJobManager {
     })
     this.assertBindingCurrent(stored)
     return { job: clone(live.job), bytesWritten, stdinClosed: live.stdinClosed }
+  }
+
+  /**
+   * Resize a running PTY command job. Clamps cols to 20..500 and rows to 5..200.
+   * Throws COMMAND_NOT_PTY for non-PTY jobs and COMMAND_JOB_NOT_RUNNING when not active.
+   */
+  async resize(
+    jobId: string,
+    cols: number,
+    rows: number,
+    scope?: CommandJobScope,
+  ): Promise<CommandResizeResult> {
+    let stored: StoredJob | null = null
+    if (scope) {
+      stored = await this.lookup(scope, jobId, false)
+      if (!stored) {
+        throw Object.assign(new Error('Command job not found'), { statusCode: 404, code: 'COMMAND_JOB_NOT_FOUND' })
+      }
+      this.assertBindingCurrent(stored)
+    } else {
+      await this.initialize()
+      const liveFound = this.active.get(jobId)
+      if (liveFound) {
+        stored = liveFound
+      } else {
+        const result = await this.db.execute({
+          sql: 'SELECT tenant_id,snapshot,storage_version FROM command_jobs WHERE job_id=?',
+          args: [jobId],
+        })
+        if (!result.rows[0]) {
+          throw Object.assign(new Error('Command job not found'), { statusCode: 404, code: 'COMMAND_JOB_NOT_FOUND' })
+        }
+        stored = {
+          tenantId: String(result.rows[0].tenant_id),
+          job: JSON.parse(String(result.rows[0].snapshot)) as CommandJobSnapshot,
+          entries: [],
+          outputStorageVersion: Number(result.rows[0].storage_version),
+        }
+      }
+    }
+    if (!stored.job.pty) {
+      throw Object.assign(new Error('Command job was not started with pty=true'), { statusCode: 409, code: 'COMMAND_NOT_PTY' })
+    }
+    const live = this.active.get(jobId)
+    if (!live || live.closed || live.job.status !== 'running' || !live.pty) {
+      throw Object.assign(new Error('Command job is not running'), { statusCode: 409, code: 'COMMAND_JOB_NOT_RUNNING' })
+    }
+    const nextCols = clampPtyCols(cols)
+    const nextRows = clampPtyRows(rows)
+    try {
+      live.pty.resize(nextCols, nextRows)
+    } catch (error) {
+      throw Object.assign(
+        new Error(`Failed to resize PTY command job: ${error instanceof Error ? error.message : String(error)}`),
+        { statusCode: 500, code: 'COMMAND_PTY_RESIZE_FAILED' },
+      )
+    }
+    live.job.cols = nextCols
+    live.job.rows = nextRows
+    live.job.version++
+    live.job.updatedAt = Date.now()
+    void this.persist(live).catch(() => undefined)
+    if (scope) this.assertBindingCurrent(stored)
+    return { job: clone(live.job), cols: nextCols, rows: nextRows }
+  }
+
+  /**
+   * Subscribe to real-time throttled output delta frames for a running command job.
+   * Flushes trailing buffered output before notifying `onComplete` when the job ends.
+   */
+  subscribeOutput(
+    jobId: string,
+    listener: CommandOutputDeltaListener,
+    scope?: CommandJobScope,
+    options: CommandOutputSubscriptionOptions & { onComplete?: (job: CommandJobSnapshot) => void } = {},
+  ): () => void {
+    const live = this.active.get(jobId)
+    if (!live) {
+      if (options.onComplete) {
+        const onComplete = options.onComplete
+        void (async () => {
+          try {
+            const snapshot = scope ? await this.get(scope, jobId) : null
+            if (snapshot && commandJobIsTerminal(snapshot.status)) onComplete(snapshot)
+          } catch {
+            // Best-effort completion notification for already-finished jobs.
+          }
+        })()
+      }
+      return () => {}
+    }
+    if (scope) {
+      if (!scopeMatches(live, scope) || this.bindingForJob(scope, live.job) === null) {
+        throw Object.assign(new Error('Command job not found'), { statusCode: 404, code: 'COMMAND_JOB_NOT_FOUND' })
+      }
+    }
+    const subscriber = new CommandOutputSubscriber({
+      jobId,
+      pty: Boolean(live.job.pty),
+      listener,
+      onComplete: options.onComplete,
+      flushIntervalMs: options.flushIntervalMs,
+      flushBytes: options.flushBytes,
+      maxFrameBytes: options.maxFrameBytes,
+      maxTotalBytes: options.maxTotalBytes,
+      maxTotalFrames: options.maxTotalFrames,
+      toolCallId: options.toolCallId,
+    })
+    live.outputSubscribers.add(subscriber)
+    return () => {
+      subscriber.dispose()
+      live.outputSubscribers.delete(subscriber)
+    }
   }
 
   async cancel(scope: CommandJobScope, jobId: string, reason = 'Stopped by user'): Promise<CommandJobSnapshot | null> {

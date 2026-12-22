@@ -41,6 +41,8 @@ import { cmdTool, commandJobTools, commandWaitTools } from './cmd/index.js'
 import { askUserTool } from './ask-user/index.js'
 import { createMemoryTools } from './memory/index.js'
 import { registerMCPTools } from './mcp/loader.js'
+import { createMcpCapabilityTools } from './mcp/capability-tools.js'
+import { mcpSessionPool } from './mcp/session-pool.js'
 import { createSkillTools, runSkillScriptTool } from './skill/index.js'
 import { createBoundSkillScriptTool } from './skill/bound-skill-script.js'
 import { globTool } from './search/glob-tool.js'
@@ -58,6 +60,8 @@ import type { InlineAgent } from './agent/index.js'
 import { lspDiagnoseTool } from './lsp/index.js'
 import { codegraphTool } from './codegraph/index.js'
 import { browserTools, BROWSER_READONLY_TOOLS } from './browser/browser-tools.js'
+import { desktopTools, DESKTOP_READONLY_TOOLS, DESKTOP_TOOL_NAMES, isDesktopCuaEnabled } from './desktop/index.js'
+import { isManagedChildTenant } from '../auth/account-scope.js'
 import { workbenchTools } from './workbench/index.js'
 import { deliverFilesTool, reportArtifactsTool } from './results/index.js'
 import type { ExternalSkill } from '../skills/external-loader.js'
@@ -199,6 +203,11 @@ export async function createToolRegistry(opts: RegistryFactoryOptions = {}): Pro
   const internalPlanTools = new Set(todoTools.filter(tool => tool.name === 'plan_update'))
   const ownedControls = new Set(opts.ownedCollaboration ? ownedCollaborationTools : [])
   const ownedControlNames = new Set([...ownedControls].map(tool => tool.name))
+  const desktopImplementations = new Set(desktopTools)
+  const desktopCuaAdmitted =
+    process.platform === 'win32'
+    && isDesktopCuaEnabled()
+    && !isManagedChildTenant(opts.securityContext?.tenantId ?? '')
   const registry = new ToolRegistry(tool => {
     if (tool.name === 'generate_image') return opts.delegatedImageRequested === true && isDelegatedImageTool(tool)
       && (!managementCeiling || managementCeiling.includes(tool.name)) && (!explicitAllowedTools || explicitAllowedTools.includes(tool.name))
@@ -225,6 +234,12 @@ export async function createToolRegistry(opts: RegistryFactoryOptions = {}): Pro
     if (tool.name === 'load_tools') return tool === loadToolsTool
     // Only these exact builtin implementations can cross the business allowlist.
     if (ownedControlNames.has(tool.name)) return ownedControls.has(tool)
+    // Controlled Windows Desktop CUA tools: only admitted for builtin implementations when explicitly enabled on win32 for non-managed root contexts.
+    if (DESKTOP_TOOL_NAMES.has(tool.name)) {
+      if (!desktopCuaAdmitted || !desktopImplementations.has(tool) || tool.source === 'plugin') return false
+      if (managementCeiling && !managementCeiling.includes(tool.name)) return false
+      return explicitAllowedTools === undefined || explicitAllowedTools.includes(normalizeToolName(tool.name))
+    }
     // Apply this at insertion so built-in skills and late registrations cannot
     // accidentally restore optional legacy/service tools to ordinary runs.
     if (defaultExposure && !isDefaultTool(tool.name) && !toolkitNames.has(tool.name)) return false
@@ -240,9 +255,10 @@ export async function createToolRegistry(opts: RegistryFactoryOptions = {}): Pro
     const readOnly = [readFileTool, listFilesTool, globTool, grepTool, searchHistoryTool, officeEnvironmentTool, officeInspectTool, loadToolsTool,
       ...commandJobTools.filter(candidate => candidate.name === 'command_output'), ...commandWaitTools].includes(tool)
     const browserReadOnly = browserTools.includes(tool) && BROWSER_READONLY_TOOLS.has(tool.name)
+    const desktopReadOnly = desktopTools.includes(tool) && DESKTOP_READONLY_TOOLS.has(tool.name)
     const workbenchReadOnly = workbenchTools.includes(tool) && tool.name === 'workbench_context'
     const mode = tool.name === 'subagent' && subagentTools.includes(tool) ? 'subagent'
-      : readOnly || browserReadOnly || workbenchReadOnly || knowledgeReaders.has(tool) || readonlySubagentTools.includes(tool)
+      : readOnly || browserReadOnly || desktopReadOnly || workbenchReadOnly || knowledgeReaders.has(tool) || readonlySubagentTools.includes(tool)
         || pluginManagementTools.includes(tool) && tool.name === 'plugin_get_template' ? 'readonly' : 'serial'
     // Observation keeps its readonly batch semantics, while trusted joins and
     // cancellation never hold the ordinary slot needed by child execution.
@@ -448,6 +464,22 @@ export async function createToolRegistry(opts: RegistryFactoryOptions = {}): Pro
   )
   throwIfAborted(opts.signal)
 
+  // Register MCP capability tools (resources/prompts) lazily via load_tools ONLY when
+  // at least one MCP server is bound to this session/registry.
+  const boundMcpConnections = mcpSessionPool.listSessionConnections(
+    opts.securityContext?.tenantId ?? 'default',
+    opts.securityContext?.sessionId ?? '',
+  )
+  if (mcpTools.length > 0 || boundMcpConnections.length > 0) {
+    for (const tool of createMcpCapabilityTools()) {
+      if (explicitAllowedTools === undefined || explicitAllowedTools.includes(tool.name)) {
+        try {
+          registry.register(tool, { description: tool.description, parameters: tool.parameters })
+        } catch { /* skip on name collision */ }
+      }
+    }
+  }
+
   // 17. Agent 系统工具 - 按 allowedTools 过滤；注入 inlineAgents 供查询
   agentTools.forEach(t => {
     if (shouldRegister(t.name)) registerBuiltin(t)
@@ -467,6 +499,9 @@ export async function createToolRegistry(opts: RegistryFactoryOptions = {}): Pro
   // Both modes use the same session-owned transport; the profile and explicit
   // allowlist still determine which actions are executable.
   browserTools.forEach(tool => { if (shouldRegister(tool.name)) registerBuiltin(tool) })
+  if (desktopCuaAdmitted) {
+    desktopTools.forEach(tool => { if (shouldRegister(tool.name)) registerBuiltin(tool) })
+  }
   workbenchTools.forEach(tool => { if (shouldRegister(tool.name)) registerBuiltin(tool) })
   if (shouldRegister(deliverFilesTool.name)) registerBuiltin(deliverFilesTool)
   if (shouldRegister(reportArtifactsTool.name)) registerBuiltin(reportArtifactsTool)

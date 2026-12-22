@@ -3,6 +3,9 @@ import { isDeepStrictEqual } from 'node:util'
 import type { AgentContext, Pending, ToolCall, ToolNotExecutedReason, ToolOutcomeStatus, ToolResult } from '../agent-context/index.js'
 import { isAbortError } from '../utils/abort.js'
 import { isTaskPlanControl } from '../task-plan/control.js'
+import { loadGuardianConfig, type GuardianDecisionMeta } from '../../security/guardian-config.js'
+import { reviewWithGuardian, type GuardianReviewRequest } from '../../security/guardian-reviewer.js'
+import { getSecurityMode } from '../../security/policy-engine.js'
 
 export interface ParsedToolCall extends ToolCall {
   _parseError?: string
@@ -191,6 +194,57 @@ export async function executeToolBatch(items: RegisteredToolCall[], ctx: AgentCo
   }
   const beforePreflight = await deferUnstarted()
   if (beforePreflight) return beforePreflight
+  const guardianApprovals = new Map<string, GuardianDecisionMeta>()
+  const guardianReviewedIds = new Set<string>()
+  const maybeReviewWithGuardian = async (
+    item: RegisteredToolCall,
+    result: ToolResult,
+  ): Promise<{ approved: boolean; review?: GuardianDecisionMeta; result: ToolResult }> => {
+    if (!result.needsConfirmation || result.pendingAction?.guardianEligible !== true) {
+      return { approved: false, result }
+    }
+    if (result.pendingAction.guardianReview || guardianReviewedIds.has(item.call.id)) {
+      return { approved: false, result }
+    }
+    const config = await loadGuardianConfig()
+    if (!config.enabled) return { approved: false, result }
+
+    guardianReviewedIds.add(item.call.id)
+    const rootSessionId = ctx.rootSessionId ?? ctx.sessionId
+    const reviewReq: GuardianReviewRequest = {
+      toolName: item.call.name,
+      toolCallId: item.call.id,
+      args: item.call.args,
+      description: typeof result.output === 'string' ? result.output : undefined,
+      reason: typeof result.pendingAction.reason === 'string' ? result.pendingAction.reason : undefined,
+      securityMode: getSecurityMode(ctx.tenantId, rootSessionId),
+      workspaceRoot: ctx.workspaceDir,
+      sessionId: rootSessionId,
+      tenantId: ctx.tenantId,
+      sessionModelKey: ctx.modelName,
+      resolvedModel: ctx.resolvedModel,
+      signal: ctx.signal,
+    }
+    const review = ctx.guardianReviewer
+      ? await ctx.guardianReviewer(reviewReq)
+      : await reviewWithGuardian(reviewReq, { config })
+
+    if (review.decision === 'approve' && review.riskLevel === 'low' && !review.fallback) {
+      return { approved: true, review, result }
+    }
+    return {
+      approved: false,
+      review,
+      result: {
+        ...result,
+        pendingAction: {
+          ...result.pendingAction,
+          guardianReview: review,
+        },
+      },
+    }
+  }
+
   for (let index = 0; index < items.length; index++) {
     const item = items[index]
     if (ctx.signal?.aborted) {
@@ -233,7 +287,17 @@ export async function executeToolBatch(items: RegisteredToolCall[], ctx: AgentCo
       const decision = pre && pre.rawArgs === item.call._rawArgs
         ? await pre.preflight
         : await ctx.tools.preflight?.(item.call.name, item.call.args, invocationContext(ctx, item))
-      if (decision) results[index] = normalizeToolResult(decision)
+      if (decision) {
+        const normalized = normalizeToolResult(decision)
+        const reviewed = await maybeReviewWithGuardian(item, normalized)
+        if (reviewed.approved && reviewed.review) {
+          guardianApprovals.set(item.call.id, reviewed.review)
+          ctx.guardianApprovedCallIds ??= new Set<string>()
+          ctx.guardianApprovedCallIds.add(item.call.id)
+        } else {
+          results[index] = reviewed.result
+        }
+      }
       else if (item.call.name === 'plan_update' && requestPlanRevision === null && item.call.args?.expectedRevision === undefined) {
         results[index] = { ...statusResult('failed', '未能读取原计划版本，此更新未执行。请先核对完整会话计划。'),
           metadata: { internalControl: 'plan', code: 'PLAN_SNAPSHOT_UNAVAILABLE', notExecuted: true } }
@@ -337,11 +401,53 @@ export async function executeToolBatch(items: RegisteredToolCall[], ctx: AgentCo
         const item = items[i]
         started.add(i)
         const pre = preLaunched?.get(item.call.id)
-        if (pre && pre.rawArgs === item.call._rawArgs) {
-          await ctx.runObserver?.onToolStart?.({ toolCallId: item.call.id, name: item.call.name, args: item.call.args })
-          results[i] = (await pre.execute) ?? statusResult('cancelled', 'Tool execution cancelled before start', 'Cancelled')
+        const preApprovedMeta = guardianApprovals.get(item.call.id)
+        if (preApprovedMeta) {
+          try {
+            results[i] = await executeRegisteredTool(item, ctx)
+          } finally {
+            ctx.guardianApprovedCallIds?.delete(item.call.id)
+          }
+          if (results[i]) {
+            results[i] = {
+              ...results[i]!,
+              metadata: {
+                ...(results[i]!.metadata ?? {}),
+                guardianApproval: preApprovedMeta,
+              },
+            }
+          }
         } else {
-          results[i] = await executeRegisteredTool(item, ctx)
+          if (pre && pre.rawArgs === item.call._rawArgs) {
+            await ctx.runObserver?.onToolStart?.({ toolCallId: item.call.id, name: item.call.name, args: item.call.args })
+            results[i] = (await pre.execute) ?? statusResult('cancelled', 'Tool execution cancelled before start', 'Cancelled')
+          } else {
+            results[i] = await executeRegisteredTool(item, ctx)
+          }
+          const initialResult = results[i]
+          if (initialResult?.needsConfirmation && initialResult.pendingAction?.guardianEligible === true) {
+            const reviewed = await maybeReviewWithGuardian(item, initialResult)
+            if (reviewed.approved && reviewed.review) {
+              ctx.guardianApprovedCallIds ??= new Set<string>()
+              ctx.guardianApprovedCallIds.add(item.call.id)
+              try {
+                results[i] = await executeRegisteredTool(item, ctx)
+              } finally {
+                ctx.guardianApprovedCallIds.delete(item.call.id)
+              }
+              if (results[i]) {
+                results[i] = {
+                  ...results[i]!,
+                  metadata: {
+                    ...(results[i]!.metadata ?? {}),
+                    guardianApproval: reviewed.review,
+                  },
+                }
+              }
+            } else {
+              results[i] = reviewed.result
+            }
+          }
         }
         const result = results[i]!
         if (result.metadata?.unknownEffect === true || (!result.success && (result.change || result.changes?.length || result.metadata?.fileMutationApplied === true))) {

@@ -1,5 +1,20 @@
 import { throwIfAborted } from '../../core/utils/abort.js'
-import type { MCPClient, MCPServerConfig, MCPToolDefinition } from './types.js'
+import {
+  MCPJsonRpcError,
+  type MCPCallToolOptions,
+  type MCPClient,
+  type MCPClientOptions,
+  type MCPNotificationListener,
+  type MCPPromptGetResult,
+  type MCPPromptListResult,
+  type MCPResourceListResult,
+  type MCPResourceReadResult,
+  type MCPResourceTemplateListResult,
+  type MCPServerCapabilities,
+  type MCPServerConfig,
+  type MCPServerRequestHandler,
+  type MCPToolDefinition,
+} from './types.js'
 import type { Tool, AgentContext, ToolResult } from '../../core/agent-context/index.js'
 import { guardedHttp, type NetworkContext } from '../../security/guarded-http.js'
 import { extensionPolicy } from '../../security/tool-policy.js'
@@ -11,11 +26,18 @@ import { stdioCommand } from './stdio-command.js'
 
 let _rpcId = 1
 
-interface JsonRpcResponse<T> {
-  jsonrpc: '2.0'
-  id: number
-  result?: T
+interface JsonRpcFrame {
+  jsonrpc?: '2.0'
+  id?: string | number | null
+  method?: string
+  params?: unknown
+  result?: unknown
   error?: { code: number; message: string; data?: unknown }
+}
+
+interface PendingRpc {
+  resolve: (value: unknown) => void
+  reject: (error: unknown) => void
 }
 
 interface LegacySseSession {
@@ -23,9 +45,19 @@ interface LegacySseSession {
   reader?: ReadableStreamDefaultReader<Uint8Array>
   endpoint?: string
   closed: boolean
-  pending: Map<number, { resolve: (value: unknown) => void; reject: (error: unknown) => void }>
+  pending: Map<number, PendingRpc>
   resolveEndpoint: () => void
   rejectEndpoint: (error: unknown) => void
+}
+
+interface StreamableSseSession {
+  controller: AbortController
+  reader?: ReadableStreamDefaultReader<Uint8Array>
+  closed: boolean
+}
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value)
 }
 
 function parseSseEvent(frame: string): { event: string; data: string } {
@@ -39,26 +71,154 @@ function parseSseEvent(frame: string): { event: string; data: string } {
 }
 
 /**
- * MCP HTTP 客户端 —— 支持两种协议：
- *   1. MCP Streamable HTTP（JSON-RPC 2.0，POST 到同一 URL）
- *   2. 旧版 MCP SSE（GET 事件流 + POST /messages，结果按 id 回传）
- *   3. 兼容旧版 REST 风格（GET /tools, POST /tools/:name）
- *
- * 优先尝试 JSON-RPC，失败则自动降级到 REST。
+ * Pausable timeout timer used so in-flight RPC calls (e.g. tools/call) do not
+ * prematurely expire while awaiting interactive server requests such as
+ * elicitation/create.
+ */
+class PausableDeadline {
+  private remainingMs: number
+  private startedAt = 0
+  private timer?: ReturnType<typeof setTimeout>
+  private pausedCount: number
+  private disposed = false
+
+  constructor(
+    timeoutMs: number,
+    private readonly onTimeout: () => void,
+    initialPauseDepth = 0,
+  ) {
+    this.remainingMs = timeoutMs
+    this.pausedCount = initialPauseDepth
+    if (this.remainingMs > 0 && this.pausedCount === 0) {
+      this.schedule()
+    }
+  }
+
+  private schedule(): void {
+    if (this.disposed || this.remainingMs <= 0 || this.pausedCount > 0) return
+    this.startedAt = Date.now()
+    this.timer = setTimeout(() => {
+      this.timer = undefined
+      if (!this.disposed) {
+        this.disposed = true
+        this.onTimeout()
+      }
+    }, this.remainingMs)
+    this.timer.unref?.()
+  }
+
+  pause(): void {
+    if (this.disposed) return
+    this.pausedCount++
+    if (this.pausedCount === 1 && this.timer) {
+      clearTimeout(this.timer)
+      this.timer = undefined
+      const elapsed = Date.now() - this.startedAt
+      this.remainingMs = Math.max(1, this.remainingMs - elapsed)
+    }
+  }
+
+  resume(): void {
+    if (this.disposed || this.pausedCount === 0) return
+    this.pausedCount--
+    if (this.pausedCount === 0 && this.remainingMs > 0) {
+      this.schedule()
+    }
+  }
+
+  dispose(): void {
+    this.disposed = true
+    if (this.timer) {
+      clearTimeout(this.timer)
+      this.timer = undefined
+    }
+  }
+}
+
+/**
+ * MCP 客户端 —— 支持四种传输与完整双向 JSON-RPC 2.0：
+ *   1. stdio（子进程双向管道）
+ *   2. MCP Streamable HTTP（JSON-RPC 2.0 POST + 可选 Mcp-Session-Id 后台 GET SSE 流）
+ *   3. 旧版 MCP SSE（GET 事件流 + POST /messages，结果与双向帧按 JSON-RPC 分发）
+ *   4. 兼容旧版 REST 风格（GET /tools, POST /tools/:name）
  */
 export class HTTPMCPClient implements MCPClient {
   private connected = false
   private cachedTools: MCPToolDefinition[] = []
+  private serverCapabilities: MCPServerCapabilities = {}
   private mode: 'jsonrpc' | 'rest' = 'jsonrpc'
   private sessionId?: string
   private legacySse?: LegacySseSession
+  private streamableSse?: StreamableSseSession
   private process?: ChildProcessWithoutNullStreams
   private processStartedAt = 0
   private stdioBuffer = Buffer.alloc(0)
-  private stdioPending = new Map<number, { resolve: (value: unknown) => void; reject: (error: Error) => void }>()
+  private stdioPending = new Map<number, PendingRpc>()
+  private notificationListeners = new Set<MCPNotificationListener>()
+  private requestHandler?: MCPServerRequestHandler
+  private activeDeadlines = new Set<PausableDeadline>()
+  private pauseDepth = 0
 
-  constructor(private readonly config: MCPServerConfig, private readonly securityContext: NetworkContext = { tenantId: 'default', sessionId: '' }) {
+  constructor(
+    private readonly config: MCPServerConfig,
+    private readonly securityContext: NetworkContext = { tenantId: 'default', sessionId: '' },
+    private readonly options: MCPClientOptions = {},
+  ) {
     validateOperationTimeout(config.timeoutMs)
+  }
+
+  getServerConfig(): MCPServerConfig {
+    return this.config
+  }
+
+  getServerCapabilities(): MCPServerCapabilities {
+    return this.serverCapabilities
+  }
+
+  getSessionId(): string | undefined {
+    return this.sessionId
+  }
+
+  isConnected(): boolean {
+    return this.connected
+  }
+
+  onNotification(listener: MCPNotificationListener): () => void {
+    this.notificationListeners.add(listener)
+    return () => {
+      this.notificationListeners.delete(listener)
+    }
+  }
+
+  setRequestHandler(handler: MCPServerRequestHandler | undefined): void {
+    this.requestHandler = handler
+  }
+
+  private createDeadline(timeoutMs: number, onTimeout: () => void): PausableDeadline | undefined {
+    if (timeoutMs <= 0) return undefined
+    const deadline = new PausableDeadline(timeoutMs, () => {
+      this.activeDeadlines.delete(deadline)
+      onTimeout()
+    }, this.pauseDepth)
+    this.activeDeadlines.add(deadline)
+    return deadline
+  }
+
+  private disposeDeadline(deadline?: PausableDeadline): void {
+    if (!deadline) return
+    this.activeDeadlines.delete(deadline)
+    deadline.dispose()
+  }
+
+  private pauseRpcTimeouts(): void {
+    this.pauseDepth++
+    for (const deadline of this.activeDeadlines) deadline.pause()
+  }
+
+  private resumeRpcTimeouts(): void {
+    if (this.pauseDepth === 0) return
+    this.pauseDepth--
+    for (const deadline of this.activeDeadlines) deadline.resume()
   }
 
   private requestSignal(defaultMs: number, signal?: AbortSignal): AbortSignal | undefined {
@@ -70,8 +230,173 @@ export class HTTPMCPClient implements MCPClient {
     return { timeoutMs, overridePolicyTimeout: timeoutMs !== undefined }
   }
 
+  // ── 统一入站 JSON-RPC 2.0 帧分发器 ────────────────────────────────────────
+  private handleInboundPayload(
+    raw: unknown,
+    pendingMap?: Map<number, PendingRpc>,
+    matchId?: number,
+  ): { matched: true; result?: unknown; error?: Error } | undefined {
+    if (Array.isArray(raw)) {
+      let matched: { matched: true; result?: unknown; error?: Error } | undefined
+      for (const item of raw) {
+        const res = this.handleInboundFrame(item, pendingMap, matchId)
+        if (res?.matched) matched = res
+      }
+      return matched
+    }
+    return this.handleInboundFrame(raw, pendingMap, matchId)
+  }
+
+  private handleInboundFrame(
+    raw: unknown,
+    pendingMap?: Map<number, PendingRpc>,
+    matchId?: number,
+  ): { matched: true; result?: unknown; error?: Error } | undefined {
+    if (!isRecord(raw)) return undefined
+    const frame = raw as JsonRpcFrame
+    const hasMethod = typeof frame.method === 'string' && frame.method.length > 0
+    const hasId = typeof frame.id === 'number' || typeof frame.id === 'string'
+
+    // 1. Server Request (has id AND method)
+    if (hasId && hasMethod) {
+      void this.dispatchServerRequest(frame.id as string | number, frame.method!, isRecord(frame.params) ? frame.params : undefined)
+      return undefined
+    }
+
+    // 2. Server Notification (no id, has method)
+    if (!hasId && hasMethod) {
+      const notification = {
+        method: frame.method!,
+        ...(isRecord(frame.params) ? { params: frame.params } : {}),
+      }
+      for (const listener of this.notificationListeners) {
+        try {
+          listener(notification)
+        } catch {
+          // Listener errors must never crash transport stream processing.
+        }
+      }
+      return undefined
+    }
+
+    // 3. Response (has id, no method)
+    if (hasId && !hasMethod) {
+      const error = frame.error ? new Error(`MCP error: ${frame.error.message}`) : undefined
+      if (matchId !== undefined && frame.id === matchId) {
+        return { matched: true, ...(error ? { error } : { result: frame.result }) }
+      }
+      if (pendingMap && typeof frame.id === 'number') {
+        const pending = pendingMap.get(frame.id)
+        if (!pending) return undefined
+        pendingMap.delete(frame.id)
+        if (error) pending.reject(error)
+        else pending.resolve(frame.result)
+      }
+    }
+
+    return undefined
+  }
+
+  private async dispatchServerRequest(
+    id: string | number,
+    method: string,
+    params: Record<string, unknown> | undefined,
+  ): Promise<void> {
+    this.pauseRpcTimeouts()
+    try {
+      if (!this.requestHandler) {
+        await this.sendServerRequestResponse({
+          jsonrpc: '2.0',
+          id,
+          error: { code: -32601, message: `Method not found: ${method}` },
+        })
+        return
+      }
+      const result = await this.requestHandler(method, params)
+      await this.sendServerRequestResponse({
+        jsonrpc: '2.0',
+        id,
+        result: result ?? {},
+      })
+    } catch (err) {
+      const payload = err instanceof MCPJsonRpcError
+        ? {
+            jsonrpc: '2.0',
+            id,
+            error: {
+              code: err.code,
+              message: err.message,
+              ...(err.data !== undefined ? { data: err.data } : {}),
+            },
+          }
+        : {
+            jsonrpc: '2.0',
+            id,
+            error: {
+              code: -32603,
+              message: err instanceof Error ? err.message : String(err),
+            },
+          }
+      await this.sendServerRequestResponse(payload)
+    } finally {
+      this.resumeRpcTimeouts()
+    }
+  }
+
+  private async sendServerRequestResponse(payload: Record<string, unknown>): Promise<void> {
+    const body = JSON.stringify(payload)
+    try {
+      if (this.config.transportType === 'stdio') {
+        if (this.process && !this.process.killed && this.process.stdin.writable) {
+          this.process.stdin.write(`${body}\n`)
+        }
+        return
+      }
+      if (this.config.transportType === 'sse') {
+        const endpoint = this.legacySse?.endpoint
+        if (!endpoint || this.legacySse?.closed) return
+        const res = await guardedHttp(endpoint, this.securityContext, 'mcp', {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            Accept: 'application/json, text/event-stream',
+            ...this.config.headers,
+          },
+          body,
+          signal: this.requestSignal(10_000),
+          ...this.httpTimeoutOptions(),
+        })
+        await res.body?.cancel().catch(() => undefined)
+        return
+      }
+      const endpoint = this.config.url
+      if (!endpoint) return
+      const res = await guardedHttp(endpoint, this.securityContext, 'mcp', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Accept: 'application/json, text/event-stream',
+          ...(this.sessionId ? { 'Mcp-Session-Id': this.sessionId } : {}),
+          ...this.config.headers,
+        },
+        body,
+        signal: this.requestSignal(10_000),
+        ...this.httpTimeoutOptions(),
+      })
+      await res.body?.cancel().catch(() => undefined)
+    } catch {
+      // Best-effort response write; transport may have closed concurrently.
+    }
+  }
+
   // ── JSON-RPC 2.0 请求 ─────────────────────────────────────────────────────
-  private async rpc<T>(method: string, params: unknown = {}, signal?: AbortSignal, ctx = this.securityContext, operationTimeoutMs?: number): Promise<T> {
+  private async rpc<T>(
+    method: string,
+    params: unknown = {},
+    signal?: AbortSignal,
+    ctx = this.securityContext,
+    operationTimeoutMs?: number,
+  ): Promise<T> {
     throwIfAborted(signal)
     const id = _rpcId++
     const body = JSON.stringify({ jsonrpc: '2.0', id, method, params })
@@ -83,80 +408,124 @@ export class HTTPMCPClient implements MCPClient {
     const endpoint = this.config.url
     if (!endpoint) throw new Error('MCP server URL is not configured')
 
-    const res = await guardedHttp(endpoint, ctx, 'mcp', {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        Accept: 'application/json, text/event-stream',
-        ...(this.sessionId ? { 'Mcp-Session-Id': this.sessionId } : {}),
-        ...this.config.headers,
-      },
-      body,
-      stream: true,
-      signal: this.requestSignal(operationTimeoutMs ?? 15_000, signal),
-      ...this.httpTimeoutOptions(operationTimeoutMs ?? this.config.timeoutMs),
-    })
+    const effectiveTimeoutMs = operationTimeoutMs ?? this.config.timeoutMs ?? 15_000
+    const overridePolicy = operationTimeoutMs !== undefined || this.config.timeoutMs !== undefined
+    const deadlineController = new AbortController()
+    const deadline = effectiveTimeoutMs > 0
+      ? this.createDeadline(effectiveTimeoutMs, () => deadlineController.abort(new Error('MCP HTTP request timed out')))
+      : undefined
+    const combinedSignal = signal
+      ? AbortSignal.any([signal, deadlineController.signal])
+      : deadlineController.signal
 
-    if (!res.ok) {
-      throw new Error(`MCP JSON-RPC ${res.status}: ${await res.text()}`)
-    }
+    try {
+      const res = await guardedHttp(endpoint, ctx, 'mcp', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Accept: 'application/json, text/event-stream',
+          ...(this.sessionId ? { 'Mcp-Session-Id': this.sessionId } : {}),
+          ...this.config.headers,
+        },
+        body,
+        stream: true,
+        signal: combinedSignal,
+        // Let our PausableDeadline govern timeouts when overriding policy timeout
+        // so server elicitation pauses do not prematurely abort in-flight calls.
+        timeoutMs: overridePolicy ? 0 : effectiveTimeoutMs,
+        overridePolicyTimeout: overridePolicy,
+      })
 
-    const contentType = res.headers.get('content-type') ?? ''
-    const sessionHeader = res.headers.get('mcp-session-id')
-    if (sessionHeader) this.sessionId = sessionHeader
-
-    // Streamable HTTP may keep an SSE response open. Read only until the
-    // matching JSON-RPC id, then cancel the reader so the request is released.
-    if (contentType.includes('text/event-stream')) {
-      if (!res.body) throw new Error('MCP SSE: empty response stream')
-      const reader = res.body.getReader()
-      const decoder = new TextDecoder()
-      let buffer = ''
-      try {
-        for (;;) {
-          const next = await reader.read()
-          if (next.done) break
-          buffer += decoder.decode(next.value, { stream: true })
-          const events = buffer.split(/\r?\n\r?\n/)
-          buffer = events.pop() ?? ''
-          for (const event of events) {
-            const data = event.split(/\r?\n/).filter(line => line.startsWith('data:')).map(line => line.slice(5).trim()).join('\n')
-            if (!data || data === '[DONE]') continue
-            const json = JSON.parse(data) as JsonRpcResponse<T>
-            if (json.id !== id) continue
-            if (json.error) throw new Error(`MCP error: ${json.error.message}`)
-            return json.result as T
-          }
-        }
-      } finally {
-        await reader.cancel().catch(() => undefined)
+      if (!res.ok) {
+        throw new Error(`MCP JSON-RPC ${res.status}: ${await res.text()}`)
       }
-      throw new Error('MCP SSE: matching response not received')
-    }
 
-    // 普通 JSON
-    const json = (await res.json()) as JsonRpcResponse<T>
-    if (json.error) throw new Error(`MCP error: ${json.error.message}`)
-    return json.result as T
+      const contentType = res.headers.get('content-type') ?? ''
+      const sessionHeader = res.headers.get('mcp-session-id')
+      if (sessionHeader) this.sessionId = sessionHeader
+
+      // Streamable HTTP may return an SSE stream carrying intermediate notifications,
+      // server requests (e.g. elicitation/create), and finally the matching response.
+      if (contentType.includes('text/event-stream')) {
+        if (!res.body) throw new Error('MCP SSE: empty response stream')
+        const reader = res.body.getReader()
+        const decoder = new TextDecoder()
+        let buffer = ''
+        try {
+          for (;;) {
+            const next = await reader.read()
+            if (next.done) break
+            buffer += decoder.decode(next.value, { stream: true })
+            const events = buffer.split(/\r?\n\r?\n/)
+            buffer = events.pop() ?? ''
+            for (const event of events) {
+              const parsed = parseSseEvent(event)
+              if (!parsed.data || parsed.data === '[DONE]') continue
+              let json: unknown
+              try { json = JSON.parse(parsed.data) } catch { continue }
+              const outcome = this.handleInboundPayload(json, undefined, id)
+              if (outcome?.matched) {
+                if (outcome.error) throw outcome.error
+                return outcome.result as T
+              }
+            }
+          }
+          if (buffer.trim()) {
+            const parsed = parseSseEvent(buffer)
+            if (parsed.data && parsed.data !== '[DONE]') {
+              try {
+                const outcome = this.handleInboundPayload(JSON.parse(parsed.data), undefined, id)
+                if (outcome?.matched) {
+                  if (outcome.error) throw outcome.error
+                  return outcome.result as T
+                }
+              } catch { /* ignore trailing non-JSON */ }
+            }
+          }
+        } finally {
+          await reader.cancel().catch(() => undefined)
+        }
+        throw new Error('MCP SSE: matching response not received')
+      }
+
+      // 普通 JSON
+      const json = (await res.json()) as JsonRpcFrame
+      if (json.error) throw new Error(`MCP error: ${json.error.message}`)
+      return json.result as T
+    } catch (error) {
+      throwIfAborted(signal)
+      if (deadlineController.signal.aborted && deadlineController.signal.reason instanceof Error) {
+        throw deadlineController.signal.reason
+      }
+      throw error
+    } finally {
+      this.disposeDeadline(deadline)
+    }
   }
 
   private async stdioRpc<T>(id: number, body: string, signal?: AbortSignal, operationTimeoutMs?: number): Promise<T> {
     if (!this.process) throw new Error('MCP stdio process is not running')
-    let timeout: ReturnType<typeof setTimeout> | undefined
+    let deadline: PausableDeadline | undefined
     let abortHandler: (() => void) | undefined
     const promise = new Promise<T>((resolve, reject) => {
       this.stdioPending.set(id, { resolve: resolve as (value: unknown) => void, reject })
       const timeoutMs = operationTimeoutMs ?? this.config.timeoutMs ?? 15_000
-      if (timeoutMs > 0) timeout = setTimeout(() => {
+      deadline = this.createDeadline(timeoutMs, () => {
         const pending = this.stdioPending.get(id)
-        if (pending) { this.stdioPending.delete(id); pending.reject(new Error('MCP stdio request timed out')) }
-      }, timeoutMs)
+        if (pending) {
+          this.stdioPending.delete(id)
+          pending.reject(new Error('MCP stdio request timed out'))
+        }
+      })
     })
     this.process.stdin.write(`${body}\n`)
     if (signal) {
       const abort = () => {
         const pending = this.stdioPending.get(id)
-        if (pending) { this.stdioPending.delete(id); pending.reject(signal.reason ?? new DOMException('Operation cancelled', 'AbortError')) }
+        if (pending) {
+          this.stdioPending.delete(id)
+          pending.reject(signal.reason ?? new DOMException('Operation cancelled', 'AbortError'))
+        }
       }
       abortHandler = abort
       if (signal.aborted) abort()
@@ -164,7 +533,7 @@ export class HTTPMCPClient implements MCPClient {
     }
     return promise.finally(() => {
       this.stdioPending.delete(id)
-      if (timeout) clearTimeout(timeout)
+      this.disposeDeadline(deadline)
       if (signal && abortHandler) signal.removeEventListener('abort', abortHandler)
     })
   }
@@ -191,32 +560,138 @@ export class HTTPMCPClient implements MCPClient {
       }
       if (!payload) continue
       try {
-        const message = JSON.parse(payload) as JsonRpcResponse<unknown>
-        if (typeof message.id !== 'number') continue
-        const pending = this.stdioPending.get(message.id)
-        if (!pending) continue
-        this.stdioPending.delete(message.id)
-        if (message.error) pending.reject(new Error(`MCP error: ${message.error.message}`))
-        else pending.resolve(message.result)
+        const message = JSON.parse(payload) as unknown
+        this.handleInboundPayload(message, this.stdioPending)
       } catch {
-        // Server logs on stdout are ignored; only valid JSON-RPC responses resolve calls.
+        // Server logs on stdout are ignored; only valid JSON-RPC frames are dispatched.
       }
     }
   }
 
   private async initialize(protocolVersion = '2025-06-18', signal?: AbortSignal): Promise<void> {
-    const result = await this.rpc<{ protocolVersion?: string }>('initialize', {
+    const clientCapabilities: Record<string, unknown> = this.options.supportsElicitation
+      ? { elicitation: {} }
+      : {}
+    const result = await this.rpc<{
+      protocolVersion?: string
+      capabilities?: MCPServerCapabilities
+    }>('initialize', {
       protocolVersion,
-      capabilities: {},
+      capabilities: clientCapabilities,
       clientInfo: { name: 'aether-code', version: '2.0.0' },
     }, signal)
     if (!result) throw new Error('MCP initialize returned no result')
+    this.serverCapabilities = isRecord(result.capabilities) ? result.capabilities : {}
     if (this.config.transportType !== 'stdio' && this.config.url) {
       // Notification is best-effort: it must not hold the connection open waiting
       // for a response (notifications intentionally have no JSON-RPC id).
       await this.notifyHttp('notifications/initialized', {}, signal).catch(() => { throwIfAborted(signal) })
     } else if (this.process) {
-      this.process.stdin.write(`${JSON.stringify({ jsonrpc: '2.0', method: 'notifications/initialized', params: {}})}\n`)
+      this.process.stdin.write(`${JSON.stringify({ jsonrpc: '2.0', method: 'notifications/initialized', params: {} })}\n`)
+    }
+  }
+
+  private shouldOpenStreamableSse(): boolean {
+    if (this.config.transportType === 'stdio' || this.config.transportType === 'sse') return false
+    if (!this.sessionId || !this.config.url) return false
+    const caps = this.serverCapabilities
+    return Boolean(
+      caps.tools?.listChanged
+      || caps.resources?.listChanged
+      || caps.resources?.subscribe
+      || caps.prompts?.listChanged
+      || caps.logging !== undefined,
+    )
+  }
+
+  private closeStreamableSse(): void {
+    const session = this.streamableSse
+    if (!session || session.closed) return
+    session.closed = true
+    this.streamableSse = undefined
+    session.controller.abort()
+    void session.reader?.cancel().catch(() => undefined)
+  }
+
+  private async startStreamableSse(signal?: AbortSignal): Promise<void> {
+    if (!this.shouldOpenStreamableSse() || !this.config.url || !this.sessionId) return
+    this.closeStreamableSse()
+    const session: StreamableSseSession = {
+      controller: new AbortController(),
+      closed: false,
+    }
+    this.streamableSse = session
+    const abortDuringSetup = () => {
+      session.controller.abort(signal?.reason)
+    }
+    if (signal) signal.addEventListener('abort', abortDuringSetup, { once: true })
+    try {
+      const response = await guardedHttp(this.config.url, this.securityContext, 'mcp', {
+        method: 'GET',
+        headers: {
+          Accept: 'text/event-stream',
+          'Mcp-Session-Id': this.sessionId,
+          ...this.config.headers,
+        },
+        stream: true,
+        signal: session.controller.signal,
+        timeoutMs: 0,
+        overridePolicyTimeout: true,
+      })
+      if (response.status === 405 || !response.ok || !response.body || !response.headers.get('content-type')?.includes('text/event-stream')) {
+        await response.body?.cancel().catch(() => undefined)
+        if (this.streamableSse === session) {
+          session.closed = true
+          this.streamableSse = undefined
+        }
+        return
+      }
+      const reader = response.body.getReader()
+      session.reader = reader
+      void this.readStreamableSse(session, reader)
+    } catch {
+      if (this.streamableSse === session) {
+        session.closed = true
+        this.streamableSse = undefined
+      }
+    } finally {
+      if (signal) signal.removeEventListener('abort', abortDuringSetup)
+    }
+  }
+
+  private async readStreamableSse(
+    session: StreamableSseSession,
+    reader: ReadableStreamDefaultReader<Uint8Array>,
+  ): Promise<void> {
+    const decoder = new TextDecoder()
+    let buffer = ''
+    try {
+      while (!session.closed) {
+        const next = await reader.read()
+        if (next.done) break
+        buffer += decoder.decode(next.value, { stream: true })
+        const frames = buffer.split(/\r?\n\r?\n/)
+        buffer = frames.pop() ?? ''
+        if (buffer.length > 1024 * 1024 || frames.some(frame => frame.length > 1024 * 1024)) {
+          throw new Error('MCP SSE event exceeds 1 MiB')
+        }
+        for (const frame of frames) {
+          const parsed = parseSseEvent(frame)
+          if (!parsed.data || parsed.data === '[DONE]') continue
+          if (parsed.event !== 'message') continue
+          try {
+            this.handleInboundPayload(JSON.parse(parsed.data))
+          } catch {
+            // Ignore malformed SSE JSON data frames.
+          }
+        }
+      }
+    } catch {
+      // Background GET SSE stream closed or errored; degrade silently.
+    } finally {
+      session.closed = true
+      if (this.streamableSse === session) this.streamableSse = undefined
+      reader.releaseLock()
     }
   }
 
@@ -225,21 +700,36 @@ export class HTTPMCPClient implements MCPClient {
     const endpoint = this.legacySse?.endpoint ?? this.config.url
     if (!endpoint) return
     const response = await guardedHttp(endpoint, this.securityContext, 'mcp', {
-      method: 'POST', headers: { 'Content-Type': 'application/json', Accept: 'application/json', ...(this.sessionId ? { 'Mcp-Session-Id': this.sessionId } : {}), ...this.config.headers },
-      body: JSON.stringify({ jsonrpc: '2.0', method, params }), signal: this.requestSignal(5_000, signal),
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Accept: 'application/json',
+        ...(this.sessionId ? { 'Mcp-Session-Id': this.sessionId } : {}),
+        ...this.config.headers,
+      },
+      body: JSON.stringify({ jsonrpc: '2.0', method, params }),
+      signal: this.requestSignal(5_000, signal),
       ...this.httpTimeoutOptions(),
     })
     if (!response.ok) throw new Error(`MCP notification ${response.status}`)
   }
 
-  private async legacySseRpc<T>(id: number, body: string, signal?: AbortSignal, ctx = this.securityContext, operationTimeoutMs?: number): Promise<T> {
+  private async legacySseRpc<T>(
+    id: number,
+    body: string,
+    signal?: AbortSignal,
+    ctx = this.securityContext,
+    operationTimeoutMs?: number,
+  ): Promise<T> {
     const session = this.legacySse
     if (!session?.endpoint || session.closed) throw new Error('MCP SSE session is not connected')
     throwIfAborted(signal)
-    const deadline = new AbortController()
+    const deadlineController = new AbortController()
     const timeoutMs = operationTimeoutMs ?? this.config.timeoutMs ?? 15_000
-    const timer = timeoutMs > 0 ? setTimeout(() => deadline.abort(new Error('MCP SSE request timed out')), timeoutMs) : undefined
-    const requestSignal = AbortSignal.any([session.controller.signal, deadline.signal, ...(signal ? [signal] : [])])
+    const deadline = this.createDeadline(timeoutMs, () => {
+      deadlineController.abort(new Error('MCP SSE request timed out'))
+    })
+    const requestSignal = AbortSignal.any([session.controller.signal, deadlineController.signal, ...(signal ? [signal] : [])])
     const pending = new Promise<T>((resolve, reject) => {
       session.pending.set(id, { resolve: resolve as (value: unknown) => void, reject })
     })
@@ -257,19 +747,15 @@ export class HTTPMCPClient implements MCPClient {
         body,
         signal: requestSignal,
         stream: true,
-        ...this.httpTimeoutOptions(operationTimeoutMs ?? this.config.timeoutMs),
+        timeoutMs: 0,
+        overridePolicyTimeout: operationTimeoutMs !== undefined || this.config.timeoutMs !== undefined,
       }).then(async response => {
         try {
           if (!response.ok) throw new Error(`MCP SSE POST ${response.status}`)
           // Legacy responses arrive on GET; some bridges also return JSON on POST.
           if ((response.headers.get('content-type') ?? '').includes('application/json') && response.status !== 202) {
-            const json = (await response.json()) as JsonRpcResponse<T>
-            const item = session.pending.get(id)
-            if (json.id === id && item) {
-              session.pending.delete(id)
-              if (json.error) item.reject(new Error(`MCP error: ${json.error.message}`))
-              else item.resolve(json.result)
-            }
+            const json = (await response.json()) as unknown
+            this.handleInboundPayload(json, session.pending)
           }
         } finally {
           await response.body?.cancel().catch(() => undefined)
@@ -280,11 +766,11 @@ export class HTTPMCPClient implements MCPClient {
       const [result] = await Promise.all([pending, acknowledgement])
       return result
     } catch (error) {
-      deadline.abort(error)
+      deadlineController.abort(error)
       throwIfAborted(signal)
       throw error
     } finally {
-      clearTimeout(timer)
+      this.disposeDeadline(deadline)
       requestSignal.removeEventListener('abort', abortHandler)
       session.pending.delete(id)
     }
@@ -332,14 +818,9 @@ export class HTTPMCPClient implements MCPClient {
             throw new Error('MCP SSE stream ended')
           }
           if (parsed.event !== 'message') continue
-          let message: JsonRpcResponse<unknown>
-          try { message = JSON.parse(parsed.data) as JsonRpcResponse<unknown> } catch { continue }
-          if (typeof message.id !== 'number') continue
-          const pending = session.pending.get(message.id)
-          if (!pending) continue
-          session.pending.delete(message.id)
-          if (message.error) pending.reject(new Error(`MCP error: ${message.error.message}`))
-          else pending.resolve(message.result)
+          let message: unknown
+          try { message = JSON.parse(parsed.data) } catch { continue }
+          this.handleInboundPayload(message, session.pending)
         }
       }
       if (!session.closed) throw new Error('MCP SSE stream closed')
@@ -371,7 +852,8 @@ export class HTTPMCPClient implements MCPClient {
         headers: { Accept: 'text/event-stream', ...this.config.headers },
         stream: true,
         signal: session.controller.signal,
-        ...this.httpTimeoutOptions(),
+        timeoutMs: 0,
+        overridePolicyTimeout: true,
       })
       if (!response.ok || !response.body || !response.headers.get('content-type')?.includes('text/event-stream')) {
         await response.body?.cancel()
@@ -435,7 +917,13 @@ export class HTTPMCPClient implements MCPClient {
       child.stdout.on('data', chunk => { if (this.process === child) this.acceptStdioData(chunk) })
       // Drain diagnostics so a chatty MCP server cannot block on a full stderr pipe.
       child.stderr.on('data', () => undefined)
-      const failure = (error: Error) => { for (const pending of this.stdioPending.values()) pending.reject(error); this.stdioPending.clear() }
+      const failure = (error: Error) => {
+        if (this.process === child) {
+          this.connected = false
+        }
+        for (const pending of this.stdioPending.values()) pending.reject(error)
+        this.stdioPending.clear()
+      }
       child.once('error', error => { if (this.process === child) failure(error) })
       child.once('exit', code => { if (this.process === child && code !== 0) failure(new Error(`MCP stdio exited with code ${code ?? 'unknown'}`)) })
       try {
@@ -475,12 +963,13 @@ export class HTTPMCPClient implements MCPClient {
     try {
       try { await this.initialize('2025-06-18', signal) } catch (error) {
         if (!(error instanceof Error) || !/protocol|version|initialize/i.test(error.message)) throw error
-          await this.initialize('2024-11-05', signal)
+        await this.initialize('2024-11-05', signal)
       }
       const result = await this.rpc<{ tools: MCPToolDefinition[] }>('tools/list', {}, signal)
       this.cachedTools = result.tools ?? []
       this.mode = 'jsonrpc'
       this.connected = true
+      await this.startStreamableSse(signal)
       return
     } catch (_jsonrpcErr) {
       throwIfAborted(signal)
@@ -517,12 +1006,17 @@ export class HTTPMCPClient implements MCPClient {
   async disconnect(): Promise<void> {
     this.connected = false
     this.cachedTools = []
+    this.serverCapabilities = {}
+    for (const deadline of this.activeDeadlines) deadline.dispose()
+    this.activeDeadlines.clear()
+    this.pauseDepth = 0
     for (const pending of this.stdioPending.values()) pending.reject(new Error('MCP client disconnected'))
     this.stdioPending.clear()
     const child = this.process
     this.process = undefined
     this.stdioBuffer = Buffer.alloc(0)
     this.sessionId = undefined
+    this.closeStreamableSse()
     const sse = this.legacySse
     if (sse) {
       this.closeLegacySse(sse, new Error('MCP client disconnected'))
@@ -531,39 +1025,125 @@ export class HTTPMCPClient implements MCPClient {
     if (child) await stopCommandProcessTree(child, this.processStartedAt)
   }
 
-  async listTools(signal?: AbortSignal): Promise<MCPToolDefinition[]> {
+  async listTools(signal?: AbortSignal, options?: { forceRefresh?: boolean }): Promise<MCPToolDefinition[]> {
     throwIfAborted(signal)
-    if (!this.connected) await this.connect(signal)
+    if (!this.connected) {
+      await this.connect(signal)
+      return this.cachedTools
+    }
+    if (options?.forceRefresh) {
+      if (this.mode === 'jsonrpc') {
+        const result = await this.rpc<{ tools: MCPToolDefinition[] }>('tools/list', {}, signal)
+        this.cachedTools = result.tools ?? []
+      } else {
+        this.cachedTools = await this.restListTools(signal)
+      }
+    }
     return this.cachedTools
   }
 
-  async callTool(name: string, args: Record<string, unknown>, signal?: AbortSignal, ctx = this.securityContext): Promise<string> {
+  private async ensureJsonRpc(signal?: AbortSignal): Promise<void> {
+    throwIfAborted(signal)
+    if (!this.connected) await this.connect(signal)
+    if (this.mode !== 'jsonrpc') {
+      throw new Error(`MCP server "${this.config.name}" does not support JSON-RPC protocol capabilities`)
+    }
+  }
+
+  async listResources(cursor?: string, signal?: AbortSignal): Promise<MCPResourceListResult> {
+    await this.ensureJsonRpc(signal)
+    const result = await this.rpc<MCPResourceListResult>('resources/list', cursor ? { cursor } : {}, signal)
+    return {
+      resources: Array.isArray(result?.resources) ? result.resources : [],
+      ...(result?.nextCursor ? { nextCursor: result.nextCursor } : {}),
+    }
+  }
+
+  async listResourceTemplates(cursor?: string, signal?: AbortSignal): Promise<MCPResourceTemplateListResult> {
+    await this.ensureJsonRpc(signal)
+    const result = await this.rpc<MCPResourceTemplateListResult>('resources/templates/list', cursor ? { cursor } : {}, signal)
+    return {
+      resourceTemplates: Array.isArray(result?.resourceTemplates) ? result.resourceTemplates : [],
+      ...(result?.nextCursor ? { nextCursor: result.nextCursor } : {}),
+    }
+  }
+
+  async readResource(uri: string, signal?: AbortSignal): Promise<MCPResourceReadResult> {
+    await this.ensureJsonRpc(signal)
+    const result = await this.rpc<MCPResourceReadResult>('resources/read', { uri }, signal)
+    return {
+      contents: Array.isArray(result?.contents) ? result.contents : [],
+    }
+  }
+
+  async subscribeResource(uri: string, signal?: AbortSignal): Promise<void> {
+    await this.ensureJsonRpc(signal)
+    await this.rpc('resources/subscribe', { uri }, signal)
+  }
+
+  async unsubscribeResource(uri: string, signal?: AbortSignal): Promise<void> {
+    await this.ensureJsonRpc(signal)
+    await this.rpc('resources/unsubscribe', { uri }, signal)
+  }
+
+  async listPrompts(cursor?: string, signal?: AbortSignal): Promise<MCPPromptListResult> {
+    await this.ensureJsonRpc(signal)
+    const result = await this.rpc<MCPPromptListResult>('prompts/list', cursor ? { cursor } : {}, signal)
+    return {
+      prompts: Array.isArray(result?.prompts) ? result.prompts : [],
+      ...(result?.nextCursor ? { nextCursor: result.nextCursor } : {}),
+    }
+  }
+
+  async getPrompt(name: string, args?: Record<string, string>, signal?: AbortSignal): Promise<MCPPromptGetResult> {
+    await this.ensureJsonRpc(signal)
+    const result = await this.rpc<MCPPromptGetResult>(
+      'prompts/get',
+      args && Object.keys(args).length > 0 ? { name, arguments: args } : { name },
+      signal,
+    )
+    return {
+      ...(result?.description ? { description: result.description } : {}),
+      messages: Array.isArray(result?.messages) ? result.messages : [],
+    }
+  }
+
+  async callTool(
+    name: string,
+    args: Record<string, unknown>,
+    signal?: AbortSignal,
+    ctx = this.securityContext,
+    options?: MCPCallToolOptions,
+  ): Promise<string> {
     throwIfAborted(signal)
     const denied = extensionPolicy(ctx)
     if (denied) throw new Error(denied.output)
     if (!this.connected) await this.connect(signal)
     if (this.mode === 'jsonrpc') {
+      const params: Record<string, unknown> = {
+        name,
+        arguments: args,
+        ...(options?.progressToken !== undefined ? { _meta: { progressToken: options.progressToken } } : {}),
+      }
       const result = await this.rpc<{
         content?: Array<{ type: string; text?: string }>
         result?: unknown
         isError?: boolean
         structuredContent?: unknown
-      }>('tools/call', { name, arguments: args }, signal, ctx, this.config.timeoutMs ?? 0)
+      }>('tools/call', params, signal, ctx, this.config.timeoutMs ?? 0)
       return renderMcpResult(result)
     }
     return this.restCallTool(name, args, signal, ctx)
   }
 
-  async toTools(signal?: AbortSignal): Promise<Tool[]> {
-    const definitions = await this.listTools(signal)
-    // Discovery must not leave one child process or long-lived SSE stream per
-    // chat registry alive. Those transports reconnect lazily on tool call.
-    if (this.config.transportType === 'stdio' || this.config.transportType === 'sse') await this.disconnect()
-    throwIfAborted(signal)
+  createToolAdapters(
+    definitions: MCPToolDefinition[],
+    executor?: (def: MCPToolDefinition, rawArgs: Record<string, unknown>, ctx: AgentContext) => Promise<ToolResult>,
+  ): Array<Tool & { source: string }> {
     const client = this
-
+    const serverKey = (this.config.id ?? this.config.name).replace(/[^a-zA-Z0-9_-]/g, '_')
     return definitions.map((def): Tool & { source: string } => ({
-      name: `mcp_${(this.config.id ?? this.config.name).replace(/[^a-zA-Z0-9_-]/g, '_')}_${def.name.replace(/[^a-zA-Z0-9_-]/g, '_')}`,
+      name: `mcp_${serverKey}_${def.name.replace(/[^a-zA-Z0-9_-]/g, '_')}`,
       source: 'mcp',
       ...(def.outputSchema ? { outputSchema: def.outputSchema } : {}),
       preflight: async (_args, ctx) => extensionPolicy(ctx),
@@ -573,11 +1153,17 @@ export class HTTPMCPClient implements MCPClient {
         ...(def.inputSchema ?? {}),
       },
       async execute(rawArgs: unknown, _ctx: AgentContext): Promise<ToolResult> {
-        const invocationClient = client.config.transportType === 'stdio' || client.config.transportType === 'sse'
-          ? new HTTPMCPClient(client.config, { tenantId: _ctx.tenantId, sessionId: _ctx.sessionId })
+        const args = isRecord(rawArgs) ? rawArgs : {}
+        if (executor) {
+          return executor(def, args, _ctx)
+        }
+        const shouldSpawnTransient = !client.options.keepAlive
+          && (client.config.transportType === 'stdio' || client.config.transportType === 'sse')
+        const invocationClient = shouldSpawnTransient
+          ? new HTTPMCPClient(client.config, { tenantId: _ctx.tenantId, sessionId: _ctx.sessionId }, client.options)
           : client
         try {
-          const output = await invocationClient.callTool(def.name, rawArgs as Record<string, unknown>, _ctx.signal, _ctx)
+          const output = await invocationClient.callTool(def.name, args, _ctx.signal, _ctx)
           return { success: true, output }
         } catch (err) {
           throwIfAborted(_ctx.signal)
@@ -590,5 +1176,16 @@ export class HTTPMCPClient implements MCPClient {
         }
       },
     }))
+  }
+
+  async toTools(signal?: AbortSignal): Promise<Tool[]> {
+    const definitions = await this.listTools(signal)
+    // Discovery must not leave one child process or long-lived SSE stream per
+    // chat registry alive unless explicitly managed in keepAlive mode (session pool).
+    if (!this.options.keepAlive && (this.config.transportType === 'stdio' || this.config.transportType === 'sse')) {
+      await this.disconnect()
+    }
+    throwIfAborted(signal)
+    return this.createToolAdapters(definitions)
   }
 }

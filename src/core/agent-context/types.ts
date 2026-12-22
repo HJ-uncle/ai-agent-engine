@@ -85,6 +85,7 @@ export interface ToolOutcomeMetadata extends Record<string, unknown> {
   waitingReason?: 'batch_waiting'
   notExecuted?: boolean
   notExecutedReason?: ToolNotExecutedReason
+  guardianApproval?: import('../../security/guardian-config.js').GuardianDecisionMeta
 }
 
 export interface ToolResult {
@@ -108,6 +109,9 @@ export interface ToolResult {
 
 export interface PendingAction {
   type: string
+  guardianEligible?: boolean
+  policyCategory?: import('../../security/policy-engine.js').PolicyCategory
+  guardianReview?: import('../../security/guardian-config.js').GuardianDecisionMeta
   [key: string]: unknown
 }
 
@@ -272,6 +276,15 @@ export interface ConversationHistory {
   previewCompression?(ctx: Pick<AgentContext, 'tenantId' | 'sessionId' | 'signal'>,
     retention: { keepRecentTokens: number; force: boolean }): Promise<CompressionPreview>
   /**
+   * Atomically replace only the captured prefix [..leafSeq] with a prepared summary while
+   * preserving any newer messages appended after the snapshot (live suffix).
+   * Refuses installation if the prefix was edited/deleted/microcompacted or another compaction/clear occurred.
+   */
+  installPrefixCompaction?(
+    ctx: Pick<AgentContext, 'tenantId' | 'sessionId'> & Pick<Partial<AgentContext>, 'signal'> & { compressionReceipt?: { covered?: number } },
+    input: { preview: CompressionPreview; summary: string },
+  ): Promise<PrefixCompactionResult>
+  /**
    * Micro-compact：把最近 keepRecent 条消息之前的 tool 结果内容替换为占位符，
    * 不动对话结构、不调 LLM，通常在全量压缩前先跑一次（对齐 Claude Code 的清理策略）。
    * 返回清理条数与释放的 token 数；无可清理内容时返回 { cleared: 0, freedTokens: 0 }。
@@ -299,7 +312,24 @@ export interface CompressionPreview {
   source: Message[]
   evidence?: CompactionArchiveEvidence
   coverage?: string
+  /** Storage-issued prefix anchor enabling live-suffix-preserving installation. */
+  anchor?: PrefixCompactionAnchor
 }
+
+export interface PrefixCompactionAnchor {
+  backend: 'jsonl' | 'sqlite'
+  coverage: string
+  prefixDigest: string
+  leafMessageId: string
+  leafSeq: number
+  retainedUuids: string[]
+  olderCount: number
+  floorSeq: number
+}
+
+export type PrefixCompactionResult =
+  | { installed: true; preTokens: number; postTokens: number; suffixCount: number }
+  | { installed: false; reason: 'prefix_mutated' | 'already_compacted' | 'maintenance_conflict' | 'empty' }
 
 export interface CompactionArchiveEvidence {
   /** Actual system rows after edits/deletions; excludes generated summaries. */
@@ -463,6 +493,9 @@ export interface AgentContext {
   runObserver?: Partial<RunObserver>
   subagentEventVersion?: 2
   emitSubagentEvent?: (event: SubagentWireEvent) => void | Promise<void>
+  emitCommandOutputDelta?: (event: import('../command-jobs/types.js').CommandOutputDeltaEvent) => void
+  emitMcpElicitation?: (event: import('../../tools/mcp/types.js').McpElicitationWireEvent) => void
+  emitMcpEvent?: (event: import('../../tools/mcp/types.js').McpServerWireEvent) => void
   emitImageResult?: (result: import('../final-result.js').FinalResult) => void | Promise<void>
   emitRootActivity?: (run: import('../../storage/root-runs/index.js').RootRun) => void | Promise<void>
   rootSessionId?: string
@@ -498,6 +531,12 @@ export interface AgentContext {
   subagentModel?: string
   /** 按用途指派：轻任务模型（vision-proxy 等旁路调用；空 = env/主模型回退） */
   utilityModel?: string
+  /** Single-use toolCallIds approved by Guardian semantic review (never pollutes session whitelist). */
+  guardianApprovedCallIds?: Set<string>
+  /** Optional Guardian reviewer override for dependency injection / testing. */
+  guardianReviewer?: (
+    req: import('../../security/guardian-reviewer.js').GuardianReviewRequest,
+  ) => Promise<import('../../security/guardian-config.js').GuardianDecisionMeta>
 }
 
 // ─── AgentContext Factory Options ─────────────────────────────────────────────
@@ -538,6 +577,9 @@ export interface CreateAgentContextOptions {
   runObserver?: Partial<RunObserver>
   subagentEventVersion?: 2
   emitSubagentEvent?: (event: SubagentWireEvent) => void | Promise<void>
+  emitCommandOutputDelta?: (event: import('../command-jobs/types.js').CommandOutputDeltaEvent) => void
+  emitMcpElicitation?: (event: import('../../tools/mcp/types.js').McpElicitationWireEvent) => void
+  emitMcpEvent?: (event: import('../../tools/mcp/types.js').McpServerWireEvent) => void
   emitRootActivity?: (run: import('../../storage/root-runs/index.js').RootRun) => void | Promise<void>
   rootSessionId?: string
   parentSessionId?: string
@@ -551,6 +593,8 @@ export interface CreateAgentContextOptions {
   modelCaps?: import('../model-capabilities/index.js').ModelCapabilities
   modelContextWindowConfigured?: boolean
   subagentModel?: string
+  guardianApprovedCallIds?: Set<string>
+  guardianReviewer?: AgentContext['guardianReviewer']
   utilityModel?: string
   sessionId: string
   tenantId?: string

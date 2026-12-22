@@ -66,6 +66,56 @@ function quoteCmdArgument(value: string, doubleEscape: boolean): string {
   return doubleEscape ? escapeCmdMeta(escaped) : escaped
 }
 
+export interface WindowsCommandLineSpec {
+  applicationName: string | null
+  commandLine: string
+}
+
+/** Quote one argv item using Microsoft C-runtime / CommandLineToArgvW rules. */
+export function quoteWindowsArg(value: string): string {
+  if (value.length === 0) return '""'
+  if (!/[\s"]/.test(value)) return value
+  let quoted = '"'
+  let slashes = 0
+  for (const character of value) {
+    if (character === '\\') { slashes++; continue }
+    quoted += '\\'.repeat(character === '"' ? slashes * 2 + 1 : slashes) + character
+    slashes = 0
+  }
+  return quoted + '\\'.repeat(slashes * 2) + '"'
+}
+
+/**
+ * Construct raw Win32 CreateProcessW arguments from a resolved launch plan.
+ * Preserves verbatim arguments (e.g. `cmd.exe /d /s /c "..."`) without
+ * re-escaping inner quotes.
+ */
+export function buildWindowsCommandLine(plan: CommandLaunchPlan): WindowsCommandLineSpec {
+  const applicationName = path.win32.isAbsolute(plan.command) && isFile(plan.command) ? plan.command : null
+  if (plan.windowsVerbatimArguments) {
+    const argv0 = /^".*"$/.test(plan.command) || !/[ \t]/.test(plan.command) ? plan.command : quoteWindowsArg(plan.command)
+    return {
+      applicationName,
+      commandLine: plan.args.length ? `${argv0} ${plan.args.join(' ')}` : argv0,
+    }
+  }
+  return {
+    applicationName,
+    commandLine: [quoteWindowsArg(plan.command), ...plan.args.map(quoteWindowsArg)].join(' '),
+  }
+}
+
+/**
+ * Build arguments compatible with `node-pty` spawn from a resolved launch plan.
+ * On Windows, passing a verbatim string avoids `node-pty`'s `argsToCommandLine`
+ * re-escaping inner quotes for `cmd.exe /d /s /c "..."` and `.cmd`/`.bat` wrappers.
+ */
+export function buildPtySpawnArgs(plan: CommandLaunchPlan, platform: NodeJS.Platform = process.platform): string | string[] {
+  if (platform !== 'win32' || plan.args.length === 0) return [...plan.args]
+  if (plan.windowsVerbatimArguments) return plan.args.join(' ')
+  return plan.args.map(quoteWindowsArg).join(' ')
+}
+
 export function createCommandLaunchPlan(command: string, args: string[], cwd: string, env: NodeJS.ProcessEnv,
   platform: NodeJS.Platform = process.platform): CommandLaunchPlan {
   if (platform !== 'win32') return { command, args: [...args] }
@@ -93,4 +143,47 @@ export function createCommandLaunchPlan(command: string, args: string[], cwd: st
   const shellLine = [escapeCmdMeta(path.win32.normalize(executable)), ...args.map(arg => quoteCmdArgument(arg, doubleEscape))].join(' ')
   return { command: environmentValue(env, 'COMSPEC') || 'cmd.exe',
     args: ['/d', '/s', '/c', '"' + shellLine + '"'], windowsVerbatimArguments: true }
+}
+
+export interface SandboxRunnerArgsOptions {
+  mode: 'read-only' | 'restricted'
+  cwd: string
+  interactive: boolean
+  controlChannel?: string
+  maxProcesses?: number
+  maxMemoryMb?: number
+  sandboxTempDir?: string
+}
+
+/**
+ * Construct CLI argv for `aether-sandbox-runner.exe` from a resolved launch plan.
+ * Preserves `windowsVerbatimArguments` via `--verbatim-args` without double-escaping.
+ */
+export function buildSandboxRunnerArgs(plan: CommandLaunchPlan, options: SandboxRunnerArgsOptions): string[] {
+  const runnerArgs: string[] = [
+    '--protocol-version', '1',
+    '--mode', options.mode,
+    '--cwd', options.cwd,
+    '--stdin-mode', options.interactive ? 'pipe' : 'null',
+  ]
+  if (options.controlChannel) {
+    runnerArgs.push('--control-channel', options.controlChannel)
+  }
+  if (options.sandboxTempDir) {
+    runnerArgs.push('--sandbox-temp-dir', options.sandboxTempDir)
+  }
+  if (typeof options.maxProcesses === 'number' && Number.isFinite(options.maxProcesses) && options.maxProcesses > 0) {
+    runnerArgs.push('--max-processes', String(Math.floor(options.maxProcesses)))
+  }
+  if (typeof options.maxMemoryMb === 'number' && Number.isFinite(options.maxMemoryMb) && options.maxMemoryMb > 0) {
+    runnerArgs.push('--max-memory-mb', String(Math.floor(options.maxMemoryMb)))
+  }
+  if (plan.windowsVerbatimArguments) {
+    runnerArgs.push('--verbatim-args')
+  }
+  runnerArgs.push('--cmd', plan.command)
+  for (const arg of plan.args) {
+    runnerArgs.push('--arg', arg)
+  }
+  return runnerArgs
 }

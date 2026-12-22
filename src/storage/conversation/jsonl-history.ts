@@ -1,5 +1,5 @@
-import { compressionCoverage } from './compression.js'
-import type { CompressionPreview } from '../../core/agent-context/types.js'
+import { compressionCoverage, prefixCompactionDigest } from './compression.js'
+import type { CompressionPreview, PrefixCompactionAnchor, PrefixCompactionResult } from '../../core/agent-context/types.js'
 /**
  * JSONL 会话历史存储（Claude Code 格式）
  *
@@ -1988,7 +1988,8 @@ export class JSONLConversationHistory implements ConversationHistory {
       const older = all.slice(0, splitIdx).filter(message => !pinned.has(message.id ?? ''))
       const recent = all.filter((message, index) => index >= splitIdx || pinned.has(message.id ?? ''))
       if (!older.length) return { preTokens, older, recent, revision: this.fileRevision(state), nextSeq: state.nextSeq,
-        leafUuid: undefined, leafSeq: 0, retainedUuids: [...pinned], systemMessages: [] as Message[] }
+        leafUuid: undefined, leafSeq: 0, floorSeq: state.visibleAfterSeq, retainedUuids: [...pinned],
+        pinnedMessages: [] as Message[], systemMessages: [] as Message[] }
       const leaf = older[older.length - 1]
       const leafSeq = ((leaf as unknown as Record<string, unknown>).dbId as number)
         ?? (leaf.metadata?.isCompactSummary ? leaf.metadata.compactionLeafSeq : undefined) ?? 0
@@ -1996,21 +1997,133 @@ export class JSONLConversationHistory implements ConversationHistory {
       const archivedSystems = await this.searchArchive(ctx, { role: 'system', limit: Number.MAX_SAFE_INTEGER })
       const systemMessages = structuredClone(archivedSystems.messages.filter(message => message.role === 'system'
         && !message.metadata?.isCompactSummary && (message as Message & { dbId: number }).dbId <= leafSeq))
+      const pinnedMessages = all.filter(message => pinned.has(message.id ?? ''))
       return { preTokens, older, recent, revision: this.fileRevision(state), nextSeq: state.nextSeq,
-        leafUuid: leaf.id, leafSeq, retainedUuids: [...pinned], systemMessages }
+        leafUuid: leaf.id, leafSeq, floorSeq: state.visibleAfterSeq, retainedUuids: [...pinned],
+        pinnedMessages, systemMessages }
     })
     const ledger = this.existingProjectionDb()
     const maintenance = ledger ? currentHistoryMaintenance(ledger, ctx, 'jsonl') : undefined
-    const preview = {
+    const coverage = compressionCoverage(ctx, 'jsonl', prepared.older, prepared.retainedUuids)
+    const anchor: PrefixCompactionAnchor | undefined = coverage && prepared.leafUuid && prepared.older.length
+      ? {
+          backend: 'jsonl',
+          coverage,
+          prefixDigest: prefixCompactionDigest([
+            'jsonl', ctx.tenantId, ctx.sessionId, prepared.floorSeq,
+            prepared.leafUuid, prepared.leafSeq, prepared.retainedUuids,
+            prepared.older, prepared.pinnedMessages, prepared.systemMessages,
+          ]),
+          leafMessageId: prepared.leafUuid,
+          leafSeq: prepared.leafSeq,
+          retainedUuids: prepared.retainedUuids,
+          olderCount: prepared.older.length,
+          floorSeq: prepared.floorSeq,
+        }
+      : undefined
+    const preview: CompressionPreview = {
       source: maintenanceSummaryEvidence(prepared.older, maintenance),
-      coverage: compressionCoverage(ctx, 'jsonl', prepared.older, prepared.retainedUuids),
+      coverage,
       evidence: { systemMessages: prepared.systemMessages },
+      ...(anchor ? { anchor } : {}),
     }
     return { prepared, preview }
   }
 
   async previewCompression(ctx: Ctx & { signal?: AbortSignal }, options: CompressionOptions) {
     return (await this.readCompression(ctx, options)).preview
+  }
+
+  async installPrefixCompaction(
+    ctx: Ctx & { signal?: AbortSignal; compressionReceipt?: { covered?: number } },
+    input: { preview: CompressionPreview; summary: string },
+  ): Promise<PrefixCompactionResult> {
+    const anchor = input.preview.anchor
+    if (!anchor || anchor.backend !== 'jsonl' || !anchor.olderCount || !anchor.leafMessageId) {
+      return { installed: false, reason: 'empty' }
+    }
+    return withSessionHistoryCompression(ctx, async signal => {
+      ctx = { ...ctx, signal }
+      return withSessionHistoryLock(ctx.tenantId, ctx.sessionId, async () => {
+        assertCompressionContext(ctx)
+        const state = await this.loadSession(ctx)
+        const all = structuredClone(state.messages)
+        if (state.visibleAfterSeq !== anchor.floorSeq) {
+          const head = all[0]
+          const compactedAhead = Boolean(
+            head?.metadata?.isCompactSummary
+            && typeof head.metadata.compactionLeafSeq === 'number'
+            && head.metadata.compactionLeafSeq > anchor.floorSeq,
+          )
+          return { installed: false, reason: compactedAhead ? 'already_compacted' : 'prefix_mutated' }
+        }
+        const ledger = this.existingProjectionDb()
+        const maintenance = ledger ? currentHistoryMaintenance(ledger, ctx, 'jsonl') : undefined
+        const currentPinned = maintenance ? [...await maintenancePinnedIds(all, maintenance)] : []
+        if (currentPinned.length !== anchor.retainedUuids.length
+          || currentPinned.some((id, index) => id !== anchor.retainedUuids[index])) {
+          return { installed: false, reason: 'maintenance_conflict' }
+        }
+        const retainedSet = new Set(anchor.retainedUuids)
+        const messageSeq = (message: Message): number | undefined =>
+          ((message as unknown as Record<string, unknown>).dbId as number | undefined)
+          ?? (message.metadata?.isCompactSummary
+            ? (message.metadata.compactionLeafSeq as number | undefined)
+            : undefined)
+        const currentOlder = all.filter(message => {
+          const seq = messageSeq(message)
+          return typeof seq === 'number' && seq <= anchor.leafSeq && !retainedSet.has(message.id ?? '')
+        })
+        if (!currentOlder.length || currentOlder.length !== anchor.olderCount) {
+          return { installed: false, reason: 'prefix_mutated' }
+        }
+        const currentPinnedMessages = all.filter(message => retainedSet.has(message.id ?? ''))
+        if (currentPinnedMessages.length !== anchor.retainedUuids.length) {
+          return { installed: false, reason: 'prefix_mutated' }
+        }
+        const archivedSystems = await this.searchArchive(ctx, { role: 'system', limit: Number.MAX_SAFE_INTEGER })
+        const currentSystems = structuredClone(archivedSystems.messages.filter(message => message.role === 'system'
+          && !message.metadata?.isCompactSummary && (message as Message & { dbId: number }).dbId <= anchor.leafSeq))
+        const currentCoverage = compressionCoverage(ctx, 'jsonl', currentOlder, anchor.retainedUuids)
+        const currentPrefixDigest = prefixCompactionDigest([
+          'jsonl', ctx.tenantId, ctx.sessionId, state.visibleAfterSeq,
+          anchor.leafMessageId, anchor.leafSeq, anchor.retainedUuids,
+          currentOlder, currentPinnedMessages, currentSystems,
+        ])
+        if (currentCoverage !== anchor.coverage || currentPrefixDigest !== anchor.prefixDigest) {
+          return { installed: false, reason: 'prefix_mutated' }
+        }
+        const tailMessages = all.filter(message => {
+          const seq = messageSeq(message)
+          return !(typeof seq === 'number' && seq <= anchor.leafSeq) || retainedSet.has(message.id ?? '')
+        })
+        const preTokens = estimateModelHistoryTokens(all)
+        const { summary, visualEvidence } = withVisualEvidence(input.summary, currentOlder)
+        const postTokens = estimateModelHistoryTokens([
+          { role: 'system', content: `【历史上下文摘要】${summary}` },
+          ...tailMessages,
+        ])
+        if (ctx.compressionReceipt) ctx.compressionReceipt.covered = currentOlder.length
+        const expectedRevision = this.fileRevision(state)
+        const expectedNextSeq = state.nextSeq
+        await this.appendRow(ctx, {
+          uuid: crypto.randomUUID(), parentUuid: null, type: 'summary', timestamp: new Date().toISOString(),
+          sessionId: ctx.sessionId, tenantId: ctx.tenantId,
+          isSidechain: ctx.sessionId.startsWith('subagent-') || Boolean((ctx as Partial<AgentContext>).parentSessionId),
+          dbSeq: expectedNextSeq, summary, visualEvidence, leafUuid: anchor.leafMessageId, leafSeq: anchor.leafSeq,
+          ...(anchor.retainedUuids.length ? { retainedUuids: anchor.retainedUuids } : {}),
+          preTokens, postTokens, transcriptPath: this.filePath(ctx),
+        }, async () => {
+          assertCompressionContext(ctx)
+          const latest = await this.loadSession(ctx)
+          if (this.fileRevision(latest) !== expectedRevision || latest.nextSeq !== expectedNextSeq)
+            throw Object.assign(new Error('History changed during prefix compaction commit; original history was preserved'), { code: 'HISTORY_COMPRESSION_CONFLICT' })
+          assertCompressionContext(ctx)
+        }, () => assertCompressionContext(ctx))
+        this.invalidate(ctx)
+        return { installed: true, preTokens, postTokens, suffixCount: tailMessages.length }
+      })
+    })
   }
 
   async compress(

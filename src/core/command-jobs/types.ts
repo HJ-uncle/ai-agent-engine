@@ -1,5 +1,29 @@
 export type CommandJobStatus = 'running' | 'cancelling' | 'succeeded' | 'failed' | 'cancelled' | 'timed_out' | 'interrupted'
 
+export type CommandSandboxMode = 'none' | 'read-only' | 'restricted'
+
+export interface CommandSandboxConfig {
+  mode: CommandSandboxMode
+  /** When false or omitted, sandbox unavailability fails closed instead of falling back to unsandboxed execution. */
+  allowFallback?: boolean
+  /** Optional max active processes allowed inside the Job Object (default 64). */
+  maxProcesses?: number
+  /** Optional Job Object memory limit in MiB. */
+  maxMemoryMb?: number
+  /** Optional runner-managed scratch temp directory (Low IL labeled, cleaned on exit). */
+  sandboxTempDir?: string
+}
+
+export interface CommandSandboxStatus {
+  requestedMode: CommandSandboxMode
+  effectiveMode: CommandSandboxMode
+  enforced: boolean
+  mechanism: 'none' | 'windows-restricted-token-low-il-job'
+  integrityLevel?: 'low'
+  integritySid?: string
+  fallbackReason?: string
+}
+
 /** All timestamps are Unix epoch milliseconds. No PID or environment is exposed or persisted. */
 export interface CommandJobSnapshot {
   schemaVersion: 1
@@ -20,6 +44,10 @@ export interface CommandJobSnapshot {
   workspaceBindingEpoch?: string
   background: boolean
   interactive?: boolean
+  pty?: boolean
+  cols?: number
+  rows?: number
+  sandbox?: CommandSandboxStatus
   createdAt: number
   updatedAt: number
   finishedAt?: number
@@ -57,6 +85,39 @@ export interface CommandChangeObserver {
 }
 
 export interface CommandOutputEntry { seq: number; stream: 'stdout' | 'stderr'; text: string }
+
+/** Locked cross-repo contract for live command output delta frames. */
+export interface CommandOutputDeltaEvent {
+  toolCallId?: string
+  jobId: string
+  stream: 'stdout' | 'stderr' | 'pty'
+  delta: string
+  offset: number
+  seq: number
+  droppedBytes?: number
+  pty?: boolean
+}
+
+export interface CommandOutputSubscriptionOptions {
+  /** Batch window in milliseconds (default 75). */
+  flushIntervalMs?: number
+  /** Flush threshold in UTF-8 bytes (default 4096). */
+  flushBytes?: number
+  /** Hard per-frame UTF-8 byte cap (default 8192). */
+  maxFrameBytes?: number
+  /** Per-subscriber cumulative UTF-8 byte budget (default 262144). */
+  maxTotalBytes?: number
+  /** Per-subscriber cumulative frame budget (default 200). */
+  maxTotalFrames?: number
+  /** Optional toolCallId attached to emitted delta frames. */
+  toolCallId?: string
+}
+
+export interface CommandResizeResult {
+  job: CommandJobSnapshot
+  cols: number
+  rows: number
+}
 export interface CommandJobOutput {
   job: CommandJobSnapshot
   entries: CommandOutputEntry[]
@@ -119,6 +180,14 @@ export interface CommandJobLaunch {
   background: boolean
   /** Optional interactive stdin pipe. Default false keeps stdio[0]='ignore' with zero overhead. */
   interactive?: boolean
+  /** Optional pseudo-terminal (Windows ConPTY / POSIX PTY) mode. Implicitly enables interactive. */
+  pty?: boolean
+  /** Initial PTY columns (default 120, clamped 20..500). Ignored unless pty is true. */
+  cols?: number
+  /** Initial PTY rows (default 30, clamped 5..200). Ignored unless pty is true. */
+  rows?: number
+  /** Optional OS-level lightweight sandbox configuration (mutually exclusive with pty). */
+  sandbox?: CommandSandboxConfig
   /** Optional deadline. Omit for a command that runs until it exits or is cancelled. */
   timeoutMs?: number
   env: NodeJS.ProcessEnv
@@ -126,6 +195,8 @@ export interface CommandJobLaunch {
   /** Prepared after admission, before spawn. Never serialized or accepted over HTTP. */
   observeChanges?: (job: CommandJobSnapshot) => Promise<CommandChangeObserver>
 }
+
+export type StartCommandJobInput = CommandJobLaunch
 
 export interface CommandStdinWriteOptions {
   /** Close stdin after writing input so the child observes EOF. */
@@ -136,6 +207,24 @@ export interface CommandStdinWriteResult {
   job: CommandJobSnapshot
   bytesWritten: number
   stdinClosed: boolean
+  notice?: string
+}
+
+export const COMMAND_PTY_DEFAULT_COLS = 120
+export const COMMAND_PTY_DEFAULT_ROWS = 30
+export const COMMAND_PTY_MIN_COLS = 20
+export const COMMAND_PTY_MAX_COLS = 500
+export const COMMAND_PTY_MIN_ROWS = 5
+export const COMMAND_PTY_MAX_ROWS = 200
+
+export function clampPtyCols(cols?: number): number {
+  if (typeof cols !== 'number' || !Number.isFinite(cols)) return COMMAND_PTY_DEFAULT_COLS
+  return Math.max(COMMAND_PTY_MIN_COLS, Math.min(COMMAND_PTY_MAX_COLS, Math.round(cols)))
+}
+
+export function clampPtyRows(rows?: number): number {
+  if (typeof rows !== 'number' || !Number.isFinite(rows)) return COMMAND_PTY_DEFAULT_ROWS
+  return Math.max(COMMAND_PTY_MIN_ROWS, Math.min(COMMAND_PTY_MAX_ROWS, Math.round(rows)))
 }
 
 export const COMMAND_OUTPUT_BYTES = 256 * 1024
