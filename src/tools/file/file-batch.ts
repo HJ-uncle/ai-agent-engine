@@ -306,9 +306,10 @@ function prepareWrites(raw: unknown, ctx: AgentContext): { targets: WriteTarget[
       workspaceManager.resolveSafePath(ctx, target)
       const sourcePath = normalized.args.copyFrom ? canonicalFilePathSync(workspaceManager.resolveSafePath(ctx, normalized.args.copyFrom.path)) : undefined
       if (sourcePath) workspaceManager.resolveSafePath(ctx, sourcePath)
-      const isSvgText = path.extname(target).toLowerCase() === '.svg'
+      const ext = path.extname(target).toLowerCase()
+      const isTextOrJson = handlerRegistry.getHandler(target) instanceof TextHandler || ext === '.svg' || ext === '.json'
       if (normalized.args.trailingNewline && normalized.args.trailingNewline !== 'preserve'
-        && ((!(handlerRegistry.getHandler(target) instanceof TextHandler) && !isSvgText) || typeof normalized.args.data !== 'string'
+        && (!isTextOrJson || typeof normalized.args.data !== 'string'
           || decodeEditableText(target, Buffer.from(normalized.args.data, 'utf8')) !== normalized.args.data)) {
         return batchFailure(ctx, 'WRITE_INVALID_ARGUMENTS', 'trailingNewline formatting requires an ordinary UTF-8 text string. No files were written.')
       }

@@ -789,6 +789,7 @@ describe('D3 batch side effects and terminal evidence', () => {
 
   it('persists all sibling results before a stream consumer can return at the first terminal frame', async () => {
     const f = fixture([call('one'), call('two'), call('three')])
+    f.ctx.tools.executionMode = () => 'readonly'
     const iterator = new ReActStrategy(f.llm, { maxIterations: 3 }).run('task', f.ctx)[Symbol.asyncIterator]()
     try {
       for (;;) {
@@ -799,5 +800,87 @@ describe('D3 batch side effects and terminal evidence', () => {
       expect(f.history.filter(message => message.role === 'tool').map(message => message.toolCallId)).toEqual(['one', 'two', 'three'])
       expect(f.ctx.runObserver?.onToolEnd).toHaveBeenCalledTimes(3)
     } finally { await iterator.return?.() }
+  })
+
+  it('streams completed stage tool results immediately before later serial stages finish', async () => {
+    const f = fixture([call('r1', 'read_file'), call('w1', 'write_file'), call('w2', 'write_file')])
+    f.ctx.tools.executionMode = name => name === 'read_file' ? 'readonly' : 'serial'
+    let releaseW1!: () => void
+    let releaseW2!: () => void
+    const w1Started = new Promise<void>(resolve => {
+      f.ctx.tools.execute = vi.fn(async (_name, _args, invocation) => {
+        const id = invocation.currentToolCallId!
+        if (id === 'r1') return { success: true, output: 'read-ok' }
+        if (id === 'w1') {
+          resolve()
+          await new Promise<void>(done => { releaseW1 = done })
+          return { success: true, output: 'w1-ok' }
+        }
+        await new Promise<void>(done => { releaseW2 = done })
+        return { success: true, output: 'w2-ok' }
+      })
+    })
+    const iterator = new ReActStrategy(f.llm, { maxIterations: 3 }).run('task', f.ctx)[Symbol.asyncIterator]()
+    const seenResults: string[] = []
+    try {
+      for (;;) {
+        const step = await iterator.next()
+        if (step.done) throw new Error('Stream ended before r1 result')
+        if (step.value.startsWith('\x00__tool_result__')) {
+          seenResults.push((JSON.parse(step.value.slice('\x00__tool_result__'.length)) as { toolCallId: string }).toolCallId)
+          if (seenResults.includes('r1')) break
+        }
+      }
+      // r1 finished and streamed its result while w1 has not completed yet.
+      expect(seenResults).toEqual(['r1'])
+      expect(f.history.filter(message => message.role === 'tool').map(message => message.toolCallId)).toEqual(['r1'])
+      // Continue pulling next frame so w1 starts, then release w1 and confirm w1 streams before w2 completes.
+      const nextAfterR1 = iterator.next()
+      await w1Started
+      releaseW1()
+      let step = await nextAfterR1
+      while (!step.done) {
+        if (step.value.startsWith('\x00__tool_result__')) {
+          seenResults.push((JSON.parse(step.value.slice('\x00__tool_result__'.length)) as { toolCallId: string }).toolCallId)
+          if (seenResults.includes('w1')) break
+        }
+        step = await iterator.next()
+      }
+      expect(seenResults).toEqual(['r1', 'w1'])
+      expect(f.history.filter(message => message.role === 'tool').map(message => message.toolCallId)).toEqual(['r1', 'w1'])
+      // Drain remaining frames once w2 is released.
+      const rest = (async () => {
+        for (;;) {
+          const item = await iterator.next()
+          if (item.done) break
+          if (item.value.startsWith('\x00__tool_result__')) {
+            seenResults.push((JSON.parse(item.value.slice('\x00__tool_result__'.length)) as { toolCallId: string }).toolCallId)
+          }
+        }
+      })()
+      await new Promise(resolve => setTimeout(resolve, 10))
+      releaseW2()
+      await rest
+      expect(seenResults).toEqual(['r1', 'w1', 'w2'])
+    } finally {
+      releaseW1?.()
+      releaseW2?.()
+      await iterator.return?.()
+    }
+  })
+
+  it('stops unstarted serial stages when a stream consumer returns after an earlier streamed terminal frame', async () => {
+    const f = fixture([call('one'), call('two'), call('three')])
+    const iterator = new ReActStrategy(f.llm, { maxIterations: 3 }).run('task', f.ctx)[Symbol.asyncIterator]()
+    try {
+      for (;;) {
+        const step = await iterator.next()
+        if (step.done) throw new Error('No tool end was emitted')
+        if (step.value.startsWith('\x00__tool_end__')) break
+      }
+      expect(f.history.filter(message => message.role === 'tool').map(message => message.toolCallId)).toEqual(['one'])
+      expect(f.ctx.runObserver?.onToolEnd).toHaveBeenCalledTimes(1)
+    } finally { await iterator.return?.() }
+    expect(f.ctx.tools.execute).toHaveBeenCalledTimes(1)
   })
 })

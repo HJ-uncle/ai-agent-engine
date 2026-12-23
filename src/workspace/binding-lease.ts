@@ -2,7 +2,6 @@ import fs from 'node:fs'
 import path from 'node:path'
 import { randomUUID } from 'node:crypto'
 import { auditRepositoryJob, auditRepositoryJobAsync, repositoryOwnerIdentity, repositoryOwnerIdentityAsync } from './repository-process.js'
-import { repositoryJobName } from './repository-platform.js'
 
 export type LeaseKind = 'in-process' | 'repository-child'
 export interface LeaseOwner { pid: number; generation: string; acquiredAt: string; resource: string; tenantId?: string; sessionId?: string; recoveryKind?: 'workspace-binding-metadata'; birth?: string; leaseKind?: LeaseKind }
@@ -61,7 +60,7 @@ export function acquireResourceRecoveryLease(file: string, context: { tenantId: 
     if (held.recoveryKind !== 'workspace-binding-metadata' || held.tenantId !== context.tenantId || held.sessionId !== context.sessionId
       || typeof held.birth !== 'string' || !/^\d{15,20}$/.test(held.birth))
       throw new Error('Workspace recovery guard identity is unverifiable')
-    const proof = auditRepositoryJob(repositoryJobName(held.generation), { pid: held.pid, birth: held.birth, alive: true })
+    const proof = auditRepositoryJob('', { pid: held.pid, birth: held.birth, alive: true })
     if (!proof.verified) throw new Error('Workspace recovery is still running')
     const latest = current(guard)
     if (!latest || latest.generation !== held.generation || latest.pid !== held.pid || latest.birth !== held.birth)
@@ -81,7 +80,7 @@ export async function acquireResourceRecoveryLeaseAsync(file: string, context: {
     if (held.recoveryKind !== 'workspace-binding-metadata' || held.tenantId !== context.tenantId || held.sessionId !== context.sessionId
       || typeof held.birth !== 'string' || !/^\d{15,20}$/.test(held.birth))
       throw new Error('Workspace recovery guard identity is unverifiable')
-    const proof = await auditRepositoryJobAsync(repositoryJobName(held.generation), { pid: held.pid, birth: held.birth, alive: true })
+    const proof = await auditRepositoryJobAsync('', { pid: held.pid, birth: held.birth, alive: true })
     if (!proof.verified) throw new Error('Workspace recovery is still running')
     const latest = current(guard)
     if (!latest || latest.generation !== held.generation || latest.pid !== held.pid || latest.birth !== held.birth)
@@ -155,7 +154,7 @@ export function recoverOrphanInProcessLease(file: string, context?: { tenantId?:
     if (!initial || initial.leaseKind !== 'in-process' || typeof initial.birth !== 'string' || !/^\d{15,20}$/.test(initial.birth)) return false
     if (context?.tenantId !== undefined && initial.tenantId !== context.tenantId) return false
     if (context?.sessionId !== undefined && initial.sessionId !== context.sessionId) return false
-    const proof = auditRepositoryJob(repositoryJobName(initial.generation), { pid: initial.pid, birth: initial.birth, alive: true })
+    const proof = auditRepositoryJob('', { pid: initial.pid, birth: initial.birth, alive: true })
     if (!proof.verified) return false
     const latest = readResourceLease(file)
     if (!latest || latest.pid !== initial.pid || latest.generation !== initial.generation
@@ -181,7 +180,7 @@ export async function recoverOrphanInProcessLeaseAsync(file: string, context?: {
     if (!initial || initial.leaseKind !== 'in-process' || typeof initial.birth !== 'string' || !/^\d{15,20}$/.test(initial.birth)) return false
     if (context?.tenantId !== undefined && initial.tenantId !== context.tenantId) return false
     if (context?.sessionId !== undefined && initial.sessionId !== context.sessionId) return false
-    const proof = await auditRepositoryJobAsync(repositoryJobName(initial.generation), { pid: initial.pid, birth: initial.birth, alive: true })
+    const proof = await auditRepositoryJobAsync('', { pid: initial.pid, birth: initial.birth, alive: true })
     if (!proof.verified) return false
     const latest = readResourceLease(file)
     if (!latest || latest.pid !== initial.pid || latest.generation !== initial.generation

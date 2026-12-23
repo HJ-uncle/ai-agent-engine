@@ -159,11 +159,16 @@ function blockedPlan(state: BatchPlanState, call: ToolCall): ToolResult | undefi
     metadata: { internalControl: 'plan', code: 'PLAN_COMPLETION_UNVERIFIED', notExecuted: true } }
 }
 
+export type ToolBatchSettledEntry = { index: number; result: ToolResult }
+export type ToolBatchSettledCallback = (entries: ToolBatchSettledEntry[]) => void | Promise<void>
+
 /** All decisions precede side effects; only explicitly classified groups overlap. */
 export async function executeToolBatch(items: RegisteredToolCall[], ctx: AgentContext, offeredTools?: ReadonlySet<string>,
   hasPendingUserInput?: () => Promise<boolean | 'collaboration_pending'>, preLaunched?: ReadonlyMap<string, PreLaunchedToolCall>,
   requestPlanRevision?: number | null, admission?: (call: RegisteredToolCall['call']) => string | undefined,
-  prior: BatchPlanState = {}, beforeMutation?: (calls: RegisteredToolCall['call'][]) => Promise<void>): Promise<BatchExecution> {
+  prior: BatchPlanState = {}, beforeMutation?: (calls: RegisteredToolCall['call'][]) => Promise<void>,
+  onToolSettled?: ToolBatchSettledCallback,
+  shouldStop?: () => boolean): Promise<BatchExecution> {
   const state = { ...prior }
   // Pin the model's snapshot before preflight so approval/resume cannot silently
   // retarget an old replacement. Keep original provider arguments for history.
@@ -329,18 +334,36 @@ export async function executeToolBatch(items: RegisteredToolCall[], ctx: AgentCo
     return { ...item, call: { ...call, args: { ...call.args, expectedRevision: state.revision } } }
   }
   if (waitingIndexes.length === 0) {
+    const notified = new Set<number>()
+    const notifySettledStage = async (stageIndexes: number[]) => {
+      if (!onToolSettled || stageIndexes.length === 0) return
+      const entries: ToolBatchSettledEntry[] = []
+      for (const index of stageIndexes) {
+        const result = results[index]
+        if (!result || result.status === 'waiting' || notified.has(index)) continue
+        notified.add(index)
+        entries.push({ index, result })
+      }
+      if (entries.length > 0) await onToolSettled(entries)
+    }
+    const preSettledIndexes: number[] = []
+    for (let index = 0; index < results.length; index++) {
+      if (results[index] && results[index]!.status !== 'waiting') preSettledIndexes.push(index)
+    }
+    await notifySettledStage(preSettledIndexes)
     const runControl = async (index: number) => {
       const item = pinned(items[index])
       const blocked = blockedPlan(state, item.call)
-      if (blocked) { results[index] = blocked; return }
+      if (blocked) { results[index] = blocked; await notifySettledStage([index]); return }
       await beforeMutation?.([item.call])
       started.add(index)
       const result = await executeRegisteredTool(item, ctx)
       results[index] = result
       observeBatchResult(state, item.call, result)
+      if (result.status !== 'waiting') await notifySettledStage([index])
     }
     const earlyPlan = independentPlanIndex(items)
-    if (earlyPlan >= 0 && !results[earlyPlan]) {
+    if (earlyPlan >= 0 && !results[earlyPlan] && !shouldStop?.()) {
       await runControl(earlyPlan)
       waitingIndexes = collectWaitingIndexes()
     }
@@ -351,7 +374,7 @@ export async function executeToolBatch(items: RegisteredToolCall[], ctx: AgentCo
     // Keep the control sequence ordered once a completion depends on work still
     // to come. A parked approval must retain that suffix, not mark it complete.
     const completionTail: number[] = []
-    for (let index = 0; index < items.length && !waitingIndexes.length;) {
+    for (let index = 0; index < items.length && !waitingIndexes.length && !shouldStop?.();) {
       if (results[index]) { index++; continue }
       if (isTaskPlanControl(items[index].call.name) && (completionTail.length || completesWork(items[index].call))) {
         completionTail.push(index++)
@@ -363,8 +386,10 @@ export async function executeToolBatch(items: RegisteredToolCall[], ctx: AgentCo
       }
       if (deliveryStaged && !['plan_update', 'deliver_files'].includes(items[index].call.name)) {
         if (!isTaskPlanControl(items[index].call.name)) state.workFailed = true
-        results[index++] = statusResult('failed', JSON.stringify({ code: 'FINAL_DELIVERY_CLOSEOUT',
+        const failedIndex = index++
+        results[failedIndex] = statusResult('failed', JSON.stringify({ code: 'FINAL_DELIVERY_CLOSEOUT',
           message: 'Tool not executed: the complete final file list was already registered in this batch. Reconcile the plan and answer. For a concrete repair, first clear deliver_files with items:[], then repair, validate and register again.' }))
+        await notifySettledStage([failedIndex])
         continue
       }
       if (isTaskPlanControl(items[index].call.name)) {
@@ -383,6 +408,7 @@ export async function executeToolBatch(items: RegisteredToolCall[], ctx: AgentCo
           indexes.push(index++)
         }
       }
+      const blockedByUncertainty: number[] = []
       const admitted = indexes.filter(i => {
         const item = items[i]
         if (uncertainOperations.size) {
@@ -390,11 +416,15 @@ export async function executeToolBatch(items: RegisteredToolCall[], ctx: AgentCo
           if (uncertainOperations.has(key.operationKey) || key.mutationScopes?.some(s => uncertainScopes.has(s))) {
             results[i] = { ...statusResult('failed', '同批前序操作效果未确认，此操作未执行，请先读取核实。'),
               metadata: { governanceBlocked: true, notExecuted: true } }
+            blockedByUncertainty.push(i)
             return false
           }
         }
         return true
       })
+      if (blockedByUncertainty.length > 0 && admitted.length === 0) {
+        await notifySettledStage(blockedByUncertainty)
+      }
       if (mode !== 'readonly' && admitted.length) await beforeMutation?.(admitted.map(i => items[i].call))
       // Each wrapper captures execution errors; every launched sibling finishes.
       await Promise.all(admitted.map(async i => {
@@ -463,15 +493,18 @@ export async function executeToolBatch(items: RegisteredToolCall[], ctx: AgentCo
       }
       waitingIndexes = collectWaitingIndexes()
       if (waitingIndexes.length > 0) break
+      // Stream settled results for this completed stage once no sibling in the stage parked for approval.
+      await notifySettledStage(indexes)
     }
     for (const index of completionTail) {
-      if (waitingIndexes.length || ctx.signal?.aborted) break
+      if (waitingIndexes.length || ctx.signal?.aborted || shouldStop?.()) break
       if (started.size) {
         const deferred = await deferUnstarted()
         if (deferred) return deferred
       }
       if (deliveryStaged && items[index].call.name !== 'plan_update') {
         results[index] = statusResult('failed', JSON.stringify({ code: 'FINAL_DELIVERY_CLOSEOUT' }))
+        await notifySettledStage([index])
         continue
       }
       await runControl(index)

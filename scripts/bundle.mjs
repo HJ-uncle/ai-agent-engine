@@ -97,22 +97,6 @@ const adminIcon = path.join(outDir, 'api/http/admin/icon.png')
 mkdirSync(path.dirname(adminIcon), { recursive: true })
 copyFileSync(path.join(root, 'src/api/http/admin/icon.png'), adminIcon)
 
-const supervisorAssets = path.join(outDir, 'workspace/assets')
-mkdirSync(supervisorAssets, { recursive: true })
-for (const name of ['repository-supervisor.exe', 'repository-supervisor.sha256', 'repository-supervisor.cs', 'repository-supervisor-linux-amd64', 'repository-supervisor-linux-amd64.sha256', 'repository-supervisor-linux.go']) {
-  const source = path.join(root, 'src/workspace', name.endsWith('.go') ? name : `assets/${name}`)
-  const destination = path.join(supervisorAssets, name)
-  if (!existsSync(destination) || !readFileSync(destination).equals(readFileSync(source))) {
-    copyFileSync(source, destination)
-  }
-  if (name === 'repository-supervisor-linux-amd64') {
-    chmodSync(destination, 0o755)
-    const actual = createHash('sha256').update(readFileSync(destination)).digest('hex')
-    const expected = readFileSync(`${source}.sha256`, 'utf8').trim().split(/\s+/, 1)[0]
-    if (actual !== expected) throw new Error('Linux Git supervisor integrity check failed during bundle')
-  }
-}
-
 const commandSupervisorAssets = path.join(outDir, 'core/command-jobs/assets')
 mkdirSync(commandSupervisorAssets, { recursive: true })
 for (const name of [
@@ -251,12 +235,6 @@ const bundleManifest = {
   assets: [
     'terminal/workspace-shell.mjs',
     'api/http/admin/icon.png',
-    'workspace/assets/repository-supervisor.exe',
-    'workspace/assets/repository-supervisor.sha256',
-    'workspace/assets/repository-supervisor.cs',
-    'workspace/assets/repository-supervisor-linux-amd64',
-    'workspace/assets/repository-supervisor-linux-amd64.sha256',
-    'workspace/assets/repository-supervisor-linux.go',
     'core/command-jobs/assets/command-supervisor.exe',
     'core/command-jobs/assets/command-supervisor.sha256',
     'core/command-jobs/assets/command-supervisor.cs',

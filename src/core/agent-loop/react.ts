@@ -560,9 +560,139 @@ export class ReActStrategy implements LoopStrategy {
 
   }
 
+  /** Stream completed non-waiting tool results as they settle while preserving durable persistence. */
+  private async *dispatchAndSettleToolBatch(
+    registered: RegisteredToolCall[],
+    ctx: VisualRun,
+    checkpoint: (registered: RegisteredToolCall[], batch: BatchExecution) => Promise<void>,
+    dispatch: (
+      onToolSettled: (entries: Array<{ index: number; result: ToolResult }>) => Promise<void>,
+      shouldStop: () => boolean,
+    ) => Promise<BatchExecution>,
+    partialOutput?: string,
+  ): AsyncGenerator<string, {
+    batch: BatchExecution
+    settled: {
+      pendingList: Pending[]
+      deferredToolCalls: DeferredToolCall[]
+      failedToPersist: boolean
+      blocked?: string
+      tokens: number
+      inputCheckError?: unknown
+    }
+  }> {
+    const preSettled = new Map<number, { tokens: number; failedToPersist: boolean; blocked?: string }>()
+    const frameQueue: string[] = []
+    let wakeConsumer: (() => void) | null = null
+    let wakeDrained: (() => void) | null = null
+    let dispatchDone = false
+    let dispatchResult: BatchExecution | undefined
+    let dispatchError: unknown
+    let hasDispatchError = false
+    let consumerClosed = false
+    let settlementChain: Promise<void> = Promise.resolve()
+
+    const signalDrained = () => {
+      if (frameQueue.length === 0 && wakeDrained) {
+        const resolve = wakeDrained
+        wakeDrained = null
+        resolve()
+      }
+    }
+
+    const onToolSettled = async (entries: Array<{ index: number; result: ToolResult }>): Promise<void> => {
+      const runStage = async () => {
+        const frames: string[] = []
+        // Persist EVERY sibling receipt in this completed stage before yielding
+        // ANY terminal frame so an early consumer disconnect never drops started work.
+        for (const { index, result } of entries) {
+          if (preSettled.has(index) || result.status === 'waiting') continue
+          const settlement = this.settleTool(registered[index], result, ctx)
+          let step = await settlement.next()
+          while (!step.done) {
+            frames.push(step.value)
+            step = await settlement.next()
+          }
+          const blocked = result.metadata?.blocked && (result.metadata.code === 'SUBAGENT_DISABLED'
+            || result.metadata.code === 'PLUGIN_CONTINUATION_NOT_AVAILABLE')
+            ? denialMessage(registered[index].call.name, result)
+            : undefined
+          preSettled.set(index, {
+            tokens: step.value.tokens,
+            failedToPersist: step.value.failedToPersist,
+            blocked,
+          })
+        }
+        if (!consumerClosed && frames.length) {
+          frameQueue.push(...frames)
+          if (wakeConsumer) {
+            const resolve = wakeConsumer
+            wakeConsumer = null
+            resolve()
+          }
+          // Let the stream consumer drain this stage's frames before launching
+          // the next serial stage so disconnects stop unstarted work cleanly.
+          if (!consumerClosed && frameQueue.length > 0) {
+            await new Promise<void>(resolve => { wakeDrained = resolve })
+          }
+        }
+      }
+      const task = settlementChain.then(runStage, runStage)
+      settlementChain = task.catch(() => {})
+      await task
+    }
+
+    const dispatchPromise = dispatch(onToolSettled, () => consumerClosed).then(
+      result => { dispatchResult = result },
+      error => { dispatchError = error; hasDispatchError = true },
+    ).finally(() => {
+      dispatchDone = true
+      if (wakeConsumer) {
+        const resolve = wakeConsumer
+        wakeConsumer = null
+        resolve()
+      }
+    })
+
+    let normalCompletion = false
+    try {
+      while (!dispatchDone || frameQueue.length > 0) {
+        while (frameQueue.length > 0) {
+          const frame = frameQueue.shift()!
+          yield frame
+          signalDrained()
+        }
+        if (dispatchDone) break
+        await new Promise<void>(resolve => {
+          if (dispatchDone || frameQueue.length > 0) { resolve(); return }
+          wakeConsumer = resolve
+        })
+      }
+      normalCompletion = true
+    } finally {
+      if (!normalCompletion) {
+        consumerClosed = true
+        if (wakeDrained) {
+          const resolve = wakeDrained
+          wakeDrained = null
+          resolve()
+        }
+        await dispatchPromise.catch(() => {})
+        await settlementChain
+      }
+    }
+
+    await settlementChain
+    if (hasDispatchError) throw dispatchError
+    const batch = dispatchResult!
+    const settled = yield* this.settleToolBatch(registered, batch, ctx, checkpoint, partialOutput, preSettled)
+    return { batch, settled }
+  }
+
   /** Both fresh and resumed batches use the same staging, durable settlement and park ordering. */
   private async *settleToolBatch(registered: RegisteredToolCall[], batch: BatchExecution, ctx: AgentContext,
-    checkpoint: (registered: RegisteredToolCall[], batch: BatchExecution) => Promise<void>, partialOutput?: string): AsyncGenerator<string, {
+    checkpoint: (registered: RegisteredToolCall[], batch: BatchExecution) => Promise<void>, partialOutput?: string,
+    preSettled?: ReadonlyMap<number, { tokens: number; failedToPersist: boolean; blocked?: string }>): AsyncGenerator<string, {
     pendingList: Pending[]
     deferredToolCalls: DeferredToolCall[]
     failedToPersist: boolean
@@ -613,6 +743,13 @@ export class ReActStrategy implements LoopStrategy {
     let tokens = 0
     const settledFrames: string[] = []
     for (let index = 0; index < registered.length; index++) {
+      const prior = preSettled?.get(index)
+      if (prior) {
+        failedToPersist ||= prior.failedToPersist
+        tokens += prior.tokens
+        if (prior.blocked) blocked ??= prior.blocked
+        continue
+      }
       const result = batch.results[index]
       const settlement = this.settleTool(registered[index], result, ctx)
       let step = await settlement.next()
@@ -794,6 +931,7 @@ export class ReActStrategy implements LoopStrategy {
     const frames: string[] = []
     for (const call of calls) {
       const item = { call, messageId: uuidv4() }
+      const status = ctx.signal?.aborted ? 'cancelled' : 'interrupted'
       try {
         await appendRunHistory({ id: item.messageId, role: 'assistant', content: '', toolCall: call,
           toolCallId: call.id, createdAt: Date.now(), tokens: 0,
@@ -802,20 +940,33 @@ export class ReActStrategy implements LoopStrategy {
           metadata: { rootRunId: ctx.rootRunId, turnId: ctx.turnId,
             ...(call._providerId !== undefined ? { providerToolCallId: call._providerId } : {}),
             ...(call.planStepId ? { planStepId: call.planStepId } : {}),
+            notExecuted: true, interrupted: true,
             ...(call._rawArgs !== undefined ? { interruptedToolArguments: { raw: call._rawArgs, parseError: call._parseError } } : {}) },
           conversationId: ctx.conversationId } as Message, ctx)
       } catch (error) {
         failedToPersist = true
         ctx.logger.error({ err: error, toolCallId: call.id }, 'Failed to persist interrupted tool announcement')
       }
-      const settlement = this.settleTool(item, { success: false, status: ctx.signal?.aborted ? 'cancelled' : 'interrupted',
-        output: reason, error: reason, durationMs: 0 }, ctx)
-      let step = await settlement.next()
-      while (!step.done) {
-        frames.push(step.value)
-        step = await settlement.next()
+      try {
+        const settlement = this.settleTool(item, { success: false, status,
+          output: reason, error: reason, durationMs: 0, metadata: { notExecuted: true, interrupted: true } }, ctx)
+        let step = await settlement.next()
+        while (!step.done) {
+          frames.push(step.value)
+          step = await settlement.next()
+        }
+        failedToPersist ||= step.value.failedToPersist
+      } catch (error) {
+        failedToPersist = true
+        ctx.logger.error({ err: error, toolCallId: call.id }, 'Failed to settle interrupted unstarted tool call')
+        const fallbackPayload = JSON.stringify({
+          toolCallId: call.id, toolName: call.name, name: call.name, args: call.args, messageId: item.messageId,
+          planStepId: call.planStepId, success: false, status, output: reason, error: reason, durationMs: 0,
+          metadata: { status, success: false, notExecuted: true, interrupted: true, error: reason },
+          rootRunId: ctx.rootRunId, turnId: ctx.turnId,
+        })
+        frames.push(`\x00__tool_end__${fallbackPayload}`, `\x00__tool_result__${fallbackPayload}`)
       }
-      failedToPersist ||= step.value.failedToPersist
     }
     // A consumer can disconnect at any yielded frame. Settle all announced
     // siblings durably before exposing the first interruption receipt.
@@ -1118,20 +1269,39 @@ export class ReActStrategy implements LoopStrategy {
         resume.pendingAction?.type === 'source_change' && resolveSourceChangeChoice(resume.pendingAction, resume.output) === 'pause')
       const abandonedReason: ToolNotExecutedReason = rejected ? 'sibling_rejected' : 'run_cancelled'
       const abandonedOutput = rejected ? '前序确认未通过，这一步未执行' : 'Tool execution cancelled before start'
-      const deferredStartFrames: string[] = []
-      const batch = rejected || ctx.signal?.aborted
-        ? { results: registered.map(() => notExecutedResult(abandonedOutput, abandonedReason, ctx.signal?.aborted ? 'Cancelled' : undefined)) }
-        : await (async () => {
-          for (const item of registered) {
-            if (isTaskPlanControl(item.call.name)) continue
-            const frame = { name: item.call.name, toolName: item.call.name, args: item.call.args,
-              toolCallId: item.call.id, planStepId: item.call.planStepId, messageId: item.messageId, rootRunId: ctx.rootRunId, turnId: ctx.turnId }
-            deferredStartFrames.push(`\x00__tool_start__${JSON.stringify(frame)}`, `\x00__tool_call__${JSON.stringify(frame)}`)
-          }
-          return coordinator.dispatch(ctx, { kind: 'deferred', items: registered, prior: approvalEvidence }, hasPendingInterrupt)
-        })()
-      for (const frame of deferredStartFrames) yield frame
-      const settled = yield* this.settleToolBatch(registered, batch, ctx, checkpoint)
+      let settled: {
+        pendingList: Pending[]
+        deferredToolCalls: DeferredToolCall[]
+        failedToPersist: boolean
+        blocked?: string
+        tokens: number
+        inputCheckError?: unknown
+      }
+      if (rejected || ctx.signal?.aborted) {
+        const batch = { results: registered.map(() => notExecutedResult(abandonedOutput, abandonedReason, ctx.signal?.aborted ? 'Cancelled' : undefined)) }
+        settled = yield* this.settleToolBatch(registered, batch, ctx, checkpoint)
+      } else {
+        for (const item of registered) {
+          if (isTaskPlanControl(item.call.name)) continue
+          const frame = { name: item.call.name, toolName: item.call.name, args: item.call.args,
+            toolCallId: item.call.id, planStepId: item.call.planStepId, messageId: item.messageId, rootRunId: ctx.rootRunId, turnId: ctx.turnId }
+          yield `\x00__tool_start__${JSON.stringify(frame)}`
+          yield `\x00__tool_call__${JSON.stringify(frame)}`
+        }
+        const dispatched = yield* this.dispatchAndSettleToolBatch(
+          registered,
+          ctx,
+          checkpoint,
+          (onToolSettled, shouldStop) => coordinator.dispatch(
+            ctx,
+            { kind: 'deferred', items: registered, prior: approvalEvidence },
+            hasPendingInterrupt,
+            onToolSettled,
+            shouldStop,
+          ),
+        )
+        settled = dispatched.settled
+      }
       if (settled.pendingList.length > 0 || ctx.signal?.aborted) return
       if (ctx.runId && settled.blocked) {
         await ctx.runObserver?.onOutcome?.({ status: 'blocked', stopReason: 'permission',
@@ -2885,12 +3055,23 @@ export class ReActStrategy implements LoopStrategy {
           throw error
         }
 
-        const batch = await coordinator.dispatch(ctx, {
-          kind: 'ordinary', items: registered, revision: requestPlanRevision,
-          offered: ctx.tools.listForRequest || deliveryCloseout.phase ? new Set(effectiveTools.map(tool => tool.name)) : undefined,
-          block: call => this.turnCodexGuards.checkDeterministicBlock(call.name, call.args),
-        }, hasPendingInterrupt)
-        const settled = yield* this.settleToolBatch(registered, batch, ctx, checkpoint, emittedOutput || undefined)
+        const { batch, settled } = yield* this.dispatchAndSettleToolBatch(
+          registered,
+          ctx,
+          checkpoint,
+          (onToolSettled, shouldStop) => coordinator.dispatch(
+            ctx,
+            {
+              kind: 'ordinary', items: registered, revision: requestPlanRevision,
+              offered: ctx.tools.listForRequest || deliveryCloseout.phase ? new Set(effectiveTools.map(tool => tool.name)) : undefined,
+              block: call => this.turnCodexGuards.checkDeterministicBlock(call.name, call.args),
+            },
+            hasPendingInterrupt,
+            onToolSettled,
+            shouldStop,
+          ),
+          emittedOutput || undefined,
+        )
         if (!ctx.parentSessionId && !ctx.runId) {
           for (const [index, { call }] of registered.entries()) {
             if (call.name !== 'plan_update' || !batch.results[index]?.success) continue

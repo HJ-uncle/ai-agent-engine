@@ -8,6 +8,7 @@ import Fastify, { type FastifyInstance } from 'fastify'
 import { beforeEach, afterEach, expect, it, vi } from 'vitest'
 import { gitRoutes } from '../git.js'
 import { workspaceManager } from '../../../../workspace/index.js'
+import { acquireRepositoryLease, physicalRepositoryLock } from '../../../../workspace/repository-lease.js'
 
 const scope = vi.hoisted(() => ({ base: '' }))
 vi.mock('../../../../workspace/index.js', () => ({ workspaceManager: {
@@ -488,4 +489,28 @@ it('rejects external linked worktrees with external object alternates or symlink
   const withSymlinkMergeHead = await query('status')
   expect(withSymlinkMergeHead.code).not.toBe(200)
   expect(withSymlinkMergeHead.message).toContain('outside the current workspace')
+})
+
+it('serves read-only git status without blocking on write locks and reports live write contention as git-busy', async () => {
+  init(scope.base)
+  const lockFile = physicalRepositoryLock(scope.base)
+  const lease = await acquireRepositoryLease(lockFile, 0, undefined, 'write', undefined, 'commit')
+  try {
+    const started = Date.now()
+    const status = await query('status')
+    expect(Date.now() - started).toBeLessThan(5_000)
+    expect(status.code).toBe(200)
+    expect(status.data).toMatchObject({ success: true, isRepo: true })
+    expect(fs.existsSync(path.join(scope.base, '.git', '.aether-operation.lock'))).toBe(false)
+
+    const mutation = await action('stage-all')
+    expect(mutation.code).not.toBe(200)
+    expect(mutation.data).toMatchObject({
+      success: false,
+      errorCode: 'git-busy',
+      executionDisposition: 'not_started'
+    })
+  } finally {
+    lease.release()
+  }
 })

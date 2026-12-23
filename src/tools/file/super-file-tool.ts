@@ -237,10 +237,11 @@ const singleWriteFileTool: Tool = {
         }
         let prepared = normalized.args
         if (trailingNewline !== undefined && trailingNewline !== 'preserve') {
-          const isSvgText = path.extname(canonicalPath).toLowerCase() === '.svg'
-          if ((!(handlerRegistry.getHandler(canonicalPath) instanceof TextHandler) && !isSvgText) || typeof data !== 'string' ||
+          const ext = path.extname(canonicalPath).toLowerCase()
+          const isTextOrJson = handlerRegistry.getHandler(canonicalPath) instanceof TextHandler || ext === '.svg' || ext === '.json'
+          if (!isTextOrJson || typeof data !== 'string' ||
               decodeEditableText(canonicalPath, Buffer.from(data, 'utf8')) !== data) {
-            return { success: false, error: 'WRITE_INVALID_ARGUMENTS', output: 'trailingNewline formatting requires an ordinary UTF-8 text string; JSON, Office and binary data do not support it.',
+            return { success: false, error: 'WRITE_INVALID_ARGUMENTS', output: 'trailingNewline formatting requires an ordinary UTF-8 text string; Office and binary data do not support it.',
               metadata: { code: 'WRITE_INVALID_ARGUMENTS', fileMutationApplied: false } }
           }
           // Opt-in only; never trim whitespace or infer formatting from file names.

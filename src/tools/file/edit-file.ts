@@ -322,34 +322,32 @@ async function executeBatch(raw: Record<string, unknown>, ctx: AgentContext): Pr
   if (targets.some(target => target.problem)) return abortPreflight()
   try {
     return await withFileLocks(targets.map(target => target.file), async canonicalPaths => {
-      const stats = targets.map((target, index) => {
+      const structuralStats: Array<{ structural: ToolResult } | { stat: fs.Stats | ToolResult }> = targets.map((target, index) => {
         try {
           throwIfAborted(ctx.signal)
           const file = canonicalPaths[index]
           if (pathKey(canonicalFilePathSync(workspaceManager.resolveSafePath(ctx, target.args.path))) !== pathKey(file)
             || pathKey(target.file) !== pathKey(file)) {
-            return failure('FILE_BATCH_PATH_CHANGED', 'The target changed while waiting for batch locks.')
+            return { structural: failure('FILE_BATCH_PATH_CHANGED', 'The target changed while waiting for batch locks.') }
           }
           workspaceManager.resolveSafePath(ctx, file)
-          return batchStat(file)
-        } catch (error) { return editError(error) }
+          const stat = batchStat(file)
+          return { stat }
+        } catch (error) { return { structural: editError(error) } }
       })
       const paths = canonicalPaths.map(pathKey)
-      const identities = stats.map((stat, index) => 'success' in stat ? null : fileIdentity(canonicalPaths[index], stat))
+      const identities = structuralStats.map((entry, index) =>
+        'stat' in entry && !('success' in entry.stat) ? fileIdentity(canonicalPaths[index], entry.stat) : null)
+      // Structural/security preflight (workspace escape, path change, duplicate/alias/hard-link targets)
+      // still aborts the whole batch before any file is mutated. Per-file edit mismatches/version conflicts
+      // are isolated to their own file so valid independent siblings still succeed.
       for (const [index, target] of targets.entries()) {
-        const stat = stats[index]
-        if (paths.some((other, j) => j !== index && (paths[index] === other || paths[index].startsWith(other + path.sep)
+        const entry = structuralStats[index]
+        if ('structural' in entry) {
+          target.problem = entry.structural
+        } else if (paths.some((other, j) => j !== index && (paths[index] === other || paths[index].startsWith(other + path.sep)
           || other.startsWith(paths[index] + path.sep) || (identities[index] !== null && identities[index] === identities[j])))) {
           target.problem = duplicateTarget()
-        } else if ('success' in stat) {
-          target.problem = stat
-        } else {
-          try {
-            // Drop prepared buffers after each preflight; don't retain 16 files
-            // worth of text. Each version and match is rechecked before writing.
-            const prepared = prepareEdit(canonicalPaths[index], target.args, stat)
-            if ('success' in prepared) target.problem = prepared
-          } catch (error) { target.problem = editError(error) }
         }
       }
       if (targets.some(target => target.problem)) return abortPreflight()
@@ -363,7 +361,7 @@ async function executeBatch(raw: Record<string, unknown>, ctx: AgentContext): Pr
             continue
           }
           const stat = batchStat(file)
-          results.push('success' in stat ? stat : fileIdentity(file, stat) !== identities[index]
+          results.push('success' in stat ? stat : (identities[index] !== null && fileIdentity(file, stat) !== identities[index])
             ? failure('FILE_BATCH_PATH_CHANGED', 'The file identity changed after batch preflight.')
             : await executeEdit(file, target.args, ctx))
         } catch (error) { results.push(editError(error)) }

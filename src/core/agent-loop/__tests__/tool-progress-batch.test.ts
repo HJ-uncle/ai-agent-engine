@@ -192,6 +192,81 @@ describe('revisioned progress observations', () => {
     expect(interruptedEvidence({ ...write, name: 'execute_cmd' })).toMatchObject({ effect: 'external', unknownEffect: true })
   })
 
+  it('does not lock files in EffectLedger when a confirmed batch partial_success has deterministic per-file outcomes', () => {
+    const expectedHash = hashFileContent('old'), after = hashFileContent('new')
+    const files = ['good-1.txt', 'bad-nomatch.txt', 'good-2.txt'].map(path => ({
+      path, expectedHash, edits: [{ oldText: 'old', newText: 'new' }],
+    }))
+    const editCall = { ...write, name: 'edit_file', args: { files } }
+    const editResult: ToolResult = {
+      ...failure,
+      metadata: {
+        batch: true,
+        batchStatus: 'partial_success',
+        succeededCount: 2,
+        failedCount: 1,
+        fileMutationApplied: true,
+        files: [
+          { path: 'good-1.txt', success: true, output: { expectedHash: after, fileMutationApplied: true } },
+          { path: 'bad-nomatch.txt', success: false, error: 'EDIT_NO_MATCH', output: { expectedHash: null, fileMutationApplied: false } },
+          { path: 'good-2.txt', success: true, output: { expectedHash: after, fileMutationApplied: true } },
+        ],
+      },
+    }
+    const editEvidence = observe(new ToolProgressTracker(), { calls: [editCall], results: [editResult] }).observation.evidence[0]
+    expect(editEvidence.unknownEffect).toBeUndefined()
+    expect(editEvidence.kind).toBe('progress')
+
+    const deleteCall = { ...write, name: 'delete_file', args: { paths: ['d1.txt', 'missing.txt', 'd2.txt'] } }
+    const confirmedDelete: ToolResult = {
+      ...failure,
+      changes: [
+        { id: 'c1', path: 'd1.txt', oldHash: expectedHash, newHash: 'missing' } as never,
+        { id: 'c2', path: 'd2.txt', oldHash: expectedHash, newHash: 'missing' } as never,
+      ],
+      metadata: {
+        batch: true,
+        batchStatus: 'partial_success',
+        succeededCount: 2,
+        failedCount: 1,
+        files: [
+          { path: 'd1.txt', success: true, fileMutationApplied: true },
+          { path: 'missing.txt', success: false, error: 'ENOENT', fileMutationApplied: false },
+          { path: 'd2.txt', success: true, fileMutationApplied: true },
+        ],
+      },
+    }
+    const deleteEvidence = observe(new ToolProgressTracker(), { batchId: 'del-ok', calls: [deleteCall], results: [confirmedDelete] }).observation.evidence[0]
+    expect(deleteEvidence.unknownEffect).toBeUndefined()
+    expect(deleteEvidence.kind).toBe('progress')
+
+    // A failed row that actually mutated disk (e.g. ChangeRecordingError) MUST still be marked unknownEffect.
+    const unrecordedDelete: ToolResult = {
+      ...confirmedDelete,
+      metadata: {
+        ...confirmedDelete.metadata,
+        files: [
+          { path: 'd1.txt', success: true, fileMutationApplied: true },
+          { path: 'missing.txt', success: false, error: 'ChangeRecordingError', fileMutationApplied: true },
+          { path: 'd2.txt', success: true, fileMutationApplied: true },
+        ],
+      },
+    }
+    const uncertainEvidence = observe(new ToolProgressTracker(), { batchId: 'del-uncertain', calls: [deleteCall], results: [unrecordedDelete] }).observation.evidence[0]
+    expect(uncertainEvidence.unknownEffect).toBe(true)
+    expect(uncertainEvidence.reconciliation).toHaveLength(3)
+  })
+
+  it('reconciles every path when a batch delete_file(paths) call is interrupted', () => {
+    const paths = ['p1.txt', 'p2.txt', 'p3.txt']
+    const call = { ...write, name: 'delete_file', args: { paths } }
+    const interrupted = interruptedEvidence(call)
+    const expectedScopes = paths.map(p => operationIdentity({ ...read, args: { path: p } }).scopeKey)
+    expect(interrupted.unknownEffect).toBe(true)
+    expect(interrupted.mutationScopes).toEqual(expectedScopes)
+    expect(interrupted.reconciliation).toEqual(expectedScopes.map(scopeKey => ({ scopeKey, afterVersion: 'missing' })))
+  })
+
   it('bounds revision and outcome retention', () => {
     const tracker = new ToolProgressTracker(() => 'readonly')
     for (let i = 0; i < 320; i++) observe(tracker, { batchId: String(i), calls: [{ ...read, args: { path: `private-${i}` } }] })

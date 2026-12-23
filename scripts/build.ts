@@ -33,22 +33,6 @@ const shellAsset = path.join(root, 'dist/terminal/workspace-shell.mjs')
 mkdirSync(path.dirname(shellAsset), { recursive: true })
 copyFileSync(path.join(root, 'src/terminal/workspace-shell.mjs'), shellAsset)
 copyFileSync(path.join(root,'src/api/http/admin/icon.png'), path.join(root,'dist/api/http/admin/icon.png'))
-// Git jobs require the build-time packaged supervisor; tsc does not copy assets.
-const supervisorAssets=path.join(root,'dist/workspace/assets')
-mkdirSync(supervisorAssets,{recursive:true})
-for(const name of ['repository-supervisor.exe','repository-supervisor.sha256','repository-supervisor.cs','repository-supervisor-linux-amd64','repository-supervisor-linux-amd64.sha256','repository-supervisor-linux.go']) {
-  const source = path.join(root, 'src/workspace', name.endsWith('.go') ? name : `assets/${name}`)
-  const destination = path.join(supervisorAssets, name)
-  // An existing desktop may hold the audited native helper open. Rebuilding
-  // identical bytes must not replace its inode or require stopping that app.
-  if (!existsSync(destination) || !readFileSync(destination).equals(readFileSync(source))) copyFileSync(source, destination)
-  if (name === 'repository-supervisor-linux-amd64') {
-    chmodSync(destination, 0o755)
-    const actual = createHash('sha256').update(readFileSync(destination)).digest('hex')
-    const expected = readFileSync(`${source}.sha256`, 'utf8').trim().split(/\s+/, 1)[0]
-    if (actual !== expected) throw new Error('Linux Git supervisor integrity check failed during build')
-  }
-}
 // Windows command jobs require the build-time packaged Job Object supervisor and OS sandbox runner; tsc does not copy assets.
 const commandSupervisorAssets = path.join(root, 'dist/core/command-jobs/assets')
 mkdirSync(commandSupervisorAssets, { recursive: true })

@@ -3,7 +3,7 @@ import { isTaskPlanControl } from '../task-plan/control.js'
 import { GovernanceJournal } from './governance-journal.js'
 import type { GovernanceMode } from './execution-governor.js'
 import { operationIdentity, toolFailureLimit } from './tool-progress.js'
-import { executeRegisteredTool, executeToolBatch, type BatchExecution, type BatchPlanState, type RegisteredToolCall } from './tool-batch.js'
+import { executeRegisteredTool, executeToolBatch, type BatchExecution, type BatchPlanState, type RegisteredToolCall, type ToolBatchSettledCallback } from './tool-batch.js'
 
 type Call = RegisteredToolCall['call']
 type Dispatch =
@@ -33,7 +33,9 @@ export class ExecutionCoordinator {
   private beforeMutation = (calls: Call[]) => this.journal.begin(calls)
 
   async dispatch(ctx: AgentContext, request: Dispatch,
-    interrupt?: Parameters<typeof executeToolBatch>[3]): Promise<BatchExecution> {
+    interrupt?: Parameters<typeof executeToolBatch>[3],
+    onToolSettled?: ToolBatchSettledCallback,
+    shouldStop?: () => boolean): Promise<BatchExecution> {
     const admit = (call: Call) => this.failureStop ?? this.journal.governor.admission(
       operationIdentity(call), ctx.tools.executionMode?.(call.name, call.args) !== 'readonly')
     if (request.kind === 'approved') {
@@ -56,13 +58,14 @@ export class ExecutionCoordinator {
       const context = { ...ctx, resumeToolCall: undefined, resumeToolCalls: undefined,
         resumeDeferredToolCalls: undefined, approvedToolCallId: undefined }
       return executeToolBatch(request.items, context, undefined, interrupt,
-        undefined, undefined, admit, request.prior, this.beforeMutation)
+        undefined, undefined, admit, request.prior, this.beforeMutation, onToolSettled, shouldStop)
     }
     // Ordinary calls are filtered before plan pinning. Keep original indexes for parking and history.
     const runnable: RegisteredToolCall[] = []
     const indexes: number[] = []
     const results: ToolResult[] = []
     const prior: BatchPlanState = {}
+    const preBlockedIndexes: number[] = []
     request.items.forEach((item, index) => {
       const deterministic = request.block(item.call)
       const reason = deterministic || admit(item.call)
@@ -74,10 +77,15 @@ export class ExecutionCoordinator {
       if (!isTaskPlanControl(item.call.name)) prior.workFailed = true
       results[index] = { success: false, status: 'failed', output: reason, error: reason, durationMs: 0,
         ...(!deterministic ? { metadata: { governanceBlocked: true } } : {}) }
+      preBlockedIndexes.push(index)
     })
     if (!runnable.length) return { results, yieldedForUserInput: false }
+    if (onToolSettled && preBlockedIndexes.length > 0) {
+      await onToolSettled(preBlockedIndexes.map(index => ({ index, result: results[index] })))
+    }
     const batch = await executeToolBatch(runnable, ctx, request.offered, interrupt,
-      undefined, request.revision, undefined, prior, this.beforeMutation)
+      undefined, request.revision, undefined, prior, this.beforeMutation,
+      onToolSettled ? entries => onToolSettled(entries.map(({ index, result }) => ({ index: indexes[index], result }))) : undefined, shouldStop)
     batch.results.forEach((result, i) => { results[indexes[i]] = result })
     return { ...batch, results, deferredToolCalls: batch.deferredToolCalls?.map(item => ({ ...item,
       batchIndex: indexes[item.batchIndex] })) }

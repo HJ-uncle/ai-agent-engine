@@ -154,9 +154,37 @@ describe('write_file explicit trailing-newline policy', () => {
     expect(await changes.list(ctx.tenantId, ctx.sessionId)).toHaveLength(0)
   })
 
-  it.each(modes)('rejects JSON, Office and binary targets without invoking a format writer (%s)', async mode => {
+  it.each(modes)('accepts explicit trailingNewline on UTF-8 JSON strings (%s)', async mode => {
+    for (const sample of [
+      { name: 'lf.json', input: '{"a":1}\r\n\r\n', policy: 'LF' as const, expected: '{"a":1}\n', ending: 'LF' },
+      { name: 'crlf.json', input: '{"b":"中文"}', policy: 'CRLF' as const, expected: '{"b":"中文"}\r\n', ending: 'CRLF' },
+      { name: 'none.json', input: '{"c":true}\n', policy: 'none' as const, expected: '{"c":true}', ending: 'none' },
+    ]) {
+      const file = path.join(root, mode, sample.name)
+      const result = await writeFileTool.execute({ path: file, data: sample.input, trailingNewline: sample.policy, ...condition(mode) }, ctx)
+      expectBytesAndReceipt(result, file, sample.expected, sample.ending)
+    }
+  })
+
+  it('accepts explicit trailingNewline on UTF-8 JSON strings in batch write_file while rejecting non-string JSON payloads', async () => {
+    const okFile = path.join(root, 'batch-ok.json')
+    const okResult = await writeFileTool.execute({
+      files: [{ path: okFile, data: '{"ok":true}', trailingNewline: 'LF', createOnly: true }],
+    }, ctx)
+    expect(okResult.success, okResult.output).toBe(true)
+    expect(fs.readFileSync(okFile, 'utf8')).toBe('{"ok":true}\n')
+
+    const badFile = path.join(root, 'batch-bad.json')
+    const badResult = await writeFileTool.execute({
+      files: [{ path: badFile, data: { ok: false }, trailingNewline: 'LF', createOnly: true }],
+    }, ctx)
+    expect(badResult).toMatchObject({ success: false, error: 'WRITE_INVALID_ARGUMENTS' })
+    expect(fs.existsSync(badFile)).toBe(false)
+  })
+
+  it.each(modes)('rejects Office, CSV and binary targets without invoking a format writer (%s)', async mode => {
     const before = tree()
-    for (const extension of ['json', 'csv', 'docx', 'xlsx', 'pptx', 'pdf', 'png', 'exe', 'zip']) {
+    for (const extension of ['csv', 'docx', 'xlsx', 'pptx', 'pdf', 'png', 'exe', 'zip']) {
       const result = await writeFileTool.execute({ path: path.join(root, `never-created/file.${extension}`), data: 'body',
         trailingNewline: 'LF', ...condition(mode) }, ctx)
       expect(result).toMatchObject({ success: false, metadata: { fileMutationApplied: false } })

@@ -185,9 +185,14 @@ const FILE_TOOLS = new Set(['read_file', 'write_file', 'edit_file', 'delete_file
 
 export function operationIdentity(call: ObservedCall): { scopeKey: string; operationKey: string; mutationScopes?: string[]; mutationVersions?: (string | undefined)[] } {
   const operationKey = queryFingerprint(call)
-  const { path, files, jobId, runId, taskId } = call.args
-  const paths = Array.isArray(files) ? files.map(file => record(file) ? file.path : undefined) : [path]
-  if (FILE_TOOLS.has(call.name) && paths.length && paths.length <= 16 && paths.every(p => typeof p === 'string' && p.trim())) {
+  const { path, paths: rawPaths, files, jobId, runId, taskId } = call.args
+  const paths = Array.isArray(files)
+    ? files.map(file => record(file) ? file.path : undefined)
+    : Array.isArray(rawPaths)
+      ? rawPaths
+      : [path]
+  const maxTrackedPaths = call.name === 'delete_file' ? 200 : 16
+  if (FILE_TOOLS.has(call.name) && paths.length && paths.length <= maxTrackedPaths && paths.every(p => typeof p === 'string' && p.trim())) {
     const scopeKey = digest(['files', [...paths].sort()])
     if (effectOf(call) !== 'mutation') return { scopeKey, operationKey }
     const mutationVersions = call.name === 'edit_file' || call.name === 'write_file'
@@ -233,19 +238,50 @@ function textTarget(args: Record<string, unknown>): string | undefined {
   return hashFileContent(data.replace(/[\r\n]+$/, '') + ending)
 }
 
+function normalizedPathKey(value: unknown): string | undefined {
+  if (typeof value !== 'string' || !value.trim()) return undefined
+  const normalized = value.trim().replace(/[\\/]+/g, '/').replace(/\/+$/, '')
+  return process.platform === 'win32' ? normalized.toLowerCase() : normalized
+}
+
+function hasConfirmedBatchOutcomes(meta: Record<string, unknown> | undefined): boolean {
+  if (!meta || meta.batch !== true || meta.batchStatus !== 'partial_success' || !Array.isArray(meta.files) || !meta.files.length) {
+    return false
+  }
+  return meta.files.every(entry => {
+    if (!entry || typeof entry !== 'object' || Array.isArray(entry)) return false
+    const row = entry as Record<string, unknown>
+    if (row.success === true) return true
+    const output = row.output && typeof row.output === 'object' && !Array.isArray(row.output)
+      ? row.output as Record<string, unknown> : undefined
+    return row.fileMutationApplied === false || output?.fileMutationApplied === false
+      || row.verifiedAfterError === true || output?.verifiedAfterError === true
+  })
+}
+
 function reconciliationFor(call: ObservedCall, result: ToolResult | undefined, scopeKey: string, index: number): FileReconciliation {
   const files = Array.isArray(call.args.files) ? call.args.files : undefined
-  const args = files ? files[index] as Record<string, unknown> : call.args
+  const rawPaths = !files && Array.isArray(call.args.paths) ? call.args.paths : undefined
+  const args: Record<string, unknown> = files ? files[index] as Record<string, unknown> : rawPaths ? { path: rawPaths[index] } : call.args
+  const isBatch = Boolean(files || rawPaths)
+  const batchLength = files ? files.length : rawPaths ? rawPaths.length : 0
   // Both builtins preserve submitted order in metadata.files. changes, in contrast,
   // is sparse (unchanged/failed siblings are omitted), so match it by path only.
   const rows = result?.metadata?.files
-  const row = files ? (Array.isArray(rows) && rows.length === files.length ? rows[index] : undefined) : result?.metadata
+  const row = isBatch ? (Array.isArray(rows) && rows.length === batchLength ? rows[index] : undefined) : result?.metadata
   const details = files && call.name === 'edit_file' ? row?.output : row
-  const change = files ? result?.changes?.find(c => c.path === (row?.path ?? args.path)) : result?.change
+  const rowKey = normalizedPathKey(row?.path ?? args.path)
+  const argKey = normalizedPathKey(args.path)
+  const change = isBatch
+    ? result?.changes?.find(c => {
+        const changeKey = normalizedPathKey(c.path)
+        return Boolean(changeKey && (changeKey === rowKey || changeKey === argKey))
+      })
+    : result?.change
   const entry: FileReconciliation = { scopeKey }
   const before = change?.oldHash ?? details?.oldHash ?? args.expectedHash ?? (args.createOnly === true ? 'missing' : undefined)
   if (before === 'missing' || fileHash(before)) entry.beforeVersion = before
-  const applied = details?.fileMutationApplied === true || (files ? row?.success === true : result?.success)
+  const applied = details?.fileMutationApplied === true || (isBatch ? row?.success === true : result?.success)
   const after = change?.newHash ?? details?.newHash ?? (applied ? details?.expectedHash : undefined)
   const target = after === undefined && call.name === 'write_file' && details?.fileMutationApplied !== false
     ? textTarget(args) : fileHash(after)
@@ -258,7 +294,7 @@ function markUnknownEffect(call: ObservedCall, item: ProgressEvidence, result?: 
   item.unknownEffect = true
   item.kind = 'unknown'
   if (!item.mutationScopes) return
-  if (Array.isArray(call.args.files)) {
+  if (Array.isArray(call.args.files) || Array.isArray(call.args.paths)) {
     item.reconciliation = item.mutationScopes.map((scope, i) => reconciliationFor(call, result, scope, i))
   } else Object.assign(item, reconciliationFor(call, result, item.scopeKey, 0))
 }
@@ -301,12 +337,13 @@ function classify(call: ObservedCall, result: ToolResult, item: ProgressEvidence
     const applied = meta?.fileMutationApplied === true || !!change || !!result.changes?.length
     const before = version(change?.oldHash ?? meta?.beforeVersion ?? call.args.expectedHash)
     const after = version(change?.newHash ?? meta?.afterVersion ?? (applied ? meta?.expectedHash : undefined))
-    if (meta?.unknownEffect === true || (applied && !result.success)
+    const confirmedPartialBatch = persistence === 'confirmed' && meta?.unknownEffect !== true && hasConfirmedBatchOutcomes(meta)
+    if (meta?.unknownEffect === true || (applied && !result.success && !confirmedPartialBatch)
       || (persistence !== 'confirmed' && (applied || result.success && meta?.fileMutationApplied !== false))) {
       markUnknownEffect(call, item, result)
       return
     }
-    if (!Array.isArray(call.args.files)) {
+    if (!Array.isArray(call.args.files) && !Array.isArray(call.args.paths)) {
       if (before) item.beforeVersion = before
       if (after) item.afterVersion = after
     }

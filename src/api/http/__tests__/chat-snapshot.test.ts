@@ -113,4 +113,84 @@ describe('persisted context and billing snapshots', () => {
     expect(persistedTurnProjection([measured, zero], run).find(frame => frame.usage)?.usage).not.toHaveProperty('requestInputTokenEstimate')
     expect(persistedTurnProjection([measured, zero], run).find(frame => frame.usage)?.usage).not.toHaveProperty('contextUsageProvisional')
   })
+
+  it('closes orphaned persisted tool calls without tool results while preserving active waiting tools', () => {
+    const interruptedCall = {
+      ...assistant('orphan-grep', {}),
+      toolCall: { id: 'c10BoD26', name: 'grep', args: {} },
+      metadata: {
+        attemptId: 'attempt-1',
+        interruptedToolArguments: { raw: '{"path":"D:\\\\dev\\\\ai-agent-engine\\\\src"' },
+      },
+    }
+    const laterCall = {
+      ...assistant('later-grep', {}),
+      toolCall: { id: 'xKxmn7GK', name: 'grep', args: { path: 'src' } },
+      metadata: { attemptId: 'attempt-2' },
+    }
+    const laterResult: Message = {
+      id: 'tool-res-1', role: 'tool', toolCallId: 'xKxmn7GK', toolName: 'grep',
+      content: 'Found 1 match', conversationId: run.turnId, metadata: { status: 'succeeded', success: true },
+    } as Message
+    const continuedRun = { ...run, attemptId: 'attempt-2', status: 'running' as const }
+    const projection = persistedTurnProjection([interruptedCall, laterCall, laterResult], continuedRun)
+    const orphanResults = projection.filter(frame => (frame.toolResult as { toolCallId?: string } | undefined)?.toolCallId === 'c10BoD26')
+    expect(orphanResults).toHaveLength(1)
+    expect(orphanResults[0]).toMatchObject({
+      toolResult: {
+        toolCallId: 'c10BoD26',
+        name: 'grep',
+        success: false,
+        status: 'interrupted',
+        metadata: { status: 'interrupted', notExecuted: true, interrupted: true, syntheticRecovery: true },
+      },
+    })
+
+    const waitingRun = {
+      ...run,
+      status: 'waiting' as const,
+      pending: [{
+        id: 'perm-1', kind: 'permission' as const, status: 'pending' as const,
+        toolCallId: 'wait-call', toolName: 'delete_file', createdAt: 1,
+      }],
+    } as unknown as RootRun
+    const waitingAnnouncement = {
+      ...assistant('wait-row', {}),
+      toolCall: { id: 'wait-call', name: 'delete_file', args: { path: 'a.txt' } },
+    }
+    const waitingProjection = persistedTurnProjection([waitingAnnouncement], waitingRun)
+    expect(waitingProjection.some(frame => (frame.toolResult as { toolCallId?: string } | undefined)?.toolCallId === 'wait-call')).toBe(false)
+  })
+
+  it('replays every batch fileChange from metadata.changes without duplicating metadata.change', () => {
+    const batchCall = {
+      ...assistant('batch-del', {}),
+      toolCall: { id: 'del-batch-1', name: 'delete_file', args: { paths: ['a.txt', 'b.txt'] } },
+    }
+    const batchResult: Message = {
+      id: 'tool-del-1',
+      role: 'tool',
+      toolCallId: 'del-batch-1',
+      toolName: 'delete_file',
+      content: '{"batch":true,"batchStatus":"all_succeeded"}',
+      conversationId: run.turnId,
+      metadata: {
+        status: 'succeeded',
+        success: true,
+        change: { id: 'chg-1', path: 'a.txt', kind: 'delete' },
+        changes: [
+          { id: 'chg-1', path: 'a.txt', kind: 'delete' },
+          { id: 'chg-2', path: 'b.txt', kind: 'delete' },
+        ],
+      },
+    } as Message
+    const projection = persistedTurnProjection([batchCall, batchResult], run)
+    const fileChanges = projection
+      .map(frame => frame.fileChange as { id?: string; path?: string; toolCallId?: string } | undefined)
+      .filter((item): item is NonNullable<typeof item> => Boolean(item))
+    expect(fileChanges).toEqual([
+      { id: 'chg-1', path: 'a.txt', kind: 'delete', toolCallId: 'del-batch-1' },
+      { id: 'chg-2', path: 'b.txt', kind: 'delete', toolCallId: 'del-batch-1' },
+    ])
+  })
 })

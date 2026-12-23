@@ -110,8 +110,28 @@ function gitErrorText(error: unknown): string {
   return String(detail?.stderr || detail?.message || error)
 }
 
-function gitQueryFailure(error: unknown): { success: false; error: string; errorCode?: 'workspace-unavailable' | 'git-not-installed' } {
+function gitQueryFailure(error: unknown): {
+  success: false
+  error: string
+  errorCode?: 'workspace-unavailable' | 'git-not-installed' | 'git-busy'
+  executionDisposition?: 'not_started' | 'may_have_effects'
+} {
   const raw = gitErrorText(error)
+  const metadata = repositoryFailureMetadata(error)
+  const leaseErrorCode =
+    metadata.errorCode ??
+    ((error as { code?: unknown })?.code === 'WORKSPACE_LEASE_BUSY' ? ('git-busy' as const) : undefined)
+  if (leaseErrorCode) {
+    return {
+      success: false,
+      error: raw || 'Git 仓库正在处理其他操作，请稍后重试。',
+      executionDisposition: metadata.executionDisposition,
+      errorCode: leaseErrorCode
+    }
+  }
+  if (/Git repository is busy|仓库正在执行|仓库正被其他 Git 操作占用|Resource is busy:/i.test(raw)) {
+    return { success: false, error: raw || 'Git 仓库正在处理其他操作，请稍后重试。', errorCode: 'git-busy', executionDisposition: 'not_started' }
+  }
   // A removed bound directory can fail during path validation before Git is
   // ever launched. Do not turn its `lstat/stat ENOENT` into "Git is missing".
   if (/当前工作区目录不可用|Bound workspace is no longer available|workspaceRoot must be an existing directory|(?:ENOENT|ENOTDIR|no such file or directory)[^\n]*(?:lstat|stat|realpath|workspace|directory)|(?:lstat|stat|realpath|workspace|directory)[^\n]*(?:ENOENT|ENOTDIR|no such file or directory)/i.test(raw))
@@ -409,7 +429,7 @@ export async function gitRoutes(fastify: FastifyInstance) {
       const leaseErrorCode = metadata.errorCode ?? ((error as {code?:unknown})?.code==='WORKSPACE_LEASE_BUSY' ? 'git-busy' as const : undefined)
       const executionDisposition = !admitted && leaseErrorCode === 'git-busy'
         ? 'not_started' as const
-        : admitted || request.body?.op==='init' || request.body?.op==='recover-lease' || leaseErrorCode==='git-quarantined'
+        : admitted || request.body?.op==='init' || request.body?.op==='recover-lease'
           ? 'may_have_effects' as const
           : 'not_started' as const
       const failure={success:false,error:error instanceof Error?error.message:String(error),...metadata,
@@ -418,6 +438,8 @@ export async function gitRoutes(fastify: FastifyInstance) {
       return reply.code(200).send(fail(50000,failure.error,failure))
     }
   })
+
+  const inFlightStatus = new Map<string, Promise<unknown>>()
 
   fastify.get<{ Params: { op: string }; Querystring: Query }>('/git/:op', async (request, reply) => {
     const controller = new AbortController()
@@ -439,29 +461,38 @@ export async function gitRoutes(fastify: FastifyInstance) {
       switch (op) {
         case 'status': {
           if (!cwd.repository) return success({ success: true, isRepo: false, files: [] })
-          const raw = await run(cwd, ['status', '--porcelain=v1', '-z', '--branch', '--untracked-files=all'])
-          const header = raw.split('\0').find((line) => line.startsWith('##')) ?? ''
-          const branch = header.slice(3).replace(/^No commits yet on /, '').split('...')[0].split(' ')[0] || ''
-          // Porcelain v1 -z names files from the repository root. Preserve
-          // that stable contract even when the caller asks for a subdirectory;
-          // callers can then pass the returned path back to every Git action
-          // without accidentally prefixing the selected cwd twice.
-          const repositoryRoot = cwd.repository.workTree
-          const repositoryRelative = (filePath: string): string | undefined => {
-            const normalized = filePath.replace(/\\/g, '/')
-            const absolute = path.resolve(repositoryRoot, normalized)
-            const relative = path.relative(repositoryRoot, absolute)
-            if (!relative || path.isAbsolute(relative) || relative === '..' || relative.startsWith('..' + path.sep)) return undefined
-            return relative.split(path.sep).join('/')
-          }
-          const files = parseStatus(raw).flatMap(file => {
-            const relative = repositoryRelative(file.path)
-            return relative ? [{ ...file, path: relative, ...(file.oldPath ? { oldPath: repositoryRelative(file.oldPath) } : {}) }] : []
+          const statusKey = process.platform === 'win32' ? cwd.repository.workTree.toLowerCase() : cwd.repository.workTree
+          const inflight = inFlightStatus.get(statusKey)
+          if (inflight) return inflight
+          const runStatus = (async () => {
+            const raw = await run(cwd, ['status', '--porcelain=v1', '-z', '--branch', '--untracked-files=all'])
+            const header = raw.split('\0').find((line) => line.startsWith('##')) ?? ''
+            const branch = header.slice(3).replace(/^No commits yet on /, '').split('...')[0].split(' ')[0] || ''
+            // Porcelain v1 -z names files from the repository root. Preserve
+            // that stable contract even when the caller asks for a subdirectory;
+            // callers can then pass the returned path back to every Git action
+            // without accidentally prefixing the selected cwd twice.
+            const repositoryRoot = cwd.repository!.workTree
+            const repositoryRelative = (filePath: string): string | undefined => {
+              const normalized = filePath.replace(/\\/g, '/')
+              const absolute = path.resolve(repositoryRoot, normalized)
+              const relative = path.relative(repositoryRoot, absolute)
+              if (!relative || path.isAbsolute(relative) || relative === '..' || relative.startsWith('..' + path.sep)) return undefined
+              return relative.split(path.sep).join('/')
+            }
+            const files = parseStatus(raw).flatMap(file => {
+              const relative = repositoryRelative(file.path)
+              return relative ? [{ ...file, path: relative, ...(file.oldPath ? { oldPath: repositoryRelative(file.oldPath) } : {}) }] : []
+            })
+            // The status paths are repository-relative, so numstat and untracked
+            // byte counting must use the same root rather than `cwd`.
+            await fillStatusStats(repositoryRoot, files, args => run(cwd, args.filter(argument => argument !== '--relative')))
+            return success({ success: true, isRepo: true, files, branch, ...await mergeState(cwd) })
+          })().finally(() => {
+            if (inFlightStatus.get(statusKey) === runStatus) inFlightStatus.delete(statusKey)
           })
-          // The status paths are repository-relative, so numstat and untracked
-          // byte counting must use the same root rather than `cwd`.
-          await fillStatusStats(repositoryRoot, files, args => run(cwd, args.filter(argument => argument !== '--relative')))
-          return success({ success: true, isRepo: true, files, branch, ...await mergeState(cwd) })
+          inFlightStatus.set(statusKey, runStatus)
+          return runStatus
         }
         case 'branch-info': {
           const branch = (await run(cwd, ['branch', '--show-current'])).trim() || 'HEAD'

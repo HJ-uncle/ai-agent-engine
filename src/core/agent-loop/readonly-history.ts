@@ -92,7 +92,8 @@ export function projectReadonlyHistory(messages: Message[], executionMode: (call
       const result = messages[resultAt], metadata = result.metadata
       const output = modelMessageContent(result)
       if (typeof output !== 'string' || carriesImagePayload(output) || metadata?.status !== 'succeeded' || metadata?.success !== true
-        || metadata?.error !== undefined || metadata?.change || metadata?.outputTruncated || metadata?.__aetherMicroCompactArchive) return false
+        || metadata?.error !== undefined || metadata?.change || (Array.isArray(metadata?.changes) && metadata.changes.length > 0)
+        || metadata?.outputTruncated || metadata?.__aetherMicroCompactArchive) return false
       // Polls may advance cursors or job state even when the visible text repeats.
       if (metadata.commandJob || call.name === 'task_status') return false
       return !waitingOnActiveWork(call, { success: true, status: 'succeeded', output, metadata })

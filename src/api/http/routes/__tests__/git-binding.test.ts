@@ -10,7 +10,7 @@ import { WorkspaceManager } from '../../../../workspace/manager.js'
 import { acquireResourceLease } from '../../../../workspace/binding-lease.js'
 import { gitRoutes } from '../git.js'
 import { withGitBinding } from '../git-binding.js'
-import { acquireRepositoryLease } from '../../../../workspace/repository-lease.js'
+import { acquireRepositoryLease, physicalRepositoryLock } from '../../../../workspace/repository-lease.js'
 
 const holder = vi.hoisted(() => ({ manager: undefined as WorkspaceManager | undefined }))
 vi.mock('../../../../workspace/index.js', () => ({ workspaceManager: {
@@ -106,25 +106,24 @@ it('metadata reads and status do not take a session lease, while scratch still d
   expect(fs.existsSync(scratch)).toBe(false)
 }, 15000)
 
-it('rejects stale metadata after same-root ABA and releases only after native close', async () => {
-  const manager = holder.manager!, lock = path.join(a, '.git', '.aether-operation.lock')
+it('rejects stale metadata after same-root ABA without writing lock files into .git', async () => {
+  const manager = holder.manager!, dotGitLock = path.join(a, '.git', '.aether-operation.lock')
   await expect(withGitBinding(ctx(), '', undefined, async workspace => {
     expect(workspace.bindingResource).toBeUndefined()
-    expect(fs.existsSync(lock)).toBe(true)
+    expect(fs.existsSync(dotGitLock)).toBe(false)
     manager.bind(ctx(), b)
     manager.bind(ctx(), a)
     await expect(workspace.processScope!.run('git', ['--version'], { cwd: a, env: env() })).rejects.toThrow(/binding changed/)
     return 'discard this stale response'
   }, 3000, false, false, 'read', { op: 'branch-info', signal: new AbortController().signal })).rejects.toThrow(/binding changed/)
-  expect(fs.existsSync(lock)).toBe(false)
-  expect(JSON.parse(fs.readFileSync(lock + '.last-audit.json', 'utf8')).proof.empty).toBe(true)
+  expect(fs.existsSync(dotGitLock)).toBe(false)
 })
 
-it('aborts a queued snapshot query without dispatch or touching another owner', async () => {
-  const file = path.join(a, '.git', '.aether-operation.lock'), lease = await acquireRepositoryLease(file)
+it('aborts a queued write without dispatch or touching another owner', async () => {
+  const file = physicalRepositoryLock(a), lease = await acquireRepositoryLease(file)
   const controller = new AbortController(), action = vi.fn(async () => 'unexpected')
   try {
-    const waiting = withGitBinding(ctx(), '', undefined, action, 5000, false, false, 'read', { op: 'log', signal: controller.signal })
+    const waiting = withGitBinding(ctx(), '', undefined, action, 5000, false, false, 'write', { op: 'stage-all', signal: controller.signal })
     setTimeout(() => controller.abort(), 100)
     await expect(waiting).rejects.toMatchObject({ name: 'AbortError' })
     lease.assertOwned()
