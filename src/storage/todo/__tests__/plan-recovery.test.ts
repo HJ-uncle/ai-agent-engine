@@ -141,7 +141,7 @@ async function settleRejectedPlan(ctx:AgentContext, before:TaskPlan) {
 
 describe('plan recovery envelope through actual ReAct settlement budgets',()=>{
   it.each([
-    {profile:'general' as const,generalBase:undefined,codeLimit:undefined,expectedLimit:24_000,snapshot:'available'},
+    {profile:'general' as const,generalBase:undefined,codeLimit:undefined,expectedLimit:40_000,snapshot:'available'},
     {profile:'general' as const,generalBase:'4000',codeLimit:undefined,expectedLimit:8_000,snapshot:'too_large'},
     {profile:'general' as const,generalBase:'512',codeLimit:undefined,expectedLimit:1_024,snapshot:'too_large'},
     {profile:'general' as const,generalBase:'128',codeLimit:undefined,expectedLimit:256,snapshot:'too_large'},

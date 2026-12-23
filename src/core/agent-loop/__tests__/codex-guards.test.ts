@@ -62,4 +62,28 @@ describe('codex-guards', () => {
     expect(blocked).toContain('Vision mode is unavailable')
     expect(guards.checkDeterministicBlock('read_file', { mode: 'auto' })).toBeUndefined()
   })
+
+  it('drops cleared or compacted reads on syncActiveHistory so legitimate re-reads are not warned', () => {
+    const guards = createTurnCodexGuards()
+    const makeOutput = (hash: string) => JSON.stringify({ path: 'D:\\dev\\CanvasMediaWorkflow.tsx', expectedHash: hash, numberedContent: '1 | a' })
+    expect(guards.observeResult('read_file', {}, { success: true, output: makeOutput('sha256:1') }, { toolCallId: 'tc-1' })).toBeUndefined()
+    expect(guards.observeResult('read_file', {}, { success: true, output: makeOutput('sha256:1') }, { toolCallId: 'tc-2' })).toBeUndefined()
+
+    // tc-1 was micro-compacted (projected placeholder), tc-2 was removed during compaction
+    guards.syncActiveHistory([
+      { role: 'tool', toolCallId: 'tc-1', content: '[tool result cleared]\nEvidence index only; original output/pixels are not in context. {}' },
+    ])
+
+    // Re-reading twice after clearing should not trigger the 3x repeated-read warning
+    expect(guards.observeResult('read_file', {}, { success: true, output: makeOutput('sha256:1') }, { toolCallId: 'tc-3' })).toBeUndefined()
+    expect(guards.observeResult('read_file', {}, { success: true, output: makeOutput('sha256:1') }, { toolCallId: 'tc-4' })).toBeUndefined()
+
+    // Only a 3rd live read (while tc-3 and tc-4 remain uncleared) triggers the reminder
+    guards.syncActiveHistory([
+      { role: 'tool', toolCallId: 'tc-3', content: makeOutput('sha256:1') },
+      { role: 'tool', toolCallId: 'tc-4', content: makeOutput('sha256:1') },
+    ])
+    const fifth = guards.observeResult('read_file', {}, { success: true, output: makeOutput('sha256:1') }, { toolCallId: 'tc-5' })
+    expect(fifth).toContain('CanvasMediaWorkflow.tsx (3x)')
+  })
 })

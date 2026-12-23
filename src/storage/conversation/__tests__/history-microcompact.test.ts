@@ -196,4 +196,30 @@ describe.each(['sqlite', 'jsonl'] as const)('%s micro-compaction', backend => {
     expect(result.archive.find(message => message.id === 'recent-huge')?.tokens).toBe(50)
     expect(result.repeated).toEqual({ cleared: 0, freedTokens: 0 })
   }, 15_000)
+
+  it('supports keepRecentTools (counting tool messages rather than total rows) and protectRecentTools against maxChars eviction', async () => {
+    const messages: Message[] = [user('start')]
+    for (let i = 0; i < 6; i++) {
+      messages.push({ id: `asst-${i}`, role: 'assistant', content: '', toolCall: { id: `call-t-${i}`, name: 'read_file', args: { path: `f${i}.ts` } }, tokens: 4 })
+      // Tools 3 (older oversized) and 5 (latest oversized) exceed maxChars=64; tools 0..1 are outside keepRecentTools=4.
+      const body = (i === 3 || i === 5) ? `large-${i}-` + 'x'.repeat(160) : `small-${i}`
+      messages.push({ ...tool(`t-${i}`, body), toolName: 'read_file' })
+    }
+    const result = await runScenario(backend, messages, undefined, {
+      keepRecent: 4,
+      keepRecentTools: 4,
+      protectRecentTools: 1,
+      maxChars: 64,
+    } as any)
+    // Cleared: t-0, t-1 (outside last 4 tool messages), and t-3 (oversized and not in latest 1 protected).
+    // Retained: t-2, t-4 (within last 4 tool messages & under maxChars), and t-5 (oversized but protected as latest tool result).
+    expect(result.compacted.cleared).toBe(3)
+    for (const clearedId of ['t-0', 't-1', 't-3']) {
+      expect(result.messages.find(m => m.id === clearedId)?.content).toBe('[tool result cleared]')
+    }
+    expect(result.messages.find(m => m.id === 't-2')?.content).toBe('small-2')
+    expect(result.messages.find(m => m.id === 't-4')?.content).toBe('small-4')
+    expect(result.messages.find(m => m.id === 't-5')?.content).toContain('large-5-')
+    expect(result.repeated).toEqual({ cleared: 0, freedTokens: 0 })
+  }, 15_000)
 })

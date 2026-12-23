@@ -21,7 +21,9 @@ import { estimateTokens } from '../utils/tokens.js'
 import { v4 as uuidv4 } from 'uuid'
 import { getOSMCompressRatio } from '../osm.js'
 import { effectiveContextWindow } from '../context-budget.js'
-import { getCodeToolOutputMaxChars, getToolOutputMaxChars } from './tool-output-limit.js'
+import { getToolOutputLimit, getToolOutputMaxChars } from './tool-output-limit.js'
+import { expandRetainedContextMessages } from './retained-context.js'
+import { recordAudit, type AuditCategory } from '../../security/audit-log.js'
 import { repairJson } from '../utils/json.js'
 import { TodoStore } from '../../storage/todo/index.js'
 import { isTaskPlanControl } from '../task-plan/control.js'
@@ -162,7 +164,22 @@ export function truncateToolOutput(output: string, maxChars: number = getToolOut
           if (perFieldBudget > 32) {
             for (const key of bodyKeys) {
               const value = record[key] as string
-              skeleton[key] = value.length > perFieldBudget ? `${value.slice(0, perFieldBudget)}${suffix}` : value
+              if (value.length > perFieldBudget) {
+                const omitted = value.length - perFieldBudget
+                const midMarker = `\n... [truncated ${omitted} chars] ...\n`
+                if (perFieldBudget > midMarker.length + 32) {
+                  const keep = perFieldBudget - midMarker.length
+                  const headLen = Math.ceil(keep * 0.6)
+                  const tailLen = keep - headLen
+                  const head = value.slice(0, headLen).replace(/[\uD800-\uDBFF]$/, '')
+                  const tail = value.slice(value.length - tailLen).replace(/^[\uDC00-\uDFFF]/, '')
+                  skeleton[key] = `${head}${midMarker}${tail}`
+                } else {
+                  skeleton[key] = `${value.slice(0, perFieldBudget).replace(/[\uD800-\uDBFF]$/, '')}${suffix}`
+                }
+              } else {
+                skeleton[key] = value
+              }
             }
             const structured = JSON.stringify(skeleton)
             if (structured.length <= maxChars) return structured
@@ -403,10 +420,17 @@ async function requestHistory(ctx: VisualRun, recoveryToolInRequest: boolean, pr
   const argumentRecovery = ctx.tools.supportsHistoryProjection?.('search_history') === true
     && ctx.tools.executionMode?.('search_history', {}) === 'readonly'
     && (recoveryToolInRequest || ctx.tools.hasModelToolLoader?.() === true)
-  const projected = projectReadonlyHistory(
+  // Keep completed-turn read outputs verbatim (append-only prefix stability) while
+  // context budget is healthy; only fold large past reads once pressure projection activates.
+  // Expand compacted verbatim user messages & verified ask_user confirmations into
+  // role-separated `user` messages for model visibility without mutating stored history.
+  const expanded = expandRetainedContextMessages(
     selected.filter(message => !isReasoningRecoverySegment(message) && !isEmptyRecoverySegment(message) && !isPayloadTooLargeImageMarker(message)),
+  )
+  const projected = projectReadonlyHistory(
+    expanded,
     call => ctx.tools.executionMode?.(call.name, call.args),
-    searchHistoryAvailable && argumentRecovery,
+    projectCompletedWrites && searchHistoryAvailable && argumentRecovery,
   )
   const writes = projectCompletedWrites
     ? projectCompletedWriteHistory(projected.messages, {
@@ -843,12 +867,17 @@ export class ReActStrategy implements LoopStrategy {
     // base64/minified text whose provider token count is far above our cheap
     // character estimate; persisting it verbatim makes the next request fail
     // before the loop has a chance to compact the history.
-    const outputLimit = getToolOutputMaxChars()
+    const outputLimit = getToolOutputLimit(ctx.toolProfile, ctx)
     const vision = resolveCapabilities({ model: ctx.modelName, overrides: ctx.modelCaps ?? ctx.resolvedModel?.capabilities }).vision === true
     const commandPresentation = commandOutputPresentation(call.name, output, outputLimit)
     const presentation = commandPresentation === undefined ? browserOutputPresentation(stripSubagentMeta(output), outputLimit, vision) : undefined
     const truncated = commandPresentation ?? presentation?.displayOutput ?? truncateToolOutput(stripSubagentMeta(output), outputLimit)
-    const reminder = this.turnCodexGuards.observeResult(call.name, call.args, { success: result.success, output: truncated, error: result.error })
+    const reminder = this.turnCodexGuards.observeResult(
+      call.name,
+      call.args,
+      { success: result.success, output: truncated, error: result.error },
+      { toolCallId: call.id },
+    )
     const baseModelInputContent = (vision ? presentation?.modelVisionContent : undefined) ?? presentation?.modelInputContent
     const compactedForModel = baseModelInputContent ?? compactReadFileOutputForModel(call.name, truncated)
     const guardedModelInput = reminder ? `${compactedForModel}${reminder}` : compactedForModel
@@ -1250,6 +1279,44 @@ export class ReActStrategy implements LoopStrategy {
     const approvalEvidence: BatchPlanState = {}
     for (const resume of decisions.values()) {
       const item: RegisteredToolCall = { call: resume.toolCall, messageId: resume.messageId ?? uuidv4() }
+      const isSourceChangePause = resume.pendingAction?.type === 'source_change'
+        && resolveSourceChangeChoice(resume.pendingAction, resume.output) === 'pause'
+      const guardianReview = resume.pendingAction?.guardianReview
+      if (
+        !ctx.signal?.aborted &&
+        resume.decision === 'approved' &&
+        !isSourceChangePause &&
+        guardianReview &&
+        (guardianReview.decision === 'escalate' || guardianReview.fallback === true)
+      ) {
+        const toolName = item.call.name
+        const category: AuditCategory = toolName === 'execute_cmd' || toolName === 'run_skill_script'
+          ? 'cmd'
+          : toolName === 'web_fetch' || toolName === 'http_request'
+            ? 'network'
+            : 'fs'
+        try {
+          await recordAudit('guardian_overridden', {
+            tenantId: ctx.tenantId,
+            sessionId: ctx.rootSessionId ?? ctx.sessionId,
+            category,
+            toolName,
+            toolCallId: item.call.id,
+            guardianDecision: guardianReview.decision,
+            guardianRiskLevel: guardianReview.riskLevel,
+            guardianReason: guardianReview.reason,
+            fallback: guardianReview.fallback === true,
+            ...(guardianReview.fallbackCode !== undefined ? { fallbackCode: guardianReview.fallbackCode } : {}),
+            ...(guardianReview.modelKey ? { modelKey: guardianReview.modelKey } : {}),
+            ...(guardianReview.durationMs !== undefined ? { durationMs: guardianReview.durationMs } : {}),
+            ...(guardianReview.reviewedAt !== undefined ? { reviewedAt: guardianReview.reviewedAt } : {}),
+            approvedByUser: true,
+            reason: guardianReview.reason || 'User approved tool call after Guardian escalation',
+          })
+        } catch {
+          // Audit logging is best-effort and must not block approved tool execution.
+        }
+      }
       const terminal: ToolResult = ctx.signal?.aborted
         ? { success: false, status: 'cancelled', output: 'Tool execution cancelled before start', error: 'Cancelled', durationMs: 0 }
         : resume.decision === 'approved'
@@ -1573,7 +1640,7 @@ export class ReActStrategy implements LoopStrategy {
         const baseMessages = effectiveTools.some(tool => tool.name === 'search_history') ? current : restoreCompletedWriteHistory(current)
         const replayPriorFoldedContext = !ctx.executionContinuation
         return baseMessages.map((message) => {
-          if (message.role !== 'user' || !message.id) return message
+          if (message.role !== 'user' || !message.id || message.metadata?.retainedFromCompaction) return message
           let folded: string | undefined
           if (foldedTurnBaseline && message.id === foldedTurnBaseline.userMessageId) {
             if (messageContentDigest(modelMessageContent(message)) === foldedTurnBaseline.contentDigest) {
@@ -1631,10 +1698,21 @@ export class ReActStrategy implements LoopStrategy {
       let rawTokens = lastObservedPromptTokens !== undefined
         ? Math.max(estimatedRawTokens, lastObservedPromptTokens + outputReservation)
         : estimatedRawTokens
+      const ensureArchiveRecoveryToolLoaded = (): boolean => {
+        if (ctx.modelCaps?.toolCalling === false || ctx.tools.has?.('search_history') !== true) return false
+        if (toolList.some(tool => tool.name === 'search_history')) return false
+        ctx.tools.loadForModel?.(['search_history'])
+        const refreshed = ctx.tools.listForRequest?.() ?? ctx.tools.listForModel?.() ?? ctx.tools.list()
+        if (!refreshed.some(tool => tool.name === 'search_history')) return false
+        toolList = refreshed
+        effectiveTools = toolList.filter(tool => tool.name !== 'ask_user' || askUserCount < maxAskUserCount)
+        return true
+      }
       if (!writeProjectionActive && Number.isFinite(effectiveBudget) && rawTokens > writeProjectionThreshold) {
-        // Defer completed-write argument projection until context pressure rises,
+        // Defer completed-write argument projection and past-read folding until context pressure rises,
         // avoiding mid-history rewrites and search_history schema churn on normal turns.
         writeProjectionActive = true
+        ensureArchiveRecoveryToolLoaded()
         messages = await readCurrentModelHistory()
         const projectedRawTokens = estimateRequestInput(messages, baseSystemPrompt, effectiveTools, requestContext) + outputReservation
         rawTokens = lastObservedPromptTokens !== undefined
@@ -1644,7 +1722,7 @@ export class ReActStrategy implements LoopStrategy {
       const READONLY_EXPLORE_TOOLS = new Set([
         'read_file', 'grep', 'glob', 'list_files', 'codegraph',
         'execute_cmd', 'wait_command', 'wait_commands', 'command_output',
-        'web_fetch', 'http_request', 'search_history',
+        'web_fetch', 'http_request',
       ])
       let consecutiveReadonlyTools = 0
       for (let i = messages.length - 1; i >= 0; i--) {
@@ -1706,7 +1784,9 @@ export class ReActStrategy implements LoopStrategy {
             await notifyCompactionState(sharedCompactionNotice)
             sharedCompactionNotice = undefined
           }
+          ensureArchiveRecoveryToolLoaded()
           messages = await readCurrentModelHistory()
+          this.turnCodexGuards.syncActiveHistory(messages)
           lastObservedPromptTokens = undefined
           const splicedRequestTokens = estimateRequestInput(messages, baseSystemPrompt, effectiveTools, requestContext) + outputReservation
           ctx.logger.info({
@@ -1772,17 +1852,6 @@ export class ReActStrategy implements LoopStrategy {
         }
       }
 
-      if (consecutiveReadonlyTools >= 16 && typeof ctx.history.microCompactToolResults === 'function') {
-        try {
-          const micro = await maintainHistory(() => ctx.history.microCompactToolResults!(ctx, { keepRecent: 6, maxChars: getToolOutputMaxChars() }))
-          if (micro.cleared > 0) {
-            messages = await readCurrentModelHistory()
-            rawTokens = estimateRequestInput(messages, baseSystemPrompt, effectiveTools, requestContext) + outputReservation
-          }
-        } catch (err: any) {
-          ctx.logger.warn({ err: err?.message }, 'Readonly micro-compact failed, continuing')
-        }
-      }
       if (consecutiveReadonlyTools >= 20) {
         const nudge = `\n\n[只读排查提示] 当前已连续执行 ${consecutiveReadonlyTools} 次只读排查，若已定位主要原因请直接给出结论或动手修改，避免继续发散。`
         requestContext = requestContext ? `${requestContext}${nudge}` : nudge.trim()
@@ -1791,21 +1860,29 @@ export class ReActStrategy implements LoopStrategy {
         // 先做 micro-compact：清理旧工具结果（不调 LLM），省下的空间可能足以
         // 避免全量压缩——按阶梯目标水位一次批处理清理出余量，避免每步反复改写中段历史。
         try {
-          const microOutputLimit = getToolOutputMaxChars()
+          const microOutputLimit = getToolOutputLimit(ctx.toolProfile, ctx)
           const microCompactTarget = Math.floor(effectiveBudget * Math.max(0.5, compressRatio - 0.15))
           let totalCleared = 0
           let totalFreedTokens = 0
           for (const keepRecent of [10, 4, 2]) {
-            const micro = await maintainHistory(() => ctx.history.microCompactToolResults!(ctx, { keepRecent, maxChars: microOutputLimit }))
+            const protectRecentTools = keepRecent >= 10 ? 2 : keepRecent >= 4 ? 1 : 0
+            const micro = await maintainHistory(() => ctx.history.microCompactToolResults!(ctx, {
+              keepRecent,
+              keepRecentTools: keepRecent,
+              protectRecentTools,
+              maxChars: microOutputLimit,
+            }))
             if (micro.cleared > 0) {
               totalCleared += micro.cleared
               totalFreedTokens += micro.freedTokens ?? 0
+              ensureArchiveRecoveryToolLoaded()
               messages = await readCurrentModelHistory()
               rawTokens = estimateRequestInput(messages, baseSystemPrompt, effectiveTools, requestContext) + outputReservation
             }
             if (rawTokens <= microCompactTarget) break
           }
           if (totalCleared > 0) {
+            this.turnCodexGuards.syncActiveHistory(messages)
             forcedCompactionReduced = true
             lastObservedPromptTokens = undefined
             ctx.logger.info({ cleared: totalCleared, freedTokens: totalFreedTokens, rawTokens, target: microCompactTarget }, 'Micro-compact done')
@@ -1896,7 +1973,9 @@ export class ReActStrategy implements LoopStrategy {
               beforeTokens: stats.preTokens, afterTokens: stats.postTokens }
             await notifyCompaction(compaction)
           }
+          ensureArchiveRecoveryToolLoaded()
           const compressedMessages = await readCurrentModelHistory()
+          this.turnCodexGuards.syncActiveHistory(compressedMessages)
           lastObservedPromptTokens = undefined
           const compressedRequestTokens = estimateRequestInput(compressedMessages, baseSystemPrompt, effectiveTools, requestContext) + outputReservation
           ctx.logger.info({ preTokens: stats.preTokens, postTokens: stats.postTokens,
@@ -3291,7 +3370,23 @@ export class ReActStrategy implements LoopStrategy {
       }
 
       // ── 最终回答 ──
-      cancelPendingPreCompact()
+      // Preserve an already-settled background pre-compaction so we can install it
+      // cleanly at turn-end (after persisting the final assistant message) with zero
+      // added latency, matching Codex's turn-end compaction boundary.
+      const settledTurnEndPreCompact = (
+        !ctx.signal?.aborted
+        && !limit
+        && typeof ctx.history.installPrefixCompaction === 'function'
+        && pendingPreCompact?.settled
+        && pendingPreCompact.windowGeneration === windowNumber
+        && !pendingPreCompact.controller.signal.aborted
+        && pendingPreCompact.ready?.preview?.anchor
+      ) ? pendingPreCompact : undefined
+      if (settledTurnEndPreCompact) {
+        pendingPreCompact = undefined
+      } else {
+        cancelPendingPreCompact()
+      }
       // Dependency drafts become public only after the final-result gate accepts
       // them. Ordinary responses have already streamed above.
       const finalDeferredPrefix = deferDependencyText ? deferredTextPrefix : ''
@@ -3330,6 +3425,55 @@ export class ReActStrategy implements LoopStrategy {
         ...(conversationId ? { conversationId } : {}),
       }
       await appendRunHistory(finalMsg, ctx)
+      // Turn-end silent prefix compaction adoption: if a background pre-compaction already
+      // settled before the turn completed, install it now (keeping the final assistant reply
+      // intact in the live suffix) so the next user turn starts with a fresh prefix window.
+      if (!ctx.signal?.aborted && !limit && typeof ctx.history.installPrefixCompaction === 'function') {
+        const turnEndLease = lease?.takeReady()
+        const turnEndCandidate = turnEndLease
+          ? { ready: turnEndLease, id: turnEndLease.id, sourceTag: 'session_prefix' as const }
+          : settledTurnEndPreCompact?.ready?.preview?.anchor
+            ? { ready: settledTurnEndPreCompact.ready, id: settledTurnEndPreCompact.candidateId, sourceTag: 'checkpoint_prefix' as const }
+            : undefined
+        if (turnEndCandidate?.ready.preview?.anchor) {
+          const turnEndCommit = compression.commit('foreground', {
+            mode: turnEndCandidate.sourceTag,
+            rawTokens,
+            effectiveBudget,
+            compressThreshold,
+            turnEnd: true,
+          })
+          try {
+            const installed = await maintainHistory(() => ctx.history.installPrefixCompaction!(
+              { ...ctx, compressionReceipt: turnEndCommit.receipt },
+              { preview: turnEndCandidate.ready.preview!, summary: turnEndCandidate.ready.text },
+            ))
+            if (installed.installed) {
+              turnEndCommit.end({ preTokens: installed.preTokens, postTokens: installed.postTokens }, turnEndCandidate.id)
+              compression.event('prefix_splice', {
+                candidateId: turnEndCandidate.id,
+                sourceTag: turnEndCandidate.sourceTag,
+                suffixCount: installed.suffixCount,
+                preTokens: installed.preTokens,
+                postTokens: installed.postTokens,
+                turnEnd: true,
+              })
+              ctx.logger.info({
+                preTokens: installed.preTokens,
+                postTokens: installed.postTokens,
+                suffixCount: installed.suffixCount,
+                sourceTag: turnEndCandidate.sourceTag,
+              }, 'Turn-end prefix compaction installed with final reply retained')
+            } else {
+              turnEndCommit.end(undefined, turnEndCandidate.id, installed.reason === 'prefix_mutated' || installed.reason === 'maintenance_conflict')
+              compression.event('prefix_rejected', { candidateId: turnEndCandidate.id, sourceTag: turnEndCandidate.sourceTag, reason: installed.reason, turnEnd: true })
+            }
+          } catch (err: any) {
+            turnEndCommit.end(undefined, turnEndCandidate.id, err?.code === 'HISTORY_COMPRESSION_CONFLICT')
+            ctx.logger.warn({ err: err?.message, candidateId: turnEndCandidate.id, sourceTag: turnEndCandidate.sourceTag }, 'Turn-end prefix compaction installation failed; continuing')
+          }
+        }
+      }
       yield `\x00__assistant_msg_id__${messageId}`
       await ctx.runObserver?.onOutcome?.(ctx.signal?.aborted ? { status: 'cancelled', stopReason: 'cancelled' }
         : limit ? { status: 'failed', ...limit, partialOutput: emittedOutput }

@@ -106,13 +106,17 @@ export async function migrateAuditPayloadBatch(db: Client, batchSize = 250, maxB
 }
 
 export interface GuardianAuditPayloadInput {
-  event: 'guardian_config_updated' | 'guardian_approved' | 'guardian_escalated' | 'guardian_fallback'
+  event: 'guardian_config_updated' | 'guardian_approved' | 'guardian_escalated' | 'guardian_fallback' | 'guardian_overridden'
   toolName?: string
   toolCallId?: string
   target?: string
   decision?: string
   riskLevel?: string
   reason?: string
+  guardianDecision?: string
+  guardianRiskLevel?: string
+  guardianReason?: string
+  approvedByUser?: boolean
   modelKey?: string
   durationMs?: number
   fallback?: boolean

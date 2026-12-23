@@ -1,4 +1,5 @@
 import { compressionCoverage, prefixCompactionDigest } from './compression.js'
+import { trySearchArchiveWithFts } from './archive-fts-search.js'
 import type { CompressionPreview, PrefixCompactionAnchor, PrefixCompactionResult } from '../../core/agent-context/types.js'
 /**
  * JSONL 会话历史存储（Claude Code 格式）
@@ -29,6 +30,7 @@ import { toolResultTextLength } from '../../core/utils/multimodal-context.js'
 import { CLEARED_TOOL_RESULT, CLEARED_TOOL_EVIDENCE_KEY, clearedToolEvidence, withoutToolEvidence } from '../../core/utils/tool-evidence.js'
 import { adaptiveImages } from '../../core/utils/image-policy.js'
 import { compactEvidenceText, storedVisualEvidence, withVisualEvidence } from '../../core/agent-loop/visual-evidence.js'
+import { collectRetainedContext, expandRetainedContextMessages, storedRetainedContext } from '../../core/agent-loop/retained-context.js'
 import { compressionSplitIndex, type CompressionOptions } from './compression.js'
 import { addMessageUsage, emptyBillingUsage } from './usage.js'
 import { getDb, getDbEpoch, mainDatabaseFile, peekOpenDb } from '../sqlite/db.js'
@@ -78,6 +80,7 @@ interface JsonlRow {
   leafUuid?: string
   leafSeq?: number
   visualEvidence?: unknown
+  retainedContext?: unknown
   /** Private maintenance keeps the original admitted input and pending dispatches physical. */
   retainedUuids?: string[]
   preTokens?: number
@@ -673,13 +676,17 @@ export class JSONLConversationHistory implements ConversationHistory {
     // summary 行转成一条 system 消息插到最前（与 SQLite 压缩后形态一致）
     if (lastSummary && lastSummaryOrdinal > clearOrdinal && lastSummary.summary) {
       const visualEvidence = storedVisualEvidence(lastSummary.visualEvidence)
+      const retainedContext = storedRetainedContext(lastSummary.retainedContext)
       const summaryMsg: Message = {
         id: lastSummary.uuid,
         role: 'system',
         content: `【历史上下文摘要】${lastSummary.summary}`,
         tokens: estimateTokens(lastSummary.summary),
-        metadata: { isCompactSummary: true, transcriptPath: lastSummary.transcriptPath, compactionLeafSeq: summaryFloor,
-          ...(visualEvidence && { visualEvidence }) },
+        metadata: {
+          isCompactSummary: true, transcriptPath: lastSummary.transcriptPath, compactionLeafSeq: summaryFloor,
+          ...(visualEvidence && { visualEvidence }),
+          ...(retainedContext && { retainedContext }),
+        },
       }
       state.messages.unshift(summaryMsg)
       state.rawTokens += summaryMsg.tokens ?? 0
@@ -1135,6 +1142,7 @@ export class JSONLConversationHistory implements ConversationHistory {
             dbSeq: summarySeq,
             summary: summaryText,
             visualEvidence: storedVisualEvidence(msg.metadata?.visualEvidence),
+            retainedContext: storedRetainedContext(msg.metadata?.retainedContext),
             leafSeq: summarySeq - 1,
             transcriptPath: file,
           }
@@ -1590,8 +1598,30 @@ export class JSONLConversationHistory implements ConversationHistory {
     return windowed.reduce((sum, m) => sum + (m.tokens ?? 0), 0)
   }
 
-  /** Two bounded-memory passes; apply edits/deletions before returning archive evidence. */
+  /**
+   * Prefer SQLite FTS5 + incremental JSONL tail hybrid search when available and fresh;
+   * transparently fall back to bounded-memory archive scan otherwise.
+   */
   async searchArchive(ctx: Ctx, options: HistorySearchOptions): Promise<HistorySearchResult> {
+    if (options.query && !options.messageId && options.messageIds === undefined) {
+      const db = this.existingProjectionDb()
+      if (db) {
+        const file = this.filePath(ctx)
+        const ftsResult = await trySearchArchiveWithFts({
+          db,
+          file,
+          ctx,
+          options,
+          parseScopedRow: line => scopedJsonlRow(line, ctx),
+          hydrateRow: row => this.blobs.hydrate(row),
+          rowToMessage: row => this.rowToMessage(row),
+          collectUpdate,
+          applyUpdate,
+          truncateFilter,
+        })
+        if (ftsResult) return ftsResult
+      }
+    }
     return this.scanArchive(ctx, options)
   }
 
@@ -1629,22 +1659,53 @@ export class JSONLConversationHistory implements ConversationHistory {
       const updates = new Map<string, JsonlRow>(), deleted = new Set<string>(), deletedTurns = new Set<string>()
       const truncations: Array<{ ordinal: number; afterSeq: number }> = []
       let clearAfter = -1
-      for await (const { row, ordinal } of rows()) {
-        if (row.type === 'update' && row.targetUuid) collectUpdate(updates, this.blobs.hydrate(row))
-        if (row.type !== 'tombstone') continue
-        if (row.scope === 'clear') clearAfter = Math.max(clearAfter, ordinal)
-        if (row.scope === 'truncate' && typeof row.afterSeq === 'number') truncations.push({ ordinal, afterSeq: row.afterSeq })
-        if (row.scope === 'message' && row.targetUuid) deleted.add(row.targetUuid)
-        if (row.scope === 'conversation' && row.conversationId) deletedTurns.add(row.conversationId)
-      }
-      const isTruncated = truncateFilter(truncations)
       const query = options.query?.toLocaleLowerCase() ?? ''
       const idSet = options.messageIds !== undefined ? new Set(options.messageIds) : undefined
       const offset = options.offset ?? 0, limit = options.limit ?? 10
+      const allowedTypes = new Set(['user', 'assistant', 'tool', 'system', ...(includeUsageReceipts ? ['usage'] : [])])
+      // Single-pass fast path when no update/tombstone mutations appear in the archive.
+      let hasMutations = Boolean(visit)
+      const singlePassMessages: Message[] = []
+      let singlePassTotal = 0
+      for await (const { row, ordinal } of rows()) {
+        if (row.type === 'update' && row.targetUuid) {
+          hasMutations = true
+          singlePassMessages.length = 0
+          collectUpdate(updates, this.blobs.hydrate(row))
+          continue
+        }
+        if (row.type === 'tombstone') {
+          hasMutations = true
+          singlePassMessages.length = 0
+          if (row.scope === 'clear') clearAfter = Math.max(clearAfter, ordinal)
+          if (row.scope === 'truncate' && typeof row.afterSeq === 'number') truncations.push({ ordinal, afterSeq: row.afterSeq })
+          if (row.scope === 'message' && row.targetUuid) deleted.add(row.targetUuid)
+          if (row.scope === 'conversation' && row.conversationId) deletedTurns.add(row.conversationId)
+          continue
+        }
+        if (hasMutations) continue
+        if (!row.payload || !allowedTypes.has(row.type)) continue
+        if (options.messageId && row.uuid !== options.messageId || idSet && !idSet.has(row.uuid) || options.role && row.type !== options.role) continue
+        const message = this.rowToMessage(row)
+        const text = typeof message.content === 'string' ? message.content : JSON.stringify(message.content)
+        const inputText = typeof message.modelInputContent === 'string' ? message.modelInputContent : JSON.stringify(message.modelInputContent ?? '')
+        if (query && !text.toLocaleLowerCase().includes(query) && !inputText.toLocaleLowerCase().includes(query)) continue
+        if (singlePassTotal >= offset && singlePassMessages.length < limit) singlePassMessages.push(message)
+        singlePassTotal++
+      }
+      if (!hasMutations) {
+        return {
+          messages: singlePassMessages,
+          totalMatches: singlePassTotal,
+          nextOffset: offset + singlePassMessages.length < singlePassTotal ? offset + singlePassMessages.length : null,
+          backend: 'jsonl',
+        }
+      }
+      const isTruncated = truncateFilter(truncations)
       const messages: Message[] = []
       let totalMatches = 0
       for await (const { row, ordinal } of rows()) {
-        if (!row.payload || !['user', 'assistant', 'tool', 'system', ...(includeUsageReceipts ? ['usage'] : [])].includes(row.type)) continue
+        if (!row.payload || !allowedTypes.has(row.type)) continue
         if (ordinal <= clearAfter || isTruncated(row.dbSeq, ordinal) || deleted.has(row.uuid) || row.conversationId && deletedTurns.has(row.conversationId)) continue
         if (options.messageId && row.uuid !== options.messageId || idSet && !idSet.has(row.uuid) || options.role && row.type !== options.role) continue
         const message = this.rowToMessage(row), update = updates.get(row.uuid)
@@ -1817,9 +1878,15 @@ export class JSONLConversationHistory implements ConversationHistory {
    */
   async microCompactToolResults(
     ctx: Ctx,
-    opts: { keepRecent?: number; maxChars?: number } = {},
+    opts: { keepRecent?: number; keepRecentTools?: number; protectRecentTools?: number; maxChars?: number } = {},
   ): Promise<{ cleared: number; freedTokens: number }> {
     const keepRecent = Number.isFinite(opts.keepRecent) ? Math.max(0, Math.floor(opts.keepRecent!)) : 10
+    const keepRecentTools = opts.keepRecentTools !== undefined && Number.isFinite(opts.keepRecentTools)
+      ? Math.max(0, Math.floor(opts.keepRecentTools))
+      : undefined
+    const protectRecentTools = opts.protectRecentTools !== undefined && Number.isFinite(opts.protectRecentTools)
+      ? Math.max(0, Math.floor(opts.protectRecentTools))
+      : 0
     const maxChars = Number.isFinite(opts.maxChars) && (opts.maxChars ?? 0) > 0 ? Math.floor(opts.maxChars!) : undefined
     const placeholder = CLEARED_TOOL_RESULT
     const state = await this.loadSession(ctx)
@@ -1827,6 +1894,14 @@ export class JSONLConversationHistory implements ConversationHistory {
     const cutoff = all.length - keepRecent
     const criticalCutoff = keepRecent > 0 ? all.length - (keepRecent + 4) : all.length
     const criticalTools = new Set(['edit_file', 'write_file', 'delete_file', 'execute_cmd'])
+    const toolPositions: number[] = []
+    for (let i = 0; i < all.length; i++) {
+      if (all[i].role === 'tool') toolPositions.push(i)
+    }
+    const toolRankFromEnd = new Map<number, number>()
+    for (let pos = 0; pos < toolPositions.length; pos++) {
+      toolRankFromEnd.set(toolPositions[pos], toolPositions.length - 1 - pos)
+    }
     let cleared = 0
     let freedTokens = 0
     const updates: JsonlRow[] = []
@@ -1835,10 +1910,16 @@ export class JSONLConversationHistory implements ConversationHistory {
       if (msg.role !== 'tool' || !msg.id) continue
       const content = typeof msg.content === 'string' ? msg.content : JSON.stringify(msg.content)
       if (!content || content === placeholder) continue
+      const rankFromEnd = toolRankFromEnd.get(i) ?? Number.POSITIVE_INFINITY
       const withinCap = maxChars === undefined || toolResultTextLength(content) <= maxChars
-      if (i >= cutoff && withinCap) continue
+      const protectedFromCap = protectRecentTools > 0 && rankFromEnd < protectRecentTools
+      const inWindow = keepRecentTools !== undefined ? rankFromEnd < keepRecentTools : i >= cutoff
+      if (inWindow && (withinCap || protectedFromCap)) continue
       const toolName = msg.toolCall?.name ?? (typeof msg.metadata?.toolName === 'string' ? msg.metadata.toolName : undefined)
-      if (keepRecent > 0 && i >= criticalCutoff && withinCap && toolName && criticalTools.has(toolName)) continue
+      const inCriticalWindow = keepRecentTools !== undefined
+        ? (keepRecentTools > 0 && rankFromEnd < keepRecentTools + 4)
+        : (keepRecent > 0 && i >= criticalCutoff)
+      if (inCriticalWindow && withinCap && toolName && criticalTools.has(toolName)) continue
       const oldTokens = msg.tokens ?? estimateTokens(msg.content)
       const metadata = { ...msg.metadata, [CLEARED_TOOL_EVIDENCE_KEY]: clearedToolEvidence(msg) }
       const placeholderTokens = estimateModelMessageTokens({ ...msg, content: placeholder, metadata })
@@ -2099,10 +2180,26 @@ export class JSONLConversationHistory implements ConversationHistory {
         })
         const preTokens = estimateModelHistoryTokens(all)
         const { summary, visualEvidence } = withVisualEvidence(input.summary, currentOlder)
-        const postTokens = estimateModelHistoryTokens([
-          { role: 'system', content: `【历史上下文摘要】${summary}` },
+        const archivedUsers = await this.searchArchive(ctx, { role: 'user', limit: Number.MAX_SAFE_INTEGER })
+        const authoritativeUsers = archivedUsers.messages.filter(
+          message => message.role === 'user' && (message as Message & { dbId?: number }).dbId !== undefined
+            ? ((message as Message & { dbId: number }).dbId <= anchor.leafSeq)
+            : message.role === 'user',
+        )
+        const retainedContext = collectRetainedContext(currentOlder, {
+          authoritativeUsers,
+          contextWindow: (ctx as Partial<AgentContext>).modelCaps?.contextWindow,
+          preTokens,
+        })
+        const summaryModelMsg: Message = {
+          role: 'system',
+          content: `【历史上下文摘要】${summary}`,
+          metadata: { isCompactSummary: true, ...(retainedContext && { retainedContext }) },
+        }
+        const postTokens = estimateModelHistoryTokens(expandRetainedContextMessages([
+          summaryModelMsg,
           ...tailMessages,
-        ])
+        ]))
         if (ctx.compressionReceipt) ctx.compressionReceipt.covered = currentOlder.length
         const expectedRevision = this.fileRevision(state)
         const expectedNextSeq = state.nextSeq
@@ -2110,7 +2207,9 @@ export class JSONLConversationHistory implements ConversationHistory {
           uuid: crypto.randomUUID(), parentUuid: null, type: 'summary', timestamp: new Date().toISOString(),
           sessionId: ctx.sessionId, tenantId: ctx.tenantId,
           isSidechain: ctx.sessionId.startsWith('subagent-') || Boolean((ctx as Partial<AgentContext>).parentSessionId),
-          dbSeq: expectedNextSeq, summary, visualEvidence, leafUuid: anchor.leafMessageId, leafSeq: anchor.leafSeq,
+          dbSeq: expectedNextSeq, summary, visualEvidence,
+          ...(retainedContext ? { retainedContext } : {}),
+          leafUuid: anchor.leafMessageId, leafSeq: anchor.leafSeq,
           ...(anchor.retainedUuids.length ? { retainedUuids: anchor.retainedUuids } : {}),
           preTokens, postTokens, transcriptPath: this.filePath(ctx),
         }, async () => {
@@ -2140,12 +2239,30 @@ export class JSONLConversationHistory implements ConversationHistory {
     const { summary, visualEvidence } = withVisualEvidence(digestText, prepared.older)
     return withSessionHistoryLock(ctx.tenantId, ctx.sessionId, async () => {
       assertCompressionContext(ctx)
-      const postTokens = estimateModelHistoryTokens([{ role: 'system', content: `【历史上下文摘要】${summary}` }, ...prepared.recent])
+      const archivedUsers = await this.searchArchive(ctx, { role: 'user', limit: Number.MAX_SAFE_INTEGER })
+      const authoritativeUsers = archivedUsers.messages.filter(
+        message => message.role === 'user' && (message as Message & { dbId?: number }).dbId !== undefined
+          ? ((message as Message & { dbId: number }).dbId <= prepared.leafSeq)
+          : message.role === 'user',
+      )
+      const retainedContext = collectRetainedContext(prepared.older, {
+        authoritativeUsers,
+        contextWindow: (ctx as Partial<AgentContext>).modelCaps?.contextWindow,
+        preTokens: prepared.preTokens,
+      })
+      const summaryModelMsg: Message = {
+        role: 'system',
+        content: `【历史上下文摘要】${summary}`,
+        metadata: { isCompactSummary: true, ...(retainedContext && { retainedContext }) },
+      }
+      const postTokens = estimateModelHistoryTokens(expandRetainedContextMessages([summaryModelMsg, ...prepared.recent]))
       await this.appendRow(ctx, {
         uuid: crypto.randomUUID(), parentUuid: null, type: 'summary', timestamp: new Date().toISOString(),
         sessionId: ctx.sessionId, tenantId: ctx.tenantId,
         isSidechain: ctx.sessionId.startsWith('subagent-') || Boolean((ctx as Partial<AgentContext>).parentSessionId),
-        dbSeq: prepared.nextSeq, summary, visualEvidence, leafUuid: prepared.leafUuid, leafSeq: prepared.leafSeq,
+        dbSeq: prepared.nextSeq, summary, visualEvidence,
+        ...(retainedContext ? { retainedContext } : {}),
+        leafUuid: prepared.leafUuid, leafSeq: prepared.leafSeq,
         ...(prepared.retainedUuids.length ? { retainedUuids: prepared.retainedUuids } : {}),
         preTokens: prepared.preTokens, postTokens, transcriptPath: this.filePath(ctx),
       }, async () => {

@@ -15,8 +15,9 @@ export function boundedToolContext(ctx: AgentContext, limit: number): AgentConte
 
 export function getToolOutputMaxChars(): number {
   const configured = parseInt(process.env.TOOL_OUTPUT_MAX_CHARS ?? '', 10)
-  // A zero/negative/NaN cap cannot carry even an error receipt; keep general high enough to avoid fragmenting structured receipts.
-  const base = Number.isFinite(configured) && configured > 0 ? configured : 12000
+  // Align default single-tool allowance with Codex's ~10k-token (~40k chars in default balanced x2)
+  // truncation budget so source reads and diagnostics avoid unnecessary pagination churn.
+  const base = Number.isFinite(configured) && configured > 0 ? configured : 20000
   return applyOSMMultiplier('toolOutputMaxChars', base)
 }
 
@@ -27,7 +28,7 @@ export function getCodeToolOutputMaxChars(): number {
 }
 
 /** Shared with structured tools so the next model turn never cuts their JSON in half. */
-export function getToolOutputLimit(_profile?: ToolProfile, ctx?: AgentContext): number {
-  const limit = getToolOutputMaxChars()
+export function getToolOutputLimit(profile?: ToolProfile, ctx?: AgentContext): number {
+  const limit = profile === 'code' ? getCodeToolOutputMaxChars() : getToolOutputMaxChars()
   return Math.min(limit, ctx ? invocationLimits.get(ctx) ?? limit : limit)
 }

@@ -1342,6 +1342,13 @@ export async function chatRoutes(fastify: FastifyInstance, options: ChatRouteOpt
         // Best-effort transient MCP server event must never interrupt a turn.
       }
     }
+    ctx.emitGuardianReview = event => {
+      try {
+        streamBus.publishTransient('\x00__guardian_review__' + JSON.stringify(event))
+      } catch {
+        // Best-effort transient Guardian review frame must never interrupt a turn.
+      }
+    }
     mcpSessionPool.bindSessionEventSink(tenantId, sessionId, ctx.emitMcpEvent)
     ctx.emitImageResult = result => publishObserved(() => streamBus.publish('\x00__final_result__' + JSON.stringify(result)))
     ctx.emitRootActivity = run => publishObserved(() => streamBus.publishRunStateOrdered(run))

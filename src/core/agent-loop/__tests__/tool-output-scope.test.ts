@@ -1,6 +1,7 @@
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import type { AgentContext } from '../../agent-context/types.js'
 import { boundedToolContext, getToolOutputLimit } from '../tool-output-limit.js'
+import { truncateToolOutput } from '../react.js'
 
 afterEach(() => vi.unstubAllEnvs())
 
@@ -21,5 +22,30 @@ describe('per-invocation batch output allowance', () => {
 
   it.each([0, -1, NaN, Infinity])('rejects invalid scope allowance %s', limit => {
     expect(() => boundedToolContext({} as AgentContext, limit)).toThrow()
+  })
+
+  it('aligns default output allowances with Codex (~40k balanced, 64KB code) and uses middle truncation for structured JSON', () => {
+    vi.stubEnv('TOOL_OUTPUT_MAX_CHARS', '')
+    vi.stubEnv('CODE_TOOL_OUTPUT_MAX_CHARS', '')
+    vi.stubEnv('OSM_MODE', 'balanced')
+    expect(getToolOutputLimit('general')).toBe(40_000)
+    expect(getToolOutputLimit('code')).toBe(65_536)
+
+    vi.stubEnv('OSM_MODE', 'off')
+    expect(getToolOutputLimit('general')).toBe(20_000)
+
+    const payload = JSON.stringify({
+      path: 'build.log',
+      content: 'HEAD_START_' + 'm'.repeat(3000) + '_TAIL_ERROR_SUMMARY',
+      hasMore: false,
+    })
+    const truncated = truncateToolOutput(payload, 500)
+    expect(truncated.length).toBeLessThanOrEqual(500)
+    const parsed = JSON.parse(truncated) as { path: string; content: string; truncated: boolean }
+    expect(parsed.path).toBe('build.log')
+    expect(parsed.truncated).toBe(true)
+    expect(parsed.content).toContain('HEAD_START_')
+    expect(parsed.content).toContain('_TAIL_ERROR_SUMMARY')
+    expect(parsed.content).toMatch(/\.\.\. \[truncated \d+ chars\] \.\.\./)
   })
 })

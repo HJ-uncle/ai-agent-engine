@@ -10,12 +10,14 @@ export type GuardianAuditEvent =
   | 'guardian_approved'
   | 'guardian_escalated'
   | 'guardian_fallback'
+  | 'guardian_overridden'
 
 export const GUARDIAN_AUDIT_TARGETS: readonly GuardianAuditEvent[] = [
   'guardian_config_updated',
   'guardian_approved',
   'guardian_escalated',
   'guardian_fallback',
+  'guardian_overridden',
 ] as const
 
 export interface AuditEntry {
@@ -162,7 +164,7 @@ export class AuditLogStore {
         if (count < batchSize) break
       }
       const now = Math.floor(Date.now() / 1000), clauses: string[] = [], args: number[] = []
-      const important = `(a.decision<>'allow' OR a.target IN ('security-mode-change','security-audit-archive','guardian_config_updated','guardian_approved','guardian_escalated','guardian_fallback'))`
+      const important = `(a.decision<>'allow' OR a.target IN ('security-mode-change','security-audit-archive','guardian_config_updated','guardian_approved','guardian_escalated','guardian_fallback','guardian_overridden'))`
       if (policy.allowDays > 0) { clauses.push(`(NOT ${important} AND a.created_at<?)`); args.push(now - policy.allowDays * 86400) }
       if (policy.importantDays > 0) { clauses.push(`(${important} AND a.created_at<?)`); args.push(now - policy.importantDays * 86400) }
       const archived = clauses.length && !options.signal?.aborted
@@ -258,6 +260,7 @@ const GUARDIAN_EVENT_DECISION: Record<GuardianAuditEvent, AuditDecision> = {
   guardian_approved: 'allow',
   guardian_escalated: 'ask',
   guardian_fallback: 'ask',
+  guardian_overridden: 'allow',
 }
 
 export async function recordAudit(

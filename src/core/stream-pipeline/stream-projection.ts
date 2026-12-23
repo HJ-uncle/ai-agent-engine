@@ -18,12 +18,28 @@ const MAX_SUBAGENT_PROJECTION_BYTES = 4 * 1024 * 1024
 const MAX_MCP_EVENT_SLOTS = 32
 const PROJECTION_TRUNCATION_MARKER = '\n[…部分内容已归档，可从历史记录读取…]\n'
 
+export interface GuardianReviewEvent {
+  phase: 'started' | 'completed'
+  toolCallId: string
+  toolName: string
+  startedAt: number
+  decision?: 'approve' | 'escalate'
+  riskLevel?: 'low' | 'medium' | 'high' | 'unknown'
+  reason?: string
+  modelKey?: string
+  durationMs?: number
+  fallback?: boolean
+  fallbackCode?: 'timeout' | 'no_model' | 'invalid_output' | 'provider_error' | 'risk_threshold_exceeded'
+  reviewedAt?: number
+}
+
 const jsonFrames: Record<string, string> = {
   __run__: 'run', __user_message__: 'userMessage', __subagent_event__: 'subagentEvent',
   __capacity_retry__: 'capacityRetry',
   __command_output_delta__: 'commandOutputDelta',
   __mcp_elicitation__: 'mcpElicitation',
   __mcp_event__: 'mcpEvent',
+  __guardian_review__: 'guardianReview',
   __usage__: 'usage', __tool_start__: 'toolStart', __tool_args__: 'toolArgs',
   __tool_end__: 'toolEnd', __ask_user__: 'ask_user', __tool_call__: 'toolCall',
   __tool_result__: 'toolResult', __permission_request__: 'permissionRequest',
@@ -75,6 +91,7 @@ interface ToolProjection {
   end?: Record<string, unknown>
   pending?: StreamEnvelope
   mcpElicitation?: Record<string, unknown>
+  guardianReview?: GuardianReviewEvent
   liveOutput?: string
   liveOutputMeta?: ToolLiveOutputMeta
   browserPreviews?: Record<string, { imageChars: number; model: string }>
@@ -185,6 +202,46 @@ export class CurrentTurnProjection {
     if (field === 'subagentEvent') {
       const event = record(value)
       if (event) this.applySubagentEvent(event)
+      return
+    }
+    if (field === 'guardianReview') {
+      const event = record(value)
+      if (!event) return
+      const id = identity(event, 'toolCallId')
+      if (!id) return
+      const phase = event.phase === 'started' || event.phase === 'completed' ? event.phase : undefined
+      const toolName = typeof event.toolName === 'string' ? event.toolName : ''
+      const startedAt = typeof event.startedAt === 'number' && Number.isFinite(event.startedAt) ? event.startedAt : 0
+      if (!phase) return
+      const key = `tool:${id}`
+      let slot = this.slots.get(key) as ToolProjection | undefined
+      if (!slot) { slot = { kind: 'tool', id }; this.slots.set(key, slot) }
+      const review: GuardianReviewEvent = {
+        phase,
+        toolCallId: id,
+        toolName,
+        startedAt,
+      }
+      if (event.decision === 'approve' || event.decision === 'escalate') review.decision = event.decision
+      if (event.riskLevel === 'low' || event.riskLevel === 'medium' || event.riskLevel === 'high' || event.riskLevel === 'unknown') {
+        review.riskLevel = event.riskLevel
+      }
+      if (typeof event.reason === 'string') review.reason = this.appendText('', event.reason)
+      if (typeof event.modelKey === 'string') review.modelKey = this.appendText('', event.modelKey)
+      if (typeof event.durationMs === 'number' && Number.isFinite(event.durationMs)) review.durationMs = event.durationMs
+      if (typeof event.fallback === 'boolean') review.fallback = event.fallback
+      if (
+        event.fallbackCode === 'timeout' ||
+        event.fallbackCode === 'no_model' ||
+        event.fallbackCode === 'invalid_output' ||
+        event.fallbackCode === 'provider_error' ||
+        event.fallbackCode === 'risk_threshold_exceeded'
+      ) {
+        review.fallbackCode = event.fallbackCode
+      }
+      if (typeof event.reviewedAt === 'number' && Number.isFinite(event.reviewedAt)) review.reviewedAt = event.reviewedAt
+      slot.guardianReview = review
+      this.trimSlots()
       return
     }
     if (field === 'mcpElicitation') {
@@ -612,6 +669,7 @@ export class CurrentTurnProjection {
       if (slot.result) payloads.push({ toolResult: slot.result })
       else if (slot.end) payloads.push({ toolEnd: slot.end })
       if (slot.mcpElicitation) payloads.push({ mcpElicitation: slot.mcpElicitation })
+      if (slot.guardianReview) payloads.push({ guardianReview: slot.guardianReview })
       if (slot.pending) payloads.push(slot.pending)
     }
     // Callers cannot mutate a captured snapshot or future projection state.

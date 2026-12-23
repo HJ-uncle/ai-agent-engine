@@ -230,9 +230,64 @@ export async function executeToolBatch(items: RegisteredToolCall[], ctx: AgentCo
       resolvedModel: ctx.resolvedModel,
       signal: ctx.signal,
     }
-    const review = ctx.guardianReviewer
-      ? await ctx.guardianReviewer(reviewReq)
-      : await reviewWithGuardian(reviewReq, { config })
+    const startedAt = Date.now()
+    try {
+      ctx.emitGuardianReview?.({
+        phase: 'started',
+        toolCallId: item.call.id,
+        toolName: item.call.name,
+        startedAt,
+      })
+    } catch {
+      // Best-effort live review indicator must never fail or bypass Guardian review.
+    }
+    let review: GuardianDecisionMeta | undefined
+    try {
+      review = ctx.guardianReviewer
+        ? await ctx.guardianReviewer(reviewReq)
+        : await reviewWithGuardian(reviewReq, { config })
+    } catch (error) {
+      review = {
+        decision: 'escalate',
+        riskLevel: 'unknown',
+        reason: error instanceof Error ? error.message : String(error),
+        modelKey: config.modelKey || ctx.modelName || '',
+        durationMs: Math.max(0, Date.now() - startedAt),
+        fallback: true,
+        fallbackCode: ctx.signal?.aborted ? 'timeout' : 'provider_error',
+        reviewedAt: Date.now(),
+      }
+    } finally {
+      const completedReview: GuardianDecisionMeta = review ?? {
+        decision: 'escalate',
+        riskLevel: 'unknown',
+        reason: 'Guardian review did not return a decision',
+        modelKey: config.modelKey || ctx.modelName || '',
+        durationMs: Math.max(0, Date.now() - startedAt),
+        fallback: true,
+        fallbackCode: 'provider_error',
+        reviewedAt: Date.now(),
+      }
+      review = completedReview
+      try {
+        ctx.emitGuardianReview?.({
+          phase: 'completed',
+          toolCallId: item.call.id,
+          toolName: item.call.name,
+          startedAt,
+          decision: completedReview.decision,
+          riskLevel: completedReview.riskLevel,
+          reason: completedReview.reason,
+          modelKey: completedReview.modelKey,
+          durationMs: completedReview.durationMs,
+          ...(completedReview.fallback !== undefined ? { fallback: completedReview.fallback } : {}),
+          ...(completedReview.fallbackCode !== undefined ? { fallbackCode: completedReview.fallbackCode } : {}),
+          reviewedAt: completedReview.reviewedAt,
+        })
+      } catch {
+        // Best-effort live review indicator must never interrupt Fail-Closed escalation.
+      }
+    }
 
     if (review.decision === 'approve' && review.riskLevel === 'low' && !review.fallback) {
       return { approved: true, review, result }

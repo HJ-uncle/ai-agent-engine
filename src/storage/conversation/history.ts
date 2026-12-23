@@ -13,6 +13,7 @@ import { toolResultTextLength } from '../../core/utils/multimodal-context.js'
 import { CLEARED_TOOL_RESULT, CLEARED_TOOL_EVIDENCE_KEY, clearedToolEvidence, withoutToolEvidence } from '../../core/utils/tool-evidence.js'
 import { adaptiveImages } from '../../core/utils/image-policy.js'
 import { compactEvidenceText, withVisualEvidence } from '../../core/agent-loop/visual-evidence.js'
+import { collectRetainedContext, expandRetainedContextMessages } from '../../core/agent-loop/retained-context.js'
 import { compressionSplitIndex, type CompressionOptions } from './compression.js'
 import { applyOSMMultiplier } from '../../core/osm.js'
 import { serializeMessageMetadata, restoreModelInputContent } from './model-input-content.js'
@@ -987,6 +988,10 @@ export class SQLiteConversationHistory implements ConversationHistory {
           const tailMessages = tailRows.map(rowToMessage)
           const preTokens = estimateModelHistoryTokens(currentMessages)
           const { summary: summaryContent, visualEvidence } = withVisualEvidence(input.summary, currentPrefixMessages)
+          const retainedContext = collectRetainedContext(currentPrefixMessages, {
+            contextWindow: (ctx as Partial<AgentContext>).modelCaps?.contextWindow,
+            preTokens,
+          })
           const summaryTokens = estimateTokens(summaryContent)
           const leafCreatedAtSec = Number(currentPrefixRows.at(-1)?.created_at ?? Date.now() / 1000)
           const firstTailCreatedAtSec = tailRows.length
@@ -999,7 +1004,11 @@ export class SQLiteConversationHistory implements ConversationHistory {
             role: 'system',
             content: summaryContent,
             tokens: summaryTokens,
-            metadata: { isCompactSummary: true, ...(visualEvidence && { visualEvidence }) },
+            metadata: {
+              isCompactSummary: true,
+              ...(visualEvidence && { visualEvidence }),
+              ...(retainedContext && { retainedContext }),
+            },
             createdAt: Math.max(0, Math.round(summaryCreatedAtSec * 1000)),
           }
           const beforeRevision = digest(currentRows)
@@ -1053,7 +1062,7 @@ export class SQLiteConversationHistory implements ConversationHistory {
           assertCompressionContext(ctx)
           await tx.commit()
           if (ctx.compressionReceipt) ctx.compressionReceipt.covered = currentPrefixRows.length
-          const postTokens = estimateModelHistoryTokens([summaryMsg, ...tailMessages])
+          const postTokens = estimateModelHistoryTokens(expandRetainedContextMessages([summaryMsg, ...tailMessages]))
           return { installed: true, preTokens, postTokens, suffixCount: tailMessages.length }
         } catch (e) {
           await tx.rollback()
@@ -1086,6 +1095,10 @@ export class SQLiteConversationHistory implements ConversationHistory {
     if (!prepared.olderMessages.length) return { preTokens: tokensBefore, postTokens: tokensBefore }
     const digestText = await awaitCompressionSummary(() => summarizeFn(preview.source, undefined, preview.coverage), ctx.signal)
     const { summary: summaryContent, visualEvidence } = withVisualEvidence(digestText, prepared.olderMessages)
+    const retainedContext = collectRetainedContext(prepared.olderMessages, {
+      contextWindow: (ctx as Partial<AgentContext>).modelCaps?.contextWindow,
+      preTokens: tokensBefore,
+    })
     const summaryTokens = estimateTokens(summaryContent)
     return withHistoryLock(ctx.tenantId, async () => {
     assertCompressionContext(ctx)
@@ -1093,7 +1106,11 @@ export class SQLiteConversationHistory implements ConversationHistory {
     // ⚠️ 不经 this.clear()：它是独立连接的非事务删除，失败时已无法回滚。
     // Keep the summary before the retained rows while preserving their original timestamps.
     const summaryMsg: Message = { role: 'system', content: summaryContent, tokens: summaryTokens,
-      metadata: { isCompactSummary: true, ...(visualEvidence && { visualEvidence }) },
+      metadata: {
+        isCompactSummary: true,
+        ...(visualEvidence && { visualEvidence }),
+        ...(retainedContext && { retainedContext }),
+      },
       createdAt: prepared.olderMessages.at(-1)?.createdAt ?? Date.now() }
     const rebuilt: Message[] = [summaryMsg, ...recentMessages]
     const tx = await db.transaction('write')
@@ -1156,7 +1173,7 @@ export class SQLiteConversationHistory implements ConversationHistory {
       throw e
     }
 
-    const tokensAfter = estimateModelHistoryTokens(rebuilt)
+    const tokensAfter = estimateModelHistoryTokens(expandRetainedContextMessages(rebuilt))
     console.log(`[history] compress: ${tokensBefore} → ${tokensAfter} tokens (freed ${tokensBefore - tokensAfter})`)
     return { preTokens: tokensBefore, postTokens: tokensAfter }
     })
@@ -1172,9 +1189,15 @@ export class SQLiteConversationHistory implements ConversationHistory {
    */
   async microCompactToolResults(
     ctx: Ctx,
-    opts: { keepRecent?: number; maxChars?: number } = {},
+    opts: { keepRecent?: number; keepRecentTools?: number; protectRecentTools?: number; maxChars?: number } = {},
   ): Promise<{ cleared: number; freedTokens: number }> {
     const keepRecent = Number.isFinite(opts.keepRecent) ? Math.max(0, Math.floor(opts.keepRecent!)) : 10
+    const keepRecentTools = opts.keepRecentTools !== undefined && Number.isFinite(opts.keepRecentTools)
+      ? Math.max(0, Math.floor(opts.keepRecentTools))
+      : undefined
+    const protectRecentTools = opts.protectRecentTools !== undefined && Number.isFinite(opts.protectRecentTools)
+      ? Math.max(0, Math.floor(opts.protectRecentTools))
+      : 0
     const maxChars = Number.isFinite(opts.maxChars) && (opts.maxChars ?? 0) > 0 ? Math.floor(opts.maxChars!) : undefined
     const placeholder = CLEARED_TOOL_RESULT
     const db = getDb()
@@ -1202,6 +1225,14 @@ export class SQLiteConversationHistory implements ConversationHistory {
       ? Number(rows[rows.length - (keepRecent + 4)]['id'])
       : Number.NEGATIVE_INFINITY
     const criticalTools = new Set(['edit_file', 'write_file', 'delete_file', 'execute_cmd'])
+    const toolPositions: number[] = []
+    for (let i = 0; i < rows.length; i++) {
+      if (rows[i]['role'] === 'tool') toolPositions.push(i)
+    }
+    const toolRankFromEnd = new Map<number, number>()
+    for (let pos = 0; pos < toolPositions.length; pos++) {
+      toolRankFromEnd.set(toolPositions[pos], toolPositions.length - 1 - pos)
+    }
 
     const tx = await db.transaction('write')
     let cleared = 0
@@ -1213,15 +1244,22 @@ export class SQLiteConversationHistory implements ConversationHistory {
         if (createHash('sha256').update(JSON.stringify(current.rows)).digest('hex') !== sourceDigest)
           throw new Error('History changed before private micro maintenance')
       }
-      for (const row of rows) {
+      for (let rowIndex = 0; rowIndex < rows.length; rowIndex++) {
+        const row = rows[rowIndex]
         const id = Number(row['id'])
         if (row['role'] !== 'tool') continue
         const content = row['content'] as string | null
         if (!content || content === placeholder) continue
+        const rankFromEnd = toolRankFromEnd.get(rowIndex) ?? Number.POSITIVE_INFINITY
         const withinCap = maxChars === undefined || toolResultTextLength(content) <= maxChars
-        if (id >= cutoffId && withinCap) continue
+        const protectedFromCap = protectRecentTools > 0 && rankFromEnd < protectRecentTools
+        const inWindow = keepRecentTools !== undefined ? rankFromEnd < keepRecentTools : id >= cutoffId
+        if (inWindow && (withinCap || protectedFromCap)) continue
         const toolName = typeof row['tool_name'] === 'string' ? row['tool_name'] : undefined
-        if (keepRecent > 0 && id >= criticalCutoffId && withinCap && toolName && criticalTools.has(toolName)) continue
+        const inCriticalWindow = keepRecentTools !== undefined
+          ? (keepRecentTools > 0 && rankFromEnd < keepRecentTools + 4)
+          : (keepRecent > 0 && id >= criticalCutoffId)
+        if (inCriticalWindow && withinCap && toolName && criticalTools.has(toolName)) continue
         const oldTokens = Number(row['tokens'] ?? 0) || estimateTokens(content)
         let metadata: Record<string, unknown>
         try {

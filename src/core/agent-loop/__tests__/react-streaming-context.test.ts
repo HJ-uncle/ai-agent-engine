@@ -1219,4 +1219,224 @@ describe('browser screenshot settlement', () => {
       expect(JSON.parse(observed.output!)).toEqual(receipt)
     }
   })
+
+  it('does not micro-compact on 16+ consecutive readonly tools when context is under compressThreshold, and excludes search_history from explore nudge', async () => {
+    const seed: Message[] = [{ id: 'u-1', role: 'user', content: 'Inspect files' }]
+    for (let i = 0; i < 19; i++) {
+      seed.push({ id: `a-${i}`, role: 'assistant', content: '', toolCall: { id: `tc-${i}`, name: 'read_file', args: { path: `f${i}.ts` } } })
+      seed.push({ id: `t-${i}`, role: 'tool', toolCallId: `tc-${i}`, toolName: 'read_file', content: `content-${i}` })
+    }
+    // 20th tool is search_history — must not tip consecutiveReadonlyTools over 20 or trigger micro-compact
+    seed.push({ id: 'a-19', role: 'assistant', content: '', toolCall: { id: 'tc-19', name: 'search_history', args: { messageId: 't-0' } } })
+    seed.push({ id: 't-19', role: 'tool', toolCallId: 'tc-19', toolName: 'search_history', content: 'recovered' })
+
+    const f = fixture(seed)
+    f.ctx.tokenBudget = 200_000
+    f.ctx.modelCaps = { contextWindow: 200_000 }
+    await f.run({ maxIterations: 2 }, null)
+
+    expect(f.ctx.history.microCompactToolResults).not.toHaveBeenCalled()
+    const [, options] = vi.mocked(f.llm.stream).mock.calls[0]
+    expect(options?.requestContext ?? '').not.toContain('[只读排查提示]')
+  })
+
+  it('syncs repeated-read guards after token-pressure micro-compaction clears earlier read_file results', async () => {
+    const f = fixture()
+    f.ctx.tokenBudget = 12_000
+    f.ctx.modelCaps = { contextWindow: 12_000 }
+    const receipt = {
+      path: 'D:\\dev\\aether-code\\src\\CanvasMediaWorkflow.tsx',
+      expectedHash: `sha256:${'b'.repeat(64)}`,
+      lineEnding: 'LF',
+      byteLength: 100,
+      totalLines: 20,
+      startLine: 1,
+      startColumn: 1,
+      endLine: 20,
+      endColumn: 0,
+      numberedContent: '1 | export const x = ' + 'a'.repeat(16_000),
+    }
+    const rawOutput = JSON.stringify(receipt)
+    vi.mocked(f.ctx.tools.execute).mockResolvedValue({ success: true, output: rawOutput })
+
+    const microCalls: Array<{ keepRecent?: number; keepRecentTools?: number; protectRecentTools?: number }> = []
+    f.ctx.history.microCompactToolResults = vi.fn(async (_c, opts) => {
+      microCalls.push({ keepRecent: opts?.keepRecent, keepRecentTools: opts?.keepRecentTools, protectRecentTools: opts?.protectRecentTools })
+      let cleared = 0
+      for (let i = 0; i < f.history.length; i++) {
+        const msg = f.history[i]
+        if (msg.role === 'tool' && msg.content !== CLEARED_TOOL_RESULT) {
+          f.history[i] = { ...msg, content: CLEARED_TOOL_RESULT, modelInputContent: undefined, metadata: { [CLEARED_TOOL_EVIDENCE_KEY]: clearedToolEvidence(msg) } }
+          cleared++
+        }
+      }
+      return { cleared, freedTokens: cleared * 4000 }
+    })
+
+    let step = 0
+    f.llm.stream = vi.fn(async function* () {
+      if (step < 3) {
+        const idx = ++step
+        yield { done: true, toolCalls: [{ id: `read-${idx}`, name: 'read_file', args: JSON.stringify({ path: 'CanvasMediaWorkflow.tsx' }), index: 0 }] }
+      } else {
+        yield { done: true, content: 'Edited.' }
+      }
+    })
+
+    await f.run({ maxIterations: 5 })
+
+    expect(microCalls.length).toBeGreaterThan(0)
+    expect(microCalls[0]).toEqual({ keepRecent: 10, keepRecentTools: 10, protectRecentTools: 2 })
+    // The 3rd read happened after earlier reads were cleared by micro-compaction, so it must NOT get a false 3x warning.
+    const thirdTool = f.history.find(m => m.role === 'tool' && m.toolCallId === 'read-3')!
+    expect(String(thirdTool.modelInputContent ?? thirdTool.content)).not.toContain('[System Note: You have already read unchanged file(s)')
+  })
+
+  it('keeps completed-turn large read_file results verbatim while context budget is healthy (append-only prefix stability)', async () => {
+    const f = fixture()
+    f.ctx.modelCaps = { contextWindow: 200_000 }
+    f.ctx.tokenBudget = 200_000
+    const searchTool = { name: 'search_history', description: 'search archive', parameters: { type: 'object', properties: {} } }
+    f.ctx.tools.has = vi.fn((name: string) => name === 'read_file' || name === 'search_history')
+    f.ctx.tools.list = vi.fn(() => [searchTool] as any)
+    f.ctx.tools.executionMode = vi.fn(() => 'readonly' as const)
+    f.ctx.tools.supportsHistoryProjection = vi.fn((name: string) => name === 'search_history')
+
+    const largeRead = 'export const line = "keep_me_verbatim";\n'.repeat(300) // > 8192 chars
+    f.history.push(
+      { id: 'u1', role: 'user', content: 'Inspect module.ts' },
+      { id: 'a1', role: 'assistant', content: '', toolCall: { id: 'old-read', name: 'read_file', args: { path: 'module.ts' } } },
+      { id: 'stored-old-read', role: 'tool', content: largeRead, toolCallId: 'old-read', toolName: 'read_file', metadata: { status: 'succeeded', success: true } },
+      { id: 'a2', role: 'assistant', content: 'Inspected module.ts.' },
+      { id: 'u2', role: 'user', content: 'Now edit line 250.' },
+    )
+
+    const seenMessages: Message[][] = []
+    f.llm.stream = vi.fn(async function* (messages) {
+      seenMessages.push(messages)
+      yield { done: true, content: 'Updated.' }
+    })
+
+    await f.run({ maxIterations: 2 })
+
+    expect(seenMessages).toHaveLength(1)
+    const oldToolMsg = seenMessages[0].find(m => m.role === 'tool' && m.toolCallId === 'old-read')!
+    expect(oldToolMsg.content).toBe(largeRead)
+    expect(String(oldToolMsg.content)).not.toContain('partial preview')
+  })
+
+  it('auto-loads search_history when pressure micro-compaction clears tool results so placeholders carry recovery instructions', async () => {
+    const f = fixture()
+    f.ctx.modelCaps = { contextWindow: 12_000 }
+    f.ctx.tokenBudget = 12_000
+
+    let searchLoaded = false
+    const readTool = { name: 'read_file', description: 'read', parameters: { type: 'object', properties: {} } }
+    const searchTool = { name: 'search_history', description: 'search archive', parameters: { type: 'object', properties: {} } }
+    f.ctx.tools.has = vi.fn((name: string) => name === 'read_file' || name === 'search_history')
+    f.ctx.tools.executionMode = vi.fn(() => 'readonly' as const)
+    f.ctx.tools.listForModel = vi.fn(() => (searchLoaded ? [readTool, searchTool] : [readTool]) as any)
+    f.ctx.tools.loadForModel = vi.fn((names: string[]) => {
+      if (names.includes('search_history')) searchLoaded = true
+      return names
+    })
+
+    const bigText = 'payload '.repeat(6000)
+    f.history.push(
+      { id: 'u1', role: 'user', content: 'Inspect large file' },
+      { id: 'a1', role: 'assistant', content: '', toolCall: { id: 'old-read', name: 'read_file', args: { path: 'big.ts' } } },
+      { id: 'tool-old-read', role: 'tool', content: bigText, toolCallId: 'old-read', toolName: 'read_file', tokens: 14_000, metadata: { status: 'succeeded', success: true } },
+    )
+
+    f.ctx.history.microCompactToolResults = vi.fn(async () => {
+      const idx = f.history.findIndex(m => m.id === 'tool-old-read')
+      if (idx >= 0 && f.history[idx].content !== CLEARED_TOOL_RESULT) {
+        const msg = f.history[idx]
+        f.history[idx] = { ...msg, content: CLEARED_TOOL_RESULT, tokens: 10, modelInputContent: undefined, metadata: { [CLEARED_TOOL_EVIDENCE_KEY]: clearedToolEvidence(msg) } }
+        return { cleared: 1, freedTokens: 13_500 }
+      }
+      return { cleared: 0, freedTokens: 0 }
+    })
+
+    let outboundMessages: Message[] = []
+    let outboundToolNames: string[] = []
+    f.llm.stream = vi.fn(async function* (messages, options) {
+      outboundMessages = messages
+      outboundToolNames = (options?.tools ?? []).map((t: { name: string }) => t.name)
+      yield { done: true, content: 'Done.' }
+    })
+
+    await f.run({ maxIterations: 2 })
+
+    expect(f.ctx.tools.loadForModel).toHaveBeenCalledWith(['search_history'])
+    expect(outboundToolNames).toContain('search_history')
+    const clearedMsg = outboundMessages.find(m => m.role === 'tool' && m.toolCallId === 'old-read')!
+    expect(String(clearedMsg.content)).toContain('search_history')
+    expect(String(clearedMsg.content)).not.toContain('No archive recovery tool is available')
+  })
+
+  it('installs a settled background pre-compaction cleanly at turn-end while keeping the final reply intact', async () => {
+    vi.stubEnv('AETHER_PRECOMPACT_ENABLED', '1')
+    vi.stubEnv('AETHER_PRECOMPACT_RATIO', '0.5')
+    const f = fixture()
+    f.ctx.modelCaps = { contextWindow: 20_000 }
+    f.ctx.tokenBudget = 20_000
+    ;(f.ctx.history as { retainsArchive?: boolean }).retainsArchive = true
+    f.history.push(
+      { id: 'u1', role: 'user', content: 'Step 1' },
+      { id: 'a1', role: 'assistant', content: 'Notes 1 ' + 'a'.repeat(400) },
+      { id: 'u2', role: 'user', content: 'Step 2' },
+      { id: 'a2', role: 'assistant', content: 'Notes 2 ' + 'b'.repeat(400) },
+      { id: 'u3', role: 'user', content: 'Step 3' },
+      { id: 'a3', role: 'assistant', content: 'Notes 3 ' + 'c'.repeat(400) },
+      { id: 'u4', role: 'user', content: 'Finish summary' },
+    )
+
+    f.ctx.history.previewCompression = vi.fn(async () => ({
+      source: f.history.slice(0, 4),
+      coverage: 'stable',
+      anchor: {
+        backend: 'jsonl' as const,
+        coverage: 'stable',
+        prefixDigest: 'sha256:prefix',
+        leafMessageId: 'a2',
+        leafSeq: 4,
+        retainedUuids: ['u3', 'a3', 'u4'],
+        olderCount: 4,
+        floorSeq: 1,
+      },
+    }))
+    let installedAtReplyCount = -1
+    f.ctx.history.installPrefixCompaction = vi.fn(async (_c, req) => {
+      installedAtReplyCount = f.history.filter(m => m.role === 'assistant' && m.content === 'Final turn-end answer.').length
+      expect(req.summary).toContain('Compact summary')
+      return { installed: true as const, preTokens: 12_000, postTokens: 2_000, suffixCount: 4 }
+    })
+    let releasePreCompact!: () => void
+    const preCompactGate = new Promise<void>(resolve => { releasePreCompact = resolve })
+    f.llm.complete = vi.fn(async () => {
+      await preCompactGate
+      return { content: 'Compact summary', promptTokens: 100, completionTokens: 20, finishReason: 'stop' as const }
+    })
+
+    let call = 0
+    f.llm.stream = vi.fn(async function* () {
+      call++
+      if (call === 1) {
+        // Trigger background pre-compaction (12_000 > 0.5 * 20_000 = 10_000, still < 0.92 * 20_000)
+        yield { done: true, promptTokens: 12_000, completionTokens: 20, toolCalls: [{ id: 'tc-1', name: 'read_file', args: JSON.stringify({ path: 'a.ts' }), index: 0 }] }
+      } else {
+        // Release pre-compaction during final response generation so it settles before turn-end (not mid-turn).
+        releasePreCompact()
+        await new Promise(resolve => setTimeout(resolve, 25))
+        yield { done: true, promptTokens: 12_500, completionTokens: 15, content: 'Final turn-end answer.' }
+      }
+    })
+    vi.mocked(f.ctx.tools.execute).mockResolvedValue({ success: true, output: 'ok' })
+
+    await f.run({ maxIterations: 4 })
+
+    expect(f.ctx.history.installPrefixCompaction).toHaveBeenCalledTimes(1)
+    expect(installedAtReplyCount).toBe(1)
+  })
 })

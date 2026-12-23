@@ -285,13 +285,15 @@ export interface ConversationHistory {
     input: { preview: CompressionPreview; summary: string },
   ): Promise<PrefixCompactionResult>
   /**
-   * Micro-compact：把最近 keepRecent 条消息之前的 tool 结果内容替换为占位符，
+   * Micro-compact：清理旧的 tool 结果内容并替换为占位符（保留最近 keepRecent 条消息，
+   * 或显式指定 keepRecentTools 时按 tool 消息条数保留；protectRecentTools 可保护最新
+   * 若干条 tool 结果不被 maxChars 立即清空）。
    * 不动对话结构、不调 LLM，通常在全量压缩前先跑一次（对齐 Claude Code 的清理策略）。
    * 返回清理条数与释放的 token 数；无可清理内容时返回 { cleared: 0, freedTokens: 0 }。
    */
   microCompactToolResults(
     ctx: Pick<AgentContext, 'tenantId' | 'sessionId'>,
-    opts?: { keepRecent?: number; maxChars?: number },
+    opts?: { keepRecent?: number; keepRecentTools?: number; protectRecentTools?: number; maxChars?: number },
   ): Promise<{ cleared: number; freedTokens: number }>
 }
 
@@ -496,6 +498,7 @@ export interface AgentContext {
   emitCommandOutputDelta?: (event: import('../command-jobs/types.js').CommandOutputDeltaEvent) => void
   emitMcpElicitation?: (event: import('../../tools/mcp/types.js').McpElicitationWireEvent) => void
   emitMcpEvent?: (event: import('../../tools/mcp/types.js').McpServerWireEvent) => void
+  emitGuardianReview?: (event: import('../stream-pipeline/stream-projection.js').GuardianReviewEvent) => void
   emitImageResult?: (result: import('../final-result.js').FinalResult) => void | Promise<void>
   emitRootActivity?: (run: import('../../storage/root-runs/index.js').RootRun) => void | Promise<void>
   rootSessionId?: string
@@ -580,6 +583,7 @@ export interface CreateAgentContextOptions {
   emitCommandOutputDelta?: (event: import('../command-jobs/types.js').CommandOutputDeltaEvent) => void
   emitMcpElicitation?: (event: import('../../tools/mcp/types.js').McpElicitationWireEvent) => void
   emitMcpEvent?: (event: import('../../tools/mcp/types.js').McpServerWireEvent) => void
+  emitGuardianReview?: (event: import('../stream-pipeline/stream-projection.js').GuardianReviewEvent) => void
   emitRootActivity?: (run: import('../../storage/root-runs/index.js').RootRun) => void | Promise<void>
   rootSessionId?: string
   parentSessionId?: string
