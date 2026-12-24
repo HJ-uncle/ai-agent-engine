@@ -13,12 +13,12 @@ import { getSubagentRunner } from '../../../core/subagent/runner.js'
 import { projectPendingSubagents } from '../../../core/subagent/projection.js'
 import { subagentRoutes } from './subagent.js'
 import { rootRunStore, type CompactionState } from '../../../storage/root-runs/index.js'
-import { withHistoryLock, invalidateSessionHistory, withSessionHistoryMutation, bindHistoryGeneration, withSessionHistoryCompression } from '../../../storage/conversation/serialization.js'
+import { withHistoryLock, invalidateSessionHistory, withSessionHistoryMutation, bindHistoryGeneration, withSessionHistoryCompression, isCompressionPreemptedError } from '../../../storage/conversation/serialization.js'
 import type { Message } from '../../../core/agent-context/types.js'
 import { commandJobs } from '../../../core/command-jobs/index.js'
 import { mediaJobs } from '../../../core/media-jobs/index.js'
 import { mcpSessionPool } from '../../../tools/mcp/session-pool.js'
-import { boundDisplayPageBytes, displayRunSelectors, publicDisplayPage, DISPLAY_PAGE_BYTE_BUDGET } from '../initial-display.js'
+import { boundDisplayPageBytes, displayRunSelectors, publicDisplayPage, DISPLAY_PAGE_BYTE_BUDGET, INITIAL_WINDOW_BYTES, INITIAL_WINDOW_TURNS } from '../initial-display.js'
 import { activeStreams } from '../../../core/stream-pipeline/stream-bus.js'
 import { publicSessionHistoryMessages } from '../history-projection.js'
 import { createAdapterFromResolved, resolveModelConfig, type ResolvedModelConfig } from '../../../core/llm-adapter/resolve-model.js'
@@ -102,8 +102,15 @@ export async function autoCompactSession(tenantId: string, sessionId: string, lo
       await notify({ phase: 'succeeded', startedAt, finishedAt: Date.now(), beforeTokens: result.preTokens, afterTokens: result.postTokens })
       return result
     } catch (error) {
-      commit.end(undefined, undefined, (error as { code?: string } | null)?.code === 'HISTORY_COMPRESSION_CONFLICT')
-      await notify({ phase: 'failed', startedAt, finishedAt: Date.now(), error: error instanceof Error ? error.message : String(error) })
+      const preempted = isCompressionPreemptedError(error)
+      const conflict = (error as { code?: string } | null)?.code === 'HISTORY_COMPRESSION_CONFLICT'
+      commit.end(undefined, undefined, conflict, preempted)
+      await notify({
+        phase: 'failed',
+        startedAt,
+        finishedAt: Date.now(),
+        error: preempted ? '已由新消息中断，原历史未改动' : error instanceof Error ? error.message : String(error),
+      })
       throw error
     }
   })()
@@ -111,7 +118,7 @@ export async function autoCompactSession(tenantId: string, sessionId: string, lo
   if (!stats) return
   logger.info({ originalTokens: stats.preTokens, compressedTokens: stats.postTokens }, 'Auto-compaction finished')
   return stats
-  })
+  }, { preemptible: true })
 }
 
 export async function conversationRoutes(fastify: FastifyInstance) {
@@ -279,12 +286,15 @@ export async function conversationRoutes(fastify: FastifyInstance) {
   })
 
   // Display history is independent of the compact model projection, including during a live run.
-  fastify.get<{ Querystring: { sessionId?: string; anchorMessageId?: string; limit?: string; groupRootFollowups?: string; groupSteers?: string; initialDisplay?: string; displayMode?: string; processPage?: string; includeTurns?: string; indexRevision?: string; indexMutationRevision?: string } }>('/conversation/display', async (request, reply) => {
+  fastify.get<{ Querystring: { sessionId?: string; anchorMessageId?: string; limit?: string; groupRootFollowups?: string; groupSteers?: string; initialDisplay?: string; displayMode?: string; processPage?: string; tailOnly?: string; includeTurns?: string; indexRevision?: string; indexMutationRevision?: string } }>('/conversation/display', async (request, reply) => {
     const { sessionId, anchorMessageId } = request.query
     const limit = request.query.limit === undefined ? 2 : Number(request.query.limit)
     if (!sessionId || !Number.isSafeInteger(limit) || limit < 1 || limit > 20 || anchorMessageId === '')
       return reply.code(400).send(fail(40001, 'sessionId 不能为空，limit 必须是 1 到 20 的整数'))
     const windowed = request.query.displayMode === 'window' && request.query.initialDisplay === '1'
+    const tailOnly = request.query.tailOnly === '1'
+    if (tailOnly && (!windowed || anchorMessageId || limit > INITIAL_WINDOW_TURNS || request.query.processPage !== undefined))
+      return reply.code(400).send(fail(40001, '后台预读仅支持最近的首屏窗口'))
     const processPage = request.query.processPage === undefined ? undefined : Number(request.query.processPage)
     if (processPage !== undefined && (!windowed || !anchorMessageId || limit !== 1 || !Number.isSafeInteger(processPage) || processPage < 0 || request.query.processPage === ''))
       return reply.code(400).send(fail(40001, '过程分页需要指定单轮和有效页码'))
@@ -302,13 +312,27 @@ export async function conversationRoutes(fastify: FastifyInstance) {
       const lightweight = request.query.initialDisplay === '1' &&
         (!bus || (bus.finished && bus.matchesCompletedRun(await rootRunStore.latest(tenantId, sessionId)))) &&
         !(await rootRunStore.hasUnfinished(tenantId, sessionId)) && activeStreams.get(key) === bus
+      // Optional background work must not fall back to a live, unbounded tool transcript.
+      if (tailOnly && !lightweight) return reply.code(409).send(fail(40901, '会话仍在更新，跳过后台预读'))
       const display = await history.getDisplayHistory({ tenantId, sessionId }, { anchorMessageId, limit, deferBodies: lightweight, deferReasoning: lightweight && processPage === undefined,
         ...(lightweight && windowed ? { processPage: processPage ?? 'summary' as const } : {}),
         ...(request.query.groupRootFollowups === 'true' || request.query.groupRootFollowups === '1' ? { groupRootFollowups: true,
           ...(request.query.groupSteers === 'true' || request.query.groupSteers === '1' ? { groupSteers: true } : {}) } : {}) })
-      const publicPage = await publicDisplayPage(tenantId, sessionId, display, lightweight)
-      const page = lightweight ? boundDisplayPageBytes(publicPage, DISPLAY_PAGE_BYTE_BUDGET, anchorMessageId) : publicPage
+      // Tail readers never navigate. Bound the index before building the
+      // message-owner map and selecting runs, not only at serialization time.
+      const visible = tailOnly ? { ...display, turns: display.turns.slice(-limit) } : display
+      const publicPage = await publicDisplayPage(tenantId, sessionId, visible, lightweight)
+      const page = lightweight ? boundDisplayPageBytes(publicPage, tailOnly ? INITIAL_WINDOW_BYTES : DISPLAY_PAGE_BYTE_BUDGET, anchorMessageId) : publicPage
       const rootRuns = await rootRunStore.listForDisplay(tenantId, sessionId, displayRunSelectors(page))
+      if (tailOnly) {
+        if (activeStreams.get(key) !== bus) return reply.code(409).send(fail(40901, '会话已更新，跳过后台预读'))
+        // This page is never a navigation index. Unlike a user-initiated open, a
+        // speculative read can skip even one oversized indivisible final turn.
+        const tail = success({ ...page, tailOnly: true, rootRuns })
+        if (Buffer.byteLength(JSON.stringify(tail)) > INITIAL_WINDOW_BYTES)
+          return reply.code(413).send(fail(41301, '最近的回答过大，跳过后台预读'))
+        return reply.send(tail)
+      }
       const includeTurns = request.query.includeTurns !== '0' || request.query.indexRevision !== display.revision
         || request.query.indexMutationRevision !== display.mutationRevision
       // The navigation index is identical for every page while the revision is

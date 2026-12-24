@@ -51,12 +51,33 @@ export interface ResponsesReasoningItem {
   encrypted_content?: string
 }
 
+export type AnthropicThinkingReplayBlock =
+  | { type: 'thinking'; thinking: string; signature: string }
+  | { type: 'redacted_thinking'; data: string }
+
 /** Provider-scoped opaque reasoning replay items; intentionally absent from public history/UI. */
-export interface ProviderReasoningReplay {
-  protocol: 'openai-responses'
-  /** Normalized route key (`baseUrl|model`); only replayed to the originating route and model. */
-  route: string
-  items: ResponsesReasoningItem[]
+export type ProviderReasoningReplay =
+  | {
+      protocol: 'openai-responses'
+      /** Normalized route key (`baseUrl|model`); only replayed to the originating route and model. */
+      route: string
+      items: ResponsesReasoningItem[]
+    }
+  | {
+      protocol: 'anthropic'
+      /** Normalized route key (`baseUrl|model`); only replayed to the originating route and model. */
+      route: string
+      /** Chained SHA-256 digest of the stable request prefix at generation time. */
+      prefixDigest: string
+      blocks: AnthropicThinkingReplayBlock[]
+    }
+
+export function hasProviderReasoningReplay(message: Pick<Message, 'providerReasoning'> | undefined): boolean {
+  const replay = message?.providerReasoning
+  if (!replay) return false
+  if (replay.protocol === 'openai-responses') return Array.isArray(replay.items) && replay.items.length > 0
+  if (replay.protocol === 'anthropic') return Array.isArray(replay.blocks) && replay.blocks.length > 0
+  return false
 }
 
 export interface Message {

@@ -6,6 +6,7 @@ import { workspaceManager } from '../../../workspace/index.js'
 import { withFileLocks } from '../../../shared/file-version.js'
 import { clearSecurityMode, setSecurityMode } from '../../../security/policy-engine.js'
 import { assertMcpManagementAccess, McpManagementService, type McpManagementContext } from '../../../storage/mcp/management-service.js'
+import { createServer, exportConfigDocument, getServer, importConfigDocument, listServers, updateServer } from '../../../storage/mcp/mcp-config.js'
 import { createMcpManagementTools } from '../management-tools.js'
 import { HTTPMCPClient } from '../client.js'
 
@@ -313,5 +314,90 @@ describe('MCP management discovery', () => {
     await running; controller.abort(new DOMException('Stopped', 'AbortError'))
     expect(await pending).toMatchObject({ success: false, status: 'cancelled' })
     expect(disconnect).toHaveBeenCalledTimes(2)
+  })
+})
+
+describe('MCP toolLoading configuration & management CRUD compatibility', () => {
+  it('stays backward-compatible with legacy mcp.json lacking toolLoading and validates new values', () => {
+    // Legacy mcp.json without toolLoading field
+    seed({
+      legacy: { name: 'Legacy', transportType: 'http', url: 'https://example.invalid/mcp', enabled: true },
+      malformed: { name: 'Malformed', transportType: 'http', url: 'https://example.invalid/bad', enabled: true, toolLoading: 'unknown-mode' },
+    })
+    const listed = listServers(project, 'project')
+    const legacy = listed.find(s => s.id === 'legacy')!
+    expect(legacy.toolLoading).toBeUndefined()
+    expect(Object.hasOwn(legacy, 'toolLoading')).toBe(false)
+    const malformed = listed.find(s => s.id === 'malformed')!
+    expect(malformed.toolLoading).toBeUndefined()
+
+    // Create / update / import / export with valid toolLoading
+    const created = createServer({
+      id: 'eager-one', name: 'Eager One', description: '', enabled: true, isBuiltIn: false,
+      transportType: 'http', url: 'https://example.invalid/eager', toolLoading: 'eager',
+    }, project)
+    expect(created.toolLoading).toBe('eager')
+    expect(getServer('eager-one', project, 'project')?.toolLoading).toBe('eager')
+
+    const updated = updateServer('eager-one', { toolLoading: 'on-demand' }, project, 'project')
+    expect(updated?.toolLoading).toBe('on-demand')
+
+    const imported = importConfigDocument({
+      mcpServers: {
+        imported_eager: { type: 'http', url: 'https://example.invalid/imp', toolLoading: 'eager' },
+        imported_legacy: { type: 'http', url: 'https://example.invalid/imp-legacy' },
+      },
+    }, 'project', project)
+    expect(imported.find(s => s.id === 'imported_eager')?.toolLoading).toBe('eager')
+    expect(imported.find(s => s.id === 'imported_legacy')?.toolLoading).toBeUndefined()
+
+    const exported = exportConfigDocument(project, 'project')
+    expect((exported.mcpServers.imported_eager as Record<string, unknown>).toolLoading).toBe('eager')
+    expect((exported.mcpServers.imported_legacy as Record<string, unknown>).toolLoading).toBeUndefined()
+
+    // Invalid values rejected on import and CRUD writes
+    expect(() => importConfigDocument({
+      mcpServers: { bad: { type: 'http', url: 'https://example.invalid/bad', toolLoading: 'auto' } },
+    }, 'project', project)).toThrow(/toolLoading/)
+    expect(() => createServer({
+      id: 'bad-create', name: 'Bad', description: '', enabled: true, isBuiltIn: false,
+      transportType: 'http', url: 'https://example.invalid/bad', toolLoading: 'auto' as never,
+    }, project)).toThrow(/toolLoading/)
+  })
+
+  it('exposes toolLoading in management tool schemas and persists it through create and update', async () => {
+    setSecurityMode(context.tenantId, context.sessionId, 'full-access')
+    const tools = createMcpManagementTools(service)
+    const createTool = tools.find(t => t.name === 'mcp_server_create')!
+    const updateTool = tools.find(t => t.name === 'mcp_server_update')!
+    const getTool = tools.find(t => t.name === 'mcp_server_get')!
+    const listTool = tools.find(t => t.name === 'mcp_server_list')!
+
+    expect(createTool.parameters.properties?.toolLoading).toMatchObject({ type: 'string', enum: ['on-demand', 'eager'] })
+    expect(updateTool.parameters.properties?.changes?.properties?.toolLoading).toMatchObject({ type: 'string', enum: ['on-demand', 'eager'] })
+
+    const execCtx = ctx()
+    const createdRes = await createTool.execute({ ...createArgs(), toolLoading: 'eager' }, execCtx)
+    expect(createdRes.success, createdRes.output).toBe(true)
+    expect(JSON.parse(createdRes.output).server.toolLoading).toBe('eager')
+    expect(JSON.parse(fs.readFileSync(config, 'utf8')).mcpServers.example.toolLoading).toBe('eager')
+
+    const gotRes = await getTool.execute({ id: 'example', scope: 'project' }, execCtx)
+    expect(gotRes.success).toBe(true)
+    expect(JSON.parse(gotRes.output).toolLoading).toBe('eager')
+
+    const listRes = await listTool.execute({ scope: 'project' }, execCtx)
+    expect(listRes.success).toBe(true)
+    expect(JSON.parse(listRes.output).servers[0].toolLoading).toBe('eager')
+
+    // Update ONLY toolLoading while preserving other fields
+    const updatedRes = await updateTool.execute({ ...selected(), changes: { toolLoading: 'on-demand' } }, execCtx)
+    expect(updatedRes.success, updatedRes.output).toBe(true)
+    expect(JSON.parse(updatedRes.output).server.toolLoading).toBe('on-demand')
+    expect(JSON.parse(fs.readFileSync(config, 'utf8')).mcpServers.example.toolLoading).toBe('on-demand')
+
+    // Invalid toolLoading rejected
+    const badRes = await updateTool.execute({ ...selected(), changes: { toolLoading: 'invalid' } }, execCtx)
+    expect(badRes.success).toBe(false)
   })
 })

@@ -4,7 +4,8 @@ import { createSubagentToolRegistry } from '../subagent/subagent-tool.js'
 import { skillsRegistry } from '../../skills/index.js'
 import { ToolRegistry } from '../../core/tool-registry/registry.js'
 import { compactBuiltinToolDefinition } from '../model-tool-definitions.js'
-import { CORE_MODEL_TOOLS, loadToolsTool } from '../model-tool-loading.js'
+import { CORE_MODEL_TOOLS, expandModelToolSelectors, loadToolsTool } from '../model-tool-loading.js'
+import { HTTPMCPClient } from '../mcp/client.js'
 import type { AgentContext, IToolRegistry, Message, Tool } from '../../core/agent-context/types.js'
 import { trustBuiltinTool } from '../../security/tool-policy.js'
 
@@ -233,5 +234,134 @@ describe('scoped on-demand builtin definitions', () => {
     expect(loader.description).toContain('Media: generate_image, generate_video, generate_audio, transcribe_audio, generate_music')
     expect(loader.description).not.toContain('Other:')
     expect(requestTools.map(tool => tool.name)).toContain('generate_music')
+  })
+
+  it('produces byte-identical deterministic catalogue output across different MCP connection orders and truncates >12 tools per server', () => {
+    const makeMcpTool = (serverId: string, toolSuffix: string): Tool => ({
+      name: `mcp_${serverId}_${toolSuffix}`,
+      source: `mcp:${serverId}`,
+      description: `${serverId} ${toolSuffix}`,
+      parameters: { type: 'object' },
+      execute: vi.fn(),
+    })
+
+    const buildRegistry = (order: Array<[string, string[]]>) => {
+      const registry = new ToolRegistry()
+      registry.register(trustBuiltinTool(loadToolsTool, 'readonly'), compactBuiltinToolDefinition(loadToolsTool))
+      const builtin: Tool = { name: 'office_inspect', source: 'builtin', description: 'Inspect', parameters: { type: 'object' }, execute: vi.fn() }
+      registry.register(builtin, compactBuiltinToolDefinition(builtin))
+      const custom: Tool = { name: 'custom_ext_tool', source: 'plugin', description: 'Custom', parameters: { type: 'object' }, execute: vi.fn() }
+      registry.register(custom, compactBuiltinToolDefinition(custom))
+      for (const [serverId, suffixes] of order) {
+        for (const suffix of suffixes) {
+          const tool = makeMcpTool(serverId, suffix)
+          if (serverId === 'eager_srv') registry.register(tool)
+          else registry.register(tool, { description: tool.description, parameters: tool.parameters })
+        }
+      }
+      return registry
+    }
+
+    const manySuffixes = Array.from({ length: 15 }, (_, i) => `t${String(i).padStart(2, '0')}`)
+    const regA = buildRegistry([
+      ['zeta', ['b', 'a']],
+      ['alpha', manySuffixes],
+      ['eager_srv', ['two', 'one']],
+    ])
+    const regB = buildRegistry([
+      ['eager_srv', ['one', 'two']],
+      ['alpha', [...manySuffixes].reverse()],
+      ['zeta', ['a', 'b']],
+    ])
+
+    const descA = regA.listForRequest().find(tool => tool.name === 'load_tools')!.description
+    const descB = regB.listForRequest().find(tool => tool.name === 'load_tools')!.description
+    expect(descA).toBe(descB)
+    expect(descA).toContain('Office: office_inspect')
+    expect(descA).toContain('MCP [alpha] (load all: "mcp:alpha"): mcp_alpha_t00, mcp_alpha_t01, mcp_alpha_t02, mcp_alpha_t03, mcp_alpha_t04, mcp_alpha_t05, mcp_alpha_t06, mcp_alpha_t07, mcp_alpha_t08, mcp_alpha_t09, mcp_alpha_t10, mcp_alpha_t11, ... (+3 more)')
+    expect(descA).toContain('MCP [eager_srv]: mcp_eager_srv_one, mcp_eager_srv_two')
+    expect(descA).not.toContain('load all: "mcp:eager_srv"')
+    expect(descA).toContain('MCP [zeta] (load all: "mcp:zeta"): mcp_zeta_a, mcp_zeta_b')
+    expect(descA).toContain('Other: custom_ext_tool')
+    expect(descA.indexOf('Office:')).toBeLessThan(descA.indexOf('MCP [alpha]'))
+    expect(descA.indexOf('MCP [alpha]')).toBeLessThan(descA.indexOf('MCP [eager_srv]'))
+    expect(descA.indexOf('MCP [eager_srv]')).toBeLessThan(descA.indexOf('MCP [zeta]'))
+    expect(descA.indexOf('MCP [zeta]')).toBeLessThan(descA.indexOf('Other:'))
+  })
+
+  it('supports batch loading via mcp:<serverId> and stateless history recovery via restoreSelection', async () => {
+    const buildRegistry = () => {
+      const registry = new ToolRegistry()
+      registry.register(trustBuiltinTool(loadToolsTool, 'readonly'), compactBuiltinToolDefinition(loadToolsTool))
+      const office: Tool = { name: 'office_inspect', source: 'builtin', description: 'Inspect', parameters: { type: 'object' }, execute: vi.fn() }
+      registry.register(office, compactBuiltinToolDefinition(office))
+      const clientA = new HTTPMCPClient({ id: 'alpha', name: 'Alpha', transportType: 'http', url: 'http://fixture.invalid' })
+      const clientB = new HTTPMCPClient({ id: 'beta', name: 'Beta', transportType: 'http', url: 'http://fixture.invalid' })
+      for (const tool of clientA.createToolAdapters([
+        { name: 'z_list', description: 'List', inputSchema: { type: 'object' } },
+        { name: 'a_read', description: 'Read', inputSchema: { type: 'object' } },
+      ])) {
+        expect(tool.source).toBe('mcp:alpha')
+        registry.register(tool, { description: tool.description, parameters: tool.parameters })
+      }
+      for (const tool of clientB.createToolAdapters([
+        { name: 'secret', description: 'Secret', inputSchema: { type: 'object' } },
+      ])) {
+        expect(tool.source).toBe('mcp:beta')
+        registry.register(tool, { description: tool.description, parameters: tool.parameters })
+      }
+      return registry
+    }
+
+    const registry = buildRegistry()
+    expect(names(registry)).toEqual(['load_tools'])
+
+    // Reject unknown server selector atomically without loading other names
+    const failed = await registry.execute('load_tools', { names: ['mcp:missing', 'office_inspect'] }, context(registry))
+    expect(failed.success).toBe(false)
+    expect(failed.output).toContain('mcp:missing')
+    expect(names(registry)).toEqual(['load_tools'])
+
+    // Batch load mcp:alpha + deduplicate overlapping exact name
+    const loaded = await registry.execute('load_tools', { names: ['mcp:alpha', 'mcp_alpha_a_read'] }, context(registry))
+    expect(loaded.success).toBe(true)
+    const receipt = JSON.parse(loaded.output) as { loaded: string[] }
+    expect(receipt.loaded).toEqual(['mcp_alpha_a_read', 'mcp_alpha_z_list'])
+    expect(names(registry)).toEqual(['load_tools', 'mcp_alpha_a_read', 'mcp_alpha_z_list'])
+
+    // Stateless cross-turn / post-compaction recovery on a fresh registry
+    const freshRegistry = buildRegistry()
+    const history: Message[] = [
+      { role: 'assistant', content: '', toolCall: { id: 'load-mcp', name: 'load_tools', args: { names: ['mcp:alpha'] } } },
+      {
+        role: 'tool',
+        toolCallId: 'load-mcp',
+        toolName: 'load_tools',
+        content: JSON.stringify({ loaded: ['mcp_alpha_a_read', 'mcp_alpha_z_list', 'mcp_beta_secret', 'office_inspect'] }),
+        metadata: { success: true, status: 'succeeded' },
+      },
+    ]
+    const restoredNames = freshRegistry.listForRequest(history).map(tool => tool.name)
+    expect(restoredNames).toContain('mcp_alpha_a_read')
+    expect(restoredNames).toContain('mcp_alpha_z_list')
+    // Forged entries outside the requested mcp:alpha server must NOT be restored
+    expect(restoredNames).not.toContain('mcp_beta_secret')
+    expect(restoredNames).not.toContain('office_inspect')
+
+    // Large server expansion up to 256 allowed, > 256 rejected clearly
+    const defs200 = Array.from({ length: 200 }, (_, i) => ({
+      name: `mcp_big_t${String(i).padStart(3, '0')}`,
+      description: 'big',
+      parameters: { type: 'object' as const },
+      source: 'mcp:big',
+    }))
+    expect(expandModelToolSelectors(defs200, ['mcp:big'])).toHaveLength(200)
+    const defs260 = Array.from({ length: 260 }, (_, i) => ({
+      name: `mcp_huge_t${String(i).padStart(3, '0')}`,
+      description: 'huge',
+      parameters: { type: 'object' as const },
+      source: 'mcp:huge',
+    }))
+    expect(() => expandModelToolSelectors(defs260, ['mcp:huge'])).toThrow(/exceeds limit/)
   })
 })

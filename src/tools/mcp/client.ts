@@ -1247,10 +1247,11 @@ export class HTTPMCPClient implements MCPClient {
     executor?: (def: MCPToolDefinition, rawArgs: Record<string, unknown>, ctx: AgentContext) => Promise<ToolResult>,
   ): Array<Tool & { source: string }> {
     const client = this
-    const serverKey = (this.config.id ?? this.config.name).replace(/[^a-zA-Z0-9_-]/g, '_')
+    const serverId = this.config.id ?? this.config.name
+    const serverKey = serverId.replace(/[^a-zA-Z0-9_-]/g, '_')
     return definitions.map((def): Tool & { source: string } => ({
       name: `mcp_${serverKey}_${def.name.replace(/[^a-zA-Z0-9_-]/g, '_')}`,
-      source: 'mcp',
+      source: `mcp:${serverId}`,
       ...(def.outputSchema ? { outputSchema: def.outputSchema } : {}),
       preflight: async (_args, ctx) => extensionPolicy(ctx),
       description: `[MCP:${this.config.name}] ${def.description}`,

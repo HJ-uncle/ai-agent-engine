@@ -4,7 +4,7 @@ import type { ConfirmedImageInput, ImageBatchProgress, ImageFramePlan, ImageFram
 
 import type { Client } from '@libsql/client'
 import { getDb, getDbEpoch } from '../sqlite/db.js'
-import { withHistoryLock, isSessionHistoryMutating, isSessionHistoryCompressing, waitForSessionHistoryCompression } from '../conversation/serialization.js'
+import { withHistoryLock, isSessionHistoryMutating, isSessionHistoryCompressing, preemptSessionPostTurnCompression, waitForSessionHistoryCompression } from '../conversation/serialization.js'
 import type { CompactionState } from '../../core/subagent/types.js'
 import type { PendingAction, DeferredToolCall, Message } from '../../core/agent-context/types.js'
 import { createConversationHistory } from '../conversation/factory.js'
@@ -387,6 +387,7 @@ export class RootRunStore {
   async create(tenantId: string, sessionId: string, modelId: string, workspacePaths: string[], request: Record<string, unknown>, automation?: AutomationAdmission, signal?: AbortSignal, onPrepared?: (runId: string, attemptId: string) => void, actor?: ControllerSubject): Promise<RootRun> {
     const serverInput = prepareServerAdmissionInput(request)
     while (true) {
+    preemptSessionPostTurnCompression(tenantId, sessionId)
     await waitForSessionHistoryCompression(tenantId, sessionId, signal)
     const admitted = await withHistoryLock(tenantId, async () => {
       signal?.throwIfAborted()
@@ -481,6 +482,7 @@ export class RootRunStore {
     const known = await this.findContinuation(tenantId, input.sessionId, input, actor)
     if (known) return { ...known, duplicate: true }
     while (true) {
+      preemptSessionPostTurnCompression(tenantId, input.sessionId)
       await waitForSessionHistoryCompression(tenantId, input.sessionId, signal)
       const accepted = await withHistoryLock(tenantId, async () => {
         signal?.throwIfAborted()
@@ -520,6 +522,7 @@ export class RootRunStore {
     const known = await this.findUserAdmission(tenantId, admission.sessionId, admission)
     if (known) return { run: this.public(known.run), receipt: known.receipt, duplicate: true }
     while (true) {
+      preemptSessionPostTurnCompression(tenantId, admission.sessionId)
       await waitForSessionHistoryCompression(tenantId, admission.sessionId, signal)
       const accepted = await withHistoryLock(tenantId, async () => {
         signal?.throwIfAborted()

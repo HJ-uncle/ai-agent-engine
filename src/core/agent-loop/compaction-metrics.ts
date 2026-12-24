@@ -75,10 +75,10 @@ export class CompactionMetrics {
     let settled = false
     return {
       receipt,
-      end: (stats?: { preTokens: number; postTokens: number }, candidateId?: string, conflict = false) => {
+      end: (stats?: { preTokens: number; postTokens: number }, candidateId?: string, conflict = false, preempted = false) => {
         if (settled) return
         settled = true
-        const outcome = !stats ? (conflict ? 'conflict' : 'failed') : receipt.covered === undefined ? 'unconfirmed'
+        const outcome = !stats ? (preempted ? 'preempted' : conflict ? 'conflict' : 'failed') : receipt.covered === undefined ? 'unconfirmed'
           : receipt.covered === 0 ? 'noop' : 'committed'
         this.event('commit', { ...details, source, outcome, candidateId, covered: receipt.covered,
           beforeTokens: stats?.preTokens, afterTokens: stats?.postTokens, elapsedMs: performance.now() - start })

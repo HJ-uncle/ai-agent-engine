@@ -1,4 +1,5 @@
 import { applyThinkingPreference, isThinkingDisabled } from './thinking.js'
+import { bindAnthropicThinkingBlocks, normalizeAnthropicRouteKey, type AnthropicWireMessage } from './anthropic-prefix-binding.js'
 import { requestContextMessages } from './request-context.js'
 import { observeRequest, observeStreamRequest, anthropicUsage, anthropicUsageSnapshot, anthropicUsageFromSnapshot, parseOutputTokenLimitError, prepareRequestContext,
   type AnthropicUsageSnapshot } from './request-attempt.js'
@@ -8,7 +9,7 @@ import type { Fetch } from '@anthropic-ai/sdk/core'
 import { preserveAnthropicStreamErrors } from './anthropic-stream-error.js'
 import { isAbortError } from '../utils/abort.js'
 import type { LLMAdapter, LLMResponse, LLMAdapterOptions, LLMStreamChunk, LLMStreamDiagnostics } from './types.js'
-import type { Message, Tool } from '../agent-context/index.js'
+import type { AnthropicThinkingReplayBlock, Message, ProviderReasoningReplay, Tool } from '../agent-context/index.js'
 import { estimateTokens } from '../utils/tokens.js'
 import { modelMessageContent } from '../utils/model-context.js'
 import { imageDimensionsDescription, imageToolPayload, imageVersionDescription } from '../utils/multimodal-context.js'
@@ -335,7 +336,64 @@ const EPHEMERAL_CACHE_CONTROL = { type: 'ephemeral' as const }
 const REQUEST_CONTEXT_PREFIX = '[Current runtime context]\n'
 
 function anthropicRouteKey(baseURL: string | undefined, model: string): string {
-  return `${(baseURL ?? '').replace(/\/+$/, '')}|${model}`
+  return normalizeAnthropicRouteKey(baseURL, model)
+}
+
+function isThinkingEnabledConfig(thinkingConfig?: Record<string, unknown> | null): boolean {
+  const thinking = thinkingConfig?.thinking as { type?: unknown } | undefined
+  return thinking?.type === 'enabled'
+}
+
+/**
+ * Anthropic requires `max_tokens > thinking.budget_tokens` and `budget_tokens >= 1024`
+ * whenever native extended thinking (`thinking: { type: 'enabled' }`) is active.
+ */
+export function reconcileAnthropicThinkingBudget(
+  params: Record<string, unknown>,
+  fallbackTemperature?: number,
+): void {
+  const thinking = params['thinking'] as { type?: unknown; budget_tokens?: unknown } | undefined
+  if (!thinking || thinking.type !== 'enabled' || typeof thinking.budget_tokens !== 'number') return
+  const maxTokens = typeof params['max_tokens'] === 'number' && Number.isFinite(params['max_tokens'])
+    ? Math.floor(params['max_tokens'])
+    : undefined
+  if (maxTokens === undefined) return
+  if (maxTokens <= 1024) {
+    delete params['thinking']
+    if (fallbackTemperature !== undefined) {
+      params['temperature'] = fallbackTemperature
+    }
+    return
+  }
+  if (thinking.budget_tokens >= maxTokens) {
+    const reserve = maxTokens >= 2048
+      ? Math.min(1024, Math.floor(maxTokens / 4))
+      : Math.min(256, maxTokens - 1024)
+    const clampedBudget = Math.max(1024, maxTokens - reserve)
+    params['thinking'] = { ...thinking, budget_tokens: clampedBudget }
+  }
+}
+
+function buildAnthropicPrefixEntries(
+  messages: Message[],
+  requestContext: string | undefined,
+  supportsVision: boolean,
+): Array<{ source: Message; wire: AnthropicWireMessage }> {
+  const validToolUseIds = new Set<string>()
+  const validToolResultIds = new Set<string>()
+  for (const msg of messages) {
+    if (msg.role === 'tool' && msg.toolCallId) {
+      validToolResultIds.add(msg.toolCallId)
+    }
+  }
+  const entries: Array<{ source: Message; wire: AnthropicWireMessage }> = []
+  for (const m of requestContextMessages(messages, requestContext)) {
+    const wire = messageToAnthropic(m, validToolUseIds, validToolResultIds, supportsVision)
+    if (wire !== null) {
+      entries.push({ source: m, wire: wire as unknown as AnthropicWireMessage })
+    }
+  }
+  return entries
 }
 
 function isCacheControlUnsupportedRoute(baseURL: string | undefined, model: string): boolean {
@@ -487,25 +545,20 @@ export class AnthropicAdapter implements LLMAdapter {
   async complete(messages: Message[], options?: LLMAdapterOptions): Promise<LLMResponse> {
     const requestedModel = options?.model ?? this.model
     options = normalizeAnthropicThinking(options, requestedModel)
-    // Two-pass orphan filtering:
-    // Pass 1 — collect all valid tool_use ids from assistant messages
-    // and collect all valid tool_result ids from tool messages
-    const validToolUseIds = new Set<string>()
-    const validToolResultIds = new Set<string>()
-    for (const msg of messages) {
-      if (msg.role === 'assistant' && msg.toolCall?.id && msg.toolCall?.name) {
-        // We defer adding to validToolUseIds to messageToAnthropic
-      }
-      if (msg.role === 'tool' && msg.toolCallId) {
-        validToolResultIds.add(msg.toolCallId)
-      }
-    }
-
-    const anthropicMessages = mergeAdjacentRoles(
-      requestContextMessages(messages, options?.requestContext)
-        .map((m) => messageToAnthropic(m, validToolUseIds, validToolResultIds, this.supportsVision))
-        .filter((m): m is AnthropicMessageParam => m !== null),
+    const model = options?.model ?? this.model
+    const baseUrl = (this.client as { baseURL?: string }).baseURL
+    const route = anthropicRouteKey(baseUrl, model)
+    const toolsParam = options?.tools && options.tools.length > 0
+      ? options.tools.map(toolToAnthropic)
+      : undefined
+    const thinkingRequested = isThinkingEnabledConfig(options?.thinkingConfig)
+    const entries = buildAnthropicPrefixEntries(messages, options?.requestContext, this.supportsVision)
+    const bound = bindAnthropicThinkingBlocks(
+      entries,
+      { route, system: options?.systemPrompt, tools: toolsParam },
+      { thinkingEnabled: thinkingRequested },
     )
+    const anthropicMessages = bound.messages as unknown as AnthropicMessageParam[]
 
     // Debug: log what we're sending to Anthropic
     if (process.env.DEBUG_ANTHROPIC === '1') {
@@ -521,7 +574,6 @@ export class AnthropicAdapter implements LLMAdapter {
         // the agent loop; this is only the provider protocol ceiling.
         ? MAX_ANTHROPIC_OUTPUT_TOKENS
         : 4096)
-    const model = options?.model ?? this.model
     const explicitBounded = options?.unboundedOutput === false && options?.maxTokens !== undefined
     const maxTokens = normalizeOutputTokenLimit(requestedMaxTokens, MAX_ANTHROPIC_OUTPUT_TOKENS, explicitBounded ? undefined : model)
     const params: Record<string, unknown> = {
@@ -533,6 +585,9 @@ export class AnthropicAdapter implements LLMAdapter {
 
     if (options?.thinkingConfig) {
       Object.assign(params, options.thinkingConfig)
+      if (bound.strippedActiveToolTurnThinking && thinkingRequested) {
+        delete params['thinking']
+      }
     }
     if (options?.temperature !== undefined) {
       // Native extended thinking requires temperature=1; compatible gateways
@@ -541,11 +596,11 @@ export class AnthropicAdapter implements LLMAdapter {
       params['temperature'] = thinking?.type === 'enabled' ? 1 : options.temperature
     }
 
-    if (options?.tools && options.tools.length > 0) {
-      params['tools'] = options.tools.map(toolToAnthropic)
+    if (toolsParam) {
+      params['tools'] = toolsParam
     }
     applyChatExtraParams(params, options?.extraParams)
-    const baseUrl = (this.client as { baseURL?: string }).baseURL
+    reconcileAnthropicThinkingBudget(params, options?.temperature)
     const cached = !isCacheControlUnsupportedRoute(baseUrl, model)
       ? applyAnthropicCacheControl(params)
       : { params, applied: false }
@@ -572,7 +627,10 @@ export class AnthropicAdapter implements LLMAdapter {
       stop_reason: string | null
     }>
     const baseRequestContext = prepareRequestContext(options, initialParams, Number(initialParams.max_tokens))
-    if (options?.contextWindow && Number.isFinite(options.contextWindow)) initialParams.max_tokens = baseRequestContext.maxTokens
+    if (options?.contextWindow && Number.isFinite(options.contextWindow)) {
+      initialParams.max_tokens = baseRequestContext.maxTokens
+      reconcileAnthropicThinkingBudget(initialParams, options?.temperature)
+    }
     const requestSignal = createRequestSignal(options?.signal)
     let response: Awaited<ReturnType<CreateFn>> | undefined
     try {
@@ -612,6 +670,7 @@ export class AnthropicAdapter implements LLMAdapter {
             currentParams = { ...params, max_tokens: currentParams.max_tokens }
             currentRequestContext = prepareRequestContext(options, currentParams, Number(currentParams.max_tokens))
             if (options?.contextWindow && Number.isFinite(options.contextWindow)) currentParams.max_tokens = currentRequestContext.maxTokens
+            reconcileAnthropicThinkingBudget(currentParams, options?.temperature)
             continue
           }
           if (!clampedOutputTokens) {
@@ -619,6 +678,7 @@ export class AnthropicAdapter implements LLMAdapter {
             if (limit !== undefined) {
               clampedOutputTokens = true
               currentParams = { ...currentParams, max_tokens: limit }
+              reconcileAnthropicThinkingBudget(currentParams, options?.temperature)
               currentRequestContext = { ...currentRequestContext, maxTokens: limit }
               continue
             }
@@ -632,6 +692,7 @@ export class AnthropicAdapter implements LLMAdapter {
     let content = ''
     let reasoningContent = ''
     const toolCalls: LLMResponse['toolCalls'] = []
+    const replayBlocks: AnthropicThinkingReplayBlock[] = []
 
     for (const block of response.content) {
       if (block.type === 'text' && typeof block.text === 'string') {
@@ -649,6 +710,18 @@ export class AnthropicAdapter implements LLMAdapter {
         || block.type === 'reasoning_content'
         || (options?.responseThinkingField && block.type === options.responseThinkingField)
       ) {
+        if (block.type === 'thinking' && typeof block.signature === 'string' && block.signature.length > 0) {
+          replayBlocks.push({
+            type: 'thinking',
+            thinking: typeof block.thinking === 'string' ? block.thinking : '',
+            signature: block.signature,
+          })
+        } else if (block.type === 'redacted_thinking' && typeof block.data === 'string' && block.data.length > 0) {
+          replayBlocks.push({
+            type: 'redacted_thinking',
+            data: block.data,
+          })
+        }
         // Different Anthropic-compatible gateways use different names for the
         // hidden block. Keep it diagnostic-only; utility callers must never
         // expose reasoning as the generated visible text.
@@ -665,10 +738,14 @@ export class AnthropicAdapter implements LLMAdapter {
     }
 
     const usage = anthropicUsage(response.usage)
+    const providerReasoning: ProviderReasoningReplay | undefined = replayBlocks.length > 0
+      ? { protocol: 'anthropic', route, prefixDigest: bound.finalPrefixDigest, blocks: replayBlocks }
+      : undefined
 
     return {
       content,
       reasoningContent: reasoningContent || undefined,
+      ...(providerReasoning ? { providerReasoning } : {}),
       toolCalls: toolCalls.length > 0 ? toolCalls : undefined,
       promptTokens: usage?.promptTokens ?? 0,
       completionTokens: usage?.completionTokens ?? response.usage.output_tokens,
@@ -683,28 +760,25 @@ export class AnthropicAdapter implements LLMAdapter {
   async *stream(messages: Message[], options?: LLMAdapterOptions): AsyncIterable<LLMStreamChunk> {
     const requestedModel = options?.model ?? this.model
     options = normalizeAnthropicThinking(options, requestedModel)
-    // Two-pass orphan filtering (same as complete())
-    const validToolUseIds = new Set<string>()
-    const validToolResultIds = new Set<string>()
-    for (const msg of messages) {
-      if (msg.role === 'assistant' && msg.toolCall?.id && msg.toolCall?.name) {
-        // We defer adding to validToolUseIds to messageToAnthropic
-      }
-      if (msg.role === 'tool' && msg.toolCallId) {
-        validToolResultIds.add(msg.toolCallId)
-      }
-    }
-    const anthropicMessages = mergeAdjacentRoles(
-      requestContextMessages(messages, options?.requestContext)
-        .map((m) => messageToAnthropic(m, validToolUseIds, validToolResultIds, this.supportsVision))
-        .filter((m): m is AnthropicMessageParam => m !== null),
+    const model = options?.model ?? this.model
+    const baseUrl = (this.client as { baseURL?: string }).baseURL
+    const route = anthropicRouteKey(baseUrl, model)
+    const toolsParam = options?.tools && options.tools.length > 0
+      ? options.tools.map(toolToAnthropic)
+      : undefined
+    const thinkingRequested = isThinkingEnabledConfig(options?.thinkingConfig)
+    const entries = buildAnthropicPrefixEntries(messages, options?.requestContext, this.supportsVision)
+    const bound = bindAnthropicThinkingBlocks(
+      entries,
+      { route, system: options?.systemPrompt, tools: toolsParam },
+      { thinkingEnabled: thinkingRequested },
     )
+    const anthropicMessages = bound.messages as unknown as AnthropicMessageParam[]
 
     const requestedStreamMaxTokens = options?.maxTokens
       ?? (options?.unboundedOutput
         ? MAX_ANTHROPIC_OUTPUT_TOKENS
         : 4096)
-    const model = options?.model ?? this.model
     const explicitBounded = options?.unboundedOutput === false && options?.maxTokens !== undefined
     const streamMaxTokens = normalizeOutputTokenLimit(requestedStreamMaxTokens, MAX_ANTHROPIC_OUTPUT_TOKENS, explicitBounded ? undefined : model)
     const streamParams: Record<string, unknown> = {
@@ -716,17 +790,20 @@ export class AnthropicAdapter implements LLMAdapter {
 
     if (options?.thinkingConfig) {
       Object.assign(streamParams, options.thinkingConfig)
+      if (bound.strippedActiveToolTurnThinking && thinkingRequested) {
+        delete streamParams['thinking']
+      }
     }
     if (options?.temperature !== undefined) {
       const thinking = streamParams['thinking'] as { type?: string } | undefined
       streamParams['temperature'] = thinking?.type === 'enabled' ? 1 : options.temperature
     }
 
-    if (options?.tools && options.tools.length > 0) {
-      streamParams['tools'] = options.tools.map(toolToAnthropic)
+    if (toolsParam) {
+      streamParams['tools'] = toolsParam
     }
     applyChatExtraParams(streamParams, options?.extraParams)
-    const baseUrl = (this.client as { baseURL?: string }).baseURL
+    reconcileAnthropicThinkingBudget(streamParams, options?.temperature)
     const cachedStream = !isCacheControlUnsupportedRoute(baseUrl, model)
       ? applyAnthropicCacheControl(streamParams)
       : { params: streamParams, applied: false }
@@ -752,6 +829,7 @@ export class AnthropicAdapter implements LLMAdapter {
     }
     type BlockState = {
       type: string; content: string; reasoning: string
+      signature: string; redactedData: string
       tool?: { id: string; name: string; input?: unknown; args: string; emitted: boolean }
     }
     const blocks = new Map<number, BlockState>()
@@ -799,7 +877,7 @@ export class AnthropicAdapter implements LLMAdapter {
     function* acceptBlock(index: number, block: ContentBlock): Generator<LLMStreamChunk> {
       let state = blocks.get(index)
       if (!state) {
-        state = { type: block.type, content: '', reasoning: '' }
+        state = { type: block.type, content: '', reasoning: '', signature: '', redactedData: '' }
         blocks.set(index, state)
       }
       if (state.type !== block.type) throw Object.assign(new Error('Anthropic content block changed type'), { code: 'INVALID_STREAM', retryable: false })
@@ -812,6 +890,11 @@ export class AnthropicAdapter implements LLMAdapter {
         state.tool.name ||= block.name ?? ''
         if (state.tool.input === undefined) state.tool.input = block.input
       } else {
+        if (block.type === 'thinking' && typeof block.signature === 'string' && block.signature.length > 0) {
+          state.signature = block.signature
+        } else if (block.type === 'redacted_thinking' && typeof block.data === 'string' && block.data.length > 0) {
+          state.redactedData = block.data
+        }
         const missing = suffix(state.reasoning, hiddenText(block))
         if (missing) { state.reasoning += missing; yield { reasoningContent: missing, done: false } }
       }
@@ -826,7 +909,10 @@ export class AnthropicAdapter implements LLMAdapter {
     }
 
     const baseRequestContext = prepareRequestContext(options, initialStreamParams, Number(initialStreamParams.max_tokens))
-    if (options?.contextWindow && Number.isFinite(options.contextWindow)) initialStreamParams.max_tokens = baseRequestContext.maxTokens
+    if (options?.contextWindow && Number.isFinite(options.contextWindow)) {
+      initialStreamParams.max_tokens = baseRequestContext.maxTokens
+      reconcileAnthropicThinkingBudget(initialStreamParams, options?.temperature)
+    }
     const requestSignal = createRequestSignal(options?.signal)
     let currentParams = { ...initialStreamParams }
     let cacheControlActive = cachedStream.applied
@@ -942,6 +1028,8 @@ export class AnthropicAdapter implements LLMAdapter {
                 yield { content: delta.text, done: false }
               } else if (delta.type === 'input_json_delta') {
                 if (state.tool && delta.partial_json) state.tool.args += delta.partial_json
+              } else if (delta.type === 'signature_delta' && typeof delta.signature === 'string') {
+                state.signature += delta.signature
               } else {
                 const reasoning = hiddenText(delta)
                 if (reasoning) { state.reasoning += reasoning; emitted = true; yield { reasoningContent: reasoning, done: false } }
@@ -969,6 +1057,18 @@ export class AnthropicAdapter implements LLMAdapter {
           for (const index of blocks.keys()) {
             for (const chunk of finishTool(index)) { emitted = true; yield chunk }
           }
+          const replayBlocks: AnthropicThinkingReplayBlock[] = []
+          for (const index of Array.from(blocks.keys()).sort((a, b) => a - b)) {
+            const state = blocks.get(index)!
+            if (state.type === 'thinking' && state.signature.length > 0) {
+              replayBlocks.push({ type: 'thinking', thinking: state.reasoning, signature: state.signature })
+            } else if (state.type === 'redacted_thinking' && state.redactedData.length > 0) {
+              replayBlocks.push({ type: 'redacted_thinking', data: state.redactedData })
+            }
+          }
+          const providerReasoning: ProviderReasoningReplay | undefined = replayBlocks.length > 0
+            ? { protocol: 'anthropic', route, prefixDigest: bound.finalPrefixDigest, blocks: replayBlocks }
+            : undefined
           const usage = anthropicUsageFromSnapshot(usageSnapshot)
           // A consumer may stop reading as soon as it sees done, without closing the generator.
           requestSignal.dispose()
@@ -976,6 +1076,7 @@ export class AnthropicAdapter implements LLMAdapter {
             done: true,
             streamDiagnostics,
             finishReason: reason === 'max_tokens' ? 'length' : reason === 'tool_use' ? 'tool_calls' : 'stop',
+            ...(providerReasoning ? { providerReasoning } : {}),
             ...(usageSnapshot?.input_tokens !== undefined ? { promptTokens: usage!.promptTokens } : {}),
             ...(usageSnapshot?.output_tokens !== undefined ? { completionTokens: usage!.completionTokens } : {}),
             model: finalMessage.model,
@@ -992,6 +1093,7 @@ export class AnthropicAdapter implements LLMAdapter {
               currentParams = { ...streamParams, max_tokens: currentParams.max_tokens }
               currentRequestContext = prepareRequestContext(options, currentParams, Number(currentParams.max_tokens))
               if (options?.contextWindow && Number.isFinite(options.contextWindow)) currentParams.max_tokens = currentRequestContext.maxTokens
+              reconcileAnthropicThinkingBudget(currentParams, options?.temperature)
               continue
             }
             if (!clampedOutputTokens) {
@@ -999,6 +1101,7 @@ export class AnthropicAdapter implements LLMAdapter {
               if (limit !== undefined) {
                 clampedOutputTokens = true
                 currentParams = { ...currentParams, max_tokens: limit }
+                reconcileAnthropicThinkingBudget(currentParams, options?.temperature)
                 currentRequestContext = { ...currentRequestContext, maxTokens: limit }
                 continue
               }

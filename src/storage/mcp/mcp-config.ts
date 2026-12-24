@@ -12,6 +12,20 @@ import { getUserAetherDir } from '../../core/aether-config.js'
 import { validateOperationTimeout } from '../../core/utils/operation-timeout.js'
 
 // ─── 标准 MCP Server 数据格式 ─────────────────────────────────────────────────
+export type McpToolLoadingMode = 'on-demand' | 'eager'
+
+export function isMcpToolLoadingMode(value: unknown): value is McpToolLoadingMode {
+  return value === 'on-demand' || value === 'eager'
+}
+
+function validateMcpToolLoading(value: unknown, serverId?: string): void {
+  if (value === undefined) return
+  if (!isMcpToolLoadingMode(value)) {
+    const prefix = serverId ? `服务器 ${serverId} 的 ` : ''
+    throw new Error(`${prefix}toolLoading 无效，仅支持 'on-demand' 或 'eager'`)
+  }
+}
+
 export interface McpServerRecord {
   id: string
   name: string
@@ -27,6 +41,8 @@ export interface McpServerRecord {
   timeoutMs?: number
   /** Optional per-server tool allow list. Names here are MCP definition names. */
   disabledTools?: string[]
+  /** 工具加载策略：on-demand（默认，通过 load_tools 按需加载）| eager（首轮直接暴露全部工具） */
+  toolLoading?: McpToolLoadingMode
   isBuiltIn: boolean
   githubUrl?: string
   registryId?: string
@@ -137,6 +153,10 @@ function readOneConfig(configPath: string): MCPConfigFile {
       if (e['isBuiltIn'] === undefined) e['isBuiltIn'] = false
       if (!e['createdAt']) e['createdAt'] = Math.floor(Date.now() / 1000)
       if (!e['updatedAt']) e['updatedAt'] = Math.floor(Date.now() / 1000)
+      if (e['toolLoading'] !== undefined && !isMcpToolLoadingMode(e['toolLoading'])) {
+        logger.warn({ id, toolLoading: e['toolLoading'] }, 'Invalid MCP toolLoading value in config, ignoring')
+        delete e['toolLoading']
+      }
     }
     cacheConfig(configPath, stat.mtimeMs, stat.size, raw)
     return cloneConfig(raw)
@@ -226,6 +246,7 @@ export function importConfigDocument(
       if (source.headers !== undefined && (!source.headers || typeof source.headers !== 'object' || Array.isArray(source.headers) || Object.values(source.headers as object).some(item => typeof item !== 'string'))) throw new Error(`服务器 ${id} 的 headers 必须是字符串对象`)
     }
     if (source.disabledTools !== undefined && (!Array.isArray(source.disabledTools) || source.disabledTools.some(item => typeof item !== 'string'))) throw new Error(`服务器 ${id} 的 disabledTools 必须是字符串数组`)
+    validateMcpToolLoading(source.toolLoading, id)
     const existing = existingConfig.mcpServers[id]
     const { transport: _transport, type: _type, ...rest } = source
     normalized[id] = {
@@ -299,6 +320,8 @@ function transportFields(entry: Omit<McpServerRecord, 'id'>): Omit<McpServerReco
   const result = { ...entry }
   validateOperationTimeout(result.timeoutMs)
   if (result.timeoutMs === undefined) delete result.timeoutMs
+  validateMcpToolLoading(result.toolLoading)
+  if (result.toolLoading === undefined) delete result.toolLoading
   delete result.scope
   if (result.transportType === 'stdio') {
     delete result.url
@@ -336,8 +359,8 @@ export function updateServer(
   // global entry must explicitly select global; otherwise an edit would
   // silently create a project override and leave the shared definition stale.
   const config = scope === 'global'
-    ? readOneConfig(resolveGlobalConfigPath())
-    : projectLayerConfig(projectRoot)
+    ? (invalidateConfigCache(resolveGlobalConfigPath()), readOneConfig(resolveGlobalConfigPath()))
+    : (invalidateConfigCache(resolveConfigReadPath(projectRoot)), projectLayerConfig(projectRoot))
   if (!config.mcpServers[id]) {
     if (scope === 'global') return null
     // Project edits preserve the existing overlay semantics: if only a global

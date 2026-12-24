@@ -186,10 +186,10 @@ async function assertTerminal(original: ReturnType<typeof collectStream>, replay
 }
 
 describe('HTTP automatic compaction progress while the summarizer is pending', () => {
-  it('keeps running compaction recoverable when the next chat admission is already waiting for its history lock', async () => {
+  it('preempts uncommitted post-turn compaction when the next chat arrives and preserves original history', async () => {
     const nextAdmission = deferred()
     const createRun = rootRunStore.create.bind(rootRunStore)
-    let admissionCount = 0, invocationCount = 0, nextResponseReturned = false
+    let admissionCount = 0, invocationCount = 0
     vi.spyOn(rootRunStore, 'create').mockImplementation(async (...args) => {
       if (++admissionCount === 2) nextAdmission.resolve()
       return createRun(...args)
@@ -210,24 +210,50 @@ describe('HTTP automatic compaction progress while the summarizer is pending', (
     const original = await startChat()
     await entered.promise
     await original.waitFor(frame => frame.payload.run?.compaction?.phase === 'running')
-    const queued = startChat().then(stream => { nextResponseReturned = true; return stream })
+    const queued = startChat()
     await nextAdmission.promise
-    expect(nextResponseReturned).toBe(false)
-    expect(invocationCount).toBe(1)
-    const { running, replay } = await assertLiveRecovery(original)
-    expect(running.payload.run?.status).toBe('succeeded')
-    expect(nextResponseReturned).toBe(false)
-    release.resolve()
-    expect(await original.complete).toContain('event: done')
-    expect(await replay.complete).toContain('event: done')
+    // Without releasing the hung summarizer, the second turn must preempt the
+    // uncommitted post-turn maintenance and complete promptly.
     const next = await queued
     expect(await next.complete).toContain('Verified task completed round 2.')
+    expect(await original.complete).toContain('event: done')
     const runs = await rootRunStore.list(tenantId, sessionId)
     expect(runs).toHaveLength(2)
-    expect(runs[0]).toMatchObject({ status: 'succeeded', compaction: { phase: 'succeeded' } })
+    expect(runs[0]).toMatchObject({ status: 'succeeded', compaction: { phase: 'failed', finishedAt: expect.any(Number) } })
+    expect(runs[0].compaction?.error).toContain('已由新消息中断')
     expect(runs[1]).toMatchObject({ status: 'succeeded' })
     expect(runs[1].compaction).toBeUndefined()
     expect(invocationCount).toBe(2)
+    const actual = await history.getFullHistory(ctx)
+    expect(actual.some(message => message.metadata?.isCompactSummary)).toBe(false)
+    expect(actual.filter(message => message.id?.startsWith('original-'))).toHaveLength(8)
+    release.resolve()
+  }, 20_000)
+
+  it('keeps running post-turn compaction recoverable until commit when no new turn preempts it', async () => {
+    vi.spyOn(compactPrompt, 'buildCompactSummarizeFn').mockImplementation(() => async () => {
+      entered.resolve()
+      await release.promise
+      return 'Earlier verified requirements are retained.'
+    })
+    vi.spyOn(ReActStrategy.prototype, 'run').mockImplementation(async function* (_prompt, agentCtx) {
+      await agentCtx.history.append({ id: agentCtx.userMessageId, role: 'user', content: 'Continue the verified task.',
+        conversationId: agentCtx.turnId } as StoredMessage, agentCtx)
+      await persistAnswer(agentCtx)
+      yield '\x00__usage__' + JSON.stringify({ currentPromptTokens: 95_000, contextWindow: 100_000, modelId: model })
+      yield 'Verified task completed round 1.'
+    })
+    const original = await startChat()
+    await entered.promise
+    await original.waitFor(frame => frame.payload.run?.compaction?.phase === 'running')
+    const { running, replay } = await assertLiveRecovery(original)
+    expect(running.payload.run?.status).toBe('succeeded')
+    release.resolve()
+    expect(await original.complete).toContain('event: done')
+    expect(await replay.complete).toContain('event: done')
+    const runs = await rootRunStore.list(tenantId, sessionId)
+    expect(runs).toHaveLength(1)
+    expect(runs[0]).toMatchObject({ status: 'succeeded', compaction: { phase: 'succeeded' } })
   }, 20_000)
 
   it('recovers an evicted child at its published watermark while compression is pending without exposing future state or billing', async () => {

@@ -20,8 +20,9 @@ import type { Message, ToolResult } from '../agent-context/index.js'
 import { estimateTokens } from '../utils/tokens.js'
 import { v4 as uuidv4 } from 'uuid'
 import { getOSMCompressRatio } from '../osm.js'
-import { effectiveContextWindow } from '../context-budget.js'
+import { effectiveContextWindow, fitOutputCap } from '../context-budget.js'
 import { getToolOutputLimit, getToolOutputMaxChars } from './tool-output-limit.js'
+import { attachSpillNotice, spillToolOutput } from './tool-output-spill.js'
 import { expandRetainedContextMessages } from './retained-context.js'
 import { recordAudit, type AuditCategory } from '../../security/audit-log.js'
 import { repairJson } from '../utils/json.js'
@@ -867,11 +868,26 @@ export class ReActStrategy implements LoopStrategy {
     // base64/minified text whose provider token count is far above our cheap
     // character estimate; persisting it verbatim makes the next request fail
     // before the loop has a chance to compact the history.
+    const cleanOutput = stripSubagentMeta(output)
     const outputLimit = getToolOutputLimit(ctx.toolProfile, ctx)
     const vision = resolveCapabilities({ model: ctx.modelName, overrides: ctx.modelCaps ?? ctx.resolvedModel?.capabilities }).vision === true
     const commandPresentation = commandOutputPresentation(call.name, output, outputLimit)
-    const presentation = commandPresentation === undefined ? browserOutputPresentation(stripSubagentMeta(output), outputLimit, vision) : undefined
-    const truncated = commandPresentation ?? presentation?.displayOutput ?? truncateToolOutput(stripSubagentMeta(output), outputLimit)
+    const presentation = commandPresentation === undefined ? browserOutputPresentation(cleanOutput, outputLimit, vision) : undefined
+    const baseTruncated = commandPresentation ?? presentation?.displayOutput ?? truncateToolOutput(cleanOutput, outputLimit)
+    let truncated = baseTruncated
+    if (commandPresentation === undefined && presentation === undefined && baseTruncated.length < cleanOutput.length) {
+      const spillReceipt = spillToolOutput({
+        ctx,
+        toolName: call.name,
+        toolCallId: call.id,
+        rawOutput: cleanOutput,
+        outputLimit,
+      })
+      if (spillReceipt) {
+        truncated = attachSpillNotice(cleanOutput, baseTruncated, spillReceipt, outputLimit, truncateToolOutput)
+        ;(metadata as Record<string, unknown>).spillPath = spillReceipt.path
+      }
+    }
     const reminder = this.turnCodexGuards.observeResult(
       call.name,
       call.args,
@@ -2120,8 +2136,13 @@ export class ReActStrategy implements LoopStrategy {
       const boundedModelMaxOutput = configuredModelMaxOutput !== undefined && Number.isFinite(configuredModelMaxOutput) && configuredModelMaxOutput > 0
         ? Math.floor(configuredModelMaxOutput)
         : undefined
-      let dispatchMaxOutputTokens = maxOutputTokens ?? (Number.isFinite(effectiveBudget)
-        ? Math.max(1, Math.floor(effectiveBudget - requestInputTokenEstimate)) : undefined)
+      let dispatchMaxOutputTokens = Number.isFinite(effectiveBudget)
+        ? fitOutputCap({
+            contextWindow: effectiveBudget,
+            estimatedInputTokens: requestInputTokenEstimate,
+            requestedMaxTokens: maxOutputTokens,
+          }).maxTokens
+        : maxOutputTokens
       if (boundedModelMaxOutput !== undefined) {
         dispatchMaxOutputTokens = Math.min(dispatchMaxOutputTokens ?? Infinity, boundedModelMaxOutput)
       }

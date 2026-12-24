@@ -593,4 +593,42 @@ describe('StreamBus resumable subscriptions', () => {
       { content: 'one two' }, { thinking: 'reasoning' }, { content: 'three' }, { usage: { totalTokens: 2 } },
     ])
   })
+
+  it('evicts oldest transient frames instead of throwing SnapshotRequiredError when transient bursts exceed event budget', async () => {
+    const bus = new StreamBus(new AbortController(), { maxSubscriberEvents: 2 })
+    const iterator = busToIterable(bus)
+    expect(bus.publishTransient('t1')).toBe(true)
+    expect(bus.publishTransient('t2')).toBe(true)
+    expect(bus.publishTransient('t3')).toBe(true)
+    const durable = bus.push('d1')!
+    bus.end()
+
+    const received = await collect(iterator)
+    expect(received).toEqual([{ id: '', chunk: 't3' }, durable])
+  })
+
+  it('evicts oldest transient frames to stay within the byte budget without failing a healthy durable subscriber', async () => {
+    const bus = new StreamBus(new AbortController(), { maxSubscriberEvents: 100, maxSubscriberBytes: 10 })
+    const iterator = busToIterable(bus)
+    const first = bus.push('1234')!
+    expect(bus.publishTransient('aaaa')).toBe(true)
+    const second = bus.push('56789')!
+    expect(bus.publishTransient('bbbb')).toBe(true)
+    bus.end()
+
+    const received = await collect(iterator)
+    expect(received).toEqual([first, second])
+  })
+
+  it('drops incoming transient frames when durable frames already fill the event budget', async () => {
+    const bus = new StreamBus(new AbortController(), { maxSubscriberEvents: 2 })
+    const iterator = busToIterable(bus)
+    const first = bus.push('d1')!
+    const second = bus.push('d2')!
+    expect(bus.publishTransient('t1')).toBe(true)
+    bus.end()
+
+    const received = await collect(iterator)
+    expect(received).toEqual([first, second])
+  })
 })

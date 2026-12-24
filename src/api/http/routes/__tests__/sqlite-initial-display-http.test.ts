@@ -13,6 +13,7 @@ import { up as addModelId } from '../../../../storage/sqlite/migrations/012_add_
 import { up as addMetadata } from '../../../../storage/sqlite/migrations/015_add_metadata.js'
 import { up as createUsageArchive } from '../../../../storage/sqlite/migrations/025_conversation_usage_archive.js'
 import { createConversationHistory } from '../../../../storage/conversation/factory.js'
+import { activeStreams, StreamBus } from '../../../../core/stream-pipeline/stream-bus.js'
 import { rootRunStore } from '../../../../storage/root-runs/index.js'
 import { ChangeStore } from '../../../../storage/changes/index.js'
 import { conversationRoutes } from '../conversation.js'
@@ -27,8 +28,8 @@ const reasoningText = 'SQLite reasoning 过程\n'.repeat(1_500)
 let fixture: string, db: LocalSqliteProcessClient, app: FastifyInstance
 
 beforeEach(async () => {
-  fs.mkdirSync('.e2e-tmp', { recursive: true })
-  fixture = fs.mkdtempSync(path.resolve('.e2e-tmp/sqlite-initial-display-'))
+  fs.mkdirSync('.e2e-tmp/initial-display', { recursive: true })
+  fixture = fs.mkdtempSync(path.resolve('.e2e-tmp/initial-display/sqlite-'))
   const file = path.join(fixture, 'agent.db')
   vi.stubEnv('DATA_DIR', file)
   vi.stubEnv('HISTORY_BACKEND', 'sqlite')
@@ -72,13 +73,58 @@ beforeEach(async () => {
 })
 
 afterEach(async () => {
+  activeStreams.delete(ctx.tenantId + ':' + ctx.sessionId)
   await app?.close()
   db?.close()
   if (db) await db.whenClosed()
   vi.restoreAllMocks()
   vi.unstubAllEnvs()
-  if (fixture && path.dirname(fixture) === path.resolve('.e2e-tmp') && path.basename(fixture).startsWith('sqlite-initial-display-'))
+  if (fixture && path.dirname(fixture) === path.resolve('.e2e-tmp/initial-display') && path.basename(fixture).startsWith('sqlite-'))
     fs.rmSync(fixture, { recursive: true, force: true })
+})
+
+it('sends only the current SQLite turn to an opted-in live viewer, without eliding its tool bytes', async () => {
+  const history = createConversationHistory()
+  const run = await rootRunStore.create(ctx.tenantId, ctx.sessionId, 'fixture-model', [], {})
+  const turn = { conversationId: run.turnId }
+  await history.append({ ...turn, id: run.userMessageId, role: 'user', content: 'current' }, ctx)
+  await history.append({ ...turn, id: 'current-tool', role: 'tool', toolCallId: 'current-call', toolName: 'read_file', content: toolText }, ctx)
+  const bus = new StreamBus(new AbortController())
+  bus.push('\x00__run__' + JSON.stringify(run)); bus.push('prefix')
+  activeStreams.set(ctx.tenantId + ':' + ctx.sessionId, bus)
+  const url = '/chat/snapshot?sessionId=' + ctx.sessionId + '&initialDisplay=1&displayMode=window'
+  const legacy = (await app.inject(url)).json().data
+  const data = (await app.inject(url + '&liveDisplay=1')).json().data
+  expect(legacy.history).toHaveLength(11)
+  expect(data.history).toEqual(legacy.history.slice(-2))
+  expect(data.history[1].content).toBe(toolText)
+  expect(data.eventId).toBe(bus.lastEventId)
+  expect(data.projection).toEqual(legacy.projection)
+  expect(data.displayHistory.turns).toHaveLength(4)
+  expect(data.displayHistory.loadedTurnIds).toEqual([run.userMessageId])
+})
+
+it('keeps a SQLite background tail separate from the full navigation index and the running stream', async () => {
+  const history = createConversationHistory()
+  const run = await rootRunStore.create(ctx.tenantId, ctx.sessionId, 'fixture-model', [], {})
+  const turn = { conversationId: run.turnId }
+  await history.append({ ...turn, id: run.userMessageId, role: 'user', content: 'current' }, ctx)
+  await history.append({ ...turn, id: run.assistantMessageId, role: 'assistant', content: 'latest answer' }, ctx)
+  const query = '?sessionId=' + ctx.sessionId + '&initialDisplay=1&displayMode=window'
+  const tail = '/conversation/display' + query + '&groupRootFollowups=true&groupSteers=true&limit=3&tailOnly=1'
+  expect((await app.inject(tail)).statusCode).toBe(409)
+  await rootRunStore.update(ctx.tenantId, run.runId, { status: 'succeeded' })
+  const response = await app.inject(tail)
+  const page = response.json().data
+  expect(response.statusCode).toBe(200)
+  expect(response.rawPayload.length).toBeLessThanOrEqual(384 * 1024)
+  expect(page).toMatchObject({ tailOnly: true, backend: 'sqlite', loadedTurnIds: ['sqlite-user-1', 'sqlite-user-2', run.userMessageId] })
+  expect(page.turns.map((item: { userMessageId: string }) => item.userMessageId)).toEqual(page.loadedTurnIds)
+  expect(page.rootRuns.at(-1)).toMatchObject({ runId: run.runId, assistantMessageId: run.assistantMessageId, status: 'succeeded' })
+  const foreground = (await app.inject('/chat/snapshot' + query)).json().data
+  expect(foreground.displayHistory.turns).toHaveLength(4)
+  expect(page.messages).toEqual(foreground.history)
+  expect(response.body).not.toContain(toolText)
 })
 
 it('keeps SQLite initial display small while preserving deferred bodies and full recovery', async () => {

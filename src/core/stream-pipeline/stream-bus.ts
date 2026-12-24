@@ -336,8 +336,12 @@ export const activeStreams = new Map<string, StreamBus>()
 export function busToIterable(bus: StreamBus, lastEventId?: string): AsyncIterableIterator<SseEventPayload> {
   const cursor = bus.assertReplayCursor(lastEventId)
   const prefixLength = bus.streamId.length + 1
+  const isTransient = (payload: SseEventPayload): boolean => !payload.id
   const queue = bus.events.filter(event => Number(event.id.slice(prefixLength)) > cursor)
   let queuedBytes = queue.reduce((total, event) => total + Buffer.byteLength(event.chunk, 'utf8'), 0)
+  let durableCount = queue.length
+  let durableBytes = queuedBytes
+  let transientCount = 0
   let closed = false
   let failure: unknown = queue.length > bus.maxSubscriberEvents || queuedBytes > bus.maxSubscriberBytes
     ? new SnapshotRequiredError('Subscriber replay exceeds its queue budget; load the current snapshot')
@@ -348,7 +352,23 @@ export function busToIterable(bus: StreamBus, lastEventId?: string): AsyncIterab
     bus.emitter.off('end', onEnd)
     bus.emitter.off('error', onError)
   }
-  const finish = () => { closed = true; cleanup(); queue.length = 0; queuedBytes = 0 }
+  const evictOldestTransient = (): boolean => {
+    if (transientCount === 0) return false
+    const index = queue.findIndex(isTransient)
+    if (index < 0) { transientCount = 0; return false }
+    const [removed] = queue.splice(index, 1)
+    queuedBytes -= Buffer.byteLength(removed.chunk, 'utf8')
+    transientCount -= 1
+    return true
+  }
+  const clearQueue = () => {
+    queue.length = 0
+    queuedBytes = 0
+    durableCount = 0
+    durableBytes = 0
+    transientCount = 0
+  }
+  const finish = () => { closed = true; cleanup(); clearQueue() }
   const settle = () => {
     if (!waiting) return
     const waiter = waiting
@@ -356,7 +376,10 @@ export function busToIterable(bus: StreamBus, lastEventId?: string): AsyncIterab
     else if (queue.length) {
       waiting = undefined
       const value = queue.shift()!
-      queuedBytes -= Buffer.byteLength(value.chunk, 'utf8')
+      const valueBytes = Buffer.byteLength(value.chunk, 'utf8')
+      queuedBytes -= valueBytes
+      if (isTransient(value)) transientCount -= 1
+      else { durableCount -= 1; durableBytes -= valueBytes }
       waiter.resolve({ done: false, value })
     }
     else if (closed || bus.finished) {
@@ -368,13 +391,30 @@ export function busToIterable(bus: StreamBus, lastEventId?: string): AsyncIterab
   }
   const onData = (payload: SseEventPayload) => {
     if (closed) return
+    const payloadBytes = Buffer.byteLength(payload.chunk, 'utf8')
+    if (isTransient(payload)) {
+      if (payloadBytes > bus.maxSubscriberBytes) return
+      while (queue.length >= bus.maxSubscriberEvents || queuedBytes + payloadBytes > bus.maxSubscriberBytes) {
+        if (!evictOldestTransient()) return
+      }
+      queue.push(payload)
+      queuedBytes += payloadBytes
+      transientCount += 1
+      settle()
+      return
+    }
     queue.push(payload)
-    queuedBytes += Buffer.byteLength(payload.chunk, 'utf8')
-    if (queue.length > bus.maxSubscriberEvents || queuedBytes > bus.maxSubscriberBytes) {
+    queuedBytes += payloadBytes
+    durableCount += 1
+    durableBytes += payloadBytes
+    if (durableCount > bus.maxSubscriberEvents || durableBytes > bus.maxSubscriberBytes) {
       failure = new SnapshotRequiredError('Subscriber fell behind; load the current snapshot')
       cleanup()
-      queue.length = 0
-      queuedBytes = 0
+      clearQueue()
+    } else {
+      while ((queue.length > bus.maxSubscriberEvents || queuedBytes > bus.maxSubscriberBytes) && evictOldestTransient()) {
+        // Drop oldest best-effort transient frames before failing a healthy durable subscriber.
+      }
     }
     settle()
   }

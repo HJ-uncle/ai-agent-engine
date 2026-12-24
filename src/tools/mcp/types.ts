@@ -1,6 +1,9 @@
 import type { Tool } from '../../core/agent-context/index.js'
 import type { NetworkContext } from '../../security/guarded-http.js'
 import type { ExtensionSandboxConfig } from '../../core/sandbox/types.js'
+import type { McpToolLoadingMode } from '../../storage/mcp/mcp-config.js'
+
+export type { McpToolLoadingMode }
 
 export interface MCPToolDefinition {
   name: string
@@ -159,6 +162,8 @@ export interface MCPServerConfig {
   sandbox?: ExtensionSandboxConfig
   /** Optional workspace root bound to this MCP server for workspace-write / cache scoping. */
   workspaceRoot?: string
+  /** Optional tool schema loading mode: 'on-demand' (default) or 'eager'. */
+  toolLoading?: McpToolLoadingMode
 }
 
 export interface MCPClientOptions {

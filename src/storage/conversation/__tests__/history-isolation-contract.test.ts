@@ -7,7 +7,7 @@ import type { LocalSqliteProcessClient } from '../../sqlite/local-process-client
 import { createConversationHistory } from '../factory.js'
 import { JSONLConversationHistory } from '../jsonl-history.js'
 import { withSessionHistoryMutation } from '../serialization.js'
-import { isSessionHistoryCompressing, waitForSessionHistoryCompression } from '../serialization.js'
+import { isSessionHistoryCompressing, waitForSessionHistoryCompression, withSessionHistoryCompression, preemptSessionPostTurnCompression, tryEnterCompressionCommit, awaitCompressionSummary, isCompressionPreemptedError } from '../serialization.js'
 import { rootRunStore } from '../../root-runs/index.js'
 
 let fixture: string, db: LocalSqliteProcessClient
@@ -266,4 +266,71 @@ it('JSONL cancellation after appendFile dispatch reports the real successful app
   vi.restoreAllMocks()
   expect((await history.getFullHistory(ctx)).some(row=>row.metadata?.isCompactSummary)).toBe(true)
   expect(isSessionHistoryCompressing(tenantId,sessionId)).toBe(false)
+})
+
+it('preempts nested post-turn compression before commit without interrupting foreground or committed leases',async()=>{
+  // 1. Nested preemptible lease shares a single owner and aborts promptly on preemption.
+  const entered=deferred<void>(),release=deferred<void>()
+  let innerSignal!:AbortSignal
+  const nested=withSessionHistoryCompression(ctx,async outerSignal=>{
+    return withSessionHistoryCompression({...ctx,signal:outerSignal},async signal=>{
+      innerSignal=signal
+      entered.resolve(undefined)
+      return awaitCompressionSummary(()=>release.promise.then(()=>'summary'),signal)
+    })
+  },{preemptible:true})
+  const nestedSettled=nested.catch(error=>error)
+  await entered.promise
+  expect(isSessionHistoryCompressing(tenantId,sessionId)).toBe(true)
+  expect(preemptSessionPostTurnCompression(tenantId,sessionId)).toBe(true)
+  expect(isCompressionPreemptedError(await promptly(nestedSettled))).toBe(true)
+  expect(innerSignal.aborted).toBe(true)
+  await promptly(waitForSessionHistoryCompression(tenantId,sessionId))
+  expect(isSessionHistoryCompressing(tenantId,sessionId)).toBe(false)
+  release.resolve(undefined)
+
+  // 2. Foreground / non-preemptible compression is never aborted by post-turn preemption.
+  const fgEntered=deferred<void>(),fgRelease=deferred<void>()
+  const fg=withSessionHistoryCompression(ctx,async signal=>{
+    fgEntered.resolve(undefined)
+    await fgRelease.promise
+    return signal.aborted
+  })
+  await fgEntered.promise
+  expect(preemptSessionPostTurnCompression(tenantId,sessionId)).toBe(false)
+  fgRelease.resolve(undefined)
+  expect(await fg).toBe(false)
+
+  // 3. Once tryEnterCompressionCommit succeeds, preemption returns false and commit finishes.
+  const commitEntered=deferred<void>(),commitRelease=deferred<void>()
+  const committed=withSessionHistoryCompression(ctx,async signal=>{
+    tryEnterCompressionCommit({...ctx,signal})
+    commitEntered.resolve(undefined)
+    await commitRelease.promise
+    return signal.aborted
+  },{preemptible:true})
+  await commitEntered.promise
+  expect(preemptSessionPostTurnCompression(tenantId,sessionId)).toBe(false)
+  commitRelease.resolve(undefined)
+  expect(await committed).toBe(false)
+})
+
+it('rootRunStore admission preempts pending post-turn SQLite/JSONL compression without corrupting history',async()=>{
+  const history=await seed('jsonl'),before=await history.getFullHistory(ctx)
+  const entered=deferred<void>(),release=deferred<void>()
+  const maintenance=withSessionHistoryCompression(ctx,async signal=>{
+    return history.compress({...ctx,signal},async()=>{
+      entered.resolve(undefined)
+      await release.promise
+      return 'Synthetic preempted summary'
+    },2)
+  },{preemptible:true})
+  const maintenanceSettled=maintenance.catch(error=>error)
+  await entered.promise
+  const admitted=await promptly(rootRunStore.create(tenantId,sessionId,'mock-model',[fixture],{prompt:'next turn'}))
+  expect(admitted.status).toBe('running')
+  expect(isCompressionPreemptedError(await promptly(maintenanceSettled))).toBe(true)
+  expect((await history.getFullHistory(ctx)).map(m=>m.id)).toEqual(before.map(m=>m.id))
+  expect((await history.getFullHistory(ctx)).some(m=>m.metadata?.isCompactSummary)).toBe(false)
+  release.resolve(undefined)
 })

@@ -1,5 +1,5 @@
 import { createHash } from 'node:crypto'
-import type { Message, ToolCall, ToolExecutionMode } from '../agent-context/types.js'
+import { hasProviderReasoningReplay, type Message, type ToolCall, type ToolExecutionMode } from '../agent-context/types.js'
 import { isTaskPlanControl } from '../task-plan/control.js'
 import { modelMessageContent } from '../utils/model-context.js'
 import { estimateTokens } from '../utils/tokens.js'
@@ -98,7 +98,7 @@ export function projectReadonlyHistory(messages: Message[], executionMode: (call
       if (metadata.commandJob || call.name === 'task_status') return false
       return !waitingOnActiveWork(call, { success: true, status: 'succeeded', output, metadata })
     })
-    if (!safeBatch || assistants.some(at => messages[at].toolCall?.thoughtSignature || messages[at].providerReasoning?.items?.length)) {
+    if (!safeBatch || assistants.some(at => messages[at].toolCall?.thoughtSignature || hasProviderReasoningReplay(messages[at]))) {
       recent.clear()
       continue
     }

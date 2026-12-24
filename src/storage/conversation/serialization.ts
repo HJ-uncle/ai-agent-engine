@@ -11,8 +11,19 @@ const queues = new Map<string, HistoryQueue>()
 const held = new AsyncLocalStorage<{ key: string; sessionId?: string; active: boolean }>()
 const generations = new Map<string, number>()
 const mutations = new Set<string>()
-interface CompressionLease { settled: Promise<void>; controller: AbortController }
+export type CompressionAbortCode = 'HISTORY_COMPRESSION_CONFLICT' | 'HISTORY_COMPRESSION_PREEMPTED'
+interface CompressionLease {
+  key: string
+  settled: Promise<void>
+  controller: AbortController
+  preemptible: boolean
+  committed: boolean
+}
+const activeCompression = new AsyncLocalStorage<CompressionLease>()
 const compressions = new Map<string, Set<CompressionLease>>()
+export function isCompressionPreemptedError(error: unknown): boolean {
+  return (error as { code?: string } | null)?.code === 'HISTORY_COMPRESSION_PREEMPTED'
+}
 const generationKey = (tenantId: string, sessionId: string) => `${path.resolve(process.env.DATA_DIR ?? './data/agent.db')}\0${tenantId}\0${sessionId}`
 
 export function isSessionHistoryMutating(tenantId: string, sessionId: string): boolean {
@@ -42,6 +53,34 @@ function cancelSessionCompressions(key: string): void {
     new Error('Session history was changed; compression was not committed'), { code: 'HISTORY_COMPRESSION_CONFLICT' }))
 }
 
+/** Preempt only uncommitted post-turn maintenance compressions for this session. */
+export function preemptSessionPostTurnCompression(tenantId: string, sessionId: string): boolean {
+  const key = generationKey(tenantId, sessionId)
+  let preempted = false
+  for (const lease of compressions.get(key) ?? []) {
+    if (!lease.preemptible || lease.committed || lease.controller.signal.aborted) continue
+    lease.controller.abort(Object.assign(
+      new Error('Post-turn compaction preempted by incoming turn'),
+      { code: 'HISTORY_COMPRESSION_PREEMPTED' },
+    ))
+    preempted = true
+  }
+  return preempted
+}
+
+/** Atomically cross the non-cancellable commit point for the active compression lease. */
+export function tryEnterCompressionCommit(ctx: { tenantId: string; sessionId: string; signal?: AbortSignal }): void {
+  assertCompressionContext(ctx)
+  const key = generationKey(ctx.tenantId, ctx.sessionId)
+  const lease = activeCompression.getStore()
+  if (lease && lease.key === key) {
+    if (lease.controller.signal.aborted) {
+      throw lease.controller.signal.reason ?? Object.assign(new Error('Compression cancelled'), { name: 'AbortError' })
+    }
+    lease.committed = true
+  }
+}
+
 /** Summary generation never grants a stale or cancelled writer a commit. */
 export function assertCompressionContext(ctx: { tenantId: string; sessionId: string; signal?: AbortSignal }): void {
   if (ctx.signal?.aborted) throw ctx.signal.reason ?? Object.assign(new Error('Compression cancelled'), { name: 'AbortError' })
@@ -68,12 +107,31 @@ export async function waitForSessionHistoryCompression(tenantId: string, session
 }
 
 /** Keep same-session admission ordered while summary generation releases the tenant lock. */
-export async function withSessionHistoryCompression<T>(ctx: { tenantId: string; sessionId: string; signal?: AbortSignal }, action: (signal: AbortSignal) => Promise<T>): Promise<T> {
+export async function withSessionHistoryCompression<T>(
+  ctx: { tenantId: string; sessionId: string; signal?: AbortSignal },
+  action: (signal: AbortSignal) => Promise<T>,
+  options?: { preemptible?: boolean },
+): Promise<T> {
   const key = generationKey(ctx.tenantId, ctx.sessionId)
+  const existing = activeCompression.getStore()
+  // Reuse the outer lease on nested entry (e.g. autoCompactSession -> history.compress)
+  // so preempting or crossing the commit point applies atomically to a single owner.
+  if (existing && existing.key === key) {
+    const forward = ctx.signal && ctx.signal !== existing.controller.signal ? ctx.signal : undefined
+    const abort = () => existing.controller.abort(forward?.reason ?? new Error('Compression cancelled'))
+    forward?.addEventListener('abort', abort, { once: true })
+    if (forward?.aborted) abort()
+    try {
+      assertCompressionContext({ ...ctx, signal: existing.controller.signal })
+      return await action(existing.controller.signal)
+    } finally {
+      forward?.removeEventListener('abort', abort)
+    }
+  }
   const controller = new AbortController()
   let release!: () => void
   const settled = new Promise<void>(resolve => { release = resolve })
-  const lease = { settled, controller }
+  const lease: CompressionLease = { key, settled, controller, preemptible: Boolean(options?.preemptible), committed: false }
   await withSessionHistoryLock(ctx.tenantId, ctx.sessionId, async () => {
     assertCompressionContext(ctx)
     const pending = compressions.get(key) ?? new Set<CompressionLease>()
@@ -84,7 +142,7 @@ export async function withSessionHistoryCompression<T>(ctx: { tenantId: string; 
   if (ctx.signal?.aborted) abort()
   try {
     controller.signal.throwIfAborted()
-    return await action(controller.signal)
+    return await activeCompression.run(lease, () => action(controller.signal))
   }
   finally {
     ctx.signal?.removeEventListener('abort', abort)

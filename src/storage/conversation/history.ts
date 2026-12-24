@@ -21,7 +21,7 @@ import { BILLING_USAGE_KEYS } from './usage.js'
 import { up as createUsageArchive } from '../sqlite/migrations/025_conversation_usage_archive.js'
 import type { Client } from '@libsql/client'
 import { createHash } from 'node:crypto'
-import { assertCompressionContext, withHistoryLock, withSessionHistoryCompression, awaitCompressionSummary } from './serialization.js'
+import { assertCompressionContext, tryEnterCompressionCommit, withHistoryLock, withSessionHistoryCompression, awaitCompressionSummary } from './serialization.js'
 import { ensureProjectionReceipts, findActiveToolCallAnchor, readProjectionReceipt, validateProjection, writeProjectionReceipt } from './projection-receipts.js'
 import { acknowledgeAdmissionUser, readAdmissionSeed, validateAdmissionUser } from '../root-admission/projection.js'
 import { admissionError } from '../root-admission/index.js'
@@ -1146,7 +1146,10 @@ export class SQLiteConversationHistory implements ConversationHistory {
       if (digest((await tx.execute(readStatement)).rows) !== prepared.revision)
         throw Object.assign(new Error('History changed during summary generation; original history was preserved'), { code: 'HISTORY_COMPRESSION_CONFLICT' })
       if (maintenance) await maintenance.check(tx)
-      else for (const statement of invalidateSQLiteDeliveryStatements(sqliteHistoryScope(ctx.tenantId, ctx.sessionId))) await tx.execute(statement)
+      // Cross the non-cancellable commit point right before any write statement
+      // (including delivery invalidation) so preemption during read checks rolls back cleanly.
+      tryEnterCompressionCommit(ctx)
+      if (!maintenance) for (const statement of invalidateSQLiteDeliveryStatements(sqliteHistoryScope(ctx.tenantId, ctx.sessionId))) await tx.execute(statement)
       await tx.execute({ sql: `INSERT INTO conversation_usage_archive
         (tenant_id, session_id, message_id, conversation_id, row_id, token_usage)
         SELECT tenant_id, session_id, message_id, conversation_id, id, token_usage FROM conversations

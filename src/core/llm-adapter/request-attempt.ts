@@ -9,6 +9,7 @@ import { requestDispatchDiagnostic } from './dispatch-diagnostics.js'
 import type { LLMAdapterOptions, RawUsageObservation, RequestAttemptUsage } from './types.js'
 import { isAbortError, throwIfAborted } from '../utils/abort.js'
 import { estimateProviderRequestInput } from '../utils/multimodal-context.js'
+import { fitOutputCap } from '../context-budget.js'
 
 export interface ObserveCacheDiagnostics<T> {
   wire: CacheDiagnosticsWireInput
@@ -51,7 +52,14 @@ export function prepareRequestContext(options: LLMAdapterOptions | undefined,
     const remaining = Math.floor(contextWindow - requestInputTokenEstimate)
     if (remaining < 1) throw Object.assign(new Error('Provider request input exceeds its configured context window'),
       { code: 'CONTEXT_WINDOW_EXCEEDED', retryable: false, contextWindow, requestInputTokenEstimate })
-    result.maxTokens = Math.min(Number.isFinite(wireMaxTokens) && wireMaxTokens! > 0 ? Math.floor(wireMaxTokens!) : remaining, remaining)
+    const requestedMaxTokens = Number.isFinite(wireMaxTokens) && wireMaxTokens! > 0
+      ? Math.floor(wireMaxTokens!)
+      : undefined
+    result.maxTokens = fitOutputCap({
+      contextWindow,
+      estimatedInputTokens: requestInputTokenEstimate,
+      requestedMaxTokens,
+    }).maxTokens
   }
   return result
 }

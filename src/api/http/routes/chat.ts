@@ -59,7 +59,7 @@ import { getSessionToolkits } from '../../../storage/session/toolkits.js'
 import { resolveOSMMode } from '../../../core/osm.js'
 import { success, fail } from '../response.js'
 import { mainAgentToolkitTools } from '../../../core/builtin-agents.js'
-import { withHistoryLock, isSessionHistoryMutating } from '../../../storage/conversation/serialization.js'
+import { withHistoryLock, isSessionHistoryMutating, isCompressionPreemptedError } from '../../../storage/conversation/serialization.js'
 import { rootRunStore, type RootRun, type RootPending } from '../../../storage/root-runs/index.js'
 import { readPluginRootProvenance } from '../../../storage/root-admission/plugin-owner.js'
 import { persistedTurnProjection } from '../chat-snapshot.js'
@@ -74,7 +74,7 @@ import { resolveThinkingFamily } from '../../../core/llm-adapter/thinking-family
 import { ChangeStore } from '../../../storage/changes/index.js'
 import { commandJobs, type CommandScopeCapture } from '../../../core/command-jobs/index.js'
 import { normalizeClientCapabilities, type ClientCapabilityManifest } from '../../../core/client-capabilities.js'
-import { boundDisplayPageBytes, DISPLAY_INLINE_BYTES, displayRunSelectors, DISPLAY_PAGE_BYTE_BUDGET, executionRecoveryRuns, hasUnfinishedRun, initialDisplayRuns, publicDisplayPage } from '../initial-display.js'
+import { activeDisplayPage, matchesActiveDisplay, boundDisplayPageBytes, DISPLAY_INLINE_BYTES, displayRunSelectors, DISPLAY_PAGE_BYTE_BUDGET, INITIAL_WINDOW_BYTES, INITIAL_WINDOW_TURNS, executionRecoveryRuns, hasUnfinishedRun, initialDisplayRuns, publicDisplayPage } from '../initial-display.js'
 import { publicSessionHistoryMessages } from '../history-projection.js'
 import { getExecutionOwners, serviceForOwner, type ExecutionOwner } from '../../../core/collaboration/execution-owner.js'
 import { prepareUserAdmission, type UserAdmissionSelector } from '../../../storage/root-admission/index.js'
@@ -2448,7 +2448,10 @@ export async function chatRoutes(fastify: FastifyInstance, options: ChatRouteOpt
               runId: ctx.runId ?? ctx.rootRunId,
               onCompaction: ctx.runObserver?.onCompaction, signal: abortController.signal,
             })
-          } catch (err) { reqLogger.error({ err }, 'Auto-compaction failed; original history was preserved') }
+          } catch (err) {
+            if (isCompressionPreemptedError(err)) reqLogger.info({ err, runId: rootRun.runId }, 'Post-turn auto-compaction preempted by incoming turn')
+            else reqLogger.error({ err }, 'Auto-compaction failed; original history was preserved')
+          }
         }
       } catch (err: any) {
         const cancelled = abortController.signal.aborted
@@ -2566,7 +2569,7 @@ export async function chatRoutes(fastify: FastifyInstance, options: ChatRouteOpt
     }
   })
 
-  fastify.get<{ Querystring: { sessionId: string; childRecoveryProtocol?: string; initialDisplay?: string; displayMode?: string } }>('/chat/snapshot', async (request, reply) => {
+  fastify.get<{ Querystring: { sessionId: string; childRecoveryProtocol?: string; initialDisplay?: string; displayMode?: string; liveDisplay?: string } }>('/chat/snapshot', async (request, reply) => {
     const subagentProtocol = getRequestSubagentProtocol(request)
     const { sessionId } = request.query
     if (!sessionId) return reply.code(400).send(fail(40001, 'sessionId is required'))
@@ -2730,13 +2733,13 @@ export async function chatRoutes(fastify: FastifyInstance, options: ChatRouteOpt
             // details until the anchored page is requested; ordinary snapshots
             // still retain the complete-history contract.
             const windowed = request.query.displayMode === 'window'
-            const options = { limit: windowed ? 3 : 10, groupRootFollowups: true, groupSteers: true,
+            const options = { limit: windowed ? INITIAL_WINDOW_TURNS : 10, groupRootFollowups: true, groupSteers: true,
               deferBodies: true, deferReasoning: true, ...(windowed ? { processPage: 'summary' as const } : {}) }
             const page = await snapshotHistory.getDisplayHistory({ tenantId, sessionId }, options)
             const publicDisplay = await publicDisplayPage(tenantId, sessionId, page, true, undefined, jobs)
             // Keep an older, indivisible turn off the critical path. It is
             // still reachable by anchor, with its original identity intact.
-            const displayPage = boundDisplayPageBytes(publicDisplay, windowed ? 384 * 1024 : DISPLAY_PAGE_BYTE_BUDGET)
+            const displayPage = boundDisplayPageBytes(publicDisplay, windowed ? INITIAL_WINDOW_BYTES : DISPLAY_PAGE_BYTE_BUDGET)
             // A successful run row alone does not prove its answer reached the
             // history file. Never replace the last available live answer with a gap.
             if (!displayBus || displayPage.messages.some(message =>
@@ -2768,39 +2771,67 @@ export async function chatRoutes(fastify: FastifyInstance, options: ChatRouteOpt
             request.log.warn({ err: error, sessionId }, 'Initial display unavailable; returning original snapshot')
           }
         }
-        const [storedHistory, changes, childRuns] = await Promise.all([
-          snapshotHistory.getFullHistory({ tenantId, sessionId }), changesStore.list(tenantId, sessionId),
+        const fullHistory = async () => publicSessionHistoryMessages(tenantId,
+          await snapshotHistory.getFullHistory({ tenantId, sessionId }), sessionId)
+        const loadTranscript = async () => {
+          // Older clients discard an unfinished snapshot's directory. Require a separate opt-in.
+          // Plan ownership may depend on tools from prior turns; keep those transcripts whole.
+          if (request.query.liveDisplay === '1' && request.query.initialDisplay === '1' && request.query.displayMode === 'window' &&
+            (displayBus || latest?.status === 'waiting') && !todos.length && !isSessionHistoryMutating(tenantId, sessionId)) {
+            try {
+              const page = await activeDisplayPage(snapshotHistory, { tenantId, sessionId }, runs)
+              if (page) {
+                const history = await publicSessionHistoryMessages(tenantId, page.messages, sessionId)
+                return { history, displayHistory: { ...page, messages: undefined, messagesFromHistory: true,
+                  pageTruncated: page.loadedTurnIds.length < page.turns.length } }
+              }
+            } catch (error) {
+              request.log.warn({ err: error, sessionId }, 'Active display unavailable; returning original snapshot')
+            }
+          }
+          return { history: await fullHistory(), displayHistory: undefined }
+        }
+        const [transcript, changes, childRuns] = await Promise.all([
+          loadTranscript(), changesStore.list(tenantId, sessionId),
           subagentProtocol === 2 ? snapshotSubagents.listRunViewsForParent(tenantId, sessionId) : snapshotSubagents.listRunsForParent(tenantId, sessionId),
         ])
-        const history = await publicSessionHistoryMessages(tenantId, storedHistory, sessionId)
-        const historyCompacted = history.some(message => message.role === 'system' && message.metadata?.isCompactSummary === true)
+        let { history, displayHistory } = transcript
         const totals = await usageTotals()
-        const bus = activeStreams.get(key)
-        if (bus) {
-          // No await between state projection and cursor: they describe exactly the same delivered prefix.
-          const snapshot = bus.snapshot()
+        // Capture the projection and cursor together, after the asynchronous history read.
+        let snapshot = activeStreams.get(key)?.snapshot()
+        if (displayHistory) {
+          if (pendingAdmissions.get(key)?.size || activeStreams.get(key) !== displayBus) return null
+          if (childRuns.length || !latest || !matchesActiveDisplay(latest, snapshot)) {
+            displayHistory = undefined
+            history = await fullHistory()
+            snapshot = activeStreams.get(key)?.snapshot()
+          }
+        }
+        const visibleRuns = displayHistory ? initialDisplayRuns(runs, history) : runs
+        const historyCompacted = history.some(message => message.role === 'system' && message.metadata?.isCompactSummary === true)
+        if (snapshot) {
           const run = snapshot.projection.find(payload => payload.run)?.run as RootRun | undefined
-          if (run && runs.at(-1)?.runId === run.runId) {
-            const projectedRuns = [...runs.filter(item => item.runId !== run.runId), run].sort((a, b) => a.seq - b.seq)
+          if (run && latest?.runId === run.runId) {
+            const projectedRuns = [...visibleRuns.filter(item => item.runId !== run.runId), run].sort((a, b) => a.seq - b.seq)
             const publishedUsage = snapshot.projection.find(frame => frame.usage)?.usage as Record<string, unknown> | undefined
             const watermarks = snapshot.subagentWatermarks ?? []
-          const publishedChildren = await (subagentProtocol === 2
-            ? snapshotSubagents.getViewsAtSequences(tenantId, watermarks)
-            : snapshotSubagents.getSnapshotsAtSequences(tenantId, watermarks))
-          if (watermarks.some(mark => !publishedChildren.some(child => child.runId === mark.runId && child.lastSeq === mark.seq)))
-            throw Object.assign(new Error('SUBAGENT_RECOVERY_REQUIRED: Published child checkpoint is unavailable'), { statusCode: 409 })
+            const publishedChildren = await (subagentProtocol === 2
+              ? snapshotSubagents.getViewsAtSequences(tenantId, watermarks)
+              : snapshotSubagents.getSnapshotsAtSequences(tenantId, watermarks))
+            if (watermarks.some(mark => !publishedChildren.some(child => child.runId === mark.runId && child.lastSeq === mark.seq)))
+              throw Object.assign(new Error('SUBAGENT_RECOVERY_REQUIRED: Published child checkpoint is unavailable'), { statusCode: 409 })
             const subagentRuns = publishedSubagentRuns(childRuns, publishedChildren, { tenantId, sessionId }, subagentProtocol, run.turnId)
             const projection = subagentProjectionForViewer(snapshot.projection, publishedChildren, subagentProtocol)
             // Publication can stop at a bounded prefix while the owned task
             // continues. Keep that prefix/cursor exact and expose execution
             // separately so recovery can observe its eventual terminal state.
-            return { ...snapshot, projection, source: 'live', sessionId, run, executionRun: runs.find(item => item.runId === run.runId), runs: projectedRuns, history, historyCompacted, ...(forkOrigin ? { forkOrigin } : {}), todos, changes, commandJobs: jobs,
+            return { ...snapshot, projection, source: 'live', sessionId, run, executionRun: latest, runs: projectedRuns, history, displayHistory, historyCompacted, ...(forkOrigin ? { forkOrigin } : {}), todos, changes, commandJobs: jobs,
               sessionUsage: sessionUsageAtWatermark(totals.sessionUsage, totals.turnUsage, publishedUsage),
               sessionSubagentUsage: sessionSubagentUsage(subagentRuns, { tenantId, sessionId }), subagentRuns }
           }
         }
         return { schemaVersion: 1, source: 'persisted', sessionId, eventId: null, finished: true,
-          projection: [], run: latest, runs, history, historyCompacted, ...(forkOrigin ? { forkOrigin } : {}), todos, changes, commandJobs: jobs,
+          projection: [], run: latest, runs: visibleRuns, history, displayHistory, historyCompacted, ...(forkOrigin ? { forkOrigin } : {}), todos, changes, commandJobs: jobs,
           sessionUsage: totals.sessionUsage, sessionSubagentUsage: sessionSubagentUsage(childRuns, { tenantId, sessionId }),
           subagentRuns: publishedSubagentRuns(childRuns, [], { tenantId, sessionId }, subagentProtocol) }
       })

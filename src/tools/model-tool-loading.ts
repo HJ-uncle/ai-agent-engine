@@ -39,18 +39,67 @@ const groups: ReadonlyArray<readonly [string, readonly string[]]> = [
   ['Legacy jobs', ['task_list', 'task_status', 'task_cancel']],
 ]
 
-function catalogue(definitions: readonly Definition[]): string {
-  const names = new Set(definitions.map(tool => tool.name).filter(name => name !== 'load_tools'))
+const MAX_MCP_CATALOGUE_TOOLS_PER_SERVER = 12
+const MAX_SELECTOR_COUNT = 128
+const MAX_EXPANDED_TOOLS = 256
+const compareLex = (a: string, b: string): number => (a < b ? -1 : a > b ? 1 : 0)
+
+function isMcpServerSource(source: string | undefined): source is `mcp:${string}` {
+  return typeof source === 'string' && source.startsWith('mcp:') && source.length > 4
+}
+
+function catalogue(definitions: readonly Definition[], candidates?: ReadonlySet<string>): string {
+  const names = new Set<string>()
+  const sourceByName = new Map<string, string | undefined>()
+  for (const tool of definitions) {
+    if (tool.name === 'load_tools') continue
+    names.add(tool.name)
+    sourceByName.set(tool.name, tool.source)
+  }
+
   const lines: string[] = []
   for (const [label, entries] of groups) {
     const present = entries.filter(name => names.delete(name))
     if (present.length) lines.push(`${label}: ${present.join(', ')}`)
   }
-  if (names.size) lines.push(`Other: ${[...names].join(', ')}`)
+
+  const mcpGroups = new Map<string, string[]>()
+  for (const name of [...names]) {
+    const source = sourceByName.get(name)
+    if (isMcpServerSource(source)) {
+      const serverId = source.slice(4)
+      let bucket = mcpGroups.get(serverId)
+      if (!bucket) {
+        bucket = []
+        mcpGroups.set(serverId, bucket)
+      }
+      bucket.push(name)
+      names.delete(name)
+    }
+  }
+
+  for (const serverId of [...mcpGroups.keys()].sort(compareLex)) {
+    const serverTools = mcpGroups.get(serverId)!.sort(compareLex)
+    const listed = serverTools.length > MAX_MCP_CATALOGUE_TOOLS_PER_SERVER
+      ? `${serverTools.slice(0, MAX_MCP_CATALOGUE_TOOLS_PER_SERVER).join(', ')}, ... (+${serverTools.length - MAX_MCP_CATALOGUE_TOOLS_PER_SERVER} more)`
+      : serverTools.join(', ')
+    const hasDeferred = candidates ? serverTools.some(name => candidates.has(name)) : true
+    const header = hasDeferred
+      ? `MCP [${serverId}] (load all: "mcp:${serverId}")`
+      : `MCP [${serverId}]`
+    lines.push(`${header}: ${listed}`)
+  }
+
+  if (names.size) lines.push(`Other: ${[...names].sort(compareLex).join(', ')}`)
   return lines.join('\n')
 }
 
-function restoreSelection(history: readonly Message[], available: ReadonlySet<string>, loaded: Set<string>): void {
+function restoreSelection(
+  history: readonly Message[],
+  available: ReadonlySet<string>,
+  sourceByName: ReadonlyMap<string, string | undefined>,
+  loaded: Set<string>,
+): void {
   const dispatches = new Map<string, Message['toolCall']>()
   for (const message of history) {
     if (message.id?.startsWith('subagent-result:') && available.has('subagent_read_result')) loaded.add('subagent_read_result')
@@ -74,22 +123,86 @@ function restoreSelection(history: readonly Message[], available: ReadonlySet<st
     if (typeof message.content !== 'string') continue
     try {
       const receipt = JSON.parse(message.content) as { loaded?: unknown }
-      const requested = Array.isArray(call.args?.names) ? new Set(call.args.names) : new Set()
+      const requestedNames = new Set<string>()
+      const requestedMcpSources = new Set<string>()
+      if (Array.isArray(call.args?.names)) {
+        for (const selector of call.args.names) {
+          if (typeof selector !== 'string') continue
+          if (isMcpServerSource(selector)) requestedMcpSources.add(selector)
+          else requestedNames.add(selector)
+        }
+      }
       if (Array.isArray(receipt.loaded)) for (const name of receipt.loaded) {
-        if (typeof name === 'string' && requested.has(name) && available.has(name)) loaded.add(name)
+        if (typeof name !== 'string' || !available.has(name)) continue
+        const source = sourceByName.get(name)
+        if (requestedNames.has(name) || (isMcpServerSource(source) && requestedMcpSources.has(source))) {
+          loaded.add(name)
+        }
       }
     } catch { /* Missing/failed/legacy receipts never manufacture a selection. */ }
   }
 }
 
-export function loadModelTools(definitions: readonly Definition[], loaded: Set<string>, names: readonly string[]): string[] {
-  const available = new Set(definitions.map(tool => tool.name))
-  if (!Array.isArray(names) || !names.length || names.length > 128 || names.some(name => typeof name !== 'string' || !name.trim())) {
-    throw new Error('names must contain 1..128 exact nonempty tool names')
+export function expandModelToolSelectors(definitions: readonly Definition[], names: readonly string[]): string[] {
+  if (!Array.isArray(names) || !names.length || names.length > MAX_SELECTOR_COUNT || names.some(name => typeof name !== 'string' || !name.trim())) {
+    throw new Error(`names must contain 1..${MAX_SELECTOR_COUNT} exact nonempty tool names or mcp:<serverId> selectors`)
   }
-  const missing = names.filter(name => !available.has(name))
-  if (missing.length) throw new Error(`Tools unavailable in this agent scope: ${[...new Set(missing)].join(', ')}`)
-  const selected = [...new Set(names)]
+  const available = new Set(definitions.map(tool => tool.name))
+  const bySource = new Map<string, string[]>()
+  for (const tool of definitions) {
+    if (tool.name === 'load_tools' || !isMcpServerSource(tool.source)) continue
+    let bucket = bySource.get(tool.source)
+    if (!bucket) {
+      bucket = []
+      bySource.set(tool.source, bucket)
+    }
+    bucket.push(tool.name)
+  }
+  for (const bucket of bySource.values()) bucket.sort(compareLex)
+
+  const missing: string[] = []
+  const seen = new Set<string>()
+  const expanded: string[] = []
+
+  for (const selector of names) {
+    if (selector.startsWith('mcp:')) {
+      const matched = isMcpServerSource(selector) ? bySource.get(selector) : undefined
+      if (!matched || matched.length === 0) {
+        missing.push(selector)
+        continue
+      }
+      for (const toolName of matched) {
+        if (!seen.has(toolName)) {
+          seen.add(toolName)
+          expanded.push(toolName)
+        }
+      }
+    } else {
+      if (!available.has(selector)) {
+        missing.push(selector)
+        continue
+      }
+      if (!seen.has(selector)) {
+        seen.add(selector)
+        expanded.push(selector)
+      }
+    }
+  }
+
+  if (missing.length) {
+    throw new Error(`Tools unavailable in this agent scope: ${[...new Set(missing)].join(', ')}`)
+  }
+  if (!expanded.length) {
+    throw new Error('names must resolve to at least 1 available tool')
+  }
+  if (expanded.length > MAX_EXPANDED_TOOLS) {
+    throw new Error(`Expanded tool selection (${expanded.length}) exceeds limit (${MAX_EXPANDED_TOOLS}); load specific tool names instead`)
+  }
+  return expanded
+}
+
+export function loadModelTools(definitions: readonly Definition[], loaded: Set<string>, names: readonly string[]): string[] {
+  const selected = expandModelToolSelectors(definitions, names)
   for (const name of selected) loaded.add(name)
   return selected
 }
@@ -99,7 +212,8 @@ export function selectRequestTools(definitions: readonly Definition[], candidate
   if (!trustedLoader || !definitions.some(tool => tool.name === 'load_tools')) return [...definitions]
   const available = new Set(definitions.map(tool => tool.name))
   for (const name of loaded) if (!available.has(name)) loaded.delete(name)
-  restoreSelection(history, new Set([...available].filter(name => !invalidatedHistory.has(name))), loaded)
+  const sourceByName = new Map(definitions.map(tool => [tool.name, tool.source]))
+  restoreSelection(history, new Set([...available].filter(name => !invalidatedHistory.has(name))), sourceByName, loaded)
   const byName = new Map(definitions.map(tool => [tool.name, tool]))
   const baseTools = definitions.filter(tool => !candidates.has(tool.name))
   const loadedTools: Definition[] = []
@@ -110,14 +224,14 @@ export function selectRequestTools(definitions: readonly Definition[], candidate
   }
   return [...baseTools, ...loadedTools].map(tool => tool.name === 'load_tools' ? {
     ...tool,
-    description: `${loadToolsTool.description}\nAvailable in this agent scope:\n${catalogue(definitions)}`,
+    description: `${loadToolsTool.description}\nAvailable in this agent scope:\n${catalogue(definitions, candidates)}`,
   } : tool)
 }
 
 /** No parent registry closure: a child executes this with its own scoped ctx.tools. */
 export const loadToolsTool: Tool = {
   name: 'load_tools', displayName: '加载工具定义',
-  description: 'Load exact tool names from the available catalogue before calling tools whose typed schemas are absent. Batch related names. Their full schemas appear in the next model request; loading does not execute them or grant permissions. Already visible tools need no load.',
+  description: 'Load exact tool names (or "mcp:<serverId>" to load all tools from an MCP server) from the available catalogue before calling tools whose typed schemas are absent. Batch related names. Their full schemas appear in the next model request; loading does not execute them or grant permissions. Already visible tools need no load.',
   parameters: { type: 'object', additionalProperties: false, required: ['names'], properties: {
     names: { type: 'array', minItems: 1, maxItems: 128, items: { type: 'string', minLength: 1 } },
   } },

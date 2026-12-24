@@ -1,5 +1,5 @@
 import { createHash } from 'node:crypto'
-import type { Message, ToolCall } from '../agent-context/types.js'
+import { hasProviderReasoningReplay, type Message, type ToolCall } from '../agent-context/types.js'
 import { isClearedToolMessage } from './tool-evidence.js'
 
 const MIN_PAYLOAD_CHARS = 2048
@@ -95,7 +95,7 @@ export function projectCompletedWriteHistory(messages: Message[], options: Compl
   let projectedCalls = 0, omittedCharacters = 0
   const projected = messages.map((message, index) => {
     const call = message.role === 'assistant' ? message.toolCall : undefined
-    if (!call || call.thoughtSignature || message.providerReasoning?.items?.length || !identity(call.id) || !identity(message.id) || messageIds.get(message.id) !== 1
+    if (!call || call.thoughtSignature || hasProviderReasoningReplay(message) || !identity(call.id) || !identity(message.id) || messageIds.get(message.id) !== 1
       || (batches.get(index) ?? batch) > batch - KEEP_RECENT_BATCHES
       || calls.get(call.id)?.length !== 1 || results.get(call.id)?.length !== 1
       || message.metadata?.partial || !options.canProject(call)) return message

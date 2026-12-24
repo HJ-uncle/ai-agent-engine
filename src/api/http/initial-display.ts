@@ -1,5 +1,7 @@
 import { isDeepStrictEqual } from 'node:util'
-import type { ConversationDisplayHistory, Message } from '../../core/agent-context/types.js'
+import type { ConversationDisplayHistory, ConversationHistory, Message } from '../../core/agent-context/types.js'
+import type { DisplayOptions } from '../../storage/conversation/display-history.js'
+import type { StreamSnapshot } from '../../core/stream-pipeline/stream-bus.js'
 import { commandJobs } from '../../core/command-jobs/index.js'
 import { getSubagentStore } from '../../core/subagent/store.js'
 import type { FileChange } from '../../storage/changes/index.js'
@@ -7,6 +9,9 @@ import type { RootRun } from '../../storage/root-runs/index.js'
 import { publicSessionHistoryMessages } from './history-projection.js'
 
 export const DISPLAY_INLINE_BYTES = 8 * 1024
+// Foreground restoration and background suggestions need the same completed turns.
+export const INITIAL_WINDOW_TURNS = 3
+export const INITIAL_WINDOW_BYTES = 384 * 1024
 
 /** Upper bound for one lightweight history response. A single oversized turn is
  * still admitted so scrolling never gets stuck on an un-loadable catalog entry. */
@@ -14,6 +19,41 @@ export const DISPLAY_PAGE_BYTE_BUDGET = 1_500_000
 
 export function hasUnfinishedRun(runs: RootRun[]): boolean {
   return runs.some(run => run.status === 'running' || run.status === 'waiting' || run.compaction?.phase === 'running')
+}
+
+/** A live projection only replaces the active root. Its complete durable turn is
+ * still needed for tools, usage and approvals; never apply preview/step budgets here. */
+export async function activeDisplayPage(history: ConversationHistory, ctx: { tenantId: string; sessionId: string },
+  runs: RootRun[]): Promise<ConversationDisplayHistory | undefined> {
+  const latest = runs.at(-1)
+  if (!history.getDisplayHistory || !latest || !['running', 'waiting'].includes(latest.status) ||
+    latest.compaction?.phase === 'running' || runs.some(run => run !== latest &&
+      (run.status === 'running' || run.status === 'waiting' || run.compaction?.phase === 'running' ||
+        run.pending.some(item => item.status === 'pending')))) return
+  const options: DisplayOptions = { limit: 1, groupRootFollowups: true, groupSteers: true }
+  const page = await history.getDisplayHistory(ctx, options)
+  const tail = page.turns.at(-1)
+  // A new admission may already have a stream but not yet have a history row.
+  // A prior page, a split follow-up or a compacted summary is not that row.
+  if (page.completeness !== 'complete' || tail?.userMessageId !== latest.userMessageId ||
+    tail.conversationId !== latest.turnId || page.loadedTurnIds.length !== 1 || page.loadedTurnIds[0] !== tail.userMessageId ||
+    page.messages[0]?.role !== 'user' || page.messages[0].id !== tail.userMessageId ||
+    page.messages.some((row, i) => i > 0 && row.role === 'user')) return
+  return page
+}
+
+/** A parked approval may outlive its SSE bus. A running execution may not. */
+export function matchesActiveDisplay(latest: RootRun, snapshot: StreamSnapshot | undefined): boolean {
+  if (latest.status === 'waiting' && !latest.pending.some(item => item.status === 'pending')) return false
+  if (!snapshot) return latest.status === 'waiting'
+  if (snapshot.error !== undefined || snapshot.projectionTruncated || snapshot.publicationRecovery ||
+    snapshot.subagentWatermarks?.length || (snapshot.finished && latest.status !== 'waiting')) return false
+  const published = snapshot.projection.find(frame => frame.run)?.run as RootRun | undefined
+  return published?.runId === latest.runId && published.sessionId === latest.sessionId &&
+    published.turnId === latest.turnId && published.userMessageId === latest.userMessageId &&
+    published.assistantMessageId === latest.assistantMessageId && published.attemptId === latest.attemptId &&
+    published.version === latest.version && published.status === latest.status &&
+    isDeepStrictEqual(published.pending, latest.pending)
 }
 
 export function deferChangeContent(changes: FileChange[]) {

@@ -318,7 +318,7 @@ export async function estimateSessionExport(
   const scratchScan = scanWorkspaceDirectory(scratchDir, {
     respectGitignore: false,
     includeSensitiveFiles: true,
-    excludePatterns: ['*.lock', '*.tmp'],
+    excludePatterns: ['*.lock', '*.tmp', '.ae/spill/**'],
   })
 
   let projectBytes = 0
@@ -874,7 +874,7 @@ export async function exportSessionBundle(
       const scratchScan = scanWorkspaceDirectory(scratchDir, {
         respectGitignore: false,
         includeSensitiveFiles: true,
-        excludePatterns: ['*.lock', '*.tmp'],
+        excludePatterns: ['*.lock', '*.tmp', '.ae/spill/**'],
       })
       if (scratchScan.totalBytes > maxWorkspaceBytes) {
         throw new PortabilityError('QUOTA_EXCEEDED', `会话私有工作区大小超出限制（${Math.round(maxWorkspaceBytes / (1024 * 1024))} MiB）。`, 413)
@@ -894,7 +894,7 @@ export async function exportSessionBundle(
         const childScan = scanWorkspaceDirectory(childDir, {
           respectGitignore: false,
           includeSensitiveFiles: true,
-          excludePatterns: ['*.lock', '*.tmp'],
+          excludePatterns: ['*.lock', '*.tmp', '.ae/spill/**'],
         })
         for (const f of childScan.files) {
           throwIfAborted(options.signal)

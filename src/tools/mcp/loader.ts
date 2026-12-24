@@ -1,13 +1,30 @@
 import type { IToolRegistry } from '../../core/agent-context/index.js'
 import { logger } from '../../observability/index.js'
-import { listServers } from '../../storage/mcp/mcp-config.js'
+import { listServers, type McpToolLoadingMode } from '../../storage/mcp/mcp-config.js'
 import type { NetworkContext } from '../../security/guarded-http.js'
 import { throwIfAborted } from '../../core/utils/abort.js'
 import { McpSessionPool, mcpSessionPool } from './session-pool.js'
 import type { McpServerWireEvent } from './types.js'
 
-// Keep small servers' schemas in the first model request.
+export type { McpToolLoadingMode }
+
+// Legacy threshold kept for AETHER_MCP_TOOL_LOADING=auto compatibility.
 const EAGER_MCP_TOOLS_PER_SERVER = 8
+
+/**
+ * Resolve per-server eager tool schema limit for MCP tools.
+ * Priority: server.toolLoading > process.env.AETHER_MCP_TOOL_LOADING > default ('on-demand').
+ */
+export function resolveMcpEagerLimit(serverToolLoading?: McpToolLoadingMode): number {
+  const envRaw = process.env.AETHER_MCP_TOOL_LOADING?.trim().toLowerCase()
+  const envMode = envRaw === 'on-demand' || envRaw === 'eager' || envRaw === 'auto'
+    ? envRaw
+    : undefined
+  const mode = serverToolLoading ?? envMode ?? 'on-demand'
+  if (mode === 'eager') return Number.POSITIVE_INFINITY
+  if (mode === 'auto') return EAGER_MCP_TOOLS_PER_SERVER
+  return 0
+}
 
 /**
  * 内联 MCP server 配置（来自客户端请求级透传，如 桌面客户端）
@@ -24,6 +41,7 @@ export interface InlineMcpServer {
   headers?: Record<string, string>
   timeoutMs?: number
   disabledTools?: string[]
+  toolLoading?: McpToolLoadingMode
 }
 
 export interface RegisterMCPToolsOptions {
@@ -84,10 +102,11 @@ export async function registerMCPTools(
   if (localServers.length === 0 && validInlineServers.length === 0) return registeredNames
 
   const connectAndBind = async (
-    server: Pick<InlineMcpServer, 'id' | 'name' | 'transportType' | 'url' | 'command' | 'args' | 'env' | 'headers' | 'timeoutMs' | 'disabledTools'>,
+    server: Pick<InlineMcpServer, 'id' | 'name' | 'transportType' | 'url' | 'command' | 'args' | 'env' | 'headers' | 'timeoutMs' | 'disabledTools' | 'toolLoading'>,
     isInline: boolean,
   ): Promise<void> => {
     try {
+      const eagerLimit = resolveMcpEagerLimit(server.toolLoading)
       const entry = await pool.acquire({
         tenantId,
         sessionId,
@@ -101,6 +120,7 @@ export async function registerMCPTools(
           transportType: server.transportType,
           headers: server.headers,
           timeoutMs: server.timeoutMs,
+          toolLoading: server.toolLoading,
         },
         supportsElicitation: options?.supportsElicitation ?? true,
         signal,
@@ -117,7 +137,7 @@ export async function registerMCPTools(
             registry,
             disabledTools: server.disabledTools,
             toolFilter,
-            eagerLimit: EAGER_MCP_TOOLS_PER_SERVER,
+            eagerLimit,
           },
           definitions,
         )
@@ -130,7 +150,7 @@ export async function registerMCPTools(
             registry,
             disabledTools: server.disabledTools,
             toolFilter,
-            eagerLimit: EAGER_MCP_TOOLS_PER_SERVER,
+            eagerLimit,
           },
           [],
         )

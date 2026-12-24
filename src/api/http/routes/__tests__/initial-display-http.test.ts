@@ -5,6 +5,7 @@ import { afterEach, beforeEach, expect, it, vi } from 'vitest'
 import * as database from '../../../../storage/sqlite/db.js'
 import { LocalSqliteProcessClient } from '../../../../storage/sqlite/local-process-client.js'
 import { up as createTodoTables } from '../../../../storage/sqlite/migrations/006_add_todos_cron.js'
+import { JSONLConversationHistory } from '../../../../storage/conversation/jsonl-history.js'
 import { createConversationHistory } from '../../../../storage/conversation/factory.js'
 import { rootRunStore, type RootRun } from '../../../../storage/root-runs/index.js'
 import { StreamBus, activeStreams } from '../../../../core/stream-pipeline/stream-bus.js'
@@ -26,8 +27,8 @@ const display = `/conversation/display?sessionId=${ctx.sessionId}&limit=10&group
 const optIn = '&initialDisplay=1'
 
 beforeEach(async () => {
-  fs.mkdirSync('.e2e-tmp', { recursive: true })
-  fixture = fs.mkdtempSync(path.resolve('.e2e-tmp/initial-display-'))
+  fs.mkdirSync('.e2e-tmp/initial-display', { recursive: true })
+  fixture = fs.mkdtempSync(path.resolve('.e2e-tmp/initial-display/profile-'))
   const file = path.join(fixture, 'agent.db')
   vi.stubEnv('DATA_DIR', file)
   vi.stubEnv('HISTORY_BACKEND', 'jsonl')
@@ -64,7 +65,7 @@ afterEach(async () => {
   db?.close()
   if (db) await db.whenClosed()
   vi.restoreAllMocks(); vi.unstubAllEnvs()
-  if (fixture && path.dirname(fixture) === path.resolve('.e2e-tmp') && path.basename(fixture).startsWith('initial-display-'))
+  if (fixture && path.dirname(fixture) === path.resolve('.e2e-tmp/initial-display') && path.basename(fixture).startsWith('profile-'))
     fs.rmSync(fixture, { recursive: true, force: true })
 })
 
@@ -122,6 +123,44 @@ it('combines one grouped page, reuses content, pages older tool bodies and prese
   const before = legacy.rawPayload.length + fullPage.rawPayload.length, after = response.rawPayload.length
   console.info('Initial display payload bytes', { before, after })
   expect(after).toBeLessThan(before / 4)
+})
+
+const tail = display.replace('limit=10', 'limit=3') + optIn + '&displayMode=window&tailOnly=1'
+
+it('serves only the completed tail for background readers without loading or exporting the full transcript', async () => {
+  const full = vi.spyOn(JSONLConversationHistory.prototype, 'getFullHistory')
+  const response = await app.inject(tail)
+  const page = response.json().data
+  expect(response.statusCode).toBe(200)
+  expect(page.turns.map((turn: { userMessageId: string }) => turn.userMessageId)).toEqual(['user-8', 'user-9', 'user-10'])
+  expect(page.loadedTurnIds).toEqual(['user-8', 'user-9', 'user-10'])
+  expect(page.rootRuns).toMatchObject([{ status: 'succeeded', sessionId: ctx.sessionId }])
+  expect(page.messages).toEqual((await app.inject(snapshot + optIn + '&displayMode=window')).json().data.history)
+  expect(response.body).not.toContain('private-provider-input')
+  expect(response.body).not.toContain(toolText)
+  expect(response.body).not.toContain(reasoning)
+  expect(full).not.toHaveBeenCalled()
+  expect((await app.inject(tail.replace('&tailOnly=1', ''))).json().data.turns).toHaveLength(11)
+  for (const query of [tail + '&anchorMessageId=user-0', tail.replace('limit=3', 'limit=10'), display + '&tailOnly=1'])
+    expect((await app.inject(query)).statusCode).toBe(400)
+})
+
+it('declines an oversized background turn without truncating the foreground answer', async () => {
+  const history = createConversationHistory()
+  const content = 'a'.repeat(400 * 1024)
+  const run = await rootRunStore.create(ctx.tenantId, ctx.sessionId, 'fixture-model', [], {})
+  const finalResult = { schemaVersion: 1, sessionId: ctx.sessionId, runId: run.runId, turnId: run.turnId,
+    assistantMessageId: run.assistantMessageId, text: content, items: [], publishedAt: Date.now() }
+  const turn = { conversationId: run.turnId }
+  await history.append({ ...turn, id: run.userMessageId, role: 'user', content: 'question' }, ctx)
+  // Large text is normally deferred; the final-result manifest must remain intact.
+  await history.append({ ...turn, id: run.assistantMessageId, role: 'assistant', content,
+    metadata: { runId: run.runId, finalResult } }, ctx)
+  await rootRunStore.update(ctx.tenantId, run.runId, { status: 'succeeded' })
+  const response = await app.inject(tail)
+  expect(response.statusCode).toBe(413)
+  expect(response.body).not.toContain(content)
+  expect((await app.inject(snapshot + optIn + '&displayMode=window')).json().data.history.at(-1).metadata.finalResult.text).toBe(content)
 })
 
 it('opens a large completed turn once and pages paired parallel tools without dropping its answer or usage', async () => {
@@ -219,6 +258,7 @@ it('bounds recovery runs while an anchored old page restores its own run', async
 
 it('does not change running snapshots or display pages even when opted in', async () => {
   await rootRunStore.create(ctx.tenantId, ctx.sessionId, 'fixture-model', [], {})
+  expect((await app.inject(tail)).statusCode).toBe(409)
   const running = (await app.inject(snapshot + optIn)).json().data
   const run = (await rootRunStore.latest(ctx.tenantId, ctx.sessionId))!
   const streaming = retainStream(run)
@@ -240,6 +280,133 @@ function retainStream(run: RootRun) {
   activeStreams.set(`${ctx.tenantId}:${ctx.sessionId}`, bus)
   return bus
 }
+
+const liveWindow = snapshot + optIn + '&displayMode=window&liveDisplay=1'
+
+async function appendActiveTurn() {
+  const run = await rootRunStore.create(ctx.tenantId, ctx.sessionId, 'fixture-model', [], {})
+  const history = createConversationHistory()
+  const turn = { conversationId: run.turnId }
+  await history.append({ ...turn, id: run.userMessageId, role: 'user', content: 'active request' }, ctx)
+  await history.append({ ...turn, id: 'live-step', role: 'assistant', content: '', reasoningContent: reasoning,
+    toolCall: { id: 'first-tool', name: 'read_file', args: {} } }, ctx)
+  await history.append({ ...turn, id: 'live-tool', role: 'tool', toolCallId: 'first-tool', toolName: 'read_file',
+    content: toolText, modelInputContent: 'private-provider-input' }, ctx)
+  return (await rootRunStore.latest(ctx.tenantId, ctx.sessionId))!
+}
+
+it('only defers older turns, never current tools, streamed bytes or the exact resume cursor', async () => {
+  const run = await appendActiveTurn()
+  const bus = retainStream(run)
+  bus.push('some output')
+  const legacy = await app.inject(snapshot + optIn + '&displayMode=window')
+  const full = legacy.json().data
+  expect(full.displayHistory).toBeUndefined()
+  const readAll = vi.spyOn(JSONLConversationHistory.prototype, 'getFullHistory')
+  const response = await app.inject(liveWindow)
+  const data = response.json().data
+  expect(readAll).not.toHaveBeenCalled()
+  expect(data.displayHistory.turns).toHaveLength(12)
+  expect(data.displayHistory).toMatchObject({ loadedTurnIds: [run.userMessageId], messagesFromHistory: true, pageTruncated: true })
+  expect(data.displayHistory).not.toHaveProperty('messages')
+  expect(data.history).toEqual(full.history.slice(-3))
+  expect(data.history.at(-1).content).toBe(toolText)
+  expect(data.history.at(-2).reasoningContent).toBe(reasoning)
+  for (const field of ['run', 'executionRun', 'finished', 'projection', 'eventId', 'sessionUsage', 'todos', 'changes'])
+    expect(data[field]).toEqual(full[field])
+  expect(data.source).toBe('live')
+  expect(response.body).not.toContain('private-provider-input')
+  expect(response.rawPayload.length).toBeLessThan(legacy.rawPayload.length)
+  console.info('Live display payload bytes', { before: legacy.rawPayload.length, after: response.rawPayload.length })
+  bus.push(' + next')
+  const next = (await app.inject(liveWindow)).json().data
+  expect(next.eventId).not.toBe(data.eventId)
+  expect(next.eventId).toBe(bus.lastEventId)
+  expect(next.projection).toEqual(bus.snapshot().projection)
+  const previous = await app.inject(display + optIn + '&anchorMessageId=user-0')
+  expect(previous.statusCode).toBe(200)
+  expect(previous.json().data.messages[1].content).toBe(toolText)
+})
+
+it('keeps the waiting decision with its actual tool and execution owner, even after the replay bus expires', async () => {
+  const run = await appendActiveTurn()
+  const waiting = await rootRunStore.pending(ctx.tenantId, run.runId, {
+    requestId: 'fixture-approval', kind: 'permission', toolCallId: 'pending-tool', toolName: 'execute_cmd',
+    args: { command: 'node', args: ['--version'] }, description: 'Confirm command'
+  })
+  if (!waiting) throw new Error('Failed to persist fixture approval')
+  const parked = retainStream(waiting)
+  parked.end()
+  const full = (await app.inject(snapshot)).json().data
+  const data = (await app.inject(liveWindow)).json().data
+  expect(data.source).toBe('live')
+  expect(data.displayHistory.loadedTurnIds).toEqual([run.userMessageId])
+  expect(data.history).toEqual(full.history.slice(-3))
+  expect(data.eventId).toBe(parked.lastEventId)
+  expect(data.projection).toEqual(full.projection)
+  expect(data.run.pending).toMatchObject([{ requestId: 'fixture-approval', status: 'pending', toolCallId: 'pending-tool' }])
+  expect(data.executionRun).toEqual(full.executionRun)
+  activeStreams.delete(`${ctx.tenantId}:${ctx.sessionId}`)
+  const persisted = (await app.inject(liveWindow)).json().data
+  expect(persisted.source).toBe('persisted')
+  expect(persisted.eventId).toBeNull()
+  expect(persisted.displayHistory.loadedTurnIds).toEqual([run.userMessageId])
+  expect(persisted.run).toEqual(full.executionRun)
+  expect(persisted.history).toEqual(data.history)
+})
+
+it('does not use a partial projection, compacted archive or an unavailable display index as live authority', async () => {
+  const run = await appendActiveTurn()
+  const bus = retainStream(run)
+  const full = (await app.inject(snapshot)).json().data
+  const read = JSONLConversationHistory.prototype.getDisplayHistory
+  const spy = vi.spyOn(JSONLConversationHistory.prototype, 'getDisplayHistory')
+  spy.mockRejectedValueOnce(new Error('index unavailable'))
+  spy.mockImplementationOnce(async function (this: JSONLConversationHistory, ...args) {
+    return { ...await read.apply(this, args), completeness: 'sqlite_compacted' as const }
+  })
+  const capture = vi.spyOn(bus, 'snapshot')
+  for (const failure of ['unavailable', 'compacted', 'truncated']) {
+    if (failure === 'truncated') capture.mockReturnValueOnce({ ...bus.snapshot(), projectionTruncated: true })
+    const data = (await app.inject(liveWindow)).json().data
+    expect(data.displayHistory, failure).toBeUndefined()
+    expect(data.history, failure).toEqual(full.history)
+    expect(data.eventId, failure).toBe(bus.lastEventId)
+  }
+})
+
+it('falls back to complete history when a live turn is missing, replaced, errored or behind the durable version', async () => {
+  const run = await appendActiveTurn()
+  const full = (await app.inject(snapshot)).json().data
+  const fallback = async () => {
+    const result = (await app.inject(liveWindow)).json().data
+    expect(result.displayHistory).toBeUndefined()
+    expect(result.history).toEqual(full.history)
+    return result
+  }
+  await fallback() // No live owner of a running execution.
+  retainStream({ ...run, version: run.version - 1 })
+  await fallback()
+  retainStream({ ...run, attemptId: 'different-attempt' })
+  await fallback()
+  const failed = retainStream(run)
+  failed.error(new Error('publication failed'))
+  expect((await fallback()).error).toBe('publication failed')
+  retainStream(run)
+  const read = JSONLConversationHistory.prototype.getDisplayHistory
+  vi.spyOn(JSONLConversationHistory.prototype, 'getDisplayHistory').mockImplementationOnce(async function (this: JSONLConversationHistory, ...args) {
+    const page = await read.apply(this, args)
+    retainStream({ ...run, version: run.version + 1 }).push('replacement output')
+    return page
+  })
+  const replaced = await fallback()
+  expect(replaced.eventId).toBe(activeStreams.get(`${ctx.tenantId}:${ctx.sessionId}`)?.lastEventId)
+  const unpersisted = await rootRunStore.update(ctx.tenantId, run.runId, { status: 'succeeded' })
+  expect(unpersisted).toBeDefined()
+  const newRun = await rootRunStore.create(ctx.tenantId, ctx.sessionId, 'fixture-model', [], {})
+  retainStream(newRun)
+  await fallback()
+})
 
 async function appendCompletedTurn() {
   const run = await rootRunStore.create(ctx.tenantId, ctx.sessionId, 'fixture-model', [], {})
@@ -350,6 +517,19 @@ it('does not transport full file versions or rescan usage while preparing a firs
   expect(readChanges).not.toHaveBeenCalled()
   expect(scan.mock.calls.filter(([name]) => String(name).endsWith('.jsonl'))).toHaveLength(0)
   expect((await app.inject(snapshot)).json().data.changes[0].newContent).toBe('好')
+})
+
+it('discards a speculative read when a new stream takes ownership before the response', async () => {
+  const latest = await appendCompletedTurn()
+  retainStream(latest).end()
+  const read = rootRunStore.listForDisplay.bind(rootRunStore)
+  vi.spyOn(rootRunStore, 'listForDisplay').mockImplementationOnce(async (...args) => {
+    retainStream({ ...latest, status: 'running' })
+    return read(...args)
+  })
+  const response = await app.inject(tail)
+  expect(response.statusCode).toBe(409)
+  expect(response.body).not.toContain(latest.assistantMessageId)
 })
 
 it('rechecks the live owner if a new stream appears during a page read', async () => {

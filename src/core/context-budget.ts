@@ -47,3 +47,44 @@ export function effectiveContextWindow(
     explicitLimit ?? Number.POSITIVE_INFINITY,
   )
 }
+
+export const DEFAULT_MIN_OUTPUT_CAP = 1024
+export const MAX_OUTPUT_SAFETY_MARGIN = 32_768
+
+export interface FitOutputCapInput {
+  contextWindow: number
+  estimatedInputTokens: number
+  /** Optional caller or model output ceiling; omitted means bounded only by context window. */
+  requestedMaxTokens?: number
+  /** Floor below which the safety margin will not shrink available room (default 1024). */
+  minOutputTokens?: number
+}
+
+export interface FitOutputCapResult {
+  maxTokens: number
+  safetyMargin: number
+  room: number
+}
+
+/**
+ * Fit provider output max_tokens inside remaining context room with a bounded
+ * estimation safety margin (`min(32768, floor(room / 4))`), absorbing local
+ * heuristic under-estimation before hitting provider 400 context errors.
+ */
+export function fitOutputCap(input: FitOutputCapInput): FitOutputCapResult {
+  const room = Math.max(1, Math.floor(input.contextWindow - input.estimatedInputTokens))
+  const minFloor = Math.min(room, Math.max(1, Math.floor(input.minOutputTokens ?? DEFAULT_MIN_OUTPUT_CAP)))
+  const rawMargin = Math.min(MAX_OUTPUT_SAFETY_MARGIN, Math.floor(room / 4))
+  const fittedRoom = Math.max(minFloor, room - rawMargin)
+  const requested = input.requestedMaxTokens !== undefined
+    && Number.isFinite(input.requestedMaxTokens)
+    && input.requestedMaxTokens > 0
+    ? Math.floor(input.requestedMaxTokens)
+    : undefined
+  const maxTokens = requested !== undefined ? Math.min(requested, fittedRoom) : fittedRoom
+  return {
+    maxTokens: Math.max(1, maxTokens),
+    safetyMargin: room - fittedRoom,
+    room,
+  }
+}

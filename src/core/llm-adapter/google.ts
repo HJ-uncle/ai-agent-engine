@@ -286,7 +286,21 @@ export class GoogleAdapter implements LLMAdapter {
       generationConfig.maxOutputTokens = options.maxTokens
     }
     const thinkingConfig = buildThinkingConfig(options)
-    if (thinkingConfig) generationConfig.thinkingConfig = thinkingConfig
+    if (thinkingConfig) {
+      const reconciled = { ...thinkingConfig }
+      const maxOut = typeof generationConfig.maxOutputTokens === 'number' ? generationConfig.maxOutputTokens : undefined
+      if (maxOut !== undefined && typeof reconciled.thinkingBudget === 'number' && reconciled.thinkingBudget > 0 && reconciled.thinkingBudget >= maxOut) {
+        const reserve = Math.min(256, Math.max(1, Math.floor(maxOut / 4)))
+        const clamped = Math.max(0, maxOut - reserve)
+        if (clamped <= 0) {
+          delete reconciled.thinkingBudget
+          reconciled.includeThoughts = false
+        } else {
+          reconciled.thinkingBudget = clamped
+        }
+      }
+      generationConfig.thinkingConfig = reconciled
+    }
 
     const tools = buildGoogleTools(options?.tools)
     return {

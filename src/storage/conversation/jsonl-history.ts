@@ -21,7 +21,7 @@ import type { CompressionPreview, PrefixCompactionAnchor, PrefixCompactionResult
 import fs from 'node:fs'
 import path from 'node:path'
 import crypto from 'node:crypto'
-import { assertCompressionContext, withSessionHistoryLock, withSessionHistoryCompression, awaitCompressionSummary } from './serialization.js'
+import { assertCompressionContext, tryEnterCompressionCommit, withSessionHistoryLock, withSessionHistoryCompression, awaitCompressionSummary } from './serialization.js'
 import { createInterface } from 'node:readline'
 import type { AgentContext, CompactionArchiveEvidence, ConversationArchive, ConversationConditionalAppend, ConversationHistory, ConversationToolCallAnchor, HistorySearchOptions, HistorySearchResult, ConversationHistoryReadOptions, Message } from '../../core/agent-context/types.js'
 import { estimateTokens } from '../../core/utils/tokens.js'
@@ -2346,7 +2346,7 @@ export class JSONLConversationHistory implements ConversationHistory {
         if (this.fileRevision(state) !== prepared.revision || state.nextSeq !== prepared.nextSeq)
           throw Object.assign(new Error('History changed during summary generation; original history was preserved'), { code: 'HISTORY_COMPRESSION_CONFLICT' })
         assertCompressionContext(ctx)
-      }, () => assertCompressionContext(ctx))
+      }, () => tryEnterCompressionCommit(ctx))
       this.invalidate(ctx)
       return { preTokens: prepared.preTokens, postTokens }
     })
