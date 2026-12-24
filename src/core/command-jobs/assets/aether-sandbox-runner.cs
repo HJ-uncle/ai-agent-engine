@@ -125,6 +125,8 @@ internal static class Program
     private static readonly IntPtr INVALID_HANDLE_VALUE = new IntPtr(-1);
     private static readonly IntPtr PROC_THREAD_ATTRIBUTE_HANDLE_LIST = new IntPtr(0x00020002);
     private static readonly IntPtr PROC_THREAD_ATTRIBUTE_SECURITY_CAPABILITIES = new IntPtr(0x00020009);
+    private static readonly IntPtr PROC_THREAD_ATTRIBUTE_PSEUDOCONSOLE = new IntPtr(0x00020016);
+    private const uint HANDLE_FLAG_INHERIT = 0x00000001;
 
     private sealed class RunnerOptions
     {
@@ -143,6 +145,9 @@ internal static class Program
         public int MaxMemoryMb = 0;
         public bool SelfTest = false;
         public bool VerbatimArgs = false;
+        public bool Pty = false;
+        public short PtyCols = 120;
+        public short PtyRows = 30;
         public string Cmd;
         public readonly List<string> Args = new List<string>();
         public readonly List<string> AllowRoPaths = new List<string>();
@@ -224,7 +229,7 @@ internal static class Program
             }
         }
 
-        public void StartTerminateListener(IntPtr jobHandle, ManualResetEvent stopSignal)
+        public void StartTerminateListener(IntPtr jobHandle, ManualResetEvent stopSignal, ConPtySession ptySession)
         {
             var thread = new Thread(delegate()
             {
@@ -239,6 +244,15 @@ internal static class Program
                             TerminateJobObject(jobHandle, 1);
                             break;
                         }
+                        if (ptySession != null && line.IndexOf("\"resize\"", StringComparison.OrdinalIgnoreCase) >= 0)
+                        {
+                            short cols;
+                            short rows;
+                            if (TryParseResizeFrame(line, out cols, out rows))
+                            {
+                                ptySession.Resize(cols, rows);
+                            }
+                        }
                     }
                 }
                 catch
@@ -250,11 +264,238 @@ internal static class Program
             thread.Start();
         }
 
+        private static bool TryParseResizeFrame(string line, out short cols, out short rows)
+        {
+            cols = 0;
+            rows = 0;
+            int c;
+            int r;
+            if (!TryExtractJsonInt(line, "cols", out c) || !TryExtractJsonInt(line, "rows", out r))
+            {
+                return false;
+            }
+            if (c < 20) c = 20;
+            if (c > 500) c = 500;
+            if (r < 5) r = 5;
+            if (r > 200) r = 200;
+            cols = (short)c;
+            rows = (short)r;
+            return true;
+        }
+
+        private static bool TryExtractJsonInt(string json, string key, out int value)
+        {
+            value = 0;
+            string token = "\"" + key + "\"";
+            int idx = json.IndexOf(token, StringComparison.OrdinalIgnoreCase);
+            if (idx < 0) return false;
+            int colon = json.IndexOf(':', idx + token.Length);
+            if (colon < 0) return false;
+            int pos = colon + 1;
+            while (pos < json.Length && (json[pos] == ' ' || json[pos] == '\t')) pos++;
+            int start = pos;
+            while (pos < json.Length && char.IsDigit(json[pos])) pos++;
+            if (pos <= start) return false;
+            return int.TryParse(json.Substring(start, pos - start), out value);
+        }
+
         public void Dispose()
         {
             try { _writer.Dispose(); } catch { }
             try { _reader.Dispose(); } catch { }
             try { _pipe.Dispose(); } catch { }
+        }
+    }
+
+    private sealed class ConPtySession : IDisposable
+    {
+        private IntPtr _hPC = IntPtr.Zero;
+        private IntPtr _ptyInWrite = IntPtr.Zero;
+        private IntPtr _ptyOutRead = IntPtr.Zero;
+        private Thread _stdoutBridgeThread;
+        private Thread _stdinBridgeThread;
+        private int _closed;
+
+        public IntPtr Handle { get { return _hPC; } }
+
+        private ConPtySession(IntPtr hPC, IntPtr ptyInWrite, IntPtr ptyOutRead)
+        {
+            _hPC = hPC;
+            _ptyInWrite = ptyInWrite;
+            _ptyOutRead = ptyOutRead;
+        }
+
+        public static bool TryCreate(
+            short cols,
+            short rows,
+            bool forwardStdin,
+            out ConPtySession session,
+            out int win32Error,
+            out string message)
+        {
+            session = null;
+            win32Error = 0;
+            message = null;
+
+            IntPtr ptyInRead = IntPtr.Zero;
+            IntPtr ptyInWrite = IntPtr.Zero;
+            IntPtr ptyOutRead = IntPtr.Zero;
+            IntPtr ptyOutWrite = IntPtr.Zero;
+            IntPtr hPC = IntPtr.Zero;
+
+            try
+            {
+                if (!CreatePipe(out ptyInRead, out ptyInWrite, IntPtr.Zero, 0))
+                {
+                    win32Error = Marshal.GetLastWin32Error();
+                    message = "CreatePipe(ptyIn) failed: " + new Win32Exception(win32Error).Message;
+                    return false;
+                }
+                if (!CreatePipe(out ptyOutRead, out ptyOutWrite, IntPtr.Zero, 0))
+                {
+                    win32Error = Marshal.GetLastWin32Error();
+                    message = "CreatePipe(ptyOut) failed: " + new Win32Exception(win32Error).Message;
+                    return false;
+                }
+
+                // Ensure the runner-side pipe ends are never accidentally inherited.
+                SetHandleInformation(ptyInWrite, HANDLE_FLAG_INHERIT, 0);
+                SetHandleInformation(ptyOutRead, HANDLE_FLAG_INHERIT, 0);
+
+                var size = new COORD { X = cols, Y = rows };
+                int hr = CreatePseudoConsole(size, ptyInRead, ptyOutWrite, 0, out hPC);
+                if (hr != 0 || hPC == IntPtr.Zero)
+                {
+                    win32Error = hr;
+                    message = "CreatePseudoConsole failed (HRESULT=0x" + hr.ToString("X8") + ")";
+                    return false;
+                }
+
+                // ConPTY duplicated the input-read and output-write handles internally;
+                // close our local copies so EOF propagates cleanly on shutdown.
+                SafeCloseHandle(ref ptyInRead);
+                SafeCloseHandle(ref ptyOutWrite);
+
+                var created = new ConPtySession(hPC, ptyInWrite, ptyOutRead);
+                hPC = IntPtr.Zero;
+                ptyInWrite = IntPtr.Zero;
+                ptyOutRead = IntPtr.Zero;
+                created.StartBridges(forwardStdin);
+                session = created;
+                return true;
+            }
+            catch (EntryPointNotFoundException ex)
+            {
+                win32Error = 127;
+                message = "ConPTY API is unavailable on this Windows version: " + ex.Message;
+                return false;
+            }
+            finally
+            {
+                SafeCloseHandle(ref ptyInRead);
+                SafeCloseHandle(ref ptyInWrite);
+                SafeCloseHandle(ref ptyOutRead);
+                SafeCloseHandle(ref ptyOutWrite);
+                if (hPC != IntPtr.Zero)
+                {
+                    try { ClosePseudoConsole(hPC); } catch { }
+                }
+            }
+        }
+
+        private void StartBridges(bool forwardStdin)
+        {
+            IntPtr outHandle = _ptyOutRead;
+            _stdoutBridgeThread = new Thread(delegate()
+            {
+                try
+                {
+                    using (var safeOut = new Microsoft.Win32.SafeHandles.SafeFileHandle(outHandle, false))
+                    using (var reader = new FileStream(safeOut, FileAccess.Read, 4096, false))
+                    using (var stdout = Console.OpenStandardOutput())
+                    {
+                        byte[] buf = new byte[4096];
+                        int read;
+                        while ((read = reader.Read(buf, 0, buf.Length)) > 0)
+                        {
+                            stdout.Write(buf, 0, read);
+                            stdout.Flush();
+                        }
+                    }
+                }
+                catch
+                {
+                    // Pipe closed during shutdown.
+                }
+            });
+            _stdoutBridgeThread.IsBackground = true;
+            _stdoutBridgeThread.Start();
+
+            if (forwardStdin)
+            {
+                IntPtr inHandle = _ptyInWrite;
+                _stdinBridgeThread = new Thread(delegate()
+                {
+                    try
+                    {
+                        using (var safeIn = new Microsoft.Win32.SafeHandles.SafeFileHandle(inHandle, false))
+                        using (var writer = new FileStream(safeIn, FileAccess.Write, 4096, false))
+                        using (var stdin = Console.OpenStandardInput())
+                        {
+                            byte[] buf = new byte[4096];
+                            int read;
+                            while ((read = stdin.Read(buf, 0, buf.Length)) > 0)
+                            {
+                                writer.Write(buf, 0, read);
+                                writer.Flush();
+                            }
+                        }
+                    }
+                    catch
+                    {
+                        // Stdin or ConPTY input closed.
+                    }
+                });
+                _stdinBridgeThread.IsBackground = true;
+                _stdinBridgeThread.Start();
+            }
+        }
+
+        public void Resize(short cols, short rows)
+        {
+            IntPtr h = _hPC;
+            if (h == IntPtr.Zero || Interlocked.CompareExchange(ref _closed, 0, 0) != 0) return;
+            try
+            {
+                var size = new COORD { X = cols, Y = rows };
+                ResizePseudoConsole(h, size);
+            }
+            catch
+            {
+                // Ignore resize race on shutdown.
+            }
+        }
+
+        public void CloseAndDrainOutput()
+        {
+            if (Interlocked.Exchange(ref _closed, 1) != 0) return;
+            IntPtr h = _hPC;
+            _hPC = IntPtr.Zero;
+            if (h != IntPtr.Zero)
+            {
+                try { ClosePseudoConsole(h); } catch { }
+            }
+            if (_stdoutBridgeThread != null && _stdoutBridgeThread.IsAlive)
+            {
+                try { _stdoutBridgeThread.Join(2000); } catch { }
+            }
+            SafeCloseHandle(ref _ptyInWrite);
+            SafeCloseHandle(ref _ptyOutRead);
+        }
+
+        public void Dispose()
+        {
+            CloseAndDrainOutput();
         }
     }
 
@@ -307,6 +548,11 @@ internal static class Program
             if (flag == "--cleanup-acls")
             {
                 options.CleanupAcls = true;
+                continue;
+            }
+            if (flag == "--pty")
+            {
+                options.Pty = true;
                 continue;
             }
 
@@ -412,6 +658,24 @@ internal static class Program
                     }
                     options.MaxMemoryMb = maxMem;
                     break;
+                case "--cols":
+                    int colsVal;
+                    if (!int.TryParse(value, out colsVal) || colsVal < 20 || colsVal > 500)
+                    {
+                        error = "invalid --cols (expected 20..500): " + value;
+                        return false;
+                    }
+                    options.PtyCols = (short)colsVal;
+                    break;
+                case "--rows":
+                    int rowsVal;
+                    if (!int.TryParse(value, out rowsVal) || rowsVal < 5 || rowsVal > 200)
+                    {
+                        error = "invalid --rows (expected 5..200): " + value;
+                        return false;
+                    }
+                    options.PtyRows = (short)rowsVal;
+                    break;
                 case "--cmd":
                     options.Cmd = value;
                     break;
@@ -496,6 +760,7 @@ internal static class Program
             sb.Append("\"readOnlyFsEnforced\":true,");
             sb.Append("\"workspaceWriteFsEnforced\":").Append(appContainerOk ? "true" : "false").Append(",");
             sb.Append("\"networkIsolated\":").Append(appContainerOk ? "true" : "false").Append(",");
+            sb.Append("\"ptySupported\":true,");
             sb.Append("\"defaultMaxProcesses\":").Append(options.MaxProcesses);
             sb.Append("}");
 
@@ -764,6 +1029,27 @@ internal static class Program
             }
             // networkMode == "none" -> zero capabilities => kernel denies all outbound/inbound TCP/UDP sockets.
 
+            ConPtySession ptySession = null;
+            if (options.Pty)
+            {
+                int ptyErr;
+                string ptyMsg;
+                if (!ConPtySession.TryCreate(
+                    options.PtyCols,
+                    options.PtyRows,
+                    options.StdinMode == "pipe",
+                    out ptySession,
+                    out ptyErr,
+                    out ptyMsg))
+                {
+                    ReportSpawnError(control, options.ProtocolVersion, ptyErr, ptyMsg);
+                    Console.Error.WriteLine("[aether-sandbox-runner] ConPTY initialization failed (" + ptyErr + "): " + ptyMsg);
+                    return EXIT_LAUNCH_ERROR;
+                }
+            }
+
+            try
+            {
             uint childPid;
             int launchErr;
             string launchMsg;
@@ -779,6 +1065,7 @@ internal static class Program
                 hStdIn,
                 hStdOut,
                 hStdErr,
+                ptySession != null ? ptySession.Handle : IntPtr.Zero,
                 out hProcess,
                 out hThread,
                 out childPid,
@@ -808,11 +1095,12 @@ internal static class Program
                     + "\"fsMode\":\"" + EscapeJson(fsMode) + "\","
                     + "\"networkMode\":\"" + EscapeJson(networkMode) + "\","
                     + "\"networkIsolated\":" + (networkIsolated ? "true" : "false") + ","
+                    + "\"pty\":" + (ptySession != null ? "true" : "false") + ","
                     + "\"appContainerSid\":\"" + EscapeJson(appContainerSidStr) + "\","
                     + "\"integritySid\":\"" + EscapeJson(appContainerSidStr) + "\""
                     + "}";
                 control.WriteLine(startedJson);
-                control.StartTerminateListener(jobHandle, stopSignal);
+                control.StartTerminateListener(jobHandle, stopSignal, ptySession);
             }
 
             uint resumeResult = ResumeThread(hThread);
@@ -841,7 +1129,13 @@ internal static class Program
                 return EXIT_WAIT_ERROR;
             }
 
+            if (ptySession != null) ptySession.CloseAndDrainOutput();
             return unchecked((int)childExitCode);
+            }
+            finally
+            {
+                if (ptySession != null) ptySession.Dispose();
+            }
         }
         catch (Exception ex)
         {
@@ -972,6 +1266,27 @@ internal static class Program
             uint childPid;
             int launchErr;
             string launchMsg;
+            ConPtySession ptySession = null;
+            if (options.Pty)
+            {
+                int ptyErr;
+                string ptyMsg;
+                if (!ConPtySession.TryCreate(
+                    options.PtyCols,
+                    options.PtyRows,
+                    options.StdinMode == "pipe",
+                    out ptySession,
+                    out ptyErr,
+                    out ptyMsg))
+                {
+                    ReportSpawnError(control, options.ProtocolVersion, ptyErr, ptyMsg);
+                    Console.Error.WriteLine("[aether-sandbox-runner] ConPTY initialization failed (" + ptyErr + "): " + ptyMsg);
+                    return EXIT_LAUNCH_ERROR;
+                }
+            }
+
+            try
+            {
             bool assignedToJob;
             if (!TrySpawnSuspendedAndAssignJob(
                 restrictedToken,
@@ -983,6 +1298,7 @@ internal static class Program
                 hStdIn,
                 hStdOut,
                 hStdErr,
+                ptySession != null ? ptySession.Handle : IntPtr.Zero,
                 out hProcess,
                 out hThread,
                 out childPid,
@@ -1011,10 +1327,11 @@ internal static class Program
                     + "\"fsMode\":\"read-only\","
                     + "\"networkMode\":\"full\","
                     + "\"networkIsolated\":false,"
+                    + "\"pty\":" + (ptySession != null ? "true" : "false") + ","
                     + "\"integritySid\":\"" + EscapeJson(actualIntegritySid) + "\""
                     + "}";
                 control.WriteLine(startedJson);
-                control.StartTerminateListener(jobHandle, stopSignal);
+                control.StartTerminateListener(jobHandle, stopSignal, ptySession);
             }
 
             uint resumeResult = ResumeThread(hThread);
@@ -1043,7 +1360,13 @@ internal static class Program
                 return EXIT_WAIT_ERROR;
             }
 
+            if (ptySession != null) ptySession.CloseAndDrainOutput();
             return unchecked((int)childExitCode);
+            }
+            finally
+            {
+                if (ptySession != null) ptySession.Dispose();
+            }
         }
         catch (Exception ex)
         {
@@ -1764,6 +2087,7 @@ internal static class Program
         IntPtr hStdIn,
         IntPtr hStdOut,
         IntPtr hStdErr,
+        IntPtr hPC,
         out IntPtr hProcess,
         out IntPtr hThread,
         out uint childPid,
@@ -1778,7 +2102,11 @@ internal static class Program
         win32Error = 0;
         message = null;
 
-        uint baseFlags = CREATE_SUSPENDED | CREATE_NO_WINDOW | EXTENDED_STARTUPINFO_PRESENT;
+        uint baseFlags = CREATE_SUSPENDED | EXTENDED_STARTUPINFO_PRESENT;
+        if (hPC == IntPtr.Zero)
+        {
+            baseFlags |= CREATE_NO_WINDOW;
+        }
         if (envBlock != IntPtr.Zero)
         {
             baseFlags |= CREATE_UNICODE_ENVIRONMENT;
@@ -1799,6 +2127,7 @@ internal static class Program
                 hStdIn,
                 hStdOut,
                 hStdErr,
+                hPC,
                 out pi,
                 out win32Error,
                 out message))
@@ -1847,6 +2176,7 @@ internal static class Program
         IntPtr hStdIn,
         IntPtr hStdOut,
         IntPtr hStdErr,
+        IntPtr hPC,
         out PROCESS_INFORMATION pi,
         out int win32Error,
         out string message)
@@ -1924,26 +2254,45 @@ internal static class Program
             }
             attrListInitialized = true;
 
-            int ptrSize = IntPtr.Size;
-            int arrayBytes = uniqueHandles.Count * ptrSize;
-            handleArrayPtr = Marshal.AllocHGlobal(arrayBytes);
-            for (int i = 0; i < uniqueHandles.Count; i++)
+            if (hPC != IntPtr.Zero)
             {
-                Marshal.WriteIntPtr(handleArrayPtr, i * ptrSize, uniqueHandles[i]);
+                if (!UpdateProcThreadAttribute(
+                    attrList,
+                    0,
+                    PROC_THREAD_ATTRIBUTE_PSEUDOCONSOLE,
+                    hPC,
+                    new IntPtr(IntPtr.Size),
+                    IntPtr.Zero,
+                    IntPtr.Zero))
+                {
+                    win32Error = Marshal.GetLastWin32Error();
+                    message = "UpdateProcThreadAttribute(PSEUDOCONSOLE) failed: " + new Win32Exception(win32Error).Message;
+                    return false;
+                }
             }
-
-            if (!UpdateProcThreadAttribute(
-                attrList,
-                0,
-                PROC_THREAD_ATTRIBUTE_HANDLE_LIST,
-                handleArrayPtr,
-                new IntPtr(arrayBytes),
-                IntPtr.Zero,
-                IntPtr.Zero))
+            else
             {
-                win32Error = Marshal.GetLastWin32Error();
-                message = "UpdateProcThreadAttribute(HANDLE_LIST) failed: " + new Win32Exception(win32Error).Message;
-                return false;
+                int ptrSize = IntPtr.Size;
+                int arrayBytes = uniqueHandles.Count * ptrSize;
+                handleArrayPtr = Marshal.AllocHGlobal(arrayBytes);
+                for (int i = 0; i < uniqueHandles.Count; i++)
+                {
+                    Marshal.WriteIntPtr(handleArrayPtr, i * ptrSize, uniqueHandles[i]);
+                }
+
+                if (!UpdateProcThreadAttribute(
+                    attrList,
+                    0,
+                    PROC_THREAD_ATTRIBUTE_HANDLE_LIST,
+                    handleArrayPtr,
+                    new IntPtr(arrayBytes),
+                    IntPtr.Zero,
+                    IntPtr.Zero))
+                {
+                    win32Error = Marshal.GetLastWin32Error();
+                    message = "UpdateProcThreadAttribute(HANDLE_LIST) failed: " + new Win32Exception(win32Error).Message;
+                    return false;
+                }
             }
 
             if (!UpdateProcThreadAttribute(
@@ -1963,9 +2312,21 @@ internal static class Program
             STARTUPINFOEX siEx = new STARTUPINFOEX();
             siEx.StartupInfo.cb = Marshal.SizeOf(typeof(STARTUPINFOEX));
             siEx.StartupInfo.dwFlags = STARTF_USESTDHANDLES;
-            siEx.StartupInfo.hStdInput = hStdIn;
-            siEx.StartupInfo.hStdOutput = hStdOut;
-            siEx.StartupInfo.hStdError = hStdErr;
+            if (hPC == IntPtr.Zero)
+            {
+                siEx.StartupInfo.hStdInput = hStdIn;
+                siEx.StartupInfo.hStdOutput = hStdOut;
+                siEx.StartupInfo.hStdError = hStdErr;
+            }
+            else
+            {
+                // ConPTY standard: set STARTF_USESTDHANDLES with NULL handles so CreateProcess
+                // binds the child's stdin/stdout/stderr directly to the pseudoconsole instead
+                // of copying the runner's own redirected pipe handles.
+                siEx.StartupInfo.hStdInput = IntPtr.Zero;
+                siEx.StartupInfo.hStdOutput = IntPtr.Zero;
+                siEx.StartupInfo.hStdError = IntPtr.Zero;
+            }
             siEx.lpAttributeList = attrList;
 
             var cmdBuilder = new StringBuilder(commandLine);
@@ -1974,7 +2335,7 @@ internal static class Program
                 cmdBuilder,
                 IntPtr.Zero,
                 IntPtr.Zero,
-                true,
+                hPC == IntPtr.Zero,
                 creationFlags,
                 envBlock,
                 cwd,
@@ -2635,6 +2996,7 @@ internal static class Program
         IntPtr hStdIn,
         IntPtr hStdOut,
         IntPtr hStdErr,
+        IntPtr hPC,
         out IntPtr hProcess,
         out IntPtr hThread,
         out uint childPid,
@@ -2649,7 +3011,11 @@ internal static class Program
         win32Error = 0;
         message = null;
 
-        uint baseFlags = CREATE_SUSPENDED | CREATE_NO_WINDOW | EXTENDED_STARTUPINFO_PRESENT;
+        uint baseFlags = CREATE_SUSPENDED | EXTENDED_STARTUPINFO_PRESENT;
+        if (hPC == IntPtr.Zero)
+        {
+            baseFlags |= CREATE_NO_WINDOW;
+        }
         if (envBlock != IntPtr.Zero)
         {
             baseFlags |= CREATE_UNICODE_ENVIRONMENT;
@@ -2669,6 +3035,7 @@ internal static class Program
                 hStdIn,
                 hStdOut,
                 hStdErr,
+                hPC,
                 out pi,
                 out win32Error,
                 out message))
@@ -2716,6 +3083,7 @@ internal static class Program
         IntPtr hStdIn,
         IntPtr hStdOut,
         IntPtr hStdErr,
+        IntPtr hPC,
         out PROCESS_INFORMATION pi,
         out int win32Error,
         out string message)
@@ -2752,34 +3120,62 @@ internal static class Program
             }
             attrListInitialized = true;
 
-            int ptrSize = IntPtr.Size;
-            int arrayBytes = uniqueHandles.Count * ptrSize;
-            handleArrayPtr = Marshal.AllocHGlobal(arrayBytes);
-            for (int i = 0; i < uniqueHandles.Count; i++)
+            if (hPC != IntPtr.Zero)
             {
-                Marshal.WriteIntPtr(handleArrayPtr, i * ptrSize, uniqueHandles[i]);
+                if (!UpdateProcThreadAttribute(
+                    attrList,
+                    0,
+                    PROC_THREAD_ATTRIBUTE_PSEUDOCONSOLE,
+                    hPC,
+                    new IntPtr(IntPtr.Size),
+                    IntPtr.Zero,
+                    IntPtr.Zero))
+                {
+                    win32Error = Marshal.GetLastWin32Error();
+                    message = "UpdateProcThreadAttribute(PSEUDOCONSOLE) failed: " + new Win32Exception(win32Error).Message;
+                    return false;
+                }
             }
-
-            if (!UpdateProcThreadAttribute(
-                attrList,
-                0,
-                PROC_THREAD_ATTRIBUTE_HANDLE_LIST,
-                handleArrayPtr,
-                new IntPtr(arrayBytes),
-                IntPtr.Zero,
-                IntPtr.Zero))
+            else
             {
-                win32Error = Marshal.GetLastWin32Error();
-                message = "UpdateProcThreadAttribute(HANDLE_LIST) failed: " + new Win32Exception(win32Error).Message;
-                return false;
+                int ptrSize = IntPtr.Size;
+                int arrayBytes = uniqueHandles.Count * ptrSize;
+                handleArrayPtr = Marshal.AllocHGlobal(arrayBytes);
+                for (int i = 0; i < uniqueHandles.Count; i++)
+                {
+                    Marshal.WriteIntPtr(handleArrayPtr, i * ptrSize, uniqueHandles[i]);
+                }
+
+                if (!UpdateProcThreadAttribute(
+                    attrList,
+                    0,
+                    PROC_THREAD_ATTRIBUTE_HANDLE_LIST,
+                    handleArrayPtr,
+                    new IntPtr(arrayBytes),
+                    IntPtr.Zero,
+                    IntPtr.Zero))
+                {
+                    win32Error = Marshal.GetLastWin32Error();
+                    message = "UpdateProcThreadAttribute(HANDLE_LIST) failed: " + new Win32Exception(win32Error).Message;
+                    return false;
+                }
             }
 
             STARTUPINFOEX siEx = new STARTUPINFOEX();
             siEx.StartupInfo.cb = Marshal.SizeOf(typeof(STARTUPINFOEX));
             siEx.StartupInfo.dwFlags = STARTF_USESTDHANDLES;
-            siEx.StartupInfo.hStdInput = hStdIn;
-            siEx.StartupInfo.hStdOutput = hStdOut;
-            siEx.StartupInfo.hStdError = hStdErr;
+            if (hPC == IntPtr.Zero)
+            {
+                siEx.StartupInfo.hStdInput = hStdIn;
+                siEx.StartupInfo.hStdOutput = hStdOut;
+                siEx.StartupInfo.hStdError = hStdErr;
+            }
+            else
+            {
+                siEx.StartupInfo.hStdInput = IntPtr.Zero;
+                siEx.StartupInfo.hStdOutput = IntPtr.Zero;
+                siEx.StartupInfo.hStdError = IntPtr.Zero;
+            }
             siEx.lpAttributeList = attrList;
 
             var cmdBuilder = new StringBuilder(commandLine);
@@ -2789,7 +3185,7 @@ internal static class Program
                 cmdBuilder,
                 IntPtr.Zero,
                 IntPtr.Zero,
-                true,
+                hPC == IntPtr.Zero,
                 creationFlags,
                 envBlock,
                 cwd,
@@ -3417,6 +3813,44 @@ internal static class Program
         [MarshalAs(UnmanagedType.Bool)] out bool lpbSaclPresent,
         out IntPtr pSacl,
         [MarshalAs(UnmanagedType.Bool)] out bool lpbSaclDefaulted);
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct COORD
+    {
+        public short X;
+        public short Y;
+    }
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool CreatePipe(
+        out IntPtr hReadPipe,
+        out IntPtr hWritePipe,
+        IntPtr lpPipeAttributes,
+        uint nSize);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool SetHandleInformation(
+        IntPtr hObject,
+        uint dwMask,
+        uint dwFlags);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    private static extern int CreatePseudoConsole(
+        COORD size,
+        IntPtr hInput,
+        IntPtr hOutput,
+        uint dwFlags,
+        out IntPtr phPC);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    private static extern int ResizePseudoConsole(
+        IntPtr hPC,
+        COORD size);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    private static extern void ClosePseudoConsole(IntPtr hPC);
 
     [DllImport("advapi32.dll", CharSet = CharSet.Unicode)]
     private static extern uint SetNamedSecurityInfoW(

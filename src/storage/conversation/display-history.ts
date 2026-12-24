@@ -6,7 +6,7 @@ export class DisplayHistoryAnchorNotFoundError extends Error {
 
 const record = (value: unknown): value is Record<string, unknown> => value !== null && typeof value === 'object' && !Array.isArray(value)
 const identity = (value: unknown): value is string => typeof value === 'string' && value.length > 0 && value.length <= 8192
-export type DisplayOptions = ConversationDisplayOptions & { groupSteers?: boolean; deferBodies?: boolean }
+export type DisplayOptions = ConversationDisplayOptions & { groupSteers?: boolean; deferBodies?: boolean; processPage?: import('./process-window.js').ProcessPage }
 
 function validSteer(metadata: Record<string, unknown>): boolean {
   const { clientMessageId, steerSource, senderParticipantId, recipientParticipantId, rootRunId } = metadata

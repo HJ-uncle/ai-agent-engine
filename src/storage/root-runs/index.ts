@@ -121,6 +121,8 @@ export interface RootRun {
   updatedAt: number
   finishedAt?: number
   stopReason?: string
+  /** True when a heartbeat (on_alert) automation succeeded with a silent HEARTBEAT_OK acknowledgement. */
+  heartbeatSilent?: boolean
   error?: { code: string; message: string; retryable: boolean }
   pending: RootPending[]
   admissionReceipt?: UserAdmissionReceipt
@@ -721,7 +723,7 @@ export class RootRunStore {
 
   /** Drain proof and the exact private attempt are rechecked inside one physical write transaction. */
   async settleOwned(tenantId: string, runId: string, owner: ExecutionOwner, proof: DrainEvidence,
-    change: Partial<Pick<RootRun, 'status' | 'error' | 'stopReason'>>, pending?: Omit<RootPending, 'status'> | Array<Omit<RootPending, 'status'>>,
+    change: Partial<Pick<RootRun, 'status' | 'error' | 'stopReason' | 'heartbeatSilent'>>, pending?: Omit<RootPending, 'status'> | Array<Omit<RootPending, 'status'>>,
     deferredToolCalls: DeferredToolCall[] = []): Promise<RootRun> {
     const pendingItems = Array.isArray(pending) ? pending : pending ? [pending] : []
     const service = serviceForOwner(owner)
@@ -778,7 +780,7 @@ export class RootRunStore {
     })
   }
 
-  finishOwned(owner: ExecutionOwner, change: Partial<Pick<RootRun, 'status' | 'error' | 'stopReason'>>, pending?: Omit<RootPending, 'status'> | Array<Omit<RootPending, 'status'>>,
+  finishOwned(owner: ExecutionOwner, change: Partial<Pick<RootRun, 'status' | 'error' | 'stopReason' | 'heartbeatSilent'>>, pending?: Omit<RootPending, 'status'> | Array<Omit<RootPending, 'status'>>,
     deferredToolCalls: DeferredToolCall[] = []): Promise<RootRun> {
     const service = serviceForOwner(owner)
     const binding = service.record(owner).binding

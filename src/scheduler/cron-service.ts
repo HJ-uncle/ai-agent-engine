@@ -3,7 +3,7 @@ import { SQLiteAgentStore } from '../storage/agent/index.js'
 import { SessionStore } from '../storage/session/index.js'
 import { workspaceManager } from '../workspace/manager.js'
 import { isRequestAuthenticationRequired } from '../api/http/middleware.js'
-import { CronValidationError, normalizeCronConfiguration, previewCronSchedule, type CronConfigurationV2 } from './cron-schedule.js'
+import { CronValidationError, normalizeCronConfiguration, previewCronSchedule, type CronConfigurationV2, type CronNotificationPolicy } from './cron-schedule.js'
 import { resolveMainAgent } from '../core/builtin-agents.js'
 import { recommendedAgentTools } from '../core/agent-management.js'
 
@@ -12,13 +12,13 @@ const fields=new Set(['name','description','cronExpr','message','sessionId','age
 export interface CronCapabilities {
   version:2;executionSupported:boolean;reason?:'authenticated_dispatch_not_supported'
   schedules:Array<'once'|'interval'|'calendar'|'legacy'>;targets:Array<'session'|'standalone'|'workspace'>
-  notificationPolicies:Array<'all_runs'|'silent'>;overlapPolicy:'skip';missedRunPolicy:'skip';manualRun:false;authEnabledDispatch:false
+  notificationPolicies:Array<CronNotificationPolicy>;overlapPolicy:'skip';missedRunPolicy:'skip';manualRun:false;authEnabledDispatch:false
   runHistory:boolean;ownedCancellation:boolean;persistentNotifications:boolean
 }
 export function cronCapabilities():CronCapabilities {
   const executionSupported=!isRequestAuthenticationRequired()
   return {version:2,executionSupported,...(!executionSupported?{reason:'authenticated_dispatch_not_supported' as const}:{}),
-    schedules:['once','interval','calendar','legacy'],targets:['session','standalone','workspace'],notificationPolicies:['all_runs','silent'],
+    schedules:['once','interval','calendar','legacy'],targets:['session','standalone','workspace'],notificationPolicies:['all_runs','on_alert','silent'],
     overlapPolicy:'skip',missedRunPolicy:'skip',manualRun:false,authEnabledDispatch:false,runHistory:true,ownedCancellation:true,persistentNotifications:true}
 }
 function input(value:unknown,create:boolean):CreateCronJobInput|UpdateCronJobInput{

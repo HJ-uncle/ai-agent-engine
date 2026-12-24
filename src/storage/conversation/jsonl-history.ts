@@ -44,6 +44,7 @@ import { HistoryBlobStore } from './history-blobs.js'
 import type { VisualReceipt } from '../../core/agent-loop/visual-receipt.js'
 import { advanceVisualStatements, assertLive, visualEpoch, visualGeneration, visualStale, withVisualGuard, type VisualGuard } from './visual-epoch.js'
 import { VISUAL_LIMIT, type VisualWrite, joinVisualWrite, appendJSONLVisual, clearJSONLVisual, readJSONLVisual, visualKey, visualLine, visualScope } from './visual-log.js'
+import { PROCESS_PAGE_SIZE, processRow, indexProcess, processWindow, includeProcessRow, stampProcess, type ProcessIndex } from './process-window.js'
 import { displayTurn, displayUserIdentity, displayUserTurnIds, selectDisplayTurnIds, type DisplayUserIdentity, type DisplayOptions } from './display-history.js'
 import type { ConversationDisplayHistory } from '../../core/agent-context/types.js'
 import { cacheJSONLPhysicalSnapshot, getJSONLPhysicalSnapshot, invalidateJSONLPhysicalSnapshot } from './jsonl-physical-cache.js'
@@ -100,6 +101,25 @@ interface JsonlRow {
   // tombstone 行
   scope?: 'message' | 'conversation' | 'truncate' | 'clear'
   afterSeq?: number
+}
+
+interface DisplaySpan { start: number; end: number }
+interface DisplayIndex {
+  revision: string
+  mutationRevision: string
+  turns: ConversationDisplayHistory['turns']
+  completeness: ConversationDisplayHistory['completeness']
+  userTurns: Map<string, string>
+  edits: Map<string, DisplaySpan[]>
+  ranges: Map<string, DisplaySpan[]>
+  processes: Map<string, ProcessIndex>
+  bytes: number
+}
+
+function appendSpan(spans: DisplaySpan[], start: number, end: number): void {
+  const last = spans.at(-1)
+  if (last?.end === start) last.end = end
+  else spans.push({ start, end })
 }
 
 interface SessionState {
@@ -261,7 +281,8 @@ async function* forwardScopedRows(handle: Awaited<ReturnType<typeof fs.promises.
       while (start < bytesRead) {
         const newline = buffer.indexOf(10, start)
         if (newline < 0 || newline >= bytesRead) { suffix.push(buffer.subarray(start, bytesRead)); break }
-        const line = Buffer.concat([...suffix, buffer.subarray(start, newline)])
+        const part = buffer.subarray(start, newline)
+        const line = suffix.length ? Buffer.concat([...suffix, part]) : part
         const row = scopedJsonlRow(line.toString('utf8'), ctx), lineStart = offset
         offset += line.length + 1
         suffix = []
@@ -709,10 +730,12 @@ export class JSONLConversationHistory implements ConversationHistory {
     return state
   }
 
-  private rowToMessage(row: JsonlRow, options: { deferBodies?: boolean; deferReasoning?: boolean } = {}): Message {
+  private rowToMessage(row: JsonlRow, options: { deferBodies?: boolean; deferReasoning?: boolean; navigationOnly?: boolean } = {}): Message {
     let deferredBytes = 0
     const rowRole = row.payload && typeof row.payload.role === 'string' ? row.payload.role : row.type
-    if (options.deferBodies && rowRole === 'tool') {
+    if (options.navigationOnly) {
+      row = this.blobs.hydrateDeferred(row, undefined, path => path[0] === 'payload' && path[1] !== 'content' && path[1] !== 'metadata').row
+    } else if (options.deferBodies && rowRole === 'tool') {
       const hydrated = this.blobs.hydrateDeferred(row, undefined, path => path[0] === 'payload' && path[1] === 'content')
       row = hydrated.row
       deferredBytes = hydrated.deferred.reduce((total, ref) => total + ref.bytes, 0)
@@ -1457,12 +1480,119 @@ export class JSONLConversationHistory implements ConversationHistory {
   }
 
   // Keep navigation and byte ranges only. Never cache hydrated edits or tool bodies.
-  private readonly displayIndexes = new Map<string, {
-    revision: string; mutationRevision: string; turns: ConversationDisplayHistory['turns']
-    completeness: ConversationDisplayHistory['completeness']; userTurns: Map<string, string>
-    edits: Map<string, Array<{ start: number; end: number }>>
-    ranges: Map<string, Array<{ start: number; end: number }>>; bytes: number
-  }>()
+  private readonly displayIndexes = new Map<string, DisplayIndex>()
+
+  private async displayUpdate(handle: fs.promises.FileHandle, ctx: Ctx, uuid: string, spans: DisplaySpan[]) {
+    const overrides = new Map<string, JsonlRow>()
+    for (const edit of spans) {
+      for await (const { row } of forwardScopedRows(handle, edit.end, ctx, edit.start)) {
+        collectUpdate(overrides, this.blobs.hydrate(row))
+      }
+    }
+    const update = overrides.get(uuid)
+    if (!update) throw new Error('Display history update no longer matches its message')
+    return update
+  }
+
+  // Fold visibility, billing and byte positions together. Only keep lightweight
+  // row descriptors while scanning; do not hydrate off-page tool updates/blobs.
+  private async buildDisplayIndex(handle: fs.promises.FileHandle, stat: fs.Stats, ctx: Ctx, options: DisplayOptions,
+    identity: string, revision: string): Promise<DisplayIndex> {
+    type Entry = Pick<JsonlRow, 'uuid' | 'dbSeq' | 'type' | 'conversationId'> & DisplaySpan & {
+      ordinal: number
+      step?: ReturnType<typeof processRow>
+      user?: DisplayUserIdentity
+      turn?: ConversationDisplayHistory['turns'][number]
+      summary?: boolean
+    }
+    const entries: Entry[] = []
+    const billing = new BillingFold(), mutation = crypto.createHash('sha256').update(identity)
+    const deleted = new Set<string>(), deletedTurns = new Set<string>(), edits = new Map<string, DisplaySpan[]>()
+    const truncations: Array<{ ordinal: number; afterSeq: number }> = []
+    let ordinal = -1, clearAfter = -1, editCount = 0
+    let groupSteers = options.groupSteers === true && !ctx.sessionId.startsWith('subagent-')
+    const describe = (entry: Entry, row: JsonlRow, update?: JsonlRow): void => {
+      const msg = this.rowToMessage(row, { navigationOnly: true })
+      if (update) applyUpdate(msg, update, true)
+      if (row.type === 'user') {
+        entry.user = displayUserIdentity({ ...msg, conversationId: row.payload?.conversationId ?? row.conversationId })
+        entry.turn = displayTurn(msg)
+      } else entry.summary = Boolean(msg.metadata?.isCompactSummary)
+    }
+    for await (const { row, offset: start, end } of forwardScopedRows(handle, stat.size, ctx)) {
+      ordinal++
+      billing.accept(row)
+      if (row.isSidechain) groupSteers = false
+      if (row.type === 'update' || row.type === 'tombstone') mutation.update(JSON.stringify(row)).update('\n')
+      if (row.type === 'update' && row.targetUuid) {
+        const spans = edits.get(row.targetUuid) ?? []
+        spans.push({ start, end })
+        edits.set(row.targetUuid, spans)
+        editCount++
+      }
+      if (row.type === 'tombstone') {
+        if (row.scope === 'clear') clearAfter = ordinal
+        if (row.scope === 'truncate' && typeof row.afterSeq === 'number') truncations.push({ ordinal, afterSeq: row.afterSeq })
+        if (row.scope === 'message' && row.targetUuid) deleted.add(row.targetUuid)
+        if (row.scope === 'conversation' && row.conversationId) deletedTurns.add(row.conversationId)
+      }
+      if (!row.payload || !['user', 'assistant', 'tool', 'system'].includes(row.type)) continue
+      const entry: Entry = { uuid: row.uuid, dbSeq: row.dbSeq, type: row.type, conversationId: row.conversationId, ordinal, start, end }
+      if (row.type === 'user' || row.type === 'system') describe(entry, row)
+      entry.step = processRow(row.payload as unknown as Message)
+      entries.push(entry)
+    }
+    const isTruncated = truncateFilter(truncations)
+    const visible = (row: Entry) => row.ordinal > clearAfter && !isTruncated(row.dbSeq, row.ordinal) &&
+      !deleted.has(row.uuid) && !(row.conversationId && deletedTurns.has(row.conversationId))
+    const users: DisplayUserIdentity[] = []
+    for (const entry of entries) {
+      if ((!entry.user && entry.type !== 'system') || !visible(entry)) continue
+      const overrides = edits.get(entry.uuid)
+      if (overrides) {
+        const update = await this.displayUpdate(handle, ctx, entry.uuid, overrides)
+        for await (const { row } of forwardScopedRows(handle, entry.end, ctx, entry.start)) describe(entry, row, update)
+      }
+      if (entry.user) users.push(entry.user)
+    }
+    const userTurns = displayUserTurnIds(users, options.groupRootFollowups, groupSteers)
+    const turns: DisplayIndex['turns'] = [], groups = new Map<string, Entry[]>()
+    let currentUser: string | undefined, completeness: DisplayIndex['completeness'] = 'complete'
+    for (const entry of entries) {
+      if (!visible(entry)) {
+        if (entry.type === 'user') currentUser = undefined
+        continue
+      }
+      if (entry.summary) { completeness = 'sqlite_compacted'; continue }
+      if (entry.user) {
+        currentUser = userTurns.get(entry.user.id)
+        if (currentUser === entry.user.id) turns.push(entry.turn!)
+      }
+      if (!currentUser) continue
+      const group = groups.get(currentUser) ?? []
+      group.push(entry)
+      groups.set(currentUser, group)
+    }
+    const ranges = new Map<string, DisplaySpan[]>(), processes = new Map<string, ProcessIndex>()
+    let rangeCount = 0
+    for (const [id, group] of groups) {
+      const process = group.length > 2 * PROCESS_PAGE_SIZE + 2
+        ? indexProcess(group.map(entry => entry.type === 'assistant' && edits.has(entry.uuid) ? undefined : entry.step))
+        : undefined
+      const spans: DisplaySpan[] = []
+      if (process) processes.set(id, process)
+      for (const { start, end } of group) {
+        if (process) spans.push({ start, end })
+        else appendSpan(spans, start, end)
+      }
+      ranges.set(id, spans)
+      rangeCount += spans.length
+    }
+    await this.assertDisplayPrefix(handle, stat)
+    this.cacheBilling(this.sessionKey(ctx), this.fileRevision(stat), billing.totals())
+    const bytes = 512 + JSON.stringify(turns).length * 2 + rangeCount * 128 + editCount * 320 + userTurns.size * 256
+    return { revision, mutationRevision: mutation.digest('hex'), turns, completeness, userTurns, ranges, processes, edits, bytes }
+  }
 
   // Display reads are pinned to a descriptor and bounded by the initial size. Unlike
   // collaboration commits, they may finish on a retired file or across an append.
@@ -1496,120 +1626,36 @@ export class JSONLConversationHistory implements ConversationHistory {
       const revision = crypto.createHash('sha256').update(`${identity}:${this.fileRevision(stat)}`).digest('hex')
       const key = JSON.stringify([ctx.tenantId, ctx.sessionId, !!options.groupRootFollowups, !!options.groupSteers])
       const cached = this.displayIndexes.get(key)
-      if (cached?.revision === revision) {
-        const loadedTurnIds = selectDisplayTurnIds(cached.turns.map(turn => turn.userMessageId), options, cached.userTurns)
-        const messages: Message[] = []
-        for (const id of loadedTurnIds) {
-          for (const range of cached.ranges.get(id) ?? []) {
-            for await (const { row } of forwardScopedRows(handle, range.end, ctx, range.start)) {
-              const message = this.rowToMessage(row, { deferBodies: options.deferBodies === true, deferReasoning: options.deferReasoning === true })
-              const edits = cached.edits.get(row.uuid)
-              if (edits) {
-                const overrides = new Map<string, JsonlRow>()
-                for (const edit of edits) {
-                  for await (const item of forwardScopedRows(handle, edit.end, ctx, edit.start)) {
-                    collectUpdate(overrides, this.blobs.hydrate(item.row))
-                  }
-                }
-                const update = overrides.get(row.uuid)
-                if (!update) throw new Error('Display history update no longer matches its message')
-                applyUpdate(message, update, true)
-              }
-              messages.push(message)
-            }
+      const index = cached?.revision === revision ? cached : await this.buildDisplayIndex(handle, stat, ctx, options, identity, revision)
+      const loadedTurnIds = selectDisplayTurnIds(index.turns.map(turn => turn.userMessageId), options, index.userTurns)
+      const messages: Message[] = []
+      for (const id of loadedTurnIds) {
+        const process = options.processPage !== undefined ? index.processes.get(id) : undefined
+        const window = process && processWindow(process, options.processPage!)
+        const ranges: DisplaySpan[] = []
+        for (const [i, span] of (index.ranges.get(id) ?? []).entries()) {
+          if (!process || !window || includeProcessRow(process.steps[i], window)) appendSpan(ranges, span.start, span.end)
+        }
+        const body: Message[] = []
+        for (const range of ranges) {
+          for await (const { row } of forwardScopedRows(handle, range.end, ctx, range.start)) {
+            const message = this.rowToMessage(row, options)
+            const edits = index.edits.get(row.uuid)
+            if (edits) applyUpdate(message, await this.displayUpdate(handle, ctx, row.uuid, edits), true)
+            body.push(message)
           }
         }
-        await this.assertDisplayPrefix(handle, stat)
-        if (new Set(messages.map(message => message.id)).size !== messages.length || messages.some(message => !message.id))
-          throw new Error('Display history contains invalid message identities')
-        this.displayIndexes.delete(key); this.displayIndexes.set(key, cached)
-        return { schemaVersion: 1, ...(options.groupRootFollowups ? { grouping: 'root' as const } : {}),
-          turns: structuredClone(cached.turns), messages, loadedTurnIds, revision, mutationRevision: cached.mutationRevision,
-          backend: 'jsonl', completeness: cached.completeness }
-      }
-      const mutation = crypto.createHash('sha256').update(identity)
-      const rows = async function* () {
-        let ordinal = 0
-        for await (const item of forwardScopedRows(handle, size, ctx)) yield { ...item, ordinal: ordinal++ }
-      }
-      const updates = new Map<string, JsonlRow>(), deleted = new Set<string>(), deletedTurns = new Set<string>()
-      const truncations: Array<{ ordinal: number; afterSeq: number }> = []
-      const users: Array<{ uuid: string; id: string; dbSeq: number; ordinal: number; conversationId?: string; identity: DisplayUserIdentity }> = []
-      let clearAfter = -1, groupSteers = options.groupSteers === true && !ctx.sessionId.startsWith('subagent-')
-      const edits = new Map<string, Array<{ start: number; end: number }>>()
-      let editCount = 0
-      for await (const { row, ordinal, offset, end } of rows()) {
-        if (row.type === 'update' && row.targetUuid) {
-          const spans = edits.get(row.targetUuid) ?? []
-          spans.push({ start: offset, end })
-          edits.set(row.targetUuid, spans)
-          editCount++
-        }
-        if (row.isSidechain) groupSteers = false
-        if (row.type === 'user' && row.payload) {
-          const id = typeof row.payload.id === 'string' ? row.payload.id : row.uuid
-          users.push({ uuid: row.uuid, id, dbSeq: row.dbSeq, ordinal, conversationId: row.conversationId,
-            identity: displayUserIdentity({ id, metadata: row.payload.metadata, conversationId: row.payload.conversationId ?? row.conversationId }) })
-        }
-        // Append and model summaries preserve old display bodies; edits and deletion markers do not.
-        if (row.type === 'update' || row.type === 'tombstone') mutation.update(JSON.stringify(row)).update('\n')
-        if (row.type === 'update' && row.targetUuid) collectUpdate(updates, this.blobs.hydrate(row))
-        if (row.type !== 'tombstone') continue
-        if (row.scope === 'clear') clearAfter = Math.max(clearAfter, ordinal)
-        if (row.scope === 'truncate' && typeof row.afterSeq === 'number') truncations.push({ ordinal, afterSeq: row.afterSeq })
-        if (row.scope === 'message' && row.targetUuid) deleted.add(row.targetUuid)
-        if (row.scope === 'conversation' && row.conversationId) deletedTurns.add(row.conversationId)
-      }
-      const isTruncated = truncateFilter(truncations)
-      const visible = (row: { uuid: string; dbSeq: number; conversationId?: string }, ordinal: number) => ordinal > clearAfter
-        && !isTruncated(row.dbSeq, ordinal) && !deleted.has(row.uuid) && !(row.conversationId && deletedTurns.has(row.conversationId))
-      const visibleUsers = users.filter(user => visible(user, user.ordinal))
-      // Apply metadata edits before grouping, matching the hydrated display body's latest identity fields.
-      const userTurns = displayUserTurnIds(visibleUsers.map(user => {
-        const metadata = updates.get(user.uuid)?.metadata
-        return metadata === undefined ? user.identity : displayUserIdentity({ id: user.id, metadata, conversationId: user.identity.conversationId })
-      }), options.groupRootFollowups, groupSteers)
-      const loadedTurnIds = selectDisplayTurnIds(visibleUsers.filter(user => userTurns.get(user.id) === user.id).map(user => user.id), options, userTurns)
-      const selected = new Set(loadedTurnIds), messages: Message[] = [], turns: ConversationDisplayHistory['turns'] = []
-      let currentUser: string | undefined, completeness: ConversationDisplayHistory['completeness'] = 'complete'
-      const ranges = new Map<string, Array<{ start: number; end: number }>>()
-      let rangeCount = 0
-      for await (const { row, ordinal, offset, end } of rows()) {
-        if (row.type === 'user' && !visible(row, ordinal)) currentUser = undefined
-        if (!row.payload || !['user', 'assistant', 'tool', 'system'].includes(row.type) || !visible(row, ordinal)) continue
-        // Bodies outside the window stay on disk, including large blob-backed tool output.
-        if (row.type !== 'user' && row.type !== 'system' && !currentUser) continue
-        const needsBody = row.type === 'user' || row.type === 'system' || selected.has(currentUser ?? '')
-        const message = needsBody ? this.rowToMessage(row, { deferBodies: options.deferBodies === true, deferReasoning: options.deferReasoning === true }) : undefined, update = updates.get(row.uuid)
-        if (message && update) applyUpdate(message, update, true)
-        if (message?.role === 'system' && message.metadata?.isCompactSummary) {
-          completeness = 'sqlite_compacted'
-          continue
-        }
-        if (message?.role === 'user') {
-          currentUser = userTurns.get(message.id!)
-          if (currentUser === message.id) turns.push(displayTurn(message))
-        }
-        if (!currentUser) continue
-        const spans = ranges.get(currentUser) ?? []
-        const last = spans.at(-1)
-        if (last?.end === offset) last.end = end
-        else { spans.push({ start: offset, end }); rangeCount++ }
-        ranges.set(currentUser, spans)
-        if (message && selected.has(currentUser)) messages.push(message)
+        if (process && window) stampProcess(body, process, window)
+        for (const row of body) messages.push(row)
       }
       await this.assertDisplayPrefix(handle, stat)
-      const mutationRevision = mutation.digest('hex')
       if (new Set(messages.map(message => message.id)).size !== messages.length || messages.some(message => !message.id))
         throw new Error('Display history contains invalid message identities')
-      // Edited transcripts require applying archive overrides, including compacted tool evidence.
-      // Store their physical update ranges and replay them on demand, not the hydrated bodies.
-      if (userTurns.size <= 20000 && rangeCount + editCount <= 40000) {
-        const bytes = 512 + JSON.stringify(turns).length * 2 + rangeCount * 128 + editCount * 320 + userTurns.size * 256
-        this.displayIndexes.delete(key)
-        this.displayIndexes.set(key, { revision, mutationRevision, turns: structuredClone(turns), completeness, userTurns, ranges, edits, bytes })
+      this.displayIndexes.delete(key)
+      if (index.bytes <= 8 * 1024 * 1024 && index.userTurns.size <= 20000) {
+        this.displayIndexes.set(key, index)
         let total = 0
-        for (const index of this.displayIndexes.values()) total += index.bytes
+        for (const item of this.displayIndexes.values()) total += item.bytes
         while (this.displayIndexes.size > 32 || total > 8 * 1024 * 1024) {
           const oldest = this.displayIndexes.keys().next().value!
           total -= this.displayIndexes.get(oldest)!.bytes
@@ -1617,7 +1663,8 @@ export class JSONLConversationHistory implements ConversationHistory {
         }
       }
       return { schemaVersion: 1, ...(options.groupRootFollowups ? { grouping: 'root' as const } : {}),
-        turns, messages, loadedTurnIds, revision, mutationRevision, backend: 'jsonl', completeness }
+        turns: structuredClone(index.turns), messages, loadedTurnIds, revision, mutationRevision: index.mutationRevision,
+        backend: 'jsonl', completeness: index.completeness }
     } finally { await handle.close() }
   }
 

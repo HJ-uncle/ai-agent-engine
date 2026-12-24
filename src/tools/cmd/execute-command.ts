@@ -146,16 +146,6 @@ async function evaluateCommandPreflight(
   }
   if (decision.action === 'allow') {
     if (decision.sandbox && decision.sandbox.mode !== 'none' && decision.sandbox.allowFallback !== true) {
-      if (args.pty === true) {
-        return {
-          blocked: {
-            success: false,
-            error: 'COMMAND_SANDBOX_PTY_UNSUPPORTED',
-            output: 'OS 沙箱模式与 PTY（pty=true）互斥；请将 pty 设为 false 后重试，或由用户确认后在非沙箱下运行。',
-          },
-          decision,
-        }
-      }
       try {
         const resolved = await resolveActiveSandboxAdapter()
         if (!resolved.adapter) {
@@ -166,6 +156,16 @@ async function evaluateCommandPreflight(
             new Error(`OS sandbox adapter is unavailable on ${process.platform}`),
             { code: 'SANDBOX_UNAVAILABLE' },
           )
+        }
+        if (args.pty === true && !resolved.capabilities.ptySupported && !resolved.adapter.preparePtyCommand) {
+          return {
+            blocked: {
+              success: false,
+              error: 'COMMAND_SANDBOX_PTY_UNSUPPORTED',
+              output: `当前平台的 OS 沙箱（${resolved.capabilities.mechanism}）暂不支持 PTY（pty=true）；请将 pty 设为 false 后重试，或由用户确认后在非沙箱下运行。`,
+            },
+            decision,
+          }
         }
         if (decision.sandbox.mode === 'workspace-write' && !resolved.capabilities.workspaceWriteFsEnforced) {
           throw Object.assign(
@@ -250,7 +250,7 @@ export const cmdTool: Tool = {
     const timeout = timeoutMs === undefined ? undefined
       : (Number.isFinite(timeoutMs) && timeoutMs > 0 ? Math.max(1, Math.floor(timeoutMs)) : undefined)
     const scope = commandJobScope(ctx)
-    const sandboxConfig = pty && decision?.sandbox?.allowFallback === true ? undefined : decision?.sandbox
+    const sandboxConfig = decision?.sandbox
     let launched: Awaited<ReturnType<typeof commandJobs.start>>
     try {
       launched = await commandJobs.start({ ...scope, ownerSessionId: ctx.sessionId,

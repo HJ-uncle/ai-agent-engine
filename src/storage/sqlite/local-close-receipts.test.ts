@@ -15,18 +15,23 @@ vi.mock('node:child_process', async importOriginal => {
   } }
 })
 
-import { LocalSqliteProcessClient, SqliteCloseLedger, type SqliteCloseReceipt } from './local-process-client.js'
+import { LocalSqliteProcessClient, SqliteCloseLedger, type SqliteCloseableClient, type SqliteCloseReceipt } from './local-process-client.js'
+import { MultiplexedSqliteClient } from './shared-process-host.js'
 import { closeDb, getDb, getDbEpoch } from './db.js'
 import { closeMemoryDb, getMemoryDb } from '../memory/db.js'
 import { closeKnowledgeDb, getKnowledgeDb, knowledgeDbPath } from '../knowledge/db.js'
 
 let root: string
-const owned: LocalSqliteProcessClient[] = []
+const owned: SqliteCloseableClient[] = []
 const childOf = (db: LocalSqliteProcessClient) => (db as unknown as { child: ChildProcess }).child
-const track = (db: Client): LocalSqliteProcessClient => {
-  if (!(db instanceof LocalSqliteProcessClient)) throw new Error('Fixture must own an actual local process client')
+const pidOf = (db: SqliteCloseableClient): number | null =>
+  db instanceof MultiplexedSqliteClient ? db.hostPid : (childOf(db as LocalSqliteProcessClient).pid ?? null)
+const track = <T extends Client>(db: T): T & SqliteCloseableClient => {
+  if (!(db instanceof LocalSqliteProcessClient) && !(db instanceof MultiplexedSqliteClient)) {
+    throw new Error('Fixture must own an actual local process client')
+  }
   owned.push(db)
-  return db
+  return db as T & SqliteCloseableClient
 }
 const create = (closeTimeoutMs = 1000) => track(new LocalSqliteProcessClient({ url: `file:${path.join(root, 'local.db')}` }, { closeTimeoutMs }))
 const healthy = (receipt: SqliteCloseReceipt) => {
@@ -187,11 +192,11 @@ describe('native close receipts', () => {
     await db.execute('SELECT 1')
   })
 
-  it('owns and joins distinct main, memory and knowledge database processes', async () => {
+  it('owns and joins main, memory and knowledge databases in one shared process by default', async () => {
     vi.stubEnv('VITEST', 'false')
     const main = track(getDb()), memory = track(getMemoryDb()), knowledge = track(getKnowledgeDb())
     expect(new Set([main, memory, knowledge]).size).toBe(3)
-    expect(new Set([childOf(main).pid, childOf(memory).pid, childOf(knowledge).pid]).size).toBe(3)
+    expect(new Set([pidOf(main), pidOf(memory), pidOf(knowledge)]).size).toBe(1)
     expect(knowledgeDbPath()).toBe(path.join(root, 'knowledge.db'))
     await Promise.all([main, memory, knowledge].map((db, index) => db.execute(`CREATE TABLE probe_${index}(v INTEGER)`)))
     await knowledge.execute('CREATE VIRTUAL TABLE documents_fts USING fts5(content)')
@@ -210,6 +215,22 @@ describe('native close receipts', () => {
       for (const processReceipt of receipt!.receipts) healthy(processReceipt)
     }
     expect(new Set(receipts.map(receipt => receipt!.receipts.at(-1)!.sourceEpoch)).size).toBe(3)
+  })
+
+  it('supports distinct main, memory and knowledge database processes when shared mode is disabled', async () => {
+    vi.stubEnv('VITEST', 'false')
+    vi.stubEnv('AETHER_SQLITE_SHARED_PROCESS', '0')
+    const main = track(getDb()), memory = track(getMemoryDb()), knowledge = track(getKnowledgeDb())
+    expect(new Set([main, memory, knowledge]).size).toBe(3)
+    expect(new Set([pidOf(main), pidOf(memory), pidOf(knowledge)]).size).toBe(3)
+    await Promise.all([main, memory, knowledge].map((db, index) => db.execute(`CREATE TABLE iso_probe_${index}(v INTEGER)`)))
+    const receipts = await Promise.all([closeDb(), closeMemoryDb(), closeKnowledgeDb()])
+    for (const receipt of receipts) {
+      expect(receipt).not.toBe(null)
+      expect(receipt!.healthy).toBe(true)
+      expect(receipt!.errors).toEqual([])
+      for (const processReceipt of receipt!.receipts) healthy(processReceipt)
+    }
   })
 
   it('does not close the main owner through the knowledge shared-test alias', async () => {

@@ -397,14 +397,14 @@ describe('Phase 1 unified OS sandbox & extension safe-mode guardrails', () => {
     }, 15_000)
   })
 
-  describe('CommandJobManager PTY fail-closed assertion', () => {
-    it('rejects pty=true when OS sandbox is required without fallback', async () => {
+  describe('CommandJobManager PTY + OS sandbox enforcement', () => {
+    it('runs pty=true inside the OS sandbox without stripping isolation when the adapter supports PTY', async () => {
       const manager = new CommandJobManager()
       try {
-        await expect(manager.start({
+        const started = await manager.start({
           tenantId: 'default',
-          sessionId: 'sess-pty-failclosed',
-          ownerSessionId: 'sess-pty-failclosed',
+          sessionId: 'sess-pty-sandboxed',
+          ownerSessionId: 'sess-pty-sandboxed',
           command: 'echo',
           args: ['hi'],
           cwd: tmpDir,
@@ -412,7 +412,13 @@ describe('Phase 1 unified OS sandbox & extension safe-mode guardrails', () => {
           background: false,
           pty: true,
           sandbox: { mode: 'read-only', allowFallback: false },
-        })).rejects.toMatchObject({ code: 'COMMAND_SANDBOX_PTY_UNSUPPORTED' })
+        })
+        expect(started.pty).toBe(true)
+        expect(started.sandbox?.enforced).toBe(true)
+        expect(started.sandbox?.mechanism).not.toBe('none')
+        const done = await manager.wait({ tenantId: 'default', sessionId: 'sess-pty-sandboxed' }, started.jobId)
+        expect(done?.status).toBe('succeeded')
+        expect(done?.sandbox?.enforced).toBe(true)
       } finally {
         await manager.shutdown()
       }

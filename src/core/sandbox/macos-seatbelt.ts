@@ -82,7 +82,7 @@ function dedupeNormalized(paths: readonly string[]): string[] {
  */
 export function buildSeatbeltProfile(
   spec: ProcessSandboxSpec,
-  options: { scratchDir: string; cwd: string },
+  options: { scratchDir: string; cwd: string; pty?: boolean },
 ): string {
   const lines: string[] = [
     '(version 1)',
@@ -105,6 +105,9 @@ export function buildSeatbeltProfile(
     '; Standard device nodes',
     '(allow file-read* file-write* (literal "/dev/null") (literal "/dev/zero"))',
     '(allow file-read* (literal "/dev/random") (literal "/dev/urandom") (literal "/dev/dtracehelper"))',
+    ...(options.pty
+      ? ['(allow file-read* file-write* (literal "/dev/tty") (regex #"^/dev/ttys[0-9]+$"))']
+      : []),
   ]
 
   const scratch = normalizeMacosPath(options.scratchDir)
@@ -210,6 +213,7 @@ export class MacosSeatbeltAdapter implements ProcessSandboxAdapter {
       processAndUiIsolated: true,
       workspaceWriteFsEnforced: true,
       networkIsolated: true,
+      ptySupported: true,
     }
   }
 
@@ -358,6 +362,43 @@ export class MacosSeatbeltAdapter implements ProcessSandboxAdapter {
         await stopCommandProcessTree(child, startedAt)
         dispose()
       },
+      dispose,
+    }
+  }
+
+  async preparePtyCommand(request: SandboxedSpawnRequest) {
+    if (process.platform !== 'darwin' || !fs.existsSync(this.sandboxExecPath)) {
+      throw Object.assign(
+        new Error(`macOS Seatbelt (${this.sandboxExecPath}) is not available on ${process.platform}`),
+        { code: 'SANDBOX_BINARY_MISSING' },
+      )
+    }
+
+    const ownsScratch = !request.spec.scratchDir
+    const scratchDir = request.spec.scratchDir
+      ? path.resolve(request.spec.scratchDir)
+      : fs.mkdtempSync(path.join(os.tmpdir(), 'aether-sbx-scratch-'))
+    fs.mkdirSync(scratchDir, { recursive: true, mode: 0o700 })
+
+    const profileDir = fs.mkdtempSync(path.join(os.tmpdir(), 'aether-sbx-profile-'))
+    const profilePath = path.join(profileDir, `${crypto.randomUUID()}.sb`)
+    const profileContent = buildSeatbeltProfile(request.spec, { scratchDir, cwd: request.cwd, pty: true })
+    fs.writeFileSync(profilePath, profileContent, { mode: 0o600 })
+
+    let disposed = false
+    const dispose = (): void => {
+      if (disposed) return
+      disposed = true
+      try { fs.rmSync(profileDir, { recursive: true, force: true }) } catch {}
+      if (ownsScratch) {
+        try { fs.rmSync(scratchDir, { recursive: true, force: true }) } catch {}
+      }
+    }
+
+    return {
+      command: this.sandboxExecPath,
+      args: ['-f', profilePath, '--', request.command, ...request.args],
+      env: { ...request.env, TMPDIR: scratchDir },
       dispose,
     }
   }

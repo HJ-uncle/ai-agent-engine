@@ -7,6 +7,8 @@ import { LocalSqliteProcessClient } from '../../../../storage/sqlite/local-proce
 import { up as createTodoTables } from '../../../../storage/sqlite/migrations/006_add_todos_cron.js'
 import { createConversationHistory } from '../../../../storage/conversation/factory.js'
 import { rootRunStore, type RootRun } from '../../../../storage/root-runs/index.js'
+import { StreamBus, activeStreams } from '../../../../core/stream-pipeline/stream-bus.js'
+import { SubagentStore } from '../../../../core/subagent/store.js'
 import type { Message } from '../../../../core/agent-context/types.js'
 import { ChangeStore } from '../../../../storage/changes/index.js'
 import { conversationRoutes } from '../conversation.js'
@@ -57,6 +59,7 @@ beforeEach(async () => {
 })
 
 afterEach(async () => {
+  activeStreams.delete(`${ctx.tenantId}:${ctx.sessionId}`)
   await app?.close()
   db?.close()
   if (db) await db.whenClosed()
@@ -121,6 +124,47 @@ it('combines one grouped page, reuses content, pages older tool bodies and prese
   expect(after).toBeLessThan(before / 4)
 })
 
+it('opens a large completed turn once and pages paired parallel tools without dropping its answer or usage', async () => {
+  const history = createConversationHistory()
+  const run = await rootRunStore.create(ctx.tenantId, ctx.sessionId, 'fixture-model', [], {})
+  const metadata = { runId: run.runId, assistantSegmentId: run.assistantMessageId }
+  const turn = { conversationId: run.turnId }
+  await history.append({ ...turn, role: 'user', id: run.userMessageId, content: 'heavy work' }, ctx)
+  for (let i = 0; i < 52; i++) {
+    await history.append({ ...turn, role: 'assistant', id: 'step-' + i, metadata, content: '', usage: { totalTokens: 2 },
+      toolCall: { id: 'op-' + i, name: 'read_file', args: { path: 'step-' + i } } }, ctx)
+  }
+  for (let i = 51; i >= 0; i--) {
+    await history.append({ ...turn, role: 'tool', id: 'result-' + i, content: 'step output', toolCallId: 'op-' + i }, ctx)
+  }
+  await history.append({ ...turn, role: 'assistant', id: run.assistantMessageId, content: 'final reply', metadata,
+    usage: { totalTokens: 3 }, modelInputContent: 'private-provider-input' }, ctx)
+  retainStream((await rootRunStore.update(ctx.tenantId, run.runId, { status: 'succeeded' }))!).end()
+  const compact = optIn + '&displayMode=window'
+  const result = await app.inject(snapshot + compact)
+  const data = result.json().data
+  expect(data.displayHistory.messagesFromHistory).toBe(true)
+  expect(data.displayHistory).not.toHaveProperty('messages')
+  expect(data.history.slice(-2).map((m: Message) => m.id)).toEqual([run.userMessageId, run.assistantMessageId])
+  expect(data.history.at(-1)).toMatchObject({ content: 'final reply', usage: { totalTokens: 107 },
+    processWindow: { total: 52, start: 52, end: 52 } })
+  expect(result.body).not.toContain('private-provider-input')
+  expect(result.body).not.toContain('step output')
+  const url = '/conversation/display?sessionId=' + ctx.sessionId + '&limit=1&anchorMessageId=' + run.userMessageId + '&groupRootFollowups=true'
+  for (const [page, start, end] of [[0, 2, 52], [1, 0, 2]]) {
+    const out = (await app.inject(url + compact + '&processPage=' + page)).json().data
+    expect(out.messages.at(-1)).toMatchObject({ content: 'final reply', usage: { totalTokens: 107 }, processWindow: { total: 52, start, end } })
+    const pairs = Array.from({ length: end - start }, (_, index) => 'op-' + (start + index))
+    expect(out.messages.filter((m: Message) => m.toolCall).map((m: Message) => m.toolCall!.id)).toEqual(pairs)
+    expect(out.messages.filter((m: Message) => m.role === 'tool').map((m: Message) => m.toolCallId)).toEqual(pairs.reverse())
+    expect(out.messages.find((m: Message) => m.role === 'tool').deferredBody).toBeDefined()
+  }
+  expect((await app.inject(url + compact + '&processPage=-1')).statusCode).toBe(400)
+  expect((await app.inject(url + compact + '&processPage=2')).statusCode).toBe(400)
+  expect((await app.inject(url + optIn)).json().data.messages).toHaveLength(106)
+  expect((await app.inject(url)).json().data.messages.at(-2).content).toBe('step output')
+}, 20_000)
+
 it('resolves a single action row without materializing the whole transcript', async () => {
   const user = (await app.inject(`/conversation/message?sessionId=${ctx.sessionId}&messageId=user-0`)).json().data
   expect(user).toMatchObject({ id: 'user-0', role: 'user', content: 'Question 0' })
@@ -176,8 +220,149 @@ it('bounds recovery runs while an anchored old page restores its own run', async
 it('does not change running snapshots or display pages even when opted in', async () => {
   await rootRunStore.create(ctx.tenantId, ctx.sessionId, 'fixture-model', [], {})
   const running = (await app.inject(snapshot + optIn)).json().data
+  const run = (await rootRunStore.latest(ctx.tenantId, ctx.sessionId))!
+  const streaming = retainStream(run)
+  streaming.push('partial answer')
+  const live = (await app.inject(snapshot + optIn + '&displayMode=window')).json().data
+  expect(live).toMatchObject({ source: 'live', finished: false, eventId: streaming.lastEventId, run: { status: 'running' } })
+  expect(live.projection).toEqual(streaming.snapshot().projection)
+  expect(live.history.at(-2).content).toBe(toolText)
+  expect(live.displayHistory).toBeUndefined()
   expect(running).not.toHaveProperty('displayHistory')
   expect(running.history.at(-2).content).toBe(toolText)
   expect(running.changes[0].newContent).toBe(toolText)
   expect((await app.inject(display + optIn)).json().data.messages.at(-2).content).toBe(toolText)
+})
+
+function retainStream(run: RootRun) {
+  const bus = new StreamBus(new AbortController())
+  bus.push('\x00__run__' + JSON.stringify(run))
+  activeStreams.set(`${ctx.tenantId}:${ctx.sessionId}`, bus)
+  return bus
+}
+
+async function appendCompletedTurn() {
+  const run = await rootRunStore.create(ctx.tenantId, ctx.sessionId, 'fixture-model', [], {})
+  const history = createConversationHistory()
+  const turn = { conversationId: run.turnId }
+  await history.append({ ...turn, id: run.userMessageId, role: 'user', content: 'latest' }, ctx)
+  await history.append({ ...turn, id: run.assistantMessageId, role: 'assistant', content: answer }, ctx)
+  return (await rootRunStore.update(ctx.tenantId, run.runId, { status: 'succeeded' }))!
+}
+
+it('pages immediately after a successful run without disposing its replay cursor', async () => {
+  const latest = await appendCompletedTurn()
+  const bus = retainStream(latest)
+  const live = (await app.inject(snapshot + optIn)).json().data
+  expect(live.source).toBe('live')
+  expect(live.displayHistory).toBeUndefined()
+  bus.end()
+  const lite = (await app.inject(snapshot + optIn)).json().data
+  expect(lite.source).toBe('persisted')
+  expect(lite.eventId).toBeNull()
+  expect(lite.run.runId).toBe(latest.runId)
+  expect(lite.displayHistory.loadedTurnIds).toHaveLength(10)
+  expect(lite.history.at(-1).deferredContent.messageIds).toEqual([latest.assistantMessageId])
+  expect(lite.changes[0]).toMatchObject({ deferredContent: true, newContent: null })
+  const old = (await app.inject(display + optIn + '&anchorMessageId=user-0')).json().data
+  expect(old.messages[1].deferredBody.messageId).toBe('tool-0')
+  const replay = (await app.inject(snapshot)).json().data
+  expect(replay.source).toBe('live')
+  expect(replay.eventId).toBe(bus.lastEventId)
+  expect(replay.changes[0].newContent).toBe(toolText)
+  expect(replay.history.at(-1).content).toBe(answer)
+})
+
+it('keeps the replayed answer if the latest durable assistant row is missing', async () => {
+  const next = await rootRunStore.create(ctx.tenantId, ctx.sessionId, 'fixture-model', [], {})
+  const done = (await rootRunStore.update(ctx.tenantId, next.runId, { status: 'succeeded' }))!
+  const bus = retainStream(done)
+  bus.push('answer not present in the history file')
+  bus.end()
+  const response = (await app.inject(snapshot + optIn)).json().data
+  expect(response.source).toBe('live')
+  expect(response.eventId).toBe(bus.lastEventId)
+  expect(response.projection).toEqual(bus.snapshot().projection)
+})
+
+it('keeps the live recovery path when the stream failed, is waiting, or has a different terminal version', async () => {
+  const latest = (await rootRunStore.latest(ctx.tenantId, ctx.sessionId))!
+  const failed = retainStream(latest)
+  failed.error(new Error('publication failed'))
+  expect((await app.inject(snapshot + optIn)).json().data.error).toBe('publication failed')
+  const old = retainStream({ ...latest, version: latest.version - 1 })
+  old.end()
+  expect((await app.inject(snapshot + optIn)).json().data.eventId).toBe(old.lastEventId)
+  const next = await rootRunStore.create(ctx.tenantId, ctx.sessionId, 'fixture-model', [], {})
+  const waiting = await rootRunStore.pending(ctx.tenantId, next.runId, {
+    requestId: 'fixture-approval', kind: 'permission', toolCallId: 'pending-tool', toolName: 'execute_cmd',
+    args: { command: 'node', args: ['--version'] }, description: 'Confirm command'
+  })
+  if (!waiting) throw new Error('Failed to persist fixture approval')
+  const parked = retainStream(waiting)
+  parked.end()
+  const result = (await app.inject(snapshot + optIn)).json().data
+  const compact = (await app.inject(snapshot + optIn + '&displayMode=window')).json().data
+  expect(compact).toMatchObject({ source: 'live', eventId: parked.lastEventId, run: { status: 'waiting' } })
+  expect(compact.run.pending).toMatchObject([{ requestId: 'fixture-approval', status: 'pending' }])
+  expect(compact.projection).toEqual(result.projection)
+  expect(compact.history).toEqual(result.history)
+  expect(compact.displayHistory).toBeUndefined()
+  expect(result.run.status).toBe('waiting')
+  expect(result.displayHistory).toBeUndefined()
+  expect((await app.inject(display + optIn)).json().data.messages.at(-2).content).toBe(toolText)
+})
+
+it('loads lightweight tool cards without hydrating the complete child tool archive', async () => {
+  const latest = (await rootRunStore.latest(ctx.tenantId, ctx.sessionId))!
+  const store = new SubagentStore(db)
+  const child = await store.createRunDelta({ tenantId: ctx.tenantId, rootSessionId: ctx.sessionId, parentSessionId: ctx.sessionId,
+    parentConversationId: latest.turnId, parentMessageId: latest.assistantMessageId, parentToolCallId: 'call-10',
+    task: 'check', description: 'display card', modelId: 'fixture-model', agentId: 'fixture-agent' })
+  await store.recordUsageDelta(ctx.tenantId, child.header.runId, { invocationId: 'one', promptTokens: 12, completionTokens: 3 })
+  const readViews = vi.spyOn(SubagentStore.prototype, 'listRunViewsForParent')
+  const readAll = vi.spyOn(SubagentStore.prototype, 'listRunsForParent')
+  const lite = (await app.inject({ url: snapshot + optIn, headers: { 'x-aether-subagent-protocol': '2' } })).json().data
+  const page = (await app.inject(display + optIn)).json().data
+  for (const messages of [lite.history, page.messages]) {
+    expect(messages.at(-2).metadata.subagent).toMatchObject({ runId: child.header.runId, toolCalls: [] })
+  }
+  expect(lite.sessionSubagentUsage).toMatchObject({ count: 1, totalTokens: 15, unknown: 0 })
+  expect(readAll).not.toHaveBeenCalled()
+  expect(readViews).not.toHaveBeenCalled()
+})
+
+it('does not transport full file versions or rescan usage while preparing a first page', async () => {
+  const changes = new ChangeStore()
+  const small = await changes.record(ctx.tenantId, { sessionId: ctx.sessionId, path: path.join(fixture, 'small.txt'),
+    kind: 'write', oldContent: null, newContent: 'a'.repeat(8192) })
+  const large = await changes.record(ctx.tenantId, { sessionId: ctx.sessionId, path: path.join(fixture, 'large.txt'),
+    kind: 'write', oldContent: 'a'.repeat(8190), newContent: '好' })
+  const history = createConversationHistory()
+  await history.append({ id: 'billable', role: 'assistant', content: 'ok', usage: { totalTokens: 27 } }, ctx)
+  const readChanges = vi.spyOn(ChangeStore.prototype, 'list')
+  const scan = vi.spyOn(fs, 'createReadStream')
+  const lite = (await app.inject(snapshot + optIn)).json().data
+  expect(lite.changes[0]).toMatchObject({ id: large.id, oldContent: null, newContent: null, deferredContent: true })
+  expect(lite.changes[1]).toMatchObject({ id: small.id, oldContent: null, newContent: small.newContent })
+  expect(lite.changes[1]).not.toHaveProperty('deferredContent')
+  expect(lite.sessionUsage.totalTokens).toBe(27)
+  expect(readChanges).not.toHaveBeenCalled()
+  expect(scan.mock.calls.filter(([name]) => String(name).endsWith('.jsonl'))).toHaveLength(0)
+  expect((await app.inject(snapshot)).json().data.changes[0].newContent).toBe('好')
+})
+
+it('rechecks the live owner if a new stream appears during a page read', async () => {
+  const latest = await appendCompletedTurn()
+  retainStream(latest).end()
+  const read = rootRunStore.listForDisplay.bind(rootRunStore)
+  vi.spyOn(rootRunStore, 'listForDisplay').mockImplementationOnce(async (...args) => {
+    retainStream({ ...latest, status: 'running' })
+    return read(...args)
+  })
+  const result = (await app.inject(snapshot + optIn)).json().data
+  expect(result.source).toBe('live')
+  expect(result.run.status).toBe('running')
+  expect(result.displayHistory).toBeUndefined()
+  expect(result.changes[0].newContent).toBe(toolText)
 })

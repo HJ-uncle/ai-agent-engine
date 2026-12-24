@@ -466,7 +466,7 @@ function isExistingDirectory(dir: string): boolean {
   }
 }
 
-function normalizeGitRemote(remote: string): string {
+export function normalizeGitRemote(remote: string): string {
   return remote
     .trim()
     .replace(/\.git$/i, '')

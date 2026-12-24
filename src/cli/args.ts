@@ -10,6 +10,19 @@ export type CliCommand =
   | 'session-inspect'
   | 'session-import'
   | 'session-rollback'
+  | 'peer-status'
+  | 'peer-enable'
+  | 'peer-disable'
+  | 'peer-pair'
+  | 'peer-list'
+  | 'peer-diff'
+  | 'peer-sync'
+  | 'peer-schedule'
+  | 'peer-handoff'
+  | 'peer-dispatch'
+  | 'peer-queue'
+  | 'peer-wake'
+  | 'peer-relay'
   | 'help'
 export type CliToolProfile = 'code' | 'general'
 export type CliModelStore = 'sqlite' | 'file' | 'file-fallback'
@@ -50,6 +63,28 @@ export interface CliOptions {
   targetSessionId?: string
   passphrase?: string
   title?: string
+  peerName?: string
+  peerClass?: 'desktop' | 'server' | 'iot-edge'
+  peerPort?: number
+  peerTags?: string[]
+  peerTrust?: 'view' | 'sync' | 'dispatch'
+  peerPairOpen?: boolean
+  peerPairUrl?: string
+  peerEndpoint?: string
+  peerCode?: string
+  peerTarget?: string
+  peerSessionIds?: string[]
+  peerDirection?: 'pull' | 'push'
+  peerWorkspaceMode?: 'none' | 'delta' | 'full'
+  peerRole?: string
+  peerForce?: boolean
+  peerEnqueueOffline?: boolean
+  peerWakeOffline?: boolean
+  peerWolMac?: string
+  peerWebhookUrl?: string
+  peerRelayUrl?: string
+  peerRelayAction?: 'status' | 'connect' | 'off'
+  peerQueueAction?: 'list' | 'drain'
 }
 
 export class CliUsageError extends Error {
@@ -84,6 +119,16 @@ export const CLI_USAGE = `用法：aether [chat] [选项] [消息]
        aether session inspect <文件> [--workspace-dir <目录>] [--passphrase <口令>] [--json]
        aether session import <文件> [--workspace-mode auto|direct-ref|materialize|skip] [--workspace-dir <目录>] [--overwrite-workspace] [--as-copy] [--passphrase <口令>] [--json]
        aether session rollback <txId> [--json]
+       aether peer status|enable|disable|list [--json]
+       aether peer pair [open | <地址|aether://pair?...>] [--code <6位码>] [--trust view|sync|dispatch]
+       aether peer diff <设备> [--json]
+       aether peer sync <设备> <sessionId[,sessionId2]> [--direction pull|push] [--workspace none|delta|full] [--workspace-dir <目录>] [--as-copy] [--json]
+       aether peer schedule [--tags <t1,t2>] [--class desktop|server|iot-edge] [--json]
+       aether peer handoff <设备> <sessionId> [--workspace none|delta|full] [--prompt <继续指令>] [--force] [--json]
+       aether peer dispatch <sessionId> --prompt <任务> [--peer <设备>] [--role <子代理角色>] [--tags <t1,t2>] [--workspace none|delta|full] [--enqueue-offline] [--wake-offline] [--json]
+       aether peer queue [drain] [--peer <设备>] [--json]
+       aether peer wake <设备> [--mac <AA:BB:CC:DD:EE:FF>] [--webhook <URL>] [--json]
+       aether peer relay [status | <wss://...> | off] [--json]
        aether help
 
 启动方式：
@@ -186,6 +231,22 @@ export function parseCliArgs(argv: readonly string[]): CliOptions {
   let passphrase: string | undefined
   let title: string | undefined
   let sessionMode = false
+  let peerMode = false
+  let peerName: string | undefined
+  let peerClass: 'desktop' | 'server' | 'iot-edge' | undefined
+  let peerPort: number | undefined
+  let peerTags: string[] | undefined
+  let peerTrust: 'view' | 'sync' | 'dispatch' | undefined
+  let peerCode: string | undefined
+  let peerDirection: 'pull' | 'push' | undefined
+  let peerWorkspaceMode: 'none' | 'delta' | 'full' | undefined
+  let peerTargetFlag: string | undefined
+  let peerRole: string | undefined
+  let peerForce = false
+  let peerEnqueueOffline = false
+  let peerWakeOffline = false
+  let peerWolMac: string | undefined
+  let peerWebhookUrl: string | undefined
   const positional: string[] = []
   let afterSeparator = false
 
@@ -207,8 +268,12 @@ export function parseCliArgs(argv: readonly string[]): CliOptions {
       command = 'models'
       continue
     }
-    if (arg === 'session' && !positional.length && command === 'chat' && !sessionMode) {
+    if (arg === 'session' && !positional.length && command === 'chat' && !sessionMode && !peerMode) {
       sessionMode = true
+      continue
+    }
+    if (arg === 'peer' && !positional.length && command === 'chat' && !sessionMode && !peerMode) {
+      peerMode = true
       continue
     }
     if (sessionMode && !positional.length && command === 'chat') {
@@ -217,6 +282,22 @@ export function parseCliArgs(argv: readonly string[]): CliOptions {
       if (arg === 'import') { command = 'session-import'; continue }
       if (arg === 'rollback') { command = 'session-rollback'; continue }
       throw new CliUsageError(`未知 session 子命令：${arg}（支持 export、inspect、import、rollback）`)
+    }
+    if (peerMode && !positional.length && command === 'chat') {
+      if (arg === 'status') { command = 'peer-status'; continue }
+      if (arg === 'enable') { command = 'peer-enable'; continue }
+      if (arg === 'disable') { command = 'peer-disable'; continue }
+      if (arg === 'pair') { command = 'peer-pair'; continue }
+      if (arg === 'list') { command = 'peer-list'; continue }
+      if (arg === 'diff') { command = 'peer-diff'; continue }
+      if (arg === 'sync') { command = 'peer-sync'; continue }
+      if (arg === 'schedule') { command = 'peer-schedule'; continue }
+      if (arg === 'handoff') { command = 'peer-handoff'; continue }
+      if (arg === 'dispatch') { command = 'peer-dispatch'; continue }
+      if (arg === 'queue') { command = 'peer-queue'; continue }
+      if (arg === 'wake') { command = 'peer-wake'; continue }
+      if (arg === 'relay') { command = 'peer-relay'; continue }
+      throw new CliUsageError(`未知 peer 子命令：${arg}（支持 status、enable、disable、pair、list、diff、sync、schedule、handoff、dispatch、queue、wake、relay）`)
     }
     if (arg === 'chat' && !positional.length && command === 'chat') continue
     if ((arg === 'export' || arg === 'migrate') && !positional.length && command === 'models') { command = 'models-export'; continue }
@@ -329,6 +410,61 @@ export function parseCliArgs(argv: readonly string[]): CliOptions {
     if (arg === '--title') {
       title = value(argv, index, arg); index += 1; continue
     }
+    if (arg === '--name') {
+      peerName = value(argv, index, arg); index += 1; continue
+    }
+    if (arg === '--class') {
+      const candidate = value(argv, index, arg)
+      if (candidate !== 'desktop' && candidate !== 'server' && candidate !== 'iot-edge') {
+        throw new CliUsageError('--class 只能是 desktop、server 或 iot-edge')
+      }
+      peerClass = candidate; index += 1; continue
+    }
+    if (arg === '--port') {
+      const parsed = Number(value(argv, index, arg))
+      if (!Number.isInteger(parsed) || parsed < 0 || parsed > 65535) throw new CliUsageError('--port 必须是 0-65535 整数')
+      peerPort = parsed; index += 1; continue
+    }
+    if (arg === '--tags') {
+      peerTags = value(argv, index, arg).split(',').map(s => s.trim()).filter(Boolean); index += 1; continue
+    }
+    if (arg === '--trust') {
+      const candidate = value(argv, index, arg)
+      if (candidate !== 'view' && candidate !== 'sync' && candidate !== 'dispatch') {
+        throw new CliUsageError('--trust 只能是 view、sync 或 dispatch')
+      }
+      peerTrust = candidate; index += 1; continue
+    }
+    if (arg === '--code') {
+      peerCode = value(argv, index, arg); index += 1; continue
+    }
+    if (arg === '--direction') {
+      const candidate = value(argv, index, arg)
+      if (candidate !== 'pull' && candidate !== 'push') throw new CliUsageError('--direction 只能是 pull 或 push')
+      peerDirection = candidate; index += 1; continue
+    }
+    if (arg === '--workspace') {
+      const candidate = value(argv, index, arg)
+      if (candidate !== 'none' && candidate !== 'delta' && candidate !== 'full') {
+        throw new CliUsageError('--workspace 只能是 none、delta 或 full')
+      }
+      peerWorkspaceMode = candidate; index += 1; continue
+    }
+    if (arg === '--peer') {
+      peerTargetFlag = value(argv, index, arg); index += 1; continue
+    }
+    if (arg === '--role') {
+      peerRole = value(argv, index, arg); index += 1; continue
+    }
+    if (arg === '--force') { peerForce = true; continue }
+    if (arg === '--enqueue-offline') { peerEnqueueOffline = true; continue }
+    if (arg === '--wake-offline') { peerWakeOffline = true; continue }
+    if (arg === '--mac') {
+      peerWolMac = value(argv, index, arg); index += 1; continue
+    }
+    if (arg === '--webhook') {
+      peerWebhookUrl = value(argv, index, arg); index += 1; continue
+    }
     if (arg.startsWith('-')) throw new CliUsageError(`未知选项：${arg}`)
     positional.push(arg)
   }
@@ -338,6 +474,93 @@ export function parseCliArgs(argv: readonly string[]): CliOptions {
   if (command === 'help') return { command, dataDir, cwd, tenantId, modelStore, runtimeProfile, configProfile, projectConfigMode, globalDir, sourceSqlite, apply, profile, showThinking, noTools, json, url, instanceToken, apiKey }
   if (sessionMode && command === 'chat') {
     throw new CliUsageError('aether session 需要子命令：export、inspect、import 或 rollback')
+  }
+  if (peerMode && command === 'chat') {
+    throw new CliUsageError('aether peer 需要子命令：status、enable、disable、pair、list、diff、sync、schedule、handoff、dispatch、queue、wake 或 relay')
+  }
+  if (command === 'peer-status' || command === 'peer-list' || command === 'peer-disable') {
+    return { command, dataDir, cwd, tenantId, globalDir, profile, showThinking, noTools, json, url, instanceToken, apiKey }
+  }
+  if (command === 'peer-enable') {
+    return { command, dataDir, cwd, tenantId, globalDir, profile, showThinking, noTools, json, url, instanceToken, apiKey, peerName, peerClass, peerPort, peerTags }
+  }
+  if (command === 'peer-pair') {
+    const first = positional[0]
+    if (!first || first === 'open') {
+      return { command, dataDir, cwd, tenantId, globalDir, profile, showThinking, noTools, json, url, instanceToken, apiKey, peerPairOpen: true, peerTrust }
+    }
+    if (first.toLowerCase().startsWith('aether://pair')) {
+      return { command, dataDir, cwd, tenantId, globalDir, profile, showThinking, noTools, json, url, instanceToken, apiKey, peerPairUrl: first, peerTrust }
+    }
+    return { command, dataDir, cwd, tenantId, globalDir, profile, showThinking, noTools, json, url, instanceToken, apiKey, peerEndpoint: first, peerCode: peerCode ?? positional[1], peerTrust }
+  }
+  if (command === 'peer-diff') {
+    const target = positional[0]
+    if (!target) throw new CliUsageError('aether peer diff 需要提供 <设备名称或nodeId>')
+    return { command, dataDir, cwd, tenantId, globalDir, profile, showThinking, noTools, json, url, instanceToken, apiKey, peerTarget: target }
+  }
+  if (command === 'peer-sync') {
+    const target = positional[0]
+    const idsRaw = positional.slice(1).join(',')
+    const ids = idsRaw.split(',').map(s => s.trim()).filter(Boolean)
+    if (!target || ids.length === 0) throw new CliUsageError('aether peer sync 需要提供 <设备> 和至少一个 <sessionId>')
+    return {
+      command, dataDir, cwd, tenantId, globalDir, profile, showThinking, noTools, json, url, instanceToken, apiKey,
+      peerTarget: target, peerSessionIds: ids, peerDirection: peerDirection ?? 'pull',
+      peerWorkspaceMode: peerWorkspaceMode ?? 'none', workspaceDir, overwriteWorkspace, asCopy,
+    }
+  }
+  if (command === 'peer-schedule') {
+    return {
+      command, dataDir, cwd, tenantId, globalDir, profile, showThinking, noTools, json, url, instanceToken, apiKey,
+      peerTags, peerClass,
+    }
+  }
+  if (command === 'peer-handoff') {
+    const target = peerTargetFlag ?? positional[0]
+    const sid = sessionId ?? positional[peerTargetFlag ? 0 : 1]
+    if (!target || !sid) throw new CliUsageError('aether peer handoff 需要提供 <设备> 和 <sessionId>')
+    return {
+      command, dataDir, cwd, tenantId, globalDir, profile, showThinking, noTools, json, url, instanceToken, apiKey,
+      peerTarget: target, sessionId: sid, peerWorkspaceMode: peerWorkspaceMode ?? 'none',
+      workspaceDir, overwriteWorkspace, prompt, peerForce,
+    }
+  }
+  if (command === 'peer-dispatch') {
+    const sid = sessionId ?? positional[0]
+    const taskPrompt = prompt ?? positional.slice(1).join(' ').trim()
+    if (!sid || !taskPrompt) throw new CliUsageError('aether peer dispatch 需要提供 <sessionId> 和 --prompt <任务>')
+    return {
+      command, dataDir, cwd, tenantId, globalDir, profile, showThinking, noTools, json, url, instanceToken, apiKey,
+      sessionId: sid, prompt: taskPrompt, peerTarget: peerTargetFlag, peerTags, peerClass, peerRole,
+      peerWorkspaceMode: peerWorkspaceMode ?? 'none', workspaceDir,
+      peerEnqueueOffline, peerWakeOffline,
+    }
+  }
+  if (command === 'peer-queue') {
+    const action = positional[0] === 'drain' ? 'drain' : 'list'
+    return {
+      command, dataDir, cwd, tenantId, globalDir, profile, showThinking, noTools, json, url, instanceToken, apiKey,
+      peerQueueAction: action, peerTarget: peerTargetFlag,
+    }
+  }
+  if (command === 'peer-wake') {
+    const target = peerTargetFlag ?? positional[0]
+    if (!target) throw new CliUsageError('aether peer wake 需要提供 <设备>')
+    return {
+      command, dataDir, cwd, tenantId, globalDir, profile, showThinking, noTools, json, url, instanceToken, apiKey,
+      peerTarget: target, peerWolMac, peerWebhookUrl,
+    }
+  }
+  if (command === 'peer-relay') {
+    const first = positional[0]
+    if (!first || first === 'status') {
+      return { command, dataDir, cwd, tenantId, globalDir, profile, showThinking, noTools, json, url, instanceToken, apiKey, peerRelayAction: 'status' }
+    }
+    if (first === 'off' || first === 'disable') {
+      return { command, dataDir, cwd, tenantId, globalDir, profile, showThinking, noTools, json, url, instanceToken, apiKey, peerRelayAction: 'off' }
+    }
+    return { command, dataDir, cwd, tenantId, globalDir, profile, showThinking, noTools, json, url, instanceToken, apiKey, peerRelayAction: 'connect', peerRelayUrl: first }
   }
   if (command === 'session-export') {
     const resolvedSid = sessionId ?? positional[0]

@@ -30,6 +30,7 @@ const invalidateSQLiteDeliveryStatements = (_scope: unknown) => [] as const
 const sqliteHistoryScope = (tenantId: string, sessionId: string) => ({ tenantId, sessionId })
 import { currentHistoryMaintenance, maintenancePinnedIds, maintenanceSummaryEvidence, reserveHistoryMaintenance } from '../../core/collaboration/history-maintenance.js'
 import { registerSQLiteHistory } from './sqlite-origin.js'
+import { windowProcessMessages } from './process-window.js'
 import { displayTurn, displayUserIdentity, displayUserTurnIds, selectDisplayTurnIds, type DisplayOptions } from './display-history.js'
 import { ensureDisplayHistoryRevision } from './sqlite-display-revision.js'
 import type { ConversationDisplayHistory } from '../../core/agent-context/types.js'
@@ -522,7 +523,8 @@ export class SQLiteConversationHistory implements ConversationHistory {
       const revision = createHash('sha256').update(mutationRevision).update(JSON.stringify(all)).digest('hex')
       await tx.commit()
       return { schemaVersion: 1, ...(options.groupRootFollowups ? { grouping: 'root' as const } : {}),
-        turns, messages, loadedTurnIds, revision, mutationRevision, backend: 'sqlite', completeness }
+        turns, messages: options.processPage === undefined ? messages : windowProcessMessages(messages, loadedTurnIds, options.processPage),
+        loadedTurnIds, revision, mutationRevision, backend: 'sqlite', completeness }
     } catch (error) { if (!tx.closed) await tx.rollback(); throw error }
     finally { tx.close() }
   }

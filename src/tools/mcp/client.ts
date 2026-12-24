@@ -922,10 +922,21 @@ export class HTTPMCPClient implements MCPClient {
       const securityMode = getSecurityMode(this.securityContext.tenantId, this.securityContext.sessionId)
       const sandboxConfig = this.config.sandbox
       const wantsOsSandbox = securityMode === 'safe' || Boolean(sandboxConfig && sandboxConfig.fsMode !== 'none')
+      const { ensureDefaultSandboxPolicyProxy, shouldAutoEnableSandboxProxy } = await import('../../core/sandbox/policy-proxy.js')
+      const autoProxyEnabled = wantsOsSandbox && !sandboxConfig?.networkMode && securityMode === 'safe'
+        ? await shouldAutoEnableSandboxProxy()
+        : false
+      const effectiveSandboxConfig = autoProxyEnabled
+        ? { ...(sandboxConfig ?? {}), networkMode: 'proxy-only' as const }
+        : sandboxConfig
+      const proxyLease = wantsOsSandbox && effectiveSandboxConfig?.networkMode === 'proxy-only'
+        ? await ensureDefaultSandboxPolicyProxy()
+        : undefined
       const networkDecision = resolveExtensionNetworkPolicy({
         kind: 'mcp',
         securityMode,
-        config: sandboxConfig,
+        config: effectiveSandboxConfig,
+        proxyEndpoint: proxyLease?.endpoint,
       })
       if (wantsOsSandbox && !networkDecision.allowed) {
         throw new Error(`MCP server "${this.config.name}" blocked by network policy: ${networkDecision.reason}`)
@@ -952,6 +963,7 @@ export class HTTPMCPClient implements MCPClient {
           envOverrides: {
             ...(this.config.env ?? {}),
             ...(sandboxConfig?.envOverrides ?? {}),
+            ...(networkDecision.effectiveNetworkMode === 'proxy-only' && proxyLease ? proxyLease.env : {}),
           },
         }).env
       } else {

@@ -192,14 +192,36 @@ export async function securityRoutes(fastify: FastifyInstance) {
     return reply.code(200).send(success(policy))
   })
 
-  fastify.put<{ Body: NetworkPolicy }>('/security/network-policy', { preHandler: requireRoles('admin') }, async (request, reply) => {
-    // 合并用户提交字段和默认值，做简单校验
+  fastify.put<{ Body: Partial<NetworkPolicy> }>('/security/network-policy', { preHandler: requireRoles('admin') }, async (request, reply) => {
+    const body = request.body ?? {}
+    const sanitizeDomains = (items: unknown, fallback: string[]): string[] =>
+      Array.isArray(items)
+        ? Array.from(new Set(items.map(item => String(item).trim().toLowerCase()).filter(Boolean)))
+        : fallback
+    const sanitizePorts = (items: unknown, fallback: number[]): number[] => {
+      if (!Array.isArray(items)) return fallback
+      const valid = Array.from(new Set(
+        items.map(item => Number(item)).filter(p => Number.isInteger(p) && p >= 1 && p <= 65535),
+      ))
+      return valid.length > 0 ? valid : fallback
+    }
+    const existing = await loadNetworkPolicy()
     const policy: NetworkPolicy = {
       ...DEFAULT_NETWORK_POLICY,
-      ...request.body,
-      allowedProtocols: Array.isArray(request.body.allowedProtocols) && request.body.allowedProtocols.length > 0
-        ? request.body.allowedProtocols
-        : DEFAULT_NETWORK_POLICY.allowedProtocols,
+      ...existing,
+      ...body,
+      allowedProtocols: Array.isArray(body.allowedProtocols) && body.allowedProtocols.length > 0
+        ? body.allowedProtocols
+        : existing.allowedProtocols,
+      allowDomains: sanitizeDomains(body.allowDomains, existing.allowDomains),
+      denyDomains: sanitizeDomains(body.denyDomains, existing.denyDomains),
+      sandboxProxyEnabled: body.sandboxProxyEnabled !== undefined
+        ? Boolean(body.sandboxProxyEnabled)
+        : Boolean(existing.sandboxProxyEnabled),
+      sandboxAllowedPorts: sanitizePorts(
+        body.sandboxAllowedPorts,
+        existing.sandboxAllowedPorts ?? DEFAULT_NETWORK_POLICY.sandboxAllowedPorts ?? [80, 443],
+      ),
     }
     await saveNetworkPolicy(policy)
     return reply.code(200).send(success(policy))

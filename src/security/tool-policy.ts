@@ -23,6 +23,8 @@ export interface OsSandboxCapabilities {
   workspaceWriteFsEnforced: boolean
   /** Kernel-level outbound network isolation is enforced when networkMode is 'none'. */
   networkIsolated: boolean
+  /** True when this OS sandbox adapter supports interactive PTY execution without downgrading isolation. */
+  ptySupported?: boolean
   integrityLevel?: 'low'
   integritySid?: string
 }
@@ -57,6 +59,7 @@ export function getOsSandboxCapabilities(platform: NodeJS.Platform = process.pla
       processAndUiIsolated: true,
       workspaceWriteFsEnforced: true,
       networkIsolated: true,
+      ptySupported: true,
       integrityLevel: 'low',
       integritySid: 'S-1-16-4096',
     }

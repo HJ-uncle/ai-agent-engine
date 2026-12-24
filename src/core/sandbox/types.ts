@@ -48,8 +48,17 @@ export interface SandboxedSpawnRequest {
   env: NodeJS.ProcessEnv
   stdio: ['ignore' | 'pipe', 'pipe', 'pipe']
   interactive?: boolean
+  /** Optional PTY geometry; supported natively inside the sandbox on Windows ConPTY (and via preparePtyCommand on POSIX). */
+  pty?: { cols: number; rows: number }
   windowsVerbatimArguments?: boolean
   spec: ProcessSandboxSpec
+}
+
+export interface SandboxedPtyCommandPlan {
+  command: string
+  args: string[]
+  env: NodeJS.ProcessEnv
+  dispose(): void
 }
 
 export interface SandboxedProcessHandle {
@@ -63,6 +72,7 @@ export interface SandboxedProcessHandle {
   started?: Promise<boolean>
   getTargetPid?(): number | undefined
   getSpawnError?(): Error | undefined
+  resize?(cols: number, rows: number): void
   terminate(): Promise<void>
   dispose(): void
 }
@@ -74,6 +84,7 @@ export interface SandboxSelfTestResult {
   readOnlyFsEnforced?: boolean
   workspaceWriteFsEnforced?: boolean
   networkIsolated?: boolean
+  ptySupported?: boolean
 }
 
 export interface ProcessSandboxAdapter {
@@ -82,6 +93,8 @@ export interface ProcessSandboxAdapter {
   probe(): Promise<OsSandboxCapabilities>
   selfTest(): Promise<SandboxSelfTestResult>
   spawn(request: SandboxedSpawnRequest): Promise<SandboxedProcessHandle>
+  /** Optional POSIX helper: build a sandbox-wrapped command line for execution inside node-pty without weakening isolation. */
+  preparePtyCommand?(request: SandboxedSpawnRequest): Promise<SandboxedPtyCommandPlan>
 }
 
 export type ExtensionKind = 'skill' | 'plugin' | 'mcp'

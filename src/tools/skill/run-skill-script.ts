@@ -142,11 +142,22 @@ export async function runSkillScript(rawArgs: unknown, ctx: AgentContext, boundA
   const shouldUseOsSandbox = (securityMode === 'safe' || Boolean(sandboxConfig && sandboxConfig.fsMode !== 'none'))
     && Boolean(resolvedSandbox?.adapter)
   const fsMode = resolveExtensionFsMode('skill', securityMode, sandboxConfig)
+  const { ensureDefaultSandboxPolicyProxy, shouldAutoEnableSandboxProxy } = await import('../../core/sandbox/policy-proxy.js')
+  const autoProxyEnabled = shouldUseOsSandbox && !sandboxConfig?.networkMode && securityMode === 'safe'
+    ? await shouldAutoEnableSandboxProxy()
+    : false
+  const effectiveSandboxConfig = autoProxyEnabled
+    ? { ...(sandboxConfig ?? {}), networkMode: 'proxy-only' as const }
+    : sandboxConfig
+  const proxyLease = shouldUseOsSandbox && effectiveSandboxConfig?.networkMode === 'proxy-only'
+    ? await ensureDefaultSandboxPolicyProxy()
+    : undefined
   const networkDecision = resolveExtensionNetworkPolicy({
     kind: 'skill',
     securityMode,
-    config: sandboxConfig,
+    config: effectiveSandboxConfig,
     networkApproved,
+    proxyEndpoint: proxyLease?.endpoint,
   })
   const cacheLayout = (shouldUseOsSandbox && sandboxConfig?.reuseWorkspaceCache !== false)
     ? resolveWorkspaceSandboxCache({
@@ -160,6 +171,7 @@ export async function runSkillScript(rawArgs: unknown, ctx: AgentContext, boundA
     SKILLS_ROOT: normalizedRoot,
     BASH_PATH: bashPath,
     ...(sandboxConfig?.envOverrides ?? {}),
+    ...(networkDecision.effectiveNetworkMode === 'proxy-only' && proxyLease ? proxyLease.env : {}),
   }
 
   let childEnv: NodeJS.ProcessEnv

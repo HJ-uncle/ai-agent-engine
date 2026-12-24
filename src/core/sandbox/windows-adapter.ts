@@ -167,6 +167,7 @@ export class WindowsSandboxAdapter implements ProcessSandboxAdapter {
         processAndUiIsolated: true,
         workspaceWriteFsEnforced: true,
         networkIsolated: true,
+        ptySupported: true,
         integrityLevel: 'low',
         integritySid: 'S-1-16-4096',
       }
@@ -194,6 +195,7 @@ export class WindowsSandboxAdapter implements ProcessSandboxAdapter {
         readOnlyFsEnforced: true,
         workspaceWriteFsEnforced: Boolean(result.appContainerSupported),
         networkIsolated: Boolean(result.appContainerSupported),
+        ptySupported: result.ptySupported !== false,
       }
     } catch (error) {
       return {
@@ -254,7 +256,8 @@ export class WindowsSandboxAdapter implements ProcessSandboxAdapter {
       originalCommand: request.originalCommand ?? request.command,
       cwd: request.cwd,
       env: request.env,
-      interactive: request.interactive === true || request.stdio[0] === 'pipe',
+      interactive: request.interactive === true || request.stdio[0] === 'pipe' || Boolean(request.pty),
+      pty: request.pty,
       protocolVersion: 2,
       backend: 'appcontainer',
       allowRoPaths,
@@ -283,6 +286,7 @@ export class WindowsSandboxAdapter implements ProcessSandboxAdapter {
       started: handle.started,
       getTargetPid: () => handle.getTargetPid(),
       getSpawnError: () => handle.getSpawnError(),
+      ...(handle.resize ? { resize: (cols: number, rows: number) => handle.resize?.(cols, rows) } : {}),
       terminate: () => handle.terminate(),
       dispose: () => handle.dispose(),
     }

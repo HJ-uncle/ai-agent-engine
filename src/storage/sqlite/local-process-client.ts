@@ -37,6 +37,13 @@ function resultSet(value: WireResult): ResultSet {
 
 export interface LocalSqliteOptions {
   cacheKb?: number; mmapBytes?: number; busyTimeoutMs?: number; closeTimeoutMs?: number
+  /**
+   * Optional idle timeout (ms) for auxiliary on-disk SQLite databases.
+   * When positive and the database is not `:memory:`, the child process is
+   * gracefully retired after the idle window (preserving full close receipts)
+   * and transparently respawned on the next operation.
+   */
+  idleTimeoutMs?: number
   /** Metadata inspection: use SQLite query-only mode without changing the existing journal settings. */
   inspectOnly?: boolean
   /** Offline backup must not switch a deployed file to a different journal mode. */
@@ -65,12 +72,19 @@ export interface SqliteDatabaseCloseReceipt {
   readonly receipts: readonly SqliteCloseReceipt[]
   readonly errors: readonly string[]
 }
+export interface SqliteCloseableClient extends Client {
+  readonly dataSourceEpoch: number
+  closeWithReceipt(): Promise<SqliteCloseReceipt>
+  getCloseReceipts(): readonly SqliteCloseReceipt[]
+  whenClosed(): Promise<void>
+}
+
 /** Retired epochs survive replacement clients without retaining native handles. */
 export class SqliteCloseLedger {
   private readonly completed = new Map<number, SqliteCloseReceipt>()
-  private readonly pending = new Map<LocalSqliteProcessClient, Promise<void>>()
+  private readonly pending = new Map<SqliteCloseableClient, Promise<void>>()
 
-  retire(client: LocalSqliteProcessClient): Promise<SqliteDatabaseCloseReceipt> {
+  retire(client: SqliteCloseableClient): Promise<SqliteDatabaseCloseReceipt> {
     if (!this.pending.has(client)) {
       const retiring = client.closeWithReceipt().then(() => {
         for (const receipt of client.getCloseReceipts()) this.completed.set(receipt.sourceEpoch, receipt)
@@ -99,6 +113,10 @@ interface ProcessLifecycle {
 }
 let nextSourceEpoch = 0
 const clientEpochs = new WeakMap<Client, () => number>()
+/** Allocate the next monotonic local SQLite source epoch. */
+export function allocateLocalSqliteEpoch(): number { return ++nextSourceEpoch }
+/** Register a branded local SQLite client's epoch provider. */
+export function registerLocalSqliteEpoch(client: Client, provider: () => number): void { clientEpochs.set(client, provider) }
 /** Only constructed local clients are branded; a copied shape/prototype is not authority. */
 export function getLocalSqliteEpoch(client: Client): number | undefined { return clientEpochs.get(client)?.() }
 const nonnegative = (value: number | undefined, fallback: number) => Number.isSafeInteger(value) && value! >= 0 ? value! : fallback
@@ -119,9 +137,14 @@ export class LocalSqliteProcessClient implements Client {
   private readonly pragmas: string[]
   private readonly busyTimeoutMs: number
   private readonly closeTimeoutMs: number
+  private readonly idleTimeoutMs: number
+  private idleTimer?: ReturnType<typeof setTimeout>
+  private hibernated = false
 
   /** Changes synchronously on close as well as reconnect; object identity alone is insufficient. */
   get dataSourceEpoch(): number { return this.sourceEpoch }
+  /** True while the child process is gracefully retired for idleness and awaiting next use. */
+  get isHibernated(): boolean { return this.hibernated }
 
   constructor(config: Config, options: LocalSqliteOptions = {}) {
     if (!config.url.startsWith('file:')) throw new Error('LocalSqliteProcessClient requires a file: database URL')
@@ -131,6 +154,8 @@ export class LocalSqliteProcessClient implements Client {
     // fetch only configures HTTP clients and cannot cross process IPC.
     delete this.config.fetch
     this.closeTimeoutMs = Math.max(1, nonnegative(options.closeTimeoutMs, 10_000))
+    const isMemoryUrl = config.url === 'file::memory:' || config.url.startsWith('file::memory:?')
+    this.idleTimeoutMs = isMemoryUrl ? 0 : nonnegative(options.idleTimeoutMs, 0)
     this.pragmas = options.inspectOnly ? ['PRAGMA query_only=ON'] : [
       ...(options.preserveJournalMode ? [] : ['PRAGMA journal_mode=WAL']), 'PRAGMA synchronous=NORMAL',
       `PRAGMA cache_size=-${nonnegative(options.cacheKb, 20000)}`, 'PRAGMA temp_store=MEMORY',
@@ -212,17 +237,20 @@ export class LocalSqliteProcessClient implements Client {
       if (pending.tx && reply.txClosed) { pending.tx.closed = true; this.transactions.delete(pending.tx) }
       if (reply.error) pending.reject(fromError(reply.error))
       else pending.resolve(reply.value)
-      if (!this.pending.size && !state.requested) this.unref(child)
+      if (!this.pending.size && !state.requested) {
+        this.unref(child)
+        this.scheduleIdleRetire()
+      }
     })
     child.on('error', error => {
       state.errors.push(error.message)
-      if (this.child === child) { this.closed = true; this.sourceEpoch = ++nextSourceEpoch; this.failAll(error) }
+      if (this.child === child && !this.hibernated) { this.closed = true; this.sourceEpoch = ++nextSourceEpoch; this.failAll(error) }
     })
     child.on('exit', (code, signal) => {
       state.exited = true
       state.exitCode = code
       state.signal = signal
-      if (this.child === child) {
+      if (this.child === child && !this.hibernated) {
         this.closed = true
         this.sourceEpoch = ++nextSourceEpoch
         this.failAll(failure(`SQLite process exited (${signal ?? code})`, 'CLIENT_CLOSED'))
@@ -231,17 +259,63 @@ export class LocalSqliteProcessClient implements Client {
     const initializationFailed = (error: Error | null) => {
       if (!error) return
       state.errors.push(error.message)
-      if (this.child === child) { this.closed = true; this.sourceEpoch = ++nextSourceEpoch; this.failAll(error) }
+      if (this.child === child && !this.hibernated) { this.closed = true; this.sourceEpoch = ++nextSourceEpoch; this.failAll(error) }
       this.forceKill(state)
     }
     void after.then(() => {
-      if (this.child !== child || this.closed || !child.connected) return
+      if (this.child !== child || this.closed || this.hibernated || !child.connected) return
       try {
         child.send({ op: 'init', args: [{ modulePath: createRequire(import.meta.url).resolve('@libsql/client/sqlite3'),
           config: this.config, pragmas: this.pragmas }] }, initializationFailed)
       } catch (error) { initializationFailed(error as Error) }
     }, error => initializationFailed(error instanceof Error ? error : new Error(String(error))))
     this.unref(child)
+    this.scheduleIdleRetire()
+  }
+
+  private clearIdleTimer(): void {
+    if (this.idleTimer) {
+      clearTimeout(this.idleTimer)
+      this.idleTimer = undefined
+    }
+  }
+
+  private scheduleIdleRetire(): void {
+    this.clearIdleTimer()
+    if (!this.idleTimeoutMs || this.closed || this.hibernated || this.pending.size > 0 || this.transactions.size > 0) {
+      return
+    }
+    this.idleTimer = setTimeout(() => {
+      this.idleTimer = undefined
+      this.retireForIdle()
+    }, this.idleTimeoutMs)
+    this.idleTimer.unref()
+  }
+
+  private retireForIdle(): void {
+    if (this.closed || this.hibernated || this.pending.size > 0 || this.transactions.size > 0) return
+    const state = this.lifecycle
+    if (state.requested || state.stdioClosed) return
+    this.hibernated = true
+    this.sendGracefulClose(state)
+  }
+
+  private sendGracefulClose(state: ProcessLifecycle): void {
+    state.requested = true
+    state.pendingOperationsAtRequest = this.pending.size
+    state.transactionsAtRequest = this.transactions.size
+    const child = state.child
+    this.ref(child)
+    // A separate control message survives immediate reconnect. If native code
+    // never returns, bound shutdown rather than retain an orphan forever.
+    state.killTimer = setTimeout(() => this.forceKill(state), this.closeTimeoutMs)
+    state.killTimer.unref()
+    try {
+      if (child.connected) child.send({ id: 0, op: 'close', closeToken: state.token }, error => {
+        if (error) { state.errors.push(error.message); this.forceKill(state) }
+      })
+      else this.forceKill(state)
+    } catch (error) { state.errors.push(error instanceof Error ? error.message : String(error)); this.forceKill(state) }
   }
 
   private ref(child: ChildProcess): void { child.ref(); child.channel?.ref() }
@@ -255,6 +329,12 @@ export class LocalSqliteProcessClient implements Client {
 
   call(op: string, args: unknown[] = [], tx?: ProcessTransaction): Promise<unknown> {
     if (this.closed) return Promise.reject(failure('The client is closed', 'CLIENT_CLOSED'))
+    this.clearIdleTimer()
+    if (this.hibernated) {
+      this.hibernated = false
+      const prior = Promise.all([this.readiness.catch(() => {}), this.lifecycle.handleClosed]).then(() => {})
+      this.start(prior)
+    }
     const id = ++this.sequence
     return new Promise((resolve, reject) => {
       this.pending.set(id, { resolve, reject, tx })
@@ -266,13 +346,17 @@ export class LocalSqliteProcessClient implements Client {
         const failed = (error: Error | null) => {
           if (!error || !this.pending.has(id)) return
           this.pending.delete(id)
-          if (!this.pending.size) this.unref(child)
+          if (!this.pending.size) {
+            this.unref(child)
+            this.scheduleIdleRetire()
+          }
           reject(error)
         }
         try { child.send({ id, op, args, ...(tx ? { txId: tx.id } : {}) }, failed) }
         catch (error) { failed(error as Error) }
       }, error => {
         if (!this.pending.delete(id)) return
+        if (!this.pending.size) this.scheduleIdleRetire()
         reject(error)
       })
     })
@@ -291,14 +375,26 @@ export class LocalSqliteProcessClient implements Client {
   async sync(): Promise<Replicated> { return await this.call('sync') as Replicated }
 
   close(): void {
+    this.clearIdleTimer()
     const state = this.lifecycle
+    if (this.hibernated) {
+      this.hibernated = false
+      if (!this.closed) {
+        this.closed = true
+        this.sourceEpoch = ++nextSourceEpoch
+        this.failAll(failure('The client is closed', 'CLIENT_CLOSED'))
+      }
+      return
+    }
     if (state.requested || state.stdioClosed) return
-    state.requested = true
-    state.pendingOperationsAtRequest = this.pending.size
-    state.transactionsAtRequest = this.transactions.size
     this.closed = true
     this.sourceEpoch = ++nextSourceEpoch
+    const pendingSnapshot = this.pending.size
+    const txSnapshot = this.transactions.size
     this.failAll(failure('The client is closed', 'CLIENT_CLOSED'))
+    state.pendingOperationsAtRequest = pendingSnapshot
+    state.transactionsAtRequest = txSnapshot
+    state.requested = true
     const child = state.child
     this.ref(child)
     // A separate control message survives immediate reconnect. If native code

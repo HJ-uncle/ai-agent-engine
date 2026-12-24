@@ -363,39 +363,74 @@ describeWin32('Windows OS sandbox runner (aether-sandbox-runner.exe)', () => {
     expect(isPidAlive(grandchildPid!)).toBe(false)
   }, 15000)
 
-  it('enforces hard mutual exclusion between sandbox and pty without breaking unsandboxed ConPTY', async () => {
+  it('runs pty=true inside Windows AppContainer ConPTY without weakening sandbox isolation or breaking unsandboxed ConPTY', async () => {
     const scope = { tenantId: 't1', sessionId: 's-pty' }
 
-    await expect(manager.start({
+    // 1) Sandboxed ConPTY: pty=true + read-only AppContainer sandbox must BOTH be enforced
+    const blockedPath = path.join(tmpDir, 'pty-blocked-write.txt')
+    const sandboxPtyJob = await manager.start({
       ...scope,
       ownerSessionId: 's-pty',
-      command: 'cmd.exe',
-      args: ['/c', 'echo nope'],
+      command: process.execPath,
+      args: [
+        '-e',
+        'const fs = require("node:fs"); console.log("IS_TTY=" + Boolean(process.stdout.isTTY)); try { fs.writeFileSync(process.argv[1], "nope"); console.log("WRITE=OK"); } catch (e) { console.log("WRITE=DENIED:" + e.code); }',
+        blockedPath,
+      ],
       cwd: tmpDir,
       background: false,
       pty: true,
+      cols: 100,
+      rows: 24,
       env: process.env,
       sandbox: { mode: 'read-only', allowFallback: false },
-    })).rejects.toMatchObject({
-      code: 'COMMAND_SANDBOX_PTY_UNSUPPORTED',
     })
+    const sandboxPtyDone = await manager.wait(scope, sandboxPtyJob.jobId)
+    expect(sandboxPtyDone?.status).toBe('succeeded')
+    expect(sandboxPtyDone?.pty).toBe(true)
+    expect(sandboxPtyDone?.cols).toBe(100)
+    expect(sandboxPtyDone?.rows).toBe(24)
+    expect(sandboxPtyDone?.sandbox?.enforced).toBe(true)
+    expect(sandboxPtyDone?.sandbox?.mechanism).toBe('windows-appcontainer')
+    const sandboxPtyOut = ((await manager.output(scope, sandboxPtyJob.jobId))?.entries ?? []).map(e => e.text).join('')
+    expect(sandboxPtyOut).toContain('IS_TTY=true')
+    expect(sandboxPtyOut).toContain('WRITE=DENIED:')
+    expect(fs.existsSync(blockedPath)).toBe(false)
 
-    // Also mutually exclusive even if allowFallback: true (never silently strip sandbox on pty)
-    await expect(manager.start({
+    // 2) Sandboxed ConPTY interactive stdin + live resize
+    const interactivePtyJob = await manager.start({
       ...scope,
       ownerSessionId: 's-pty',
-      command: 'cmd.exe',
-      args: ['/c', 'echo nope'],
+      command: process.execPath,
+      args: [
+        '-e',
+        'process.stdin.setEncoding("utf8"); console.log("READY"); process.stdin.on("data", d => { if (d.includes("ping")) { console.log("PONG"); process.exit(0); } }); setTimeout(() => process.exit(2), 8000);',
+      ],
       cwd: tmpDir,
-      background: false,
+      background: true,
       pty: true,
+      cols: 90,
+      rows: 28,
       env: process.env,
-      sandbox: { mode: 'read-only', allowFallback: true },
-    })).rejects.toMatchObject({
-      code: 'COMMAND_SANDBOX_PTY_UNSUPPORTED',
+      sandbox: { mode: 'read-only', allowFallback: false },
     })
+    const readyDeadline = Date.now() + 8000
+    while (Date.now() < readyDeadline) {
+      const out = ((await manager.output(scope, interactivePtyJob.jobId))?.entries ?? []).map(e => e.text).join('')
+      if (out.includes('READY')) break
+      await new Promise(r => setTimeout(r, 80))
+    }
+    const resized = await manager.resize(interactivePtyJob.jobId, 132, 40, scope)
+    expect(resized.cols).toBe(132)
+    expect(resized.rows).toBe(40)
+    await manager.writeStdin(scope, interactivePtyJob.jobId, 'ping\r\n')
+    const interactiveDone = await manager.wait(scope, interactivePtyJob.jobId)
+    expect(interactiveDone?.status).toBe('succeeded')
+    expect(interactiveDone?.sandbox?.enforced).toBe(true)
+    const interactiveOut = ((await manager.output(scope, interactivePtyJob.jobId))?.entries ?? []).map(e => e.text).join('')
+    expect(interactiveOut).toContain('PONG')
 
-    // Verify existing unsandboxed ConPTY path still works untouched
+    // 3) Verify existing unsandboxed ConPTY path still works untouched
     const ptyJob = await manager.start({
       ...scope,
       ownerSessionId: 's-pty',

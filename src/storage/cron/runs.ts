@@ -2,7 +2,7 @@ import { randomUUID, createHash } from 'node:crypto'
 import type { Client, Transaction } from '@libsql/client'
 import { getDb } from '../sqlite/db.js'
 import { cronJobFromRow, type CronJob, type CronThinkingMode } from './index.js'
-import type { CronConfigurationV2 } from '../../scheduler/cron-schedule.js'
+import { shouldNotifyCronRun, type CronConfigurationV2 } from '../../scheduler/cron-schedule.js'
 import type { RootRun } from '../root-runs/index.js'
 import { throwIfAborted } from '../../core/utils/abort.js'
 
@@ -11,6 +11,7 @@ export interface CronRunSnapshot {
   name: string; message: string; configuration: CronConfigurationV2
   agentId?: string; thinkingMode?: CronThinkingMode; timeoutSeconds?: number | null
   effectiveAgentId?: string; effectiveAgentName?: string; effectiveModelId?: string
+  heartbeatOutcome?: 'ok' | 'alert'
 }
 export interface CronAutomationRun {
   id: string; tenantId: string; jobId: string; jobRevision: number; scheduleRevision: number
@@ -130,7 +131,9 @@ export async function bindAutomationRoot(tx: Transaction, run: CronAutomationRun
 }
 
 async function notify(q: Query, run: CronAutomationRun, eventKey: string, requestId?: string): Promise<void> {
-  if (run.snapshot.configuration.notificationPolicy !== 'all_runs' || run.status === 'skipped') return
+  if (!shouldNotifyCronRun(run.snapshot.configuration.notificationPolicy, run.status, {
+    heartbeatSilent: run.snapshot.heartbeatOutcome === 'ok',
+  })) return
   const payload: CronNotification['payload'] = { jobId:run.jobId,jobName:run.snapshot.name,status:run.status,sessionId:run.sessionId,rootRunId:run.rootRunId,requestId }
   await q.execute({ sql:'INSERT OR IGNORE INTO cron_notifications(id,tenant_id,run_id,event_key,payload_json,created_at) VALUES(?,?,?,?,?,?)', args:[randomUUID(),run.tenantId,run.id,eventKey,JSON.stringify(payload),Date.now()] })
 }
@@ -144,7 +147,10 @@ export async function projectAutomationRoot(q: Query, tenantId: string, root: Ro
   if (terminal(run.status)) {if(run.status===root.status)await notify(q,run,'terminal');return}
   run.status = root.status; run.reason = root.stopReason ?? root.error?.message
   run.finishedAt = root.finishedAt
-  run.snapshot={...run.snapshot,effectiveModelId:root.actualModelId ?? root.modelId}
+  const heartbeatOutcome = run.snapshot.configuration.notificationPolicy === 'on_alert' && terminal(run.status)
+    ? (run.status === 'succeeded' && root.heartbeatSilent === true ? 'ok' as const : 'alert' as const)
+    : run.snapshot.heartbeatOutcome
+  run.snapshot={...run.snapshot,effectiveModelId:root.actualModelId ?? root.modelId,...(heartbeatOutcome ? { heartbeatOutcome } : {})}
   await q.execute({ sql:'UPDATE cron_runs SET status=?,reason=?,finished_at=?,snapshot_json=? WHERE tenant_id=? AND id=?',args:[run.status,run.reason ?? null,run.finishedAt ?? null,JSON.stringify(run.snapshot),tenantId,run.id] })
   if (terminal(run.status)) await notify(q,run,'terminal')
   else if (run.status === 'waiting') for (const pending of root.pending.filter(value => value.status === 'pending')) await notify(q,run,'pending:'+pending.requestId,pending.requestId)

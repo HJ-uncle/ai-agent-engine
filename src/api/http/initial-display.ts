@@ -6,7 +6,7 @@ import type { FileChange } from '../../storage/changes/index.js'
 import type { RootRun } from '../../storage/root-runs/index.js'
 import { publicSessionHistoryMessages } from './history-projection.js'
 
-const inlineLimit = 8 * 1024
+export const DISPLAY_INLINE_BYTES = 8 * 1024
 
 /** Upper bound for one lightweight history response. A single oversized turn is
  * still admitted so scrolling never gets stuck on an un-loadable catalog entry. */
@@ -17,7 +17,7 @@ export function hasUnfinishedRun(runs: RootRun[]): boolean {
 }
 
 export function deferChangeContent(changes: FileChange[]) {
-  return changes.map(change => Buffer.byteLength(change.oldContent ?? '') + Buffer.byteLength(change.newContent ?? '') > inlineLimit
+  return changes.map(change => Buffer.byteLength(change.oldContent ?? '') + Buffer.byteLength(change.newContent ?? '') > DISPLAY_INLINE_BYTES
     ? { ...change, oldContent: null, newContent: null, deferredContent: true } : change)
 }
 
@@ -32,7 +32,7 @@ function byteLength(value: unknown): number {
 function deferMetadataChange(value: unknown): unknown {
   if (!record(value)) return value
   const oldContent = value.oldContent, newContent = value.newContent
-  if (byteLength(oldContent) + byteLength(newContent) <= inlineLimit) return value
+  if (byteLength(oldContent) + byteLength(newContent) <= DISPLAY_INLINE_BYTES) return value
   return { ...value, oldContent: null, newContent: null, deferredContent: true }
 }
 
@@ -52,7 +52,8 @@ function compactEvidence(value: unknown): unknown {
 
 function lightweightSubagent(value: unknown): unknown {
   if (!record(value)) return value
-  const { toolCalls: _toolCalls, continuation: _continuation, ...rest } = value
+  const { toolCalls: _toolCalls, continuation: _continuation, continuationDisplay: _display,
+    toolCount: _count, activeToolCount: _active, nonPlanToolCount: _effects, latestActivity: _activity, ...rest } = value
   return { ...rest, toolCalls: [],
     ...(rest.resultSummary !== undefined ? { resultSummary: trimPreview(rest.resultSummary) } : {}),
     ...(rest.partialOutput !== undefined ? { partialOutput: trimPreview(rest.partialOutput) } : {}) }
@@ -91,7 +92,7 @@ export function lightweightMessages(messages: Message[], sessionId: string, hist
     if (message.role === 'tool' && bytes > 0) {
       return { ...message, content: '', deferredBody: { sessionId, messageId: message.id, bytes } }
     }
-    if (bytes <= inlineLimit) return message
+    if (bytes <= DISPLAY_INLINE_BYTES) return message
     const original = known?.get(message.id)
     if (original?.role === message.role && isDeepStrictEqual(original.content, content)) {
       return { ...message, content: '', historyContentRef: message.id }
@@ -105,7 +106,10 @@ export function lightweightMessages(messages: Message[], sessionId: string, hist
 /** Keep bootstrap and paginated display enrichment and public filtering identical. */
 export async function publicDisplayPage(tenantId: string, sessionId: string, display: ConversationDisplayHistory,
   lightweight: boolean, history?: Message[], jobs?: Awaited<ReturnType<typeof commandJobs.list>>) {
-  const children = await getSubagentStore().listRunsForParent(tenantId, sessionId)
+  const store = getSubagentStore()
+  const children = lightweight
+    ? await store.listHeadersForParentTools(tenantId, sessionId, display.messages.flatMap(m => m.toolCallId ? [m.toolCallId] : []))
+    : await store.listRunsForParent(tenantId, sessionId)
   const commands = jobs ?? await commandJobs.list({ tenantId, sessionId })
   const childrenByToolCallId = new Map(children.flatMap(item => item.parentToolCallId ? [[item.parentToolCallId, item] as const] : []))
   const commandsByToolCallId = new Map(commands.flatMap(item => item.toolCallId && item.ownerSessionId === sessionId ? [[item.toolCallId, item] as const] : []))

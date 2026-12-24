@@ -36,6 +36,8 @@ export interface BwrapArgOptions {
   scratchDir: string
   command: string
   args: string[]
+  /** When running inside a PTY (node-pty), preserve the controlling terminal instead of calling setsid (--new-session). */
+  pty?: boolean
   /** Optional path existence checker for unit testing without host Linux filesystem. */
   exists?: (targetPath: string) => boolean
 }
@@ -73,7 +75,7 @@ export function buildBwrapArgs(spec: ProcessSandboxSpec, options: BwrapArgOption
     '--unshare-ipc',
     '--unshare-uts',
     '--die-with-parent',
-    '--new-session',
+    ...(options.pty ? [] : ['--new-session']),
     '--proc', '/proc',
     '--dev', '/dev',
     '--tmpfs', '/tmp',
@@ -181,6 +183,7 @@ export class LinuxBwrapAdapter implements ProcessSandboxAdapter {
       processAndUiIsolated: true,
       workspaceWriteFsEnforced: true,
       networkIsolated: true,
+      ptySupported: true,
     }
   }
 
@@ -264,6 +267,45 @@ export class LinuxBwrapAdapter implements ProcessSandboxAdapter {
         await stopCommandProcessTree(child, startedAt)
         dispose()
       },
+      dispose,
+    }
+  }
+
+  async preparePtyCommand(request: SandboxedSpawnRequest) {
+    if (process.platform !== 'linux') {
+      throw Object.assign(
+        new Error(`Linux bwrap adapter cannot run on ${process.platform}`),
+        { code: 'SANDBOX_BINARY_MISSING' },
+      )
+    }
+
+    const ownsScratch = !request.spec.scratchDir
+    const scratchDir = request.spec.scratchDir
+      ? path.resolve(request.spec.scratchDir)
+      : fs.mkdtempSync(path.join(os.tmpdir(), 'aether-bwrap-scratch-'))
+    fs.mkdirSync(scratchDir, { recursive: true, mode: 0o700 })
+
+    const bwrapArgs = buildBwrapArgs(request.spec, {
+      cwd: request.cwd,
+      scratchDir,
+      command: request.command,
+      args: request.args,
+      pty: true,
+    })
+
+    let disposed = false
+    const dispose = (): void => {
+      if (disposed) return
+      disposed = true
+      if (ownsScratch) {
+        try { fs.rmSync(scratchDir, { recursive: true, force: true }) } catch {}
+      }
+    }
+
+    return {
+      command: this.bwrapBinary,
+      args: bwrapArgs,
+      env: { ...request.env, TMPDIR: scratchDir },
       dispose,
     }
   }

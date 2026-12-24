@@ -158,6 +158,7 @@ export interface SandboxRunnerArgsOptions {
   allowPipePaths?: string[]
   cwd: string
   interactive: boolean
+  pty?: { cols: number; rows: number }
   controlChannel?: string
   maxProcesses?: number
   maxMemoryMb?: number
@@ -218,6 +219,9 @@ export function buildSandboxRunnerArgs(plan: CommandLaunchPlan, options: Sandbox
   }
   if (typeof options.maxMemoryMb === 'number' && Number.isFinite(options.maxMemoryMb) && options.maxMemoryMb > 0) {
     runnerArgs.push('--max-memory-mb', String(Math.floor(options.maxMemoryMb)))
+  }
+  if (options.pty) {
+    runnerArgs.push('--pty', '--cols', String(Math.floor(options.pty.cols)), '--rows', String(Math.floor(options.pty.rows)))
   }
   if (plan.windowsVerbatimArguments) {
     runnerArgs.push('--verbatim-args')

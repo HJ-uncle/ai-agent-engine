@@ -33,6 +33,8 @@ import { changeRoutes } from './routes/changes.js'
 import { cronRoutes } from './routes/cron.js'
 import { sessionRoutes } from './routes/sessions.js'
 import { sessionPortabilityRoutes } from './routes/session-portability.js'
+import { meshLocalRoutes } from './routes/mesh.js'
+import { meshService } from '../../mesh/index.js'
 import { securityRoutes } from './routes/security.js'
 import { lspRoutes } from './routes/lsp.js'
 import { codegraphRoutes } from './routes/codegraph.js'
@@ -88,6 +90,9 @@ export async function buildServer(startup: RequestAuthenticationStartup = {}, pa
   await commandJobs.initialize()
   await mediaJobs.initialize()
   await initializeOwnedExecutionStartup()
+  await meshService.initializeFromSavedConfig().catch(err => {
+    logger.warn({ err }, 'Mesh service failed to auto-start from saved config')
+  })
   let ownedShutdown: Promise<void> | undefined
   // SSE replies cannot finish until their producers stop. Fastify's onClose
   // runs only after those sockets drain, so revoke and join owners in preClose.
@@ -99,6 +104,7 @@ export async function buildServer(startup: RequestAuthenticationStartup = {}, pa
         observeShutdownStage(logger, 'http.terminals.stop', () => terminalManager.killAll()),
         observeShutdownStage(logger, 'http.commands.stop', () => commandJobs.shutdown('Engine shutdown')),
         observeShutdownStage(logger, 'http.media.stop', () => mediaJobs.shutdown()),
+        meshService.stop(),
       ])
       const failures = results.filter((result): result is PromiseRejectedResult => result.status === 'rejected')
       if (failures.length) throw new AggregateError(failures.map(result => result.reason), 'Engine owned resources failed to shut down')
@@ -157,6 +163,7 @@ export async function buildServer(startup: RequestAuthenticationStartup = {}, pa
     await api.register(cronRoutes)
     await api.register(sessionRoutes)
     await api.register(sessionPortabilityRoutes)
+    await api.register(meshLocalRoutes)
     await api.register(tenantRoutes)
     await api.register(securityRoutes)
     await api.register(lspRoutes)

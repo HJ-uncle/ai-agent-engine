@@ -85,6 +85,7 @@ interface LiveJob extends StoredJob {
   db: Client
   child?: ChildProcess
   supervisor?: WindowsSupervisedCommandHandle
+  sandboxResize?: (cols: number, rows: number) => void
   pty?: PtyProcessLike
   ptyPid?: number
   ptyExited?: boolean
@@ -640,12 +641,6 @@ export class CommandJobManager {
     if (!input.tenantId || !input.sessionId || !input.ownerSessionId ||
       (input.timeoutMs !== undefined && (!Number.isFinite(input.timeoutMs) || input.timeoutMs <= 0))) throw new Error('Invalid command ownership or timeout')
     const requestedSandboxMode: CommandSandboxMode = input.sandbox?.mode ?? 'none'
-    if (requestedSandboxMode !== 'none' && input.pty === true) {
-      throw Object.assign(
-        new Error('OS sandbox mode is mutually exclusive with PTY execution; disable pty or run outside sandbox'),
-        { code: 'COMMAND_SANDBOX_PTY_UNSUPPORTED', statusCode: 400 },
-      )
-    }
     this.starting++
     const now = Date.now()
     const usePty = input.pty === true
@@ -714,14 +709,120 @@ export class CommandJobManager {
         }
       }
 
-      if (usePty) {
-        if (requestedSandboxMode !== 'none' && input.sandbox?.allowFallback !== true) {
-          live.launchErrorCode = 'COMMAND_SANDBOX_PTY_UNSUPPORTED'
-          throw Object.assign(
-            new Error(`OS sandbox (${requestedSandboxMode}) cannot be bypassed via pty=true`),
-            { code: 'COMMAND_SANDBOX_PTY_UNSUPPORTED', statusCode: 400 },
-          )
+      let activeSandboxAdapter: import('../sandbox/types.js').ProcessSandboxAdapter | null = null
+      let activeSandboxSpec: import('../sandbox/types.js').ProcessSandboxSpec | null = null
+      let activeSandboxPtySupported = false
+      let sandboxEnv: NodeJS.ProcessEnv = input.env
+      if (requestedSandboxMode !== 'none') {
+        try {
+          const { resolveActiveSandboxAdapter } = await import('../sandbox/registry.js')
+          const { normalizeCommandSandboxSpec } = await import('../sandbox/types.js')
+          const { defaultSensitiveDenyReadPaths } = await import('../sandbox/extension-policy.js')
+          const { ensureDefaultSandboxPolicyProxy, shouldAutoEnableSandboxProxy } = await import('../sandbox/policy-proxy.js')
+          const resolved = await resolveActiveSandboxAdapter({ windowsSandbox: this.options.windowsSandbox })
+          if (!resolved.adapter) {
+            if (windows) {
+              // Surface exact Windows integrity/missing error codes (e.g. SANDBOX_INTEGRITY_MISMATCH)
+              resolveWindowsSandboxRunner(this.options.windowsSandbox)
+            }
+            throw Object.assign(
+              new Error(`No OS sandbox adapter is available on ${process.platform}`),
+              { code: 'SANDBOX_UNAVAILABLE' },
+            )
+          }
+          if (usePty && !resolved.capabilities.ptySupported && !resolved.adapter.preparePtyCommand) {
+            throw Object.assign(
+              new Error(`OS sandbox (${resolved.capabilities.mechanism}) does not support PTY execution; disable pty or run outside sandbox`),
+              { code: 'COMMAND_SANDBOX_PTY_UNSUPPORTED', statusCode: 400 },
+            )
+          }
+          const spec = normalizeCommandSandboxSpec(input.sandbox!, {
+            cwd: input.cwd,
+            workspaceRoot: binding.root,
+            workspacePaths: input.workspacePaths,
+            denyReadPaths: defaultSensitiveDenyReadPaths(),
+          })
+          // Lazy domain-level policy proxy: engage when proxy-only is explicitly requested,
+          // or when safe-mode network isolation is active and the user enabled sandboxProxyEnabled + allowDomains.
+          const wantsManagedProxy =
+            (spec.networkMode === 'proxy-only' && !spec.proxyEndpoint)
+            || (spec.networkMode === 'none' && !input.sandbox?.networkMode && await shouldAutoEnableSandboxProxy())
+          if (wantsManagedProxy) {
+            const lease = await ensureDefaultSandboxPolicyProxy()
+            spec.networkMode = 'proxy-only'
+            spec.proxyEndpoint = lease.endpoint
+            sandboxEnv = { ...input.env, ...lease.env }
+          }
+          if (spec.fsMode === 'workspace-write' && !resolved.capabilities.workspaceWriteFsEnforced) {
+            throw Object.assign(
+              new Error(`OS sandbox (${resolved.capabilities.mechanism}) does not enforce workspace-write mode`),
+              { code: 'SANDBOX_MODE_UNSUPPORTED' },
+            )
+          }
+          activeSandboxAdapter = resolved.adapter
+          activeSandboxSpec = spec
+          activeSandboxPtySupported = Boolean(resolved.capabilities.ptySupported)
+          job.sandbox = {
+            requestedMode: requestedSandboxMode,
+            effectiveMode: requestedSandboxMode,
+            enforced: true,
+            mechanism: resolved.capabilities.mechanism,
+            fsMode: spec.fsMode,
+            networkMode: resolved.capabilities.networkIsolated ? spec.networkMode : 'full',
+            networkIsolated: resolved.capabilities.networkIsolated && spec.networkMode !== 'full',
+            ...(resolved.capabilities.integrityLevel ? { integrityLevel: resolved.capabilities.integrityLevel } : {}),
+            ...(resolved.capabilities.integritySid ? { integritySid: resolved.capabilities.integritySid } : {}),
+          }
+          job.version++; job.updatedAt = Date.now()
+          await this.persist(live)
+        } catch (error) {
+          const sandboxErrorCode = error instanceof Error && 'code' in error && typeof (error as { code?: unknown }).code === 'string'
+            ? (error as { code: string }).code
+            : 'SANDBOX_UNAVAILABLE'
+          const reason = error instanceof Error ? error.message : String(error)
+          if (sandboxErrorCode === 'COMMAND_SANDBOX_PTY_UNSUPPORTED') {
+            if (input.sandbox?.allowFallback === true) {
+              job.sandbox = {
+                requestedMode: requestedSandboxMode,
+                effectiveMode: 'none',
+                enforced: false,
+                mechanism: 'none',
+                networkIsolated: false,
+                fallbackReason: `${sandboxErrorCode}: ${reason}`,
+              }
+              job.version++; job.updatedAt = Date.now()
+              await this.persist(live)
+            } else {
+              live.launchErrorCode = 'COMMAND_SANDBOX_PTY_UNSUPPORTED'
+              throw error
+            }
+          } else if (input.sandbox?.allowFallback === true) {
+            job.sandbox = {
+              requestedMode: requestedSandboxMode,
+              effectiveMode: 'none',
+              enforced: false,
+              mechanism: 'none',
+              networkIsolated: false,
+              fallbackReason: `${sandboxErrorCode}: ${reason}`,
+            }
+            job.version++; job.updatedAt = Date.now()
+            await this.persist(live)
+          } else {
+            live.launchErrorCode = 'COMMAND_SANDBOX_UNAVAILABLE'
+            throw Object.assign(
+              new Error(`OS sandbox (${requestedSandboxMode}) is unavailable (${sandboxErrorCode}): ${reason}`),
+              { code: 'COMMAND_SANDBOX_UNAVAILABLE', sandboxErrorCode, statusCode: 503, cause: error },
+            )
+          }
         }
+      }
+
+      // PTY execution path:
+      // 1) Unsandboxed PTY -> direct node-pty
+      // 2) POSIX sandboxed PTY (macOS Seatbelt / Linux bwrap) -> adapter.preparePtyCommand + node-pty
+      // 3) Windows sandboxed PTY (AppContainer/Low IL + ConPTY inside aether-sandbox-runner.exe) -> falls through to activeSandboxAdapter.spawn({ pty })
+      const useNativeSandboxPty = usePty && Boolean(activeSandboxAdapter && activeSandboxSpec && !activeSandboxAdapter.preparePtyCommand && activeSandboxPtySupported)
+      if (usePty && !useNativeSandboxPty) {
         let ptyModule: NodePtyModuleLike
         try {
           ptyModule = await loadNodePtyModule()
@@ -732,20 +833,46 @@ export class CommandJobManager {
             { code: 'COMMAND_SPAWN_FAILED' },
           )
         }
+        let preparedSandboxPty: import('../sandbox/types.js').SandboxedPtyCommandPlan | undefined
+        if (activeSandboxAdapter && activeSandboxSpec) {
+          if (!activeSandboxAdapter.preparePtyCommand) {
+            live.launchErrorCode = 'COMMAND_SANDBOX_PTY_UNSUPPORTED'
+            throw Object.assign(
+              new Error(`OS sandbox (${requestedSandboxMode}) cannot run inside PTY without adapter PTY support`),
+              { code: 'COMMAND_SANDBOX_PTY_UNSUPPORTED', statusCode: 400 },
+            )
+          }
+          preparedSandboxPty = await activeSandboxAdapter.preparePtyCommand({
+            command: plan.command,
+            args: plan.args,
+            originalCommand: input.command,
+            cwd: input.cwd,
+            env: sandboxEnv,
+            stdio: ['pipe', 'pipe', 'pipe'],
+            interactive: true,
+            pty: { cols: cols!, rows: rows! },
+            windowsVerbatimArguments: plan.windowsVerbatimArguments,
+            spec: activeSandboxSpec,
+          })
+        }
         this.active.set(job.jobId, live)
         let ptyProcess: PtyProcessLike
         try {
           // Windows ConPTY red line: NEVER nest PTY inside command-supervisor.exe,
           // and ALWAYS set useConpty: true, useConptyDll: false.
-          ptyProcess = ptyModule.spawn(plan.command, buildPtySpawnArgs(plan), {
+          const ptyCmd = preparedSandboxPty ? preparedSandboxPty.command : plan.command
+          const ptyArgs = preparedSandboxPty ? preparedSandboxPty.args : buildPtySpawnArgs(plan)
+          const ptyEnv = toStringEnv(preparedSandboxPty ? preparedSandboxPty.env : input.env)
+          ptyProcess = ptyModule.spawn(ptyCmd, ptyArgs, {
             name: 'xterm-256color',
             cols: cols!,
             rows: rows!,
             cwd: input.cwd,
-            env: toStringEnv(input.env),
+            env: ptyEnv,
             ...(windows ? { useConpty: true, useConptyDll: false } : {}),
           })
         } catch (error) {
+          preparedSandboxPty?.dispose()
           this.active.delete(job.jobId)
           live.launchErrorCode = 'COMMAND_SPAWN_FAILED'
           throw Object.assign(
@@ -759,6 +886,9 @@ export class CommandJobManager {
         live.wasSpawned = true
         live.ptyExitPromise = new Promise<void>(resolveExit => { live.resolvePtyExit = resolveExit })
         const disposables: PtyDisposable[] = []
+        if (preparedSandboxPty) {
+          disposables.push({ dispose: () => preparedSandboxPty!.dispose() })
+        }
         disposables.push(ptyProcess.onData(data => {
           this.append(live, 'stdout', data)
         }))
@@ -780,77 +910,6 @@ export class CommandJobManager {
         return clone(job)
       }
 
-      let activeSandboxAdapter: import('../sandbox/types.js').ProcessSandboxAdapter | null = null
-      let activeSandboxSpec: import('../sandbox/types.js').ProcessSandboxSpec | null = null
-      if (requestedSandboxMode !== 'none') {
-        try {
-          const { resolveActiveSandboxAdapter } = await import('../sandbox/registry.js')
-          const { normalizeCommandSandboxSpec } = await import('../sandbox/types.js')
-          const { defaultSensitiveDenyReadPaths } = await import('../sandbox/extension-policy.js')
-          const resolved = await resolveActiveSandboxAdapter({ windowsSandbox: this.options.windowsSandbox })
-          if (!resolved.adapter) {
-            if (windows) {
-              // Surface exact Windows integrity/missing error codes (e.g. SANDBOX_INTEGRITY_MISMATCH)
-              resolveWindowsSandboxRunner(this.options.windowsSandbox)
-            }
-            throw Object.assign(
-              new Error(`No OS sandbox adapter is available on ${process.platform}`),
-              { code: 'SANDBOX_UNAVAILABLE' },
-            )
-          }
-          const spec = normalizeCommandSandboxSpec(input.sandbox!, {
-            cwd: input.cwd,
-            workspaceRoot: binding.root,
-            workspacePaths: input.workspacePaths,
-            denyReadPaths: defaultSensitiveDenyReadPaths(),
-          })
-          if (spec.fsMode === 'workspace-write' && !resolved.capabilities.workspaceWriteFsEnforced) {
-            throw Object.assign(
-              new Error(`OS sandbox (${resolved.capabilities.mechanism}) does not enforce workspace-write mode`),
-              { code: 'SANDBOX_MODE_UNSUPPORTED' },
-            )
-          }
-          activeSandboxAdapter = resolved.adapter
-          activeSandboxSpec = spec
-          job.sandbox = {
-            requestedMode: requestedSandboxMode,
-            effectiveMode: requestedSandboxMode,
-            enforced: true,
-            mechanism: resolved.capabilities.mechanism,
-            fsMode: spec.fsMode,
-            networkMode: resolved.capabilities.networkIsolated ? spec.networkMode : 'full',
-            networkIsolated: resolved.capabilities.networkIsolated && spec.networkMode !== 'full',
-            ...(resolved.capabilities.integrityLevel ? { integrityLevel: resolved.capabilities.integrityLevel } : {}),
-            ...(resolved.capabilities.integritySid ? { integritySid: resolved.capabilities.integritySid } : {}),
-          }
-          job.version++; job.updatedAt = Date.now()
-          await this.persist(live)
-        } catch (error) {
-          const sandboxErrorCode = error instanceof Error && 'code' in error && typeof (error as { code?: unknown }).code === 'string'
-            ? (error as { code: string }).code
-            : 'SANDBOX_UNAVAILABLE'
-          const reason = error instanceof Error ? error.message : String(error)
-          if (input.sandbox?.allowFallback === true) {
-            job.sandbox = {
-              requestedMode: requestedSandboxMode,
-              effectiveMode: 'none',
-              enforced: false,
-              mechanism: 'none',
-              networkIsolated: false,
-              fallbackReason: `${sandboxErrorCode}: ${reason}`,
-            }
-            job.version++; job.updatedAt = Date.now()
-            await this.persist(live)
-          } else {
-            live.launchErrorCode = 'COMMAND_SANDBOX_UNAVAILABLE'
-            throw Object.assign(
-              new Error(`OS sandbox (${requestedSandboxMode}) is unavailable (${sandboxErrorCode}): ${reason}`),
-              { code: 'COMMAND_SANDBOX_UNAVAILABLE', sandboxErrorCode, statusCode: 503, cause: error },
-            )
-          }
-        }
-      }
-
       const supervisorPath = !activeSandboxAdapter && windows ? resolveWindowsCommandSupervisor(this.options.windowsSupervisor) : null
       this.active.set(job.jobId, live)
       let child: ChildProcess
@@ -863,13 +922,17 @@ export class CommandJobManager {
           args: plan.args,
           originalCommand: input.command,
           cwd: input.cwd,
-          env: input.env,
+          env: sandboxEnv,
           stdio: [interactive ? 'pipe' : 'ignore', 'pipe', 'pipe'],
           interactive,
+          ...(useNativeSandboxPty ? { pty: { cols: cols!, rows: rows! } } : {}),
           windowsVerbatimArguments: plan.windowsVerbatimArguments,
           spec: activeSandboxSpec,
         })
         sandboxHandle = spawnedSandbox
+        if (spawnedSandbox.resize) {
+          live.sandboxResize = (nextCols: number, nextRows: number) => spawnedSandbox.resize?.(nextCols, nextRows)
+        }
         supervised = {
           child: spawnedSandbox.child,
           started: spawnedSandbox.started ?? Promise.resolve(true),
@@ -1498,13 +1561,17 @@ export class CommandJobManager {
       throw Object.assign(new Error('Command job was not started with pty=true'), { statusCode: 409, code: 'COMMAND_NOT_PTY' })
     }
     const live = this.active.get(jobId)
-    if (!live || live.closed || live.job.status !== 'running' || !live.pty) {
+    if (!live || live.closed || live.job.status !== 'running' || (!live.pty && !live.sandboxResize)) {
       throw Object.assign(new Error('Command job is not running'), { statusCode: 409, code: 'COMMAND_JOB_NOT_RUNNING' })
     }
     const nextCols = clampPtyCols(cols)
     const nextRows = clampPtyRows(rows)
     try {
-      live.pty.resize(nextCols, nextRows)
+      if (live.pty) {
+        live.pty.resize(nextCols, nextRows)
+      } else {
+        live.sandboxResize!(nextCols, nextRows)
+      }
     } catch (error) {
       throw Object.assign(
         new Error(`Failed to resize PTY command job: ${error instanceof Error ? error.message : String(error)}`),

@@ -230,6 +230,22 @@ export class SubagentStore {
     return found.rows[0] ? this.getRunHeader(tenantId, String(found.rows[0].run_id)) : null
   }
 
+  /** Tool cards need only the headers referenced by this page, not the
+   * parent session's complete child tool transcripts and payload files. */
+  async listHeadersForParentTools(tenantId: string, parentSessionId: string, toolIds: string[]): Promise<SubagentRunHeader[]> {
+    if (!toolIds.length) return []
+    await this.ready()
+    const rows = await this.db.execute({ sql: `SELECT run_id FROM subagent_runs
+      WHERE tenant_id=? AND parent_session_id=? AND parent_tool_call_id IN (SELECT value FROM json_each(?))
+      ORDER BY created_at,run_id`, args: [tenantId, parentSessionId, JSON.stringify(toolIds)] })
+    const headers: SubagentRunHeader[] = []
+    for (const row of rows.rows) {
+      const header = await this.getRunHeader(tenantId, String(row.run_id))
+      if (header?.parentSessionId === parentSessionId) headers.push(header)
+    }
+    return headers
+  }
+
   private legacyToolSummary(column: string, runId: string, atSeq: number): string {
     // Legacy details are returned only on demand. This SQL projection sends
     // bounded, valid JSON previews even for multi-megabyte historical args.
@@ -1071,6 +1087,18 @@ export class SubagentStore {
         await resetParentChildRecovery(tx, tenantId, parentSessionId)
         await ensureParentChildUsage(tx, tenantId, parentSessionId)
       }
+    })
+  }
+
+  /** Display reads do not bootstrap a ledger. Older sessions without an
+   * aggregate fall back to their existing bounded run views. */
+  async currentChildUsage(tenantId: string, parentSessionId: string): Promise<ChildUsageScalar | null> {
+    await this.ready()
+    return this.read(async tx => {
+      const row = await tx.execute({ sql: `SELECT 1 FROM subagent_usage_parent_state
+        WHERE tenant_id=? AND parent_session_id=? AND bootstrap_complete=1`, args: [tenantId, parentSessionId] })
+      if (!row.rows.length) return null
+      return readDurableChildUsage(tx, await readChildUsageFence(tx, tenantId, parentSessionId))
     })
   }
 

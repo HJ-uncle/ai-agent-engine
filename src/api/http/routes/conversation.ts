@@ -24,6 +24,7 @@ import { publicSessionHistoryMessages } from '../history-projection.js'
 import { createAdapterFromResolved, resolveModelConfig, type ResolvedModelConfig } from '../../../core/llm-adapter/resolve-model.js'
 import type { CreateAdapterOptions } from '../../../core/llm-adapter/factory.js'
 import { compressionSplitIndex } from '../../../storage/conversation/compression.js'
+import { InvalidProcessPage } from '../../../storage/conversation/process-window.js'
 import { DisplayHistoryAnchorNotFoundError } from '../../../storage/conversation/display-history.js'
 import { finalResults } from '../../../storage/results/index.js'
 import { ImageThumbnailError } from '../../../storage/results/image-thumbnail.js'
@@ -278,11 +279,15 @@ export async function conversationRoutes(fastify: FastifyInstance) {
   })
 
   // Display history is independent of the compact model projection, including during a live run.
-  fastify.get<{ Querystring: { sessionId?: string; anchorMessageId?: string; limit?: string; groupRootFollowups?: string; groupSteers?: string; initialDisplay?: string; includeTurns?: string; indexRevision?: string; indexMutationRevision?: string } }>('/conversation/display', async (request, reply) => {
+  fastify.get<{ Querystring: { sessionId?: string; anchorMessageId?: string; limit?: string; groupRootFollowups?: string; groupSteers?: string; initialDisplay?: string; displayMode?: string; processPage?: string; includeTurns?: string; indexRevision?: string; indexMutationRevision?: string } }>('/conversation/display', async (request, reply) => {
     const { sessionId, anchorMessageId } = request.query
     const limit = request.query.limit === undefined ? 2 : Number(request.query.limit)
     if (!sessionId || !Number.isSafeInteger(limit) || limit < 1 || limit > 20 || anchorMessageId === '')
       return reply.code(400).send(fail(40001, 'sessionId 不能为空，limit 必须是 1 到 20 的整数'))
+    const windowed = request.query.displayMode === 'window' && request.query.initialDisplay === '1'
+    const processPage = request.query.processPage === undefined ? undefined : Number(request.query.processPage)
+    if (processPage !== undefined && (!windowed || !anchorMessageId || limit !== 1 || !Number.isSafeInteger(processPage) || processPage < 0 || request.query.processPage === ''))
+      return reply.code(400).send(fail(40001, '过程分页需要指定单轮和有效页码'))
     const flagValues = request.query.initialDisplay === '1' ? ['true', 'false', '1'] : ['true', 'false']
     if (request.query.groupRootFollowups !== undefined && !flagValues.includes(request.query.groupRootFollowups))
       return reply.code(400).send(fail(40001, 'groupRootFollowups 必须是 true 或 false'))
@@ -292,9 +297,13 @@ export async function conversationRoutes(fastify: FastifyInstance) {
     const tenantId = getTenantId(request)
     try {
       await projectPendingSubagents(history, tenantId)
-      const lightweight = request.query.initialDisplay === '1' && !activeStreams.has(`${tenantId}:${sessionId}`)
-        && !(await rootRunStore.hasUnfinished(tenantId, sessionId))
-      const display = await history.getDisplayHistory({ tenantId, sessionId }, { anchorMessageId, limit, deferBodies: lightweight, deferReasoning: lightweight,
+      const key = `${tenantId}:${sessionId}`
+      const bus = activeStreams.get(key)
+      const lightweight = request.query.initialDisplay === '1' &&
+        (!bus || (bus.finished && bus.matchesCompletedRun(await rootRunStore.latest(tenantId, sessionId)))) &&
+        !(await rootRunStore.hasUnfinished(tenantId, sessionId)) && activeStreams.get(key) === bus
+      const display = await history.getDisplayHistory({ tenantId, sessionId }, { anchorMessageId, limit, deferBodies: lightweight, deferReasoning: lightweight && processPage === undefined,
+        ...(lightweight && windowed ? { processPage: processPage ?? 'summary' as const } : {}),
         ...(request.query.groupRootFollowups === 'true' || request.query.groupRootFollowups === '1' ? { groupRootFollowups: true,
           ...(request.query.groupSteers === 'true' || request.query.groupSteers === '1' ? { groupSteers: true } : {}) } : {}) })
       const publicPage = await publicDisplayPage(tenantId, sessionId, display, lightweight)
@@ -309,6 +318,7 @@ export async function conversationRoutes(fastify: FastifyInstance) {
       // index, so appends/deletes cannot strand the scroll catalog.
       return reply.send(success({ ...page, ...(includeTurns ? { turns: page.turns } : { turns: undefined, turnsOmitted: true }), rootRuns }))
     } catch (error) {
+      if (error instanceof InvalidProcessPage) return reply.code(400).send(fail(40001, '此过程页不存在，请刷新会话'))
       if (error instanceof DisplayHistoryAnchorNotFoundError) return reply.code(404).send(fail(40400, error.message))
       throw error
     }

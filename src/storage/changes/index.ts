@@ -283,6 +283,20 @@ export class ChangeStore {
     return (await this.db.execute({ sql, args })).rows.map(rowToChange)
   }
 
+  /** Project before crossing the SQLite worker boundary: a single session may
+   * include hundreds of file versions. Keep full reads for diff and rollback. */
+  async listForDisplay(tenantId: string, sessionId: string, inlineBytes: number): Promise<Array<FileChange & { deferredContent?: true }>> {
+    await this.ensureTable()
+    const rows = await this.db.execute({ sql: `SELECT seq,id,tenant_id,session_id,turn_id,run_id,tool_call_id,
+      producer_child_session_id,producer_run_id,path,kind,old_hash,new_hash,old_snapshot_ref,new_snapshot_ref,
+      truncated,status,created_at,source,command_job_id,requires_explicit_revert,created_directories,deferred,
+      CASE WHEN NOT deferred THEN old_content END AS old_content,
+      CASE WHEN NOT deferred THEN new_content END AS new_content
+      FROM (SELECT *, coalesce(length(CAST(old_content AS BLOB)),0) + coalesce(length(CAST(new_content AS BLOB)),0) > ? AS deferred
+        FROM file_changes WHERE tenant_id=? AND session_id=?) ORDER BY seq DESC`, args: [inlineBytes, tenantId, sessionId] })
+    return rows.rows.map(row => Number(row.deferred) ? { ...rowToChange(row), deferredContent: true } : rowToChange(row))
+  }
+
   private async storedPaths(): Promise<string[]> {
     return (await this.db.execute('SELECT DISTINCT path FROM file_changes')).rows.map(row => String(row.path))
   }

@@ -21,7 +21,8 @@ import { up as up28 } from './migrations/028_task_plans.js'
 import { up as up27 } from './migrations/027_cron_timeout.js'
 import type { Client } from '@libsql/client'
 import { repairLegacyCronTimeoutSchema } from './schema-compatibility.js'
-import { LocalSqliteProcessClient, SqliteCloseLedger, getLocalSqliteEpoch, type SqliteDatabaseCloseReceipt } from './local-process-client.js'
+import { SqliteCloseLedger, getLocalSqliteEpoch, type SqliteCloseableClient, type SqliteDatabaseCloseReceipt } from './local-process-client.js'
+import { openEngineSqliteClient } from './shared-process-host.js'
 import path from 'node:path'
 import fs from 'node:fs'
 import { up, userTableSql } from './migrations/001_initial.js'
@@ -69,7 +70,7 @@ export function peekAppliedSchema(db: Client): AppliedSchema | null {
   return applied && db === peekOpenDb() && getDbEpoch(db) === applied.epoch ? applied.schema : null
 }
 
-let client: LocalSqliteProcessClient | null = null
+let client: SqliteCloseableClient | null = null
 let initialization: Promise<void> | null = null
 let closingReceipt: Promise<SqliteDatabaseCloseReceipt | null> | null = null
 const closeLedger = new SqliteCloseLedger()
@@ -107,7 +108,8 @@ export function getDb(): Client {
   const dbFile = mainDatabaseFile()
   if (dbFile) fs.mkdirSync(path.dirname(dbFile), { recursive: true })
   const url = dbFile ? `file:${dbFile}` : 'file::memory:'
-  client = new LocalSqliteProcessClient({ url }, {
+  client = openEngineSqliteClient({ url }, {
+    priority: 'primary',
     cacheKb: Number(process.env.SQLITE_CACHE_KB ?? 20000),
     mmapBytes: Number(process.env.SQLITE_MMAP_BYTES ?? 268435456),
     busyTimeoutMs: Number(process.env.SQLITE_BUSY_TIMEOUT_MS ?? 5000),

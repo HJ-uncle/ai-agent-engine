@@ -126,6 +126,15 @@ export class StreamBus {
     return typeof runId === 'string' ? runId : undefined
   }
 
+  /** A retained SSE cursor is not evidence of ongoing work. Only a cleanly
+   * published success at the same durable version can use paged history. */
+  matchesCompletedRun(run: { runId: string; attemptId?: string; version: number; status: string } | null | undefined): boolean {
+    if (!this.finished || this.errorObj || this.publicationRecovery || run?.status !== 'succeeded') return false
+    const current = this.projection.currentRun()
+    return current?.status === run.status && current.runId === run.runId &&
+      current.attemptId === run.attemptId && current.version === run.version
+  }
+
   /** Resume attempts can inherit their turn projection before publishing new events. */
   seedProjection(payloads: StreamEnvelope[], subagentWatermarks?: SubagentWatermark[], projectionTruncated = false): void {
     if (this.sequence || this.finished || this.publicationClosing || this.publications.stats.pendingEvents) throw new Error('Projection must be seeded before the first event')

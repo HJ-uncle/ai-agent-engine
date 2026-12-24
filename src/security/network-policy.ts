@@ -18,6 +18,10 @@ export interface NetworkPolicy {
   allowDomains: string[]
   /** 是否禁止访问私有/保留 IP（SSRF 防护） */
   blockPrivateIP: boolean
+  /** 安全模式下是否允许沙箱进程通过本地域名级策略代理（networkMode: 'proxy-only'）访问 allowDomains 白名单 */
+  sandboxProxyEnabled?: boolean
+  /** 沙箱代理允许的目标端口列表（默认 [80, 443]） */
+  sandboxAllowedPorts?: number[]
   /** DNS 解析结果缓存时间（秒） */
   dnsCacheTtl: number
   /** 响应最大字节数（0 表示不限制） */
@@ -34,6 +38,8 @@ export const DEFAULT_NETWORK_POLICY: NetworkPolicy = {
   allowListEnabled: false,
   allowDomains: [],
   blockPrivateIP: true,
+  sandboxProxyEnabled: false,
+  sandboxAllowedPorts: [80, 443],
   dnsCacheTtl: 300,
   maxResponseBytes: 5 * 1024 * 1024, // 5MB
   timeoutMs: 30000,

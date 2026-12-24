@@ -12,7 +12,7 @@ const LOW_INTEGRITY_SID = 'S-1-16-4096'
 
 declare const __AETHER_PACKAGED_SANDBOX_RUNNER_SHA256__: string | undefined
 
-const DEFAULT_PACKAGED_SANDBOX_RUNNER_SHA256 = 'fdbac59a681ec9880f7d77a8189e3408c464d7c327a32b0fe10804939afdaf5f'
+const DEFAULT_PACKAGED_SANDBOX_RUNNER_SHA256 = '6b051cfcd61e7b98c51132fa36f00e51e4fa8721d4da596c534ab7c2c5682c86'
 
 export const PACKAGED_SANDBOX_RUNNER_SHA256: string =
   typeof __AETHER_PACKAGED_SANDBOX_RUNNER_SHA256__ === 'string' && SHA256_HEX.test(__AETHER_PACKAGED_SANDBOX_RUNNER_SHA256__)
@@ -45,6 +45,7 @@ export interface WindowsSandboxSelfTestResult {
   readOnlyFsEnforced?: boolean
   workspaceWriteFsEnforced?: boolean
   networkIsolated?: boolean
+  ptySupported?: boolean
   defaultMaxProcesses?: number
 }
 
@@ -55,6 +56,7 @@ export interface SpawnSandboxedWindowsCommandOptions {
   cwd: string
   env: NodeJS.ProcessEnv
   interactive: boolean
+  pty?: { cols: number; rows: number }
   sandbox: CommandSandboxConfig
   protocolVersion?: 1 | 2
   backend?: 'auto' | 'low-il' | 'appcontainer'
@@ -73,6 +75,7 @@ export interface WindowsSandboxCommandHandle extends WindowsSupervisedCommandHan
   readonly networkIsolated: boolean
   readonly integritySid: string
   readonly appContainerSid?: string
+  resize?(cols: number, rows: number): void
 }
 
 function sandboxError(
@@ -374,6 +377,7 @@ export function spawnSandboxedWindowsCommand(options: SpawnSandboxedWindowsComma
     allowPipePaths: options.allowPipePaths,
     cwd: options.cwd,
     interactive: options.interactive,
+    pty: options.pty,
     controlChannel: pipeName,
     maxProcesses: options.sandbox.maxProcesses,
     maxMemoryMb: options.sandbox.maxMemoryMb,
@@ -458,6 +462,17 @@ export function spawnSandboxedWindowsCommand(options: SpawnSandboxedWindowsComma
     dispose()
   }
 
+  const resize = (cols: number, rows: number): void => {
+    if (disposed || !options.pty || !controlSocket || controlSocket.destroyed) return
+    const clampedCols = Math.max(20, Math.min(500, Math.floor(cols)))
+    const clampedRows = Math.max(5, Math.min(200, Math.floor(rows)))
+    try {
+      controlSocket.write(`${JSON.stringify({ type: 'resize', cols: clampedCols, rows: clampedRows })}\n`)
+    } catch {
+      // Ignore transient control pipe write errors during shutdown.
+    }
+  }
+
   return {
     child,
     started,
@@ -466,6 +481,7 @@ export function spawnSandboxedWindowsCommand(options: SpawnSandboxedWindowsComma
     get fsMode() { return fsMode },
     get networkMode() { return useAppContainer ? networkMode : 'full' },
     get networkIsolated() { return reportedNetworkIsolated },
+    ...(options.pty ? { resize } : {}),
     get integritySid() { return reportedIntegritySid },
     get appContainerSid() { return reportedAppContainerSid },
     getTargetPid: () => targetPid,

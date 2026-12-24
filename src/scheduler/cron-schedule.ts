@@ -3,11 +3,47 @@ export type CronSchedule =
   | { kind: 'interval'; everyMinutes: number; anchorAt: number }
   | { kind: 'calendar'; localTime: string; daysOfWeek?: number[]; timeZone: string }
   | { kind: 'legacy'; expression: string; timeZone: string }
+export type CronNotificationPolicy = 'all_runs' | 'on_alert' | 'silent'
+export const HEARTBEAT_OK_TOKEN = 'HEARTBEAT_OK'
+export const HEARTBEAT_SYSTEM_INSTRUCTION = [
+  '## 定时巡检静默协议（Heartbeat）',
+  `当前任务启用了「仅异常或有更新时提醒」模式。请完成巡检检查后按以下规则回复：`,
+  `- 若一切正常、没有异常风险，也没有值得打扰用户的实质性新进展，请**仅回复** \`${HEARTBEAT_OK_TOKEN}\`（不要附加解释或其他文字），系统将自动保持静默。`,
+  '- 若发现异常、风险、失败或需要用户关注的新变化，请直接输出简明清晰的结论，系统会自动发送提醒。',
+].join('\n')
+
+/** Recognize exact HEARTBEAT_OK acknowledgements without swallowing real alerts. */
+export function isHeartbeatOkOutput(text: string | null | undefined): boolean {
+  if (typeof text !== 'string') return false
+  const trimmed = text.trim()
+  if (!trimmed) return false
+  const unwrapped = trimmed
+    .replace(/^```(?:[a-zA-Z0-9_-]+)?\s*/, '')
+    .replace(/\s*```$/, '')
+    .trim()
+    .replace(/^[`*_~"'()[\]{}\s]+/, '')
+    .replace(/[`*_~"'()[\]{}.!?,;:\u3002\uff01\uff1f\s]+$/, '')
+  return unwrapped.toUpperCase() === HEARTBEAT_OK_TOKEN
+}
+
+export function shouldNotifyCronRun(
+  policy: CronNotificationPolicy,
+  status: string,
+  options: { heartbeatSilent?: boolean } = {},
+): boolean {
+  if (status === 'skipped' || policy === 'silent') return false
+  if (policy === 'all_runs') return true
+  if (policy === 'on_alert') {
+    return !(status === 'succeeded' && options.heartbeatSilent === true)
+  }
+  return false
+}
+
 export interface CronConfigurationV2 {
   version: 2
   schedule: CronSchedule
   target: { kind: 'session'; sessionId: string } | { kind: 'standalone' } | { kind: 'workspace'; sourceSessionId: string }
-  notificationPolicy: 'all_runs' | 'silent'
+  notificationPolicy: CronNotificationPolicy
   toolProfile: 'general' | 'code'
 }
 export interface CronPreviewResponse { schedule: CronSchedule; summary: string; nextRunAt: number | null; occurrences: number[] }
@@ -143,7 +179,7 @@ export function normalizeCronConfiguration(value: unknown, options: { allowInval
   else if (value.target.kind === 'standalone') target = { kind: 'standalone' }
   else if (value.target.kind === 'workspace') target = { kind: 'workspace', sourceSessionId: text(value.target.sourceSessionId,'target.sourceSessionId') }
   else throw new CronValidationError('Unsupported target kind')
-  if (value.notificationPolicy !== 'all_runs' && value.notificationPolicy !== 'silent') throw new CronValidationError('Unsupported notificationPolicy')
+  if (value.notificationPolicy !== 'all_runs' && value.notificationPolicy !== 'on_alert' && value.notificationPolicy !== 'silent') throw new CronValidationError('Unsupported notificationPolicy')
   if (value.toolProfile !== 'general' && value.toolProfile !== 'code') throw new CronValidationError('Unsupported toolProfile')
   return { version:2, schedule:normalizeCronSchedule(value.schedule,options), target,
     notificationPolicy:value.notificationPolicy,toolProfile:value.toolProfile }

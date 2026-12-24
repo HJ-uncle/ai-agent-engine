@@ -5,12 +5,13 @@
  * - F32_BLOB 在 Turso 和较新 libsql 本地客户端中可用
  * - 老旧 libsql 本地客户端不支持 F32_BLOB 时自动回退到 BLOB
  */
-import { LocalSqliteProcessClient, SqliteCloseLedger, type SqliteDatabaseCloseReceipt } from '../sqlite/local-process-client.js'
+import { SqliteCloseLedger, type SqliteCloseableClient, type SqliteDatabaseCloseReceipt } from '../sqlite/local-process-client.js'
+import { openEngineSqliteClient } from '../sqlite/shared-process-host.js'
 import type { Client } from '@libsql/client'
 import path from 'node:path'
 import fs from 'node:fs'
 
-let client: LocalSqliteProcessClient | null = null
+let client: SqliteCloseableClient | null = null
 let initialization: Promise<void> | null = null
 let closingReceipt: Promise<SqliteDatabaseCloseReceipt | null> | null = null
 const closeLedger = new SqliteCloseLedger()
@@ -28,12 +29,20 @@ export function resolveMemoryDbPath(): string {
   return path.join(memoryDir, 'memory.db')
 }
 
+const DEFAULT_AUX_SQLITE_IDLE_MS = 5 * 60 * 1000
+function resolveAuxIdleTimeoutMs(): number {
+  const raw = process.env.AETHER_SQLITE_AUX_IDLE_MS
+  if (raw === undefined || raw.trim() === '') return DEFAULT_AUX_SQLITE_IDLE_MS
+  const parsed = Number(raw)
+  return Number.isSafeInteger(parsed) && parsed >= 0 ? parsed : DEFAULT_AUX_SQLITE_IDLE_MS
+}
+
 export function getMemoryDb(): Client {
   if (client && !client.closed) return client
   if (client?.closed) { closingReceipt = closeLedger.retire(client); client = null; initialization = null }
   const resolved = resolveMemoryDbPath()
-  client = new LocalSqliteProcessClient({ url: resolved.startsWith('file:') ? resolved : `file:${resolved}` }, {
-    cacheKb: 2000, mmapBytes: 0, readyAfter: closingReceipt?.then(() => {}),
+  client = openEngineSqliteClient({ url: resolved.startsWith('file:') ? resolved : `file:${resolved}` }, {
+    priority: 'aux', cacheKb: 2000, mmapBytes: 0, idleTimeoutMs: resolveAuxIdleTimeoutMs(), readyAfter: closingReceipt?.then(() => {}),
   })
   return client
 }

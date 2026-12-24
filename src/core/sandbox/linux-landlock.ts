@@ -113,6 +113,7 @@ export class LinuxLandlockAdapter implements ProcessSandboxAdapter {
       processAndUiIsolated: true,
       workspaceWriteFsEnforced: true,
       networkIsolated: test.networkIsolated === true,
+      ptySupported: false,
     }
   }
 
