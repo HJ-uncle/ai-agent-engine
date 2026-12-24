@@ -715,6 +715,13 @@ export class CommandJobManager {
       }
 
       if (usePty) {
+        if (requestedSandboxMode !== 'none' && input.sandbox?.allowFallback !== true) {
+          live.launchErrorCode = 'COMMAND_SANDBOX_PTY_UNSUPPORTED'
+          throw Object.assign(
+            new Error(`OS sandbox (${requestedSandboxMode}) cannot be bypassed via pty=true`),
+            { code: 'COMMAND_SANDBOX_PTY_UNSUPPORTED', statusCode: 400 },
+          )
+        }
         let ptyModule: NodePtyModuleLike
         try {
           ptyModule = await loadNodePtyModule()
@@ -773,17 +780,48 @@ export class CommandJobManager {
         return clone(job)
       }
 
-      let sandboxRunnerPath: string | null = null
+      let activeSandboxAdapter: import('../sandbox/types.js').ProcessSandboxAdapter | null = null
+      let activeSandboxSpec: import('../sandbox/types.js').ProcessSandboxSpec | null = null
       if (requestedSandboxMode !== 'none') {
         try {
-          sandboxRunnerPath = resolveWindowsSandboxRunner(this.options.windowsSandbox)
+          const { resolveActiveSandboxAdapter } = await import('../sandbox/registry.js')
+          const { normalizeCommandSandboxSpec } = await import('../sandbox/types.js')
+          const { defaultSensitiveDenyReadPaths } = await import('../sandbox/extension-policy.js')
+          const resolved = await resolveActiveSandboxAdapter({ windowsSandbox: this.options.windowsSandbox })
+          if (!resolved.adapter) {
+            if (windows) {
+              // Surface exact Windows integrity/missing error codes (e.g. SANDBOX_INTEGRITY_MISMATCH)
+              resolveWindowsSandboxRunner(this.options.windowsSandbox)
+            }
+            throw Object.assign(
+              new Error(`No OS sandbox adapter is available on ${process.platform}`),
+              { code: 'SANDBOX_UNAVAILABLE' },
+            )
+          }
+          const spec = normalizeCommandSandboxSpec(input.sandbox!, {
+            cwd: input.cwd,
+            workspaceRoot: binding.root,
+            workspacePaths: input.workspacePaths,
+            denyReadPaths: defaultSensitiveDenyReadPaths(),
+          })
+          if (spec.fsMode === 'workspace-write' && !resolved.capabilities.workspaceWriteFsEnforced) {
+            throw Object.assign(
+              new Error(`OS sandbox (${resolved.capabilities.mechanism}) does not enforce workspace-write mode`),
+              { code: 'SANDBOX_MODE_UNSUPPORTED' },
+            )
+          }
+          activeSandboxAdapter = resolved.adapter
+          activeSandboxSpec = spec
           job.sandbox = {
             requestedMode: requestedSandboxMode,
             effectiveMode: requestedSandboxMode,
             enforced: true,
-            mechanism: 'windows-restricted-token-low-il-job',
-            integrityLevel: 'low',
-            integritySid: 'S-1-16-4096',
+            mechanism: resolved.capabilities.mechanism,
+            fsMode: spec.fsMode,
+            networkMode: resolved.capabilities.networkIsolated ? spec.networkMode : 'full',
+            networkIsolated: resolved.capabilities.networkIsolated && spec.networkMode !== 'full',
+            ...(resolved.capabilities.integrityLevel ? { integrityLevel: resolved.capabilities.integrityLevel } : {}),
+            ...(resolved.capabilities.integritySid ? { integritySid: resolved.capabilities.integritySid } : {}),
           }
           job.version++; job.updatedAt = Date.now()
           await this.persist(live)
@@ -798,6 +836,7 @@ export class CommandJobManager {
               effectiveMode: 'none',
               enforced: false,
               mechanism: 'none',
+              networkIsolated: false,
               fallbackReason: `${sandboxErrorCode}: ${reason}`,
             }
             job.version++; job.updatedAt = Date.now()
@@ -812,24 +851,35 @@ export class CommandJobManager {
         }
       }
 
-      const supervisorPath = !sandboxRunnerPath && windows ? resolveWindowsCommandSupervisor(this.options.windowsSupervisor) : null
+      const supervisorPath = !activeSandboxAdapter && windows ? resolveWindowsCommandSupervisor(this.options.windowsSupervisor) : null
       this.active.set(job.jobId, live)
       let child: ChildProcess
       let supervised: WindowsSupervisedCommandHandle | undefined
-      if (sandboxRunnerPath) {
+      let sandboxHandle: import('../sandbox/types.js').SandboxedProcessHandle | undefined
+      if (activeSandboxAdapter && activeSandboxSpec) {
         // Peer replacement for command-supervisor.exe: never double-nest supervisor and sandbox runner.
-        const sandboxHandle = spawnSandboxedWindowsCommand({
-          runnerPath: sandboxRunnerPath,
-          plan,
+        const spawnedSandbox = await activeSandboxAdapter.spawn({
+          command: plan.command,
+          args: plan.args,
           originalCommand: input.command,
           cwd: input.cwd,
           env: input.env,
+          stdio: [interactive ? 'pipe' : 'ignore', 'pipe', 'pipe'],
           interactive,
-          sandbox: input.sandbox!,
+          windowsVerbatimArguments: plan.windowsVerbatimArguments,
+          spec: activeSandboxSpec,
         })
-        supervised = sandboxHandle
-        live.supervisor = sandboxHandle
-        child = sandboxHandle.child
+        sandboxHandle = spawnedSandbox
+        supervised = {
+          child: spawnedSandbox.child,
+          started: spawnedSandbox.started ?? Promise.resolve(true),
+          getTargetPid: () => spawnedSandbox.getTargetPid?.() ?? spawnedSandbox.child.pid,
+          getSpawnError: () => spawnedSandbox.getSpawnError?.(),
+          terminate: () => spawnedSandbox.terminate(),
+          dispose: () => spawnedSandbox.dispose(),
+        }
+        live.supervisor = supervised
+        child = spawnedSandbox.child
       } else if (supervisorPath) {
         supervised = await spawnSupervisedWindowsCommand({
           supervisorPath,
@@ -866,7 +916,20 @@ export class CommandJobManager {
       })
       attachLifecycle()
       const launched = supervised
-        ? await supervised.started.then(ok => { if (ok) live.wasSpawned = true; return ok })
+        ? await supervised.started.then(ok => {
+            if (ok) {
+              live.wasSpawned = true
+              if (sandboxHandle && job.sandbox && sandboxHandle.integritySid && job.sandbox.integritySid !== sandboxHandle.integritySid) {
+                job.sandbox = {
+                  ...job.sandbox,
+                  integritySid: sandboxHandle.integritySid,
+                  networkIsolated: sandboxHandle.networkIsolated,
+                }
+                job.version++; job.updatedAt = Date.now()
+              }
+            }
+            return ok
+          })
         : await new Promise<boolean>(done => { child.once('spawn', () => { live.wasSpawned = true; done(true) }); child.once('error', () => done(false)) })
       return launched ? clone(job) : await completion
     } catch (error) {

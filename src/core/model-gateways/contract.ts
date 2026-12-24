@@ -1,4 +1,5 @@
 import { checkedImageHostModel, modelKindOf, type ModelKind } from '../model-kind.js'
+import { checkedMediaConfig, type MediaModelConfig } from '../media-models.js'
 import { imageHeaderLimit, requestHeaderName, requestHeaderValue } from '../image-generation/request-headers.js'
 import { parseCapabilityOverridePatch } from '../model-capabilities/overrides.js'
 
@@ -32,6 +33,7 @@ export interface ModelGatewayInput {
     modelId: string
     modelKind?: ModelKind
     imageHostModel?: string | null
+    mediaConfig?: MediaModelConfig
     displayName?: string
     /** Explicit token capacity; omission preserves an existing model's overrides. */
     contextWindow?: number
@@ -97,7 +99,7 @@ const objectKeys = {
   root: ['kind', 'schemaVersion', 'gateways'],
   gateway: ['key', 'name', 'apiFormat', 'baseUrl', 'allowInsecureHttp', 'auth', 'models'],
   auth: ['type', 'requiredHeaders'],
-  model: ['modelId', 'displayName', 'modelKind', 'imageHostModel', 'contextWindow', 'maxOutputTokens', 'capabilities', 'defaultTemperature', 'defaultReasoningEffort', 'supportedReasoningEfforts', 'ultraReasoningEffort', 'extraParams'],
+  model: ['modelId', 'displayName', 'modelKind', 'imageHostModel', 'mediaConfig', 'contextWindow', 'maxOutputTokens', 'capabilities', 'defaultTemperature', 'defaultReasoningEffort', 'supportedReasoningEfforts', 'ultraReasoningEffort', 'extraParams'],
   modelCapabilities: ['vision', 'thinking', 'toolCalling', 'streamUsage'],
 }
 
@@ -251,9 +253,22 @@ export function normalizeGateway(value: unknown, index = 0): ModelGatewayInput {
     let imageHostModel: string | null | undefined
     try { imageHostModel = checkedImageHostModel({ modelId, modelKind: model.modelKind }, model.imageHostModel) }
     catch (error) { throw new ModelGatewayError('INVALID_GATEWAY_CONFIG', error instanceof Error ? error.message : '调用模型无效。', `${path}.models[${modelIndex}].imageHostModel`) }
+    let mediaConfig: MediaModelConfig | undefined
+    if (Object.hasOwn(model, 'mediaConfig')) {
+      if (modelKindOf({ modelId, modelKind: model.modelKind }) === 'chat') {
+        throw new ModelGatewayError('INVALID_GATEWAY_CONFIG', '只有图像、视频或音频模型可以设置媒体默认参数。', `${path}.models[${modelIndex}].mediaConfig`)
+      }
+      try {
+        if (model.mediaConfig === null) throw new Error('Import requires a mediaConfig object')
+        mediaConfig = checkedMediaConfig({ modelId, modelKind: model.modelKind }, model.mediaConfig) ?? undefined
+      } catch (error) {
+        throw new ModelGatewayError('INVALID_GATEWAY_CONFIG', error instanceof Error ? error.message : '媒体默认参数无效。', `${path}.models[${modelIndex}].mediaConfig`)
+      }
+    }
     return {
       modelId,
       ...(imageHostModel !== undefined ? { imageHostModel } : {}),
+      ...(mediaConfig ? { mediaConfig } : {}),
       ...(model.modelKind ? { modelKind: model.modelKind } : {}),
       ...(model.displayName !== undefined ? { displayName: model.displayName.trim() } : {}),
       ...(model.contextWindow !== undefined ? { contextWindow: model.contextWindow as number } : {}),

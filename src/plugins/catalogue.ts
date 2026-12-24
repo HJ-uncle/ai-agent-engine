@@ -5,6 +5,8 @@ import { PluginError, type PluginRecord } from './types.js'
 import { normalizeAllowedTools } from '../tools/tool-profile.js'
 import { parsePluginToolkit } from '../tools/toolkits.js'
 import { extensionPolicy } from '../security/tool-policy.js'
+import { getSecurityMode } from '../security/policy-engine.js'
+import { resolveActiveSandboxAdapter } from '../core/sandbox/registry.js'
 import { emitPluginArtifacts } from './artifacts.js'
 import { publishedCapabilityDispatcher } from './capability-runtime.js'
 import { workspaceManager } from '../workspace/index.js'
@@ -87,7 +89,12 @@ export async function createSelectedPluginTools(tenantId: string, selections: re
         description: `${spec.description} [${snapshot.manifest.name} v${snapshot.manifest.version}, revision ${snapshot.revision}]`,
         parameters: spec.inputSchema,
         async execute(args, ctx) {
-          const denied = extensionPolicy(ctx)
+          const securityMode = getSecurityMode(ctx.tenantId, ctx.sessionId)
+          const resolvedSandbox = securityMode === 'safe' ? await resolveActiveSandboxAdapter() : undefined
+          const denied = extensionPolicy(ctx, {
+            kind: 'plugin',
+            containedInOsSandbox: Boolean(resolvedSandbox?.adapter),
+          })
           if (denied) return denied
           try {
             if (ctx.tenantId !== tenantId) throw new PluginError('PLUGIN_FORBIDDEN', '插件租户不匹配', 403)
@@ -95,7 +102,7 @@ export async function createSelectedPluginTools(tenantId: string, selections: re
             // Revalidate sealed bytes; the registered schema and revision never follow a new publication.
             const sealed = await service.snapshot(tenantId, selected.id, selected.revision)
             const hostController = await inheritedController(ctx)
-            const result = await runPlugin(sealed, spec.name, args, { signal: ctx.signal, tenantId,
+            const result = await runPlugin(sealed, spec.name, args, { signal: ctx.signal, tenantId, securityMode,
               hostContext: { sessionId: ctx.sessionId, workspacePath: ctx.projectRoot },
               capability: publishedCapabilityDispatcher(service, tenantId, selected.id, selected.revision, ctx.sessionId,
                 { childAgent: Boolean(ctx.parentSessionId), workspaceContext: ctx, workspaceBinding: workspaceManager.getBindingSnapshot(ctx),

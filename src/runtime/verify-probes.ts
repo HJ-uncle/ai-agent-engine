@@ -4,3 +4,6 @@ export { getMemoryDb, initMemoryDb, closeMemoryDb } from '../storage/memory/db.j
 export { MEMORY_SCHEMA } from '../storage/memory/schema.js'
 export { SQLiteMemoryManager } from '../storage/memory/memory-manager.js'
 export { loadCodeGraph } from '../tools/codegraph/codegraph-module.js'
+export { resolveWindowsCommandSupervisor, PACKAGED_COMMAND_SUPERVISOR_SHA256 } from '../core/command-jobs/windows-supervisor.js'
+export { resolveWindowsSandboxRunner, runWindowsSandboxSelfTest, PACKAGED_SANDBOX_RUNNER_SHA256 } from '../core/command-jobs/windows-sandbox-runner.js'
+export { resolveDesktopCuaHelper, PACKAGED_DESKTOP_CUA_SHA256 } from '../tools/desktop/helper-client.js'

@@ -8,7 +8,14 @@ const DEFAULT_TIMEOUT_MS = 15_000
 const MIN_TIMEOUT_MS = 50
 const MAX_STDOUT_BYTES = 24 * 1024 * 1024
 
-export const PACKAGED_DESKTOP_CUA_SHA256 = '1e462a9f40c166e24e1a60e08cf5c1bc49daac214313be5892377e072d752afa'
+declare const __AETHER_PACKAGED_DESKTOP_CUA_SHA256__: string | undefined
+
+const DEFAULT_PACKAGED_DESKTOP_CUA_SHA256 = '1e462a9f40c166e24e1a60e08cf5c1bc49daac214313be5892377e072d752afa'
+
+export const PACKAGED_DESKTOP_CUA_SHA256: string =
+  typeof __AETHER_PACKAGED_DESKTOP_CUA_SHA256__ === 'string' && SHA256_HEX.test(__AETHER_PACKAGED_DESKTOP_CUA_SHA256__)
+    ? __AETHER_PACKAGED_DESKTOP_CUA_SHA256__
+    : DEFAULT_PACKAGED_DESKTOP_CUA_SHA256
 
 const packagedExecutable = resolveDistPath(import.meta.url, 'tools/desktop/assets/aether-desktop-cua.exe')
 const packagedSha256Path = resolveDistPath(import.meta.url, 'tools/desktop/assets/aether-desktop-cua.sha256')

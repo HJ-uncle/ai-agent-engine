@@ -1,5 +1,6 @@
 import type { Tool } from '../../core/agent-context/index.js'
 import type { NetworkContext } from '../../security/guarded-http.js'
+import type { ExtensionSandboxConfig } from '../../core/sandbox/types.js'
 
 export interface MCPToolDefinition {
   name: string
@@ -154,6 +155,10 @@ export interface MCPServerConfig {
   headers?: Record<string, string>
   /** Per-operation deadline in ms. Omitted preserves transport defaults; 0 disables the deadline. */
   timeoutMs?: number
+  /** Optional OS sandbox, env allowlist, cache reuse and network policy for stdio MCP servers. */
+  sandbox?: ExtensionSandboxConfig
+  /** Optional workspace root bound to this MCP server for workspace-write / cache scoping. */
+  workspaceRoot?: string
 }
 
 export interface MCPClientOptions {

@@ -1,6 +1,8 @@
 import type { PluginContributions } from './contributions.js'
 import type { PluginCapabilityId } from './capabilities.js'
 import type { PluginHostContext } from './host-context.js'
+import type { ExtensionSandboxConfig } from '../core/sandbox/types.js'
+import type { SecurityMode } from '../security/policy-engine.js'
 export interface PluginToolManifest {
   name: string
   description: string
@@ -84,6 +86,12 @@ export interface PluginRunOptions {
   capability?: (call: { capability: string; method: string; args: Record<string, unknown> }, signal: AbortSignal,
     onEvent?: import('./capability-stream-types.js').PluginStreamListener) => Promise<unknown>
   hostContext?: PluginHostContext & { sessionId?: string | null; workspacePath?: string | null }
+  /** Optional OS sandbox, env allowlist, cache reuse and network policy for plugin execution. */
+  sandbox?: ExtensionSandboxConfig
+  /** Session security mode governing env sanitization and sandbox enforcement. */
+  securityMode?: SecurityMode
+  /** Override capability transport ('socket' uses one-time-token UDS/Named Pipe to cross OS sandboxes). */
+  capabilityTransport?: 'ipc' | 'socket'
 }
 
 export class PluginError extends Error {

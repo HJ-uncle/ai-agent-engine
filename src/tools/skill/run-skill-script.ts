@@ -17,13 +17,24 @@
  *    会把 @path 当成普通参数导致解析错误
  */
 
-import { spawn } from 'node:child_process'
+import { spawn, type ChildProcess } from 'node:child_process'
 import path from 'node:path'
 import fs from 'node:fs'
 import { randomUUID } from 'node:crypto'
 import type { AgentContext, Tool, ToolResult } from '../../core/agent-context/index.js'
 import { directWindowsScript, invocationTokens } from './script-invocation.js'
 import { extensionPolicy } from '../../security/tool-policy.js'
+import { getSecurityMode } from '../../security/policy-engine.js'
+import {
+  buildSandboxedExtensionEnv,
+  defaultSensitiveDenyReadPaths,
+  isForbiddenSandboxEnvKey,
+  resolveExtensionFsMode,
+  resolveExtensionNetworkPolicy,
+  resolveWorkspaceSandboxCache,
+} from '../../core/sandbox/extension-policy.js'
+import { resolveActiveSandboxAdapter } from '../../core/sandbox/registry.js'
+import type { ExtensionSandboxConfig, SandboxedProcessHandle } from '../../core/sandbox/types.js'
 import { globalSkillsRoot } from '../../skills/import-pipeline.js'
 import { projectSkillRoots } from '../../skills/project-skills.js'
 import { projectDataPath } from '../../core/project-storage.js'
@@ -75,12 +86,24 @@ export const runSkillScriptTool: Tool & { source: string } = {
 }
 
 export async function runSkillScript(rawArgs: unknown, ctx: AgentContext, boundArgv?: string[]): Promise<ToolResult> {
-  const blocked = extensionPolicy(ctx)
-  if (blocked) return blocked
-  const { command, timeoutMs } = rawArgs as {
+  const { command, timeoutMs, sandbox: sandboxConfig, networkApproved } = rawArgs as {
     command: string
     timeoutMs?: number
+    sandbox?: ExtensionSandboxConfig
+    networkApproved?: boolean
   }
+  const securityMode = getSecurityMode(ctx.tenantId, ctx.sessionId)
+  const resolvedSandbox = (securityMode === 'safe' || sandboxConfig)
+    ? await resolveActiveSandboxAdapter()
+    : undefined
+  const canContainInOsSandbox = Boolean(resolvedSandbox?.adapter)
+  const blocked = extensionPolicy(ctx, {
+    kind: 'skill',
+    containedInOsSandbox: canContainInOsSandbox,
+    config: sandboxConfig,
+    networkApproved,
+  })
+  if (blocked) return blocked
   try { validateOperationTimeout(timeoutMs) } catch (error) {
     return { success: false, status: 'failed', output: String(error instanceof Error ? error.message : error) }
   }
@@ -115,29 +138,99 @@ export async function runSkillScript(rawArgs: unknown, ctx: AgentContext, boundA
     ? ['-c', 'exec "$@"', 'aether-skill', ...boundArgv]
     : ['-c', command.replace(/\$SKILLS_ROOT/g, () => normalizedRoot)] }
 
-  return new Promise((resolve) => {
+  const workspaceRoot = ctx.projectRoot ?? ctx.cwd
+  const shouldUseOsSandbox = (securityMode === 'safe' || Boolean(sandboxConfig && sandboxConfig.fsMode !== 'none'))
+    && Boolean(resolvedSandbox?.adapter)
+  const fsMode = resolveExtensionFsMode('skill', securityMode, sandboxConfig)
+  const networkDecision = resolveExtensionNetworkPolicy({
+    kind: 'skill',
+    securityMode,
+    config: sandboxConfig,
+    networkApproved,
+  })
+  const cacheLayout = (shouldUseOsSandbox && sandboxConfig?.reuseWorkspaceCache !== false)
+    ? resolveWorkspaceSandboxCache({
+        kind: 'skill',
+        workspaceRoot,
+        readOnly: fsMode === 'read-only',
+      })
+    : undefined
+
+  const skillEnvOverrides: Record<string, string> = {
+    SKILLS_ROOT: normalizedRoot,
+    BASH_PATH: bashPath,
+    ...(sandboxConfig?.envOverrides ?? {}),
+  }
+
+  let childEnv: NodeJS.ProcessEnv
+  if (securityMode === 'safe' || sandboxConfig) {
+    const built = buildSandboxedExtensionEnv({
+      kind: 'skill',
+      mode: securityMode,
+      scratchDir: cacheLayout?.tmpDir,
+      cacheLayout,
+      envAllowlist: sandboxConfig?.envAllowlist,
+      envOverrides: skillEnvOverrides,
+    })
+    childEnv = built.env
+  } else {
+    // Standard / full-access: preserve user toolchain PATH & env for backward compatibility,
+    // while still stripping internal engine secrets & tokens so they never leak to skill scripts.
+    childEnv = {}
+    for (const [key, value] of Object.entries(process.env)) {
+      if (value === undefined || isForbiddenSandboxEnvKey(key)) continue
+      childEnv[key] = value
+    }
+    Object.assign(childEnv, skillEnvOverrides, isWindows
+      ? {
+          PYTHONUTF8: '1',
+          PYTHONIOENCODING: 'utf-8',
+          LANG: process.env.LANG ?? 'C.UTF-8',
+          LC_ALL: process.env.LC_ALL ?? 'C.UTF-8',
+        }
+      : {})
+  }
+
+  let sandboxHandle: SandboxedProcessHandle | undefined
+  let child: ChildProcess
+  if (shouldUseOsSandbox && resolvedSandbox?.adapter) {
+    sandboxHandle = await resolvedSandbox.adapter.spawn({
+      command: launch.command,
+      args: launch.args,
+      originalCommand: command,
+      cwd: skillsRoot,
+      env: childEnv,
+      stdio: ['ignore', 'pipe', 'pipe'],
+      spec: {
+        fsMode,
+        networkMode: networkDecision.effectiveNetworkMode,
+        writableRoots: fsMode === 'workspace-write'
+          ? [workspaceRoot, ...(ctx.workspacePaths ?? [])].filter((p): p is string => Boolean(p))
+          : [],
+        readableRoots: [skillsRoot, workspaceRoot, ...(ctx.workspacePaths ?? [])].filter((p): p is string => Boolean(p)),
+        denyReadPaths: defaultSensitiveDenyReadPaths(),
+        cacheDir: cacheLayout?.rootDir,
+        scratchDir: cacheLayout?.tmpDir,
+        proxyEndpoint: networkDecision.proxyEndpoint,
+        allowFallback: false,
+      },
+    })
+    child = sandboxHandle.child
+  } else {
     // A dedicated process group lets cancellation terminate only this
     // invocation, including scripts that launch their own child processes.
-    const child = spawn(launch.command, launch.args, {
-        cwd: skillsRoot,
-        detached: !isWindows,
-        windowsHide: true,
-        stdio: ['ignore', 'pipe', 'pipe'],
-        env: {
-          ...process.env,
-          SKILLS_ROOT: normalizedRoot,
-          BASH_PATH: bashPath,
-          // Windows 编码：参考 CodexAppServerManager，让 bash 拉起的 python 子进程按 UTF-8 编解码
-          ...(isWindows
-            ? {
-                PYTHONUTF8: '1',
-                PYTHONIOENCODING: 'utf-8',
-                LANG: process.env.LANG ?? 'C.UTF-8',
-                LC_ALL: process.env.LC_ALL ?? 'C.UTF-8',
-              }
-            : {}),
-        },
-      })
+    child = spawn(launch.command, launch.args, {
+      cwd: skillsRoot,
+      detached: !isWindows,
+      windowsHide: true,
+      stdio: ['ignore', 'pipe', 'pipe'],
+      env: childEnv,
+    })
+  }
+
+  return new Promise((resolve) => {
+    const stdoutStream = child.stdout!
+    const stderrStream = child.stderr!
     // Drain both streams continuously. A verbose script must not die from
     // exec's maxBuffer; keep a bounded preview and disclose any truncation.
     const outputLimit = 10 * 1024 * 1024
@@ -151,22 +244,22 @@ export async function runSkillScript(rawArgs: unknown, ctx: AgentContext, boundA
       outputArchivePath = projectDataPath(ctx.projectRoot ?? process.cwd(), 'skill-runs', `${randomUUID()}.log`)
       fs.mkdirSync(path.dirname(outputArchivePath), { recursive: true })
       archive = fs.createWriteStream(outputArchivePath, { flags: 'wx' })
-      archive.on('drain', () => { child.stdout.resume(); child.stderr.resume() })
+      archive.on('drain', () => { stdoutStream.resume(); stderrStream.resume() })
       archive.on('error', error => {
         outputArchiveError = error.message
-        child.stdout.resume(); child.stderr.resume()
+        stdoutStream.resume(); stderrStream.resume()
       })
     } catch (error) { outputArchiveError = error instanceof Error ? error.message : String(error) }
     const capture = (text: string) => {
-      if (archive && !archive.destroyed && !archive.write(text)) { child.stdout.pause(); child.stderr.pause() }
+      if (archive && !archive.destroyed && !archive.write(text)) { stdoutStream.pause(); stderrStream.pause() }
       chunks.push(text); outputBytes += Buffer.byteLength(text)
       while (outputBytes > outputLimit && chunks.length) {
         outputBytes -= Buffer.byteLength(chunks.shift()!)
         outputTruncated = true
       }
     }
-    child.stdout.setEncoding('utf8'); child.stderr.setEncoding('utf8')
-    child.stdout.on('data', capture); child.stderr.on('data', capture)
+    stdoutStream.setEncoding('utf8'); stderrStream.setEncoding('utf8')
+    stdoutStream.on('data', capture); stderrStream.on('data', capture)
     let settled = false
     let reason: 'cancelled' | 'timeout' | undefined
     let cleanupError: string | undefined
@@ -179,6 +272,7 @@ export async function runSkillScript(rawArgs: unknown, ctx: AgentContext, boundA
       if (timer) clearTimeout(timer)
       ctx.signal?.removeEventListener('abort', abort)
       await stopping
+      sandboxHandle?.dispose()
       if (archive && !archive.destroyed) await new Promise<void>(done => {
         archive!.once('error', () => done())
         archive!.end(() => done())
@@ -203,7 +297,7 @@ export async function runSkillScript(rawArgs: unknown, ctx: AgentContext, boundA
     const stop = (value: 'cancelled' | 'timeout') => {
       if (settled || stopping) return
       reason = value
-      stopping = stopCommandProcessTree(child, startTime).catch(error => {
+      stopping = (sandboxHandle ? sandboxHandle.terminate() : stopCommandProcessTree(child, startTime)).catch(error => {
         cleanupError = error instanceof Error ? error.message : String(error)
         // Preserve an honest interrupted outcome when tree cleanup could not
         // be established; never report a successful cancellation here.

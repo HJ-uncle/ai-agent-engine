@@ -146,7 +146,16 @@ export function createCommandLaunchPlan(command: string, args: string[], cwd: st
 }
 
 export interface SandboxRunnerArgsOptions {
-  mode: 'read-only' | 'restricted'
+  protocolVersion?: 1 | 2
+  backend?: 'auto' | 'low-il' | 'appcontainer'
+  mode: 'read-only' | 'restricted' | 'workspace-write'
+  fsMode?: 'read-only' | 'workspace-write'
+  networkMode?: 'none' | 'proxy-only' | 'full'
+  profileName?: string
+  cleanupAcls?: boolean
+  allowRoPaths?: string[]
+  allowRwPaths?: string[]
+  allowPipePaths?: string[]
   cwd: string
   interactive: boolean
   controlChannel?: string
@@ -157,15 +166,47 @@ export interface SandboxRunnerArgsOptions {
 
 /**
  * Construct CLI argv for `aether-sandbox-runner.exe` from a resolved launch plan.
+ * Supports Protocol v1 (Low IL Restricted Token) and Protocol v2 (Windows AppContainer).
  * Preserves `windowsVerbatimArguments` via `--verbatim-args` without double-escaping.
  */
 export function buildSandboxRunnerArgs(plan: CommandLaunchPlan, options: SandboxRunnerArgsOptions): string[] {
+  const protocolVersion = options.protocolVersion ?? 1
   const runnerArgs: string[] = [
-    '--protocol-version', '1',
+    '--protocol-version', String(protocolVersion),
     '--mode', options.mode,
     '--cwd', options.cwd,
     '--stdin-mode', options.interactive ? 'pipe' : 'null',
   ]
+  if (options.backend) {
+    runnerArgs.push('--backend', options.backend)
+  }
+  if (options.fsMode) {
+    runnerArgs.push('--fs-mode', options.fsMode)
+  }
+  if (options.networkMode) {
+    runnerArgs.push('--network-mode', options.networkMode)
+  }
+  if (options.profileName) {
+    runnerArgs.push('--profile-name', options.profileName)
+  }
+  if (options.cleanupAcls) {
+    runnerArgs.push('--cleanup-acls')
+  }
+  if (options.allowRoPaths) {
+    for (const dir of options.allowRoPaths) {
+      if (dir) runnerArgs.push('--allow-ro', dir)
+    }
+  }
+  if (options.allowRwPaths) {
+    for (const dir of options.allowRwPaths) {
+      if (dir) runnerArgs.push('--allow-rw', dir)
+    }
+  }
+  if (options.allowPipePaths) {
+    for (const pipePath of options.allowPipePaths) {
+      if (pipePath) runnerArgs.push('--allow-pipe', pipePath)
+    }
+  }
   if (options.controlChannel) {
     runnerArgs.push('--control-channel', options.controlChannel)
   }

@@ -12,6 +12,7 @@
  * 执行：node scripts/copy-bin.js [--mode=auto|bundle|tsc]
  */
 
+const crypto = require('crypto')
 const fs = require('fs')
 const path = require('path')
 const { spawnSync } = require('child_process')
@@ -451,32 +452,38 @@ async function main() {
     fs.copyFileSync(shellAssetSrc, shellAssetDst)
   }
 
-  const commandSupervisorDstDir = path.join(binDistDir, 'core', 'command-jobs', 'assets')
-  for (const assetName of [
-    'command-supervisor.exe',
-    'command-supervisor.sha256',
-    'command-supervisor.cs',
-    'aether-sandbox-runner.exe',
-    'aether-sandbox-runner.sha256',
-    'aether-sandbox-runner.cs',
-  ]) {
-    const srcPath = path.join(agentEngineRoot, 'src', 'core', 'command-jobs', 'assets', assetName)
-    if (fs.existsSync(srcPath)) {
-      fs.mkdirSync(commandSupervisorDstDir, { recursive: true })
-      fs.copyFileSync(srcPath, path.join(commandSupervisorDstDir, assetName))
+  // Preserve already-built (including signed) native helpers copied from dist-bundle/ or dist/.
+  // Only fall back to src/ when an asset is missing, and verify every packaged helper against its .sha256 and bundle-manifest.
+  const nativeHelperSpecs = [
+    { relDir: 'core/command-jobs/assets', exeName: 'command-supervisor.exe', shaName: 'command-supervisor.sha256', srcName: 'command-supervisor.cs' },
+    { relDir: 'core/command-jobs/assets', exeName: 'aether-sandbox-runner.exe', shaName: 'aether-sandbox-runner.sha256', srcName: 'aether-sandbox-runner.cs' },
+    { relDir: 'tools/desktop/assets', exeName: 'aether-desktop-cua.exe', shaName: 'aether-desktop-cua.sha256', srcName: 'aether-desktop-cua.cs' },
+  ]
+  for (const spec of nativeHelperSpecs) {
+    const dstDir = path.join(binDistDir, ...spec.relDir.split('/'))
+    fs.mkdirSync(dstDir, { recursive: true })
+    for (const assetName of [spec.exeName, spec.shaName, spec.srcName]) {
+      const dstPath = path.join(dstDir, assetName)
+      if (!fs.existsSync(dstPath)) {
+        const srcPath = path.join(agentEngineRoot, 'src', ...spec.relDir.split('/'), assetName)
+        if (fs.existsSync(srcPath)) {
+          fs.copyFileSync(srcPath, dstPath)
+        }
+      }
     }
-  }
-
-  const desktopCuaDstDir = path.join(binDistDir, 'tools', 'desktop', 'assets')
-  for (const assetName of [
-    'aether-desktop-cua.exe',
-    'aether-desktop-cua.sha256',
-    'aether-desktop-cua.cs',
-  ]) {
-    const srcPath = path.join(agentEngineRoot, 'src', 'tools', 'desktop', 'assets', assetName)
-    if (fs.existsSync(srcPath)) {
-      fs.mkdirSync(desktopCuaDstDir, { recursive: true })
-      fs.copyFileSync(srcPath, path.join(desktopCuaDstDir, assetName))
+    const exePath = path.join(dstDir, spec.exeName)
+    const shaPath = path.join(dstDir, spec.shaName)
+    if (!fs.existsSync(exePath) || !fs.existsSync(shaPath)) {
+      throw new Error(`[copy-bin] 缺少原生辅助程序或校验文件：${spec.relDir}/${spec.exeName}`)
+    }
+    const actualSha = crypto.createHash('sha256').update(fs.readFileSync(exePath)).digest('hex')
+    const fileSha = fs.readFileSync(shaPath, 'utf8').trim().split(/\s+/, 1)[0]?.toLowerCase() ?? ''
+    if (actualSha !== fileSha) {
+      throw new Error(`[copy-bin] 原生辅助程序 SHA-256 校验失败：${spec.relDir}/${spec.exeName} (expected ${fileSha}, got ${actualSha})`)
+    }
+    const manifestEntry = bundleManifest?.nativeAssets?.files?.[`${spec.relDir}/${spec.exeName}`]
+    if (manifestEntry?.sha256 && manifestEntry.sha256 !== `sha256:${actualSha}`) {
+      throw new Error(`[copy-bin] 原生辅助程序与 bundle-manifest.json 摘要不一致：${spec.relDir}/${spec.exeName}`)
     }
   }
 

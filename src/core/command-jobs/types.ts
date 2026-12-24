@@ -1,9 +1,30 @@
+import type {
+  OsSandboxMechanism,
+  SandboxFsMode,
+  SandboxNetworkMode,
+  SandboxProxyEndpoint,
+} from '../sandbox/types.js'
+
 export type CommandJobStatus = 'running' | 'cancelling' | 'succeeded' | 'failed' | 'cancelled' | 'timed_out' | 'interrupted'
 
-export type CommandSandboxMode = 'none' | 'read-only' | 'restricted'
+export type CommandSandboxMode = 'none' | 'read-only' | 'restricted' | 'workspace-write'
 
 export interface CommandSandboxConfig {
   mode: CommandSandboxMode
+  /** Structured filesystem isolation mode (takes precedence over legacy `mode` when specified). */
+  fsMode?: SandboxFsMode
+  /** Structured network isolation mode (`none` = offline, `proxy-only` = host proxy, `full` = unrestricted). */
+  networkMode?: SandboxNetworkMode
+  /** Additional normalized absolute roots allowed for writes under `workspace-write`. */
+  writableRoots?: string[]
+  /** Additional normalized absolute roots readable inside the OS sandbox. */
+  readableRoots?: string[]
+  /** Sensitive host paths explicitly denied for read/write inside the OS sandbox. */
+  denyReadPaths?: string[]
+  /** Optional persistent workspace-scoped cache directory. */
+  cacheDir?: string
+  /** Allowed local proxy endpoint when networkMode is `proxy-only`. */
+  proxyEndpoint?: SandboxProxyEndpoint
   /** When false or omitted, sandbox unavailability fails closed instead of falling back to unsandboxed execution. */
   allowFallback?: boolean
   /** Optional max active processes allowed inside the Job Object (default 64). */
@@ -18,7 +39,10 @@ export interface CommandSandboxStatus {
   requestedMode: CommandSandboxMode
   effectiveMode: CommandSandboxMode
   enforced: boolean
-  mechanism: 'none' | 'windows-restricted-token-low-il-job'
+  mechanism: OsSandboxMechanism
+  fsMode?: SandboxFsMode
+  networkMode?: SandboxNetworkMode
+  networkIsolated?: boolean
   integrityLevel?: 'low'
   integritySid?: string
   fallbackReason?: string

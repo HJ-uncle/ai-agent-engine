@@ -562,6 +562,15 @@ async function execute(options: CliOptions): Promise<number> {
     const { runModelExport } = await import('./cli/model-export.js')
     return runModelExport(options)
   }
+  if (
+    options.command === 'session-export'
+    || options.command === 'session-inspect'
+    || options.command === 'session-import'
+    || options.command === 'session-rollback'
+  ) {
+    const { runSessionPortabilityCli } = await import('./cli/session-portability.js')
+    return runSessionPortabilityCli(options)
+  }
 
   if (!options.url) options.cwd = await validateLocalWorkspace(options.cwd)
   else if (!isRemoteAbsolutePath(options.cwd)) throw new Error('连接远程引擎时 --cwd 必须是引擎所在机器上的绝对路径')

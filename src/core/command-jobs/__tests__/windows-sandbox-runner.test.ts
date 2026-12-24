@@ -45,19 +45,30 @@ describeWin32('Windows OS sandbox runner (aether-sandbox-runner.exe)', () => {
     fs.rmSync(tmpDir, { recursive: true, force: true })
   })
 
-  it('passes --self-test with kernel-verified Low Integrity SID S-1-16-4096 and Job UI limits', async () => {
+  it('passes --self-test with Protocol v2 AppContainer SID (S-1-15-2-*) and v1 Low IL backward compatibility', async () => {
     const resolved = resolveWindowsSandboxRunner()
     expect(fs.existsSync(resolved)).toBe(true)
 
-    const result = await runWindowsSandboxSelfTest()
-    expect(result.ok).toBe(true)
-    expect(result.protocolVersion).toBe(1)
-    expect(result.runner).toBe('aether-sandbox-runner')
-    expect(result.integritySid).toBe('S-1-16-4096')
-    expect(result.integrityLevel).toBe('low')
-    expect(result.restrictedToken).toBe(true)
-    expect(result.jobObject).toBe(true)
-    expect(result.uiLimitAll).toBe(true)
+    const resultV2 = await runWindowsSandboxSelfTest()
+    expect(resultV2.ok).toBe(true)
+    expect(resultV2.protocolVersion).toBe(2)
+    expect(resultV2.backend).toBe('appcontainer')
+    expect(resultV2.runner).toBe('aether-sandbox-runner')
+    expect(resultV2.integritySid).toBe('S-1-16-4096')
+    expect(resultV2.integrityLevel).toBe('low')
+    expect(resultV2.restrictedToken).toBe(true)
+    expect(resultV2.jobObject).toBe(true)
+    expect(resultV2.uiLimitAll).toBe(true)
+    expect(resultV2.appContainerSupported).toBe(true)
+    expect(resultV2.appContainerSid).toMatch(/^S-1-15-2-/)
+    expect(resultV2.workspaceWriteFsEnforced).toBe(true)
+    expect(resultV2.networkIsolated).toBe(true)
+
+    const resultV1 = await runWindowsSandboxSelfTest({ protocolVersion: 1 })
+    expect(resultV1.ok).toBe(true)
+    expect(resultV1.protocolVersion).toBe(1)
+    expect(resultV1.backend).toBe('low-il')
+    expect(resultV1.integritySid).toBe('S-1-16-4096')
   })
 
   it('fails closed with SANDBOX_BINARY_MISSING and SANDBOX_INTEGRITY_MISMATCH on missing or tampered runner', async () => {
@@ -133,10 +144,11 @@ describeWin32('Windows OS sandbox runner (aether-sandbox-runner.exe)', () => {
       requestedMode: 'read-only',
       effectiveMode: 'read-only',
       enforced: true,
-      mechanism: 'windows-restricted-token-low-il-job',
+      mechanism: 'windows-appcontainer',
       integrityLevel: 'low',
-      integritySid: 'S-1-16-4096',
+      networkIsolated: true,
     })
+    expect(cmdDone?.sandbox?.integritySid).toMatch(/^S-1-15-2-/)
     const cmdOut = await manager.output(scope, cmdJob.jobId, { cursor: 0 })
     const cmdText = cmdOut?.entries.map(e => e.text).join('') ?? ''
     expect(cmdText.trim()).toBe('ok')
@@ -158,7 +170,7 @@ describeWin32('Windows OS sandbox runner (aether-sandbox-runner.exe)', () => {
     const nodeOut = await manager.output(scope, nodeJob.jobId, { cursor: 0 })
     const nodeText = nodeOut?.entries.map(e => e.text).join('') ?? ''
     expect(nodeText.trim()).toBe(process.version)
-  })
+  }, 20000)
 
   it('genuinely blocks writes to Medium IL directory via OS MIC NO_WRITE_UP (control succeeds, read-only fails)', async () => {
     const scope = { tenantId: 't1', sessionId: 's-mic' }
@@ -201,7 +213,7 @@ describeWin32('Windows OS sandbox runner (aether-sandbox-runner.exe)', () => {
     const blockedOut = await manager.output(scope, blockedJob.jobId, { cursor: 0 })
     const errText = blockedOut?.entries.map(e => e.text).join('') ?? ''
     expect(errText).toMatch(/EACCES|EPERM/i)
-  })
+  }, 20000)
 
   it('supports isolated --sandbox-temp-dir for scratch TEMP without altering workspace ACL and cleans it up on exit', async () => {
     const scope = { tenantId: 't1', sessionId: 's-temp' }
@@ -237,7 +249,72 @@ describeWin32('Windows OS sandbox runner (aether-sandbox-runner.exe)', () => {
     expect(fs.existsSync(blockedWorkspaceFile)).toBe(false)
     // Runner cleans up its owned temp directory on exit
     expect(fs.existsSync(scratchBase)).toBe(false)
-  })
+  }, 20000)
+
+  it('enforces selective workspace-write, .git/hooks read-only protection, and kernel network=none isolation via AppContainer v2', async () => {
+    const scope = { tenantId: 't1', sessionId: 's-ac-rw' }
+    const wsDir = path.join(tmpDir, 'ws')
+    const outsideDir = path.join(tmpDir, 'outside')
+    const hooksDir = path.join(wsDir, '.git', 'hooks')
+    fs.mkdirSync(hooksDir, { recursive: true })
+    fs.mkdirSync(outsideDir, { recursive: true })
+    const hookFile = path.join(hooksDir, 'pre-commit')
+    fs.writeFileSync(hookFile, '#!/bin/sh\necho ORIGINAL\n', 'utf8')
+    const insideTarget = path.join(wsDir, 'inside.txt')
+    const outsideTarget = path.join(outsideDir, 'escape.txt')
+
+    const script = [
+      `const fs = require('node:fs'), net = require('node:net');`,
+      `fs.writeFileSync(${JSON.stringify(insideTarget)}, 'IN_WS_OK');`,
+      `let outsideErr = null; try { fs.writeFileSync(${JSON.stringify(outsideTarget)}, 'NO'); } catch (e) { outsideErr = e.code; }`,
+      `let hookErr = null; try { fs.writeFileSync(${JSON.stringify(hookFile)}, 'PWN'); } catch (e) { hookErr = e.code; }`,
+      `const s = net.connect({ host: '223.5.5.5', port: 53 });`,
+      `s.on('connect', () => { console.log(JSON.stringify({ outsideErr, hookErr, netErr: 'CONNECTED' })); s.destroy(); process.exit(0); });`,
+      `s.on('error', (e) => { console.log(JSON.stringify({ outsideErr, hookErr, netErr: e.code })); process.exit(0); });`,
+    ].join(' ')
+
+    const job = await manager.start({
+      ...scope,
+      ownerSessionId: 's-ac-rw',
+      command: process.execPath,
+      args: ['-e', script],
+      cwd: wsDir,
+      background: false,
+      env: process.env,
+      sandbox: {
+        mode: 'workspace-write',
+        fsMode: 'workspace-write',
+        networkMode: 'none',
+        writableRoots: [wsDir],
+        readableRoots: [wsDir],
+        allowFallback: false,
+      },
+    })
+    const done = await manager.wait(scope, job.jobId)
+    expect(done?.status).toBe('succeeded')
+    expect(done?.exitCode).toBe(0)
+    expect(done?.sandbox).toMatchObject({
+      enforced: true,
+      mechanism: 'windows-appcontainer',
+      fsMode: 'workspace-write',
+      networkMode: 'none',
+      networkIsolated: true,
+    })
+    expect(done?.sandbox?.integritySid).toMatch(/^S-1-15-2-/)
+
+    const out = await manager.output(scope, job.jobId, { cursor: 0 })
+    const parsed = JSON.parse((out?.entries.map(e => e.text).join('') ?? '').trim()) as {
+      outsideErr: string | null
+      hookErr: string | null
+      netErr: string | null
+    }
+    expect(fs.readFileSync(insideTarget, 'utf8')).toBe('IN_WS_OK')
+    expect(fs.existsSync(outsideTarget)).toBe(false)
+    expect(parsed.outsideErr).toMatch(/EACCES|EPERM/)
+    expect(parsed.hookErr).toMatch(/EACCES|EPERM/)
+    expect(fs.readFileSync(hookFile, 'utf8')).toContain('ORIGINAL')
+    expect(parsed.netErr).toBe('EACCES')
+  }, 20000)
 
   it('kills entire process tree including grandchildren on cancel() with no orphans', async () => {
     const scope = { tenantId: 't1', sessionId: 's-tree' }

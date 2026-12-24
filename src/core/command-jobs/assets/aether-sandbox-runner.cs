@@ -5,25 +5,41 @@ using System.ComponentModel;
 using System.Diagnostics;
 using System.IO;
 using System.IO.Pipes;
+using System.Reflection;
 using System.Runtime.InteropServices;
 using System.Text;
 using System.Threading;
 
+[assembly: AssemblyTitle("Aether Windows OS Sandbox Runner")]
+[assembly: AssemblyDescription("AppContainer and Low-IL process sandbox helper for Aether")]
+[assembly: AssemblyCompany("Aether")]
+[assembly: AssemblyProduct("Aether")]
+[assembly: AssemblyVersion("2.0.0.0")]
+[assembly: AssemblyFileVersion("2.0.0.0")]
+
 internal static class Program
 {
-    private const int PROTOCOL_VERSION = 1;
+    private const int PROTOCOL_VERSION_1 = 1;
+    private const int PROTOCOL_VERSION_2 = 2;
     private const int DEFAULT_MAX_PROCESSES = 64;
     private const int MAX_ALLOWED_PROCESSES = 1024;
 
-    // Infrastructure exit codes (70-74), distinct from normal child exit codes.
+    // Infrastructure exit codes (70-75), distinct from normal child exit codes.
     private const int EXIT_INVALID_ARGS = 70;
     private const int EXIT_TOKEN_ERROR = 71;
     private const int EXIT_JOB_ERROR = 72;
     private const int EXIT_LAUNCH_ERROR = 73;
     private const int EXIT_WAIT_ERROR = 74;
+    private const int EXIT_APPCONTAINER_ERROR = 75;
 
     private const string LOW_INTEGRITY_SID = "S-1-16-4096";
     private const string LOW_INTEGRITY_DIR_SDDL = "S:(ML;OICI;NW;;;LW)";
+    private const string ALL_APP_PACKAGES_SID = "S-1-15-2-1";
+
+    // Well-known AppContainer network capability SIDs
+    private const string CAP_INTERNET_CLIENT = "S-1-15-3-1";
+    private const string CAP_INTERNET_CLIENT_SERVER = "S-1-15-3-2";
+    private const string CAP_PRIVATE_NETWORK_CLIENT_SERVER = "S-1-15-3-3";
 
     private const uint TOKEN_ASSIGN_PRIMARY = 0x0001;
     private const uint TOKEN_DUPLICATE = 0x0002;
@@ -37,6 +53,7 @@ internal static class Program
     private const int TokenOwner = 4;
     private const int TokenDefaultDacl = 6;
     private const int TokenIntegrityLevel = 25;
+    private const uint SE_GROUP_ENABLED = 0x00000004;
     private const uint SE_GROUP_INTEGRITY = 0x00000020;
 
     private const int JobObjectBasicUIRestrictions = 4;
@@ -73,15 +90,51 @@ internal static class Program
 
     private const uint SDDL_REVISION_1 = 1;
     private const uint SE_FILE_OBJECT = 1;
+    private const uint DACL_SECURITY_INFORMATION = 0x00000004;
     private const uint LABEL_SECURITY_INFORMATION = 0x00000010;
+    private const uint UNPROTECTED_DACL_SECURITY_INFORMATION = 0x20000000;
+    private const uint PROTECTED_DACL_SECURITY_INFORMATION = 0x80000000;
+
+    // Access masks for AppContainer filesystem ACL grants
+    private const uint FILE_READ_ATTRIBUTES = 0x00000080;
+    private const uint FILE_TRAVERSE = 0x00000020;
+    private const uint FILE_ANCESTOR_STAT_MASK = FILE_READ_ATTRIBUTES | FILE_TRAVERSE; // non-inherited stat-only for git safe_create_leading_directories
+    private const uint FILE_GENERIC_READ = 0x00120089;
+    private const uint FILE_GENERIC_EXECUTE = 0x001200A0;
+    private const uint FILE_ALL_ACCESS = 0x001F01FF;
+    private const uint FILE_WRITE_DENY_MASK = 0x00010156; // FILE_WRITE_DATA|APPEND_DATA|WRITE_EA|DELETE_CHILD|WRITE_ATTRIBUTES|DELETE
+    private const uint PIPE_RW_ACCESS = 0x0012019F;       // Read + Write + Synchronize for named pipe
+
+    // EXPLICIT_ACCESS / TRUSTEE constants
+    private const int GRANT_ACCESS = 1;
+    private const int DENY_ACCESS = 3;
+    private const int REVOKE_ACCESS = 4;
+    private const uint OBJECT_INHERIT_ACE = 0x1;
+    private const uint CONTAINER_INHERIT_ACE = 0x2;
+    private const uint SUB_CONTAINERS_AND_OBJECTS_INHERIT = OBJECT_INHERIT_ACE | CONTAINER_INHERIT_ACE;
+    private const uint NO_INHERITANCE = 0x0;
+    private const int NO_MULTIPLE_TRUSTEE = 0;
+    private const int TRUSTEE_IS_SID = 0;
+    private const int TRUSTEE_IS_UNKNOWN = 0;
+
+    private const byte ACCESS_ALLOWED_ACE_TYPE = 0;
+    private const byte ACCESS_DENIED_ACE_TYPE = 1;
+
+    private const int HRESULT_ERROR_ALREADY_EXISTS = unchecked((int)0x800700B7);
 
     private static readonly IntPtr INVALID_HANDLE_VALUE = new IntPtr(-1);
     private static readonly IntPtr PROC_THREAD_ATTRIBUTE_HANDLE_LIST = new IntPtr(0x00020002);
+    private static readonly IntPtr PROC_THREAD_ATTRIBUTE_SECURITY_CAPABILITIES = new IntPtr(0x00020009);
 
     private sealed class RunnerOptions
     {
-        public int ProtocolVersion = PROTOCOL_VERSION;
-        public string Mode = "read-only";
+        public int ProtocolVersion = PROTOCOL_VERSION_1;
+        public string Backend = "auto"; // auto | low-il | appcontainer
+        public string Mode = "read-only"; // read-only | restricted | workspace-write
+        public string FsMode; // optional v2 override: read-only | workspace-write
+        public string NetworkMode; // optional v2 override: none | proxy-only | full
+        public string ProfileName; // optional reusable AppContainer profile name
+        public bool CleanupAcls = false;
         public string Cwd;
         public string StdinMode = "null";
         public string ControlChannel;
@@ -92,6 +145,41 @@ internal static class Program
         public bool VerbatimArgs = false;
         public string Cmd;
         public readonly List<string> Args = new List<string>();
+        public readonly List<string> AllowRoPaths = new List<string>();
+        public readonly List<string> AllowRwPaths = new List<string>();
+        public readonly List<string> AllowPipePaths = new List<string>();
+
+        public string EffectiveFsMode()
+        {
+            if (!string.IsNullOrEmpty(FsMode)) return FsMode;
+            if (Mode == "workspace-write") return "workspace-write";
+            return "read-only";
+        }
+
+        public string EffectiveNetworkMode()
+        {
+            if (!string.IsNullOrEmpty(NetworkMode)) return NetworkMode;
+            return ProtocolVersion >= PROTOCOL_VERSION_2 ? "none" : "full";
+        }
+
+        public bool UseAppContainer()
+        {
+            if (Backend == "low-il") return false;
+            if (Backend == "appcontainer") return true;
+            // auto: v2 defaults to AppContainer; v1 defaults to Low IL for backwards compatibility.
+            return ProtocolVersion >= PROTOCOL_VERSION_2
+                || Mode == "workspace-write"
+                || EffectiveFsMode() == "workspace-write"
+                || EffectiveNetworkMode() != "full";
+        }
+    }
+
+    private sealed class GrantedAclRecord
+    {
+        public string Path;
+        public bool IsPipe;
+        public bool RestoreUnprotectedDacl;
+        public bool NonInheritedOnly;
     }
 
     private sealed class ControlPipeSession : IDisposable
@@ -191,7 +279,11 @@ internal static class Program
             return EXIT_INVALID_ARGS;
         }
 
-        return RunSandboxedCommand(options);
+        if (options.UseAppContainer())
+        {
+            return RunAppContainerCommand(options);
+        }
+        return RunLowIlCommand(options);
     }
 
     private static bool TryParseArgs(string[] args, out RunnerOptions options, out string error)
@@ -212,6 +304,11 @@ internal static class Program
                 options.VerbatimArgs = true;
                 continue;
             }
+            if (flag == "--cleanup-acls")
+            {
+                options.CleanupAcls = true;
+                continue;
+            }
 
             if (i + 1 >= args.Length)
             {
@@ -224,20 +321,61 @@ internal static class Program
             {
                 case "--protocol-version":
                     int version;
-                    if (!int.TryParse(value, out version) || version != PROTOCOL_VERSION)
+                    if (!int.TryParse(value, out version) || (version != PROTOCOL_VERSION_1 && version != PROTOCOL_VERSION_2))
                     {
                         error = "unsupported protocol version: " + value;
                         return false;
                     }
                     options.ProtocolVersion = version;
                     break;
+                case "--backend":
+                    if (value != "auto" && value != "low-il" && value != "appcontainer")
+                    {
+                        error = "unsupported backend: " + value;
+                        return false;
+                    }
+                    options.Backend = value;
+                    break;
                 case "--mode":
-                    if (value != "read-only" && value != "restricted")
+                    if (value != "read-only" && value != "restricted" && value != "workspace-write")
                     {
                         error = "unsupported mode: " + value;
                         return false;
                     }
                     options.Mode = value;
+                    break;
+                case "--fs-mode":
+                    if (value != "read-only" && value != "workspace-write")
+                    {
+                        error = "unsupported fs-mode: " + value;
+                        return false;
+                    }
+                    options.FsMode = value;
+                    break;
+                case "--network-mode":
+                    if (value != "none" && value != "proxy-only" && value != "full")
+                    {
+                        error = "unsupported network-mode: " + value;
+                        return false;
+                    }
+                    options.NetworkMode = value;
+                    break;
+                case "--profile-name":
+                    if (string.IsNullOrEmpty(value) || value.Length > 64)
+                    {
+                        error = "invalid --profile-name (expected 1..64 chars): " + value;
+                        return false;
+                    }
+                    options.ProfileName = value;
+                    break;
+                case "--allow-ro":
+                    if (!string.IsNullOrEmpty(value)) options.AllowRoPaths.Add(value);
+                    break;
+                case "--allow-rw":
+                    if (!string.IsNullOrEmpty(value)) options.AllowRwPaths.Add(value);
+                    break;
+                case "--allow-pipe":
+                    if (!string.IsNullOrEmpty(value)) options.AllowPipePaths.Add(value);
                     break;
                 case "--cwd":
                     options.Cwd = value;
@@ -293,6 +431,8 @@ internal static class Program
     {
         IntPtr restrictedToken = IntPtr.Zero;
         IntPtr jobHandle = IntPtr.Zero;
+        IntPtr appContainerSid = IntPtr.Zero;
+        string selfTestProfile = null;
         try
         {
             string actualIntegritySid;
@@ -318,29 +458,444 @@ internal static class Program
                 return EXIT_JOB_ERROR;
             }
 
-            string json = "{"
-                + "\"ok\":true,"
-                + "\"protocolVersion\":" + PROTOCOL_VERSION + ","
-                + "\"runner\":\"aether-sandbox-runner\","
-                + "\"integritySid\":\"" + EscapeJson(actualIntegritySid) + "\","
-                + "\"integrityLevel\":\"low\","
-                + "\"restrictedToken\":true,"
-                + "\"jobObject\":true,"
-                + "\"uiLimitAll\":true,"
-                + "\"defaultMaxProcesses\":" + options.MaxProcesses
-                + "}";
-            Console.Out.WriteLine(json);
+            bool appContainerOk = false;
+            string appContainerSidStr = null;
+            string appContainerErrMsg = null;
+            selfTestProfile = "Aether.Sandbox.SelfTest." + Process.GetCurrentProcess().Id;
+            int acErr;
+            if (TryCreateOrOpenAppContainerProfile(selfTestProfile, out appContainerSid, out appContainerSidStr, out acErr, out appContainerErrMsg))
+            {
+                appContainerOk = !string.IsNullOrEmpty(appContainerSidStr) && appContainerSidStr.StartsWith("S-1-15-2-", StringComparison.OrdinalIgnoreCase);
+            }
+            if (options.ProtocolVersion >= PROTOCOL_VERSION_2 && options.Backend != "low-il" && !appContainerOk)
+            {
+                Console.Error.WriteLine("[aether-sandbox-runner] self-test AppContainer failed (" + acErr + "): " + (appContainerErrMsg ?? "invalid SID"));
+                return EXIT_APPCONTAINER_ERROR;
+            }
+
+            string backend = (options.ProtocolVersion >= PROTOCOL_VERSION_2 && options.Backend != "low-il" && appContainerOk)
+                ? "appcontainer"
+                : "low-il";
+
+            var sb = new StringBuilder();
+            sb.Append("{");
+            sb.Append("\"ok\":true,");
+            sb.Append("\"protocolVersion\":").Append(options.ProtocolVersion).Append(",");
+            sb.Append("\"runner\":\"aether-sandbox-runner\",");
+            sb.Append("\"backend\":\"").Append(EscapeJson(backend)).Append("\",");
+            sb.Append("\"integritySid\":\"").Append(EscapeJson(actualIntegritySid)).Append("\",");
+            sb.Append("\"integrityLevel\":\"low\",");
+            sb.Append("\"restrictedToken\":true,");
+            sb.Append("\"jobObject\":true,");
+            sb.Append("\"uiLimitAll\":true,");
+            sb.Append("\"appContainerSupported\":").Append(appContainerOk ? "true" : "false").Append(",");
+            if (!string.IsNullOrEmpty(appContainerSidStr))
+            {
+                sb.Append("\"appContainerSid\":\"").Append(EscapeJson(appContainerSidStr)).Append("\",");
+            }
+            sb.Append("\"readOnlyFsEnforced\":true,");
+            sb.Append("\"workspaceWriteFsEnforced\":").Append(appContainerOk ? "true" : "false").Append(",");
+            sb.Append("\"networkIsolated\":").Append(appContainerOk ? "true" : "false").Append(",");
+            sb.Append("\"defaultMaxProcesses\":").Append(options.MaxProcesses);
+            sb.Append("}");
+
+            Console.Out.WriteLine(sb.ToString());
             Console.Out.Flush();
             return 0;
         }
         finally
         {
+            if (appContainerSid != IntPtr.Zero)
+            {
+                FreeSid(appContainerSid);
+                appContainerSid = IntPtr.Zero;
+            }
+            if (!string.IsNullOrEmpty(selfTestProfile))
+            {
+                try { DeleteAppContainerProfile(selfTestProfile); } catch { }
+            }
             SafeCloseHandle(ref jobHandle);
             SafeCloseHandle(ref restrictedToken);
         }
     }
 
-    private static int RunSandboxedCommand(RunnerOptions options)
+    private static int RunAppContainerCommand(RunnerOptions options)
+    {
+        IntPtr appContainerSid = IntPtr.Zero;
+        IntPtr jobHandle = IntPtr.Zero;
+        IntPtr hStdIn = IntPtr.Zero;
+        IntPtr hStdOut = IntPtr.Zero;
+        IntPtr hStdErr = IntPtr.Zero;
+        IntPtr hProcess = IntPtr.Zero;
+        IntPtr hThread = IntPtr.Zero;
+        IntPtr envBlock = IntPtr.Zero;
+        string ownedTempDir = null;
+        ControlPipeSession control = null;
+        ManualResetEvent stopSignal = new ManualResetEvent(false);
+
+        bool ephemeralProfile = string.IsNullOrEmpty(options.ProfileName);
+        string profileName = ephemeralProfile
+            ? "Aether.Sandbox.Run." + Guid.NewGuid().ToString("N").Substring(0, 16)
+            : options.ProfileName;
+        bool shouldCleanupAcls = ephemeralProfile || options.CleanupAcls;
+        var grantedAcls = new List<GrantedAclRecord>();
+
+        try
+        {
+            if (!string.IsNullOrEmpty(options.ControlChannel))
+            {
+                try
+                {
+                    control = ControlPipeSession.TryConnect(options.ControlChannel);
+                }
+                catch (Exception ex)
+                {
+                    Console.Error.WriteLine("[aether-sandbox-runner] failed to connect control channel: " + ex.Message);
+                    return EXIT_WAIT_ERROR;
+                }
+            }
+
+            string appContainerSidStr;
+            int acErr;
+            string acMsg;
+            if (!TryCreateOrOpenAppContainerProfile(profileName, out appContainerSid, out appContainerSidStr, out acErr, out acMsg))
+            {
+                ReportSpawnError(control, options.ProtocolVersion, acErr, "AppContainer profile setup failed: " + acMsg);
+                Console.Error.WriteLine("[aether-sandbox-runner] AppContainer error (" + acErr + "): " + acMsg);
+                return EXIT_APPCONTAINER_ERROR;
+            }
+
+            int jobErr;
+            string jobMsg;
+            if (!TryCreateHardenedJobObject(options.MaxProcesses, options.MaxMemoryMb, out jobHandle, out jobErr, out jobMsg))
+            {
+                ReportSpawnError(control, options.ProtocolVersion, jobErr, "job object setup failed: " + jobMsg);
+                Console.Error.WriteLine("[aether-sandbox-runner] job error (" + jobErr + "): " + jobMsg);
+                return EXIT_JOB_ERROR;
+            }
+
+            // AppContainer processes cannot write to the host user's default %TEMP%; always
+            // provision a runner-owned isolated temp directory with AppContainer SID RW access.
+            string requestedTempBase = string.IsNullOrEmpty(options.SandboxTempDir)
+                ? Path.GetTempPath()
+                : options.SandboxTempDir;
+            int tempErr;
+            string tempMsg;
+            if (!TryPrepareAppContainerTempDir(requestedTempBase, appContainerSid, out ownedTempDir, out tempErr, out tempMsg))
+            {
+                ReportSpawnError(control, options.ProtocolVersion, tempErr, "AppContainer temp dir setup failed: " + tempMsg);
+                Console.Error.WriteLine("[aether-sandbox-runner] temp dir error (" + tempErr + "): " + tempMsg);
+                return EXIT_LAUNCH_ERROR;
+            }
+            string fsMode = options.EffectiveFsMode();
+            string networkMode = options.EffectiveNetworkMode();
+            string cwd = string.IsNullOrEmpty(options.Cwd) ? Environment.CurrentDirectory : options.Cwd;
+            string applicationName = ResolveApplicationName(options.Cmd);
+
+            // Build deduplicated RO and RW directory lists.
+            var rwDirs = new List<string>();
+            var roDirs = new List<string>();
+            var seenRw = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            var seenRo = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+
+            if (fsMode == "workspace-write")
+            {
+                for (int i = 0; i < options.AllowRwPaths.Count; i++)
+                {
+                    AddNormalizedExistingDir(options.AllowRwPaths[i], rwDirs, seenRw);
+                }
+                if (rwDirs.Count == 0 && !string.IsNullOrEmpty(cwd))
+                {
+                    AddNormalizedExistingDir(cwd, rwDirs, seenRw);
+                }
+            }
+
+            for (int i = 0; i < options.AllowRoPaths.Count; i++)
+            {
+                string dir = NormalizeExistingDir(options.AllowRoPaths[i]);
+                if (dir != null && !seenRw.Contains(dir) && seenRo.Add(dir))
+                {
+                    roDirs.Add(dir);
+                }
+            }
+
+            // Ensure cwd is at least readable in read-only mode.
+            if (!string.IsNullOrEmpty(cwd))
+            {
+                string normCwd = NormalizeExistingDir(cwd);
+                if (normCwd != null && !seenRw.Contains(normCwd) && seenRo.Add(normCwd))
+                {
+                    roDirs.Add(normCwd);
+                }
+            }
+
+            // Ensure the target executable's parent directory is readable/executable by AppContainer
+            // (critical for bundled toolchains under %LOCALAPPDATA%\Programs\...\toolchains\).
+            if (!string.IsNullOrEmpty(applicationName))
+            {
+                string exeDir = Path.GetDirectoryName(applicationName);
+                string normExeDir = NormalizeExistingDir(exeDir);
+                if (normExeDir != null && !seenRw.Contains(normExeDir) && seenRo.Add(normExeDir))
+                {
+                    roDirs.Add(normExeDir);
+                }
+            }
+
+            // Compute GIT_CEILING_DIRECTORIES from parents of allowed workspace directories so git
+            // never walks above the sandboxed workspace root and fails stat() with Permission denied,
+            // and register explicitly authorized workspace roots via GIT_CONFIG_KEY/VALUE=safe.directory
+            // so elevated-owned repos work cleanly under the de-elevated AppContainer token.
+            string gitCeilings = BuildGitCeilingDirectories(cwd, rwDirs);
+            var gitSafeDirs = BuildGitSafeDirectories(cwd, rwDirs);
+            envBlock = BuildUnicodeEnvironmentBlockWithOverrides(ownedTempDir, gitCeilings, gitSafeDirs);
+
+            // Grant RO ACLs
+            for (int i = 0; i < roDirs.Count; i++)
+            {
+                bool modified;
+                int aclErr;
+                string aclMsg;
+                if (!TryEnsureDirectoryAce(roDirs[i], appContainerSid, FILE_GENERIC_READ | FILE_GENERIC_EXECUTE, false, out modified, out aclErr, out aclMsg))
+                {
+                    ReportSpawnError(control, options.ProtocolVersion, aclErr, "RO ACL grant failed for " + roDirs[i] + ": " + aclMsg);
+                    Console.Error.WriteLine("[aether-sandbox-runner] RO ACL error for " + roDirs[i] + " (" + aclErr + "): " + aclMsg);
+                    return EXIT_APPCONTAINER_ERROR;
+                }
+                if (modified)
+                {
+                    grantedAcls.Add(new GrantedAclRecord { Path = roDirs[i], IsPipe = false });
+                }
+            }
+
+            // Grant non-inherited stat-only (FILE_READ_ATTRIBUTES | FILE_TRAVERSE, NO_INHERITANCE)
+            // on ancestor directories of RW roots so tools like Git (`safe_create_leading_directories`)
+            // can lstat() parent components without being able to list, read, or write outside workspace.
+            var seenAncestors = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            for (int i = 0; i < rwDirs.Count; i++)
+            {
+                string cur = Path.GetDirectoryName(rwDirs[i]);
+                while (!string.IsNullOrEmpty(cur))
+                {
+                    string normAnc = cur.TrimEnd('\\', '/');
+                    if (normAnc.Length == 2 && normAnc[1] == ':') break; // stop before drive root
+                    if (!seenRw.Contains(normAnc) && !seenRo.Contains(normAnc) && seenAncestors.Add(normAnc))
+                    {
+                        bool ancMod;
+                        int ancErr;
+                        string ancMsg;
+                        if (TryEnsureDirectoryNonInheritedAceFast(normAnc, appContainerSid, FILE_ANCESTOR_STAT_MASK, out ancMod, out ancErr, out ancMsg) && ancMod)
+                        {
+                            grantedAcls.Add(new GrantedAclRecord { Path = normAnc, IsPipe = false, NonInheritedOnly = true });
+                        }
+                    }
+                    string next = Path.GetDirectoryName(normAnc);
+                    if (string.Equals(next, cur, StringComparison.OrdinalIgnoreCase)) break;
+                    cur = next;
+                }
+            }
+
+            // Grant RW ACLs and harden .git\hooks by breaking inheritance of AppContainer RW ACE
+            // and leaving only READ+EXECUTE for the AppContainer SID.
+            for (int i = 0; i < rwDirs.Count; i++)
+            {
+                bool modified;
+                int aclErr;
+                string aclMsg;
+                if (!TryEnsureDirectoryAce(rwDirs[i], appContainerSid, FILE_ALL_ACCESS, false, out modified, out aclErr, out aclMsg))
+                {
+                    ReportSpawnError(control, options.ProtocolVersion, aclErr, "RW ACL grant failed for " + rwDirs[i] + ": " + aclMsg);
+                    Console.Error.WriteLine("[aether-sandbox-runner] RW ACL error for " + rwDirs[i] + " (" + aclErr + "): " + aclMsg);
+                    return EXIT_APPCONTAINER_ERROR;
+                }
+                if (modified)
+                {
+                    grantedAcls.Add(new GrantedAclRecord { Path = rwDirs[i], IsPipe = false });
+                }
+
+                string gitHooksDir = Path.Combine(Path.Combine(rwDirs[i], ".git"), "hooks");
+                if (Directory.Exists(gitHooksDir))
+                {
+                    bool hooksModified;
+                    int hooksErr;
+                    string hooksMsg;
+                    if (TryProtectDirectoryReadOnlyForSid(gitHooksDir, appContainerSid, out hooksModified, out hooksErr, out hooksMsg) && hooksModified)
+                    {
+                        grantedAcls.Add(new GrantedAclRecord { Path = gitHooksDir, IsPipe = false, RestoreUnprotectedDacl = true });
+                    }
+                }
+            }
+
+            // Optional Named Pipe RW grants (for plugin/MCP capability channel under network=none/proxy-only)
+            for (int i = 0; i < options.AllowPipePaths.Count; i++)
+            {
+                string pipePath = options.AllowPipePaths[i];
+                if (string.IsNullOrEmpty(pipePath)) continue;
+                bool pipeMod;
+                int pipeErr;
+                string pipeMsg;
+                if (TryGrantNamedPipeAce(pipePath, appContainerSid, out pipeMod, out pipeErr, out pipeMsg) && pipeMod)
+                {
+                    grantedAcls.Add(new GrantedAclRecord { Path = pipePath, IsPipe = true });
+                }
+            }
+
+            int handleErr;
+            string handleMsg;
+            if (!TryPrepareInheritableStdHandles(options.StdinMode == "pipe", out hStdIn, out hStdOut, out hStdErr, out handleErr, out handleMsg))
+            {
+                ReportSpawnError(control, options.ProtocolVersion, handleErr, "std handle setup failed: " + handleMsg);
+                Console.Error.WriteLine("[aether-sandbox-runner] handle error (" + handleErr + "): " + handleMsg);
+                return EXIT_LAUNCH_ERROR;
+            }
+
+            string commandLine = BuildCommandLine(options.Cmd, options.Args, options.VerbatimArgs);
+
+            var capabilitySids = new List<string>();
+            if (networkMode == "full")
+            {
+                capabilitySids.Add(CAP_INTERNET_CLIENT);
+                capabilitySids.Add(CAP_INTERNET_CLIENT_SERVER);
+                capabilitySids.Add(CAP_PRIVATE_NETWORK_CLIENT_SERVER);
+            }
+            else if (networkMode == "proxy-only")
+            {
+                // Allow private loopback/proxy communication only when explicitly requested via proxy-only.
+                capabilitySids.Add(CAP_PRIVATE_NETWORK_CLIENT_SERVER);
+            }
+            // networkMode == "none" -> zero capabilities => kernel denies all outbound/inbound TCP/UDP sockets.
+
+            uint childPid;
+            int launchErr;
+            string launchMsg;
+            bool assignedToJob;
+            if (!TrySpawnAppContainerSuspendedAndAssignJob(
+                appContainerSid,
+                capabilitySids,
+                jobHandle,
+                applicationName,
+                commandLine,
+                cwd,
+                envBlock,
+                hStdIn,
+                hStdOut,
+                hStdErr,
+                out hProcess,
+                out hThread,
+                out childPid,
+                out assignedToJob,
+                out launchErr,
+                out launchMsg))
+            {
+                ReportSpawnError(control, options.ProtocolVersion, launchErr, launchMsg);
+                Console.Error.WriteLine("[aether-sandbox-runner] AppContainer launch error (" + launchErr + "): " + launchMsg);
+                return assignedToJob ? EXIT_LAUNCH_ERROR : EXIT_JOB_ERROR;
+            }
+
+            SafeCloseHandle(ref hStdIn);
+            SafeCloseHandle(ref hStdOut);
+            SafeCloseHandle(ref hStdErr);
+
+            bool networkIsolated = (networkMode != "full");
+            if (control != null)
+            {
+                string startedJson = "{"
+                    + "\"type\":\"started\","
+                    + "\"protocolVersion\":" + options.ProtocolVersion + ","
+                    + "\"backend\":\"appcontainer\","
+                    + "\"supervisorPid\":" + Process.GetCurrentProcess().Id + ","
+                    + "\"pid\":" + childPid + ","
+                    + "\"mode\":\"" + EscapeJson(fsMode) + "\","
+                    + "\"fsMode\":\"" + EscapeJson(fsMode) + "\","
+                    + "\"networkMode\":\"" + EscapeJson(networkMode) + "\","
+                    + "\"networkIsolated\":" + (networkIsolated ? "true" : "false") + ","
+                    + "\"appContainerSid\":\"" + EscapeJson(appContainerSidStr) + "\","
+                    + "\"integritySid\":\"" + EscapeJson(appContainerSidStr) + "\""
+                    + "}";
+                control.WriteLine(startedJson);
+                control.StartTerminateListener(jobHandle, stopSignal);
+            }
+
+            uint resumeResult = ResumeThread(hThread);
+            if (resumeResult == 0xFFFFFFFF)
+            {
+                int resumeErr = Marshal.GetLastWin32Error();
+                TerminateJobObject(jobHandle, 1);
+                Console.Error.WriteLine("[aether-sandbox-runner] ResumeThread failed (" + resumeErr + ")");
+                return EXIT_LAUNCH_ERROR;
+            }
+
+            uint waitResult = WaitForSingleObject(hProcess, INFINITE);
+            if (waitResult != 0)
+            {
+                int waitErr = Marshal.GetLastWin32Error();
+                TerminateJobObject(jobHandle, 1);
+                Console.Error.WriteLine("[aether-sandbox-runner] WaitForSingleObject failed (" + waitErr + ")");
+                return EXIT_WAIT_ERROR;
+            }
+
+            uint childExitCode;
+            if (!GetExitCodeProcess(hProcess, out childExitCode))
+            {
+                int codeErr = Marshal.GetLastWin32Error();
+                Console.Error.WriteLine("[aether-sandbox-runner] GetExitCodeProcess failed (" + codeErr + ")");
+                return EXIT_WAIT_ERROR;
+            }
+
+            return unchecked((int)childExitCode);
+        }
+        catch (Exception ex)
+        {
+            Console.Error.WriteLine("[aether-sandbox-runner] unexpected AppContainer error: " + ex.Message);
+            return EXIT_WAIT_ERROR;
+        }
+        finally
+        {
+            stopSignal.Set();
+            if (control != null) control.Dispose();
+            SafeCloseHandle(ref hThread);
+            SafeCloseHandle(ref hProcess);
+            SafeCloseHandle(ref hStdIn);
+            SafeCloseHandle(ref hStdOut);
+            SafeCloseHandle(ref hStdErr);
+            SafeCloseHandle(ref jobHandle);
+            if (envBlock != IntPtr.Zero)
+            {
+                Marshal.FreeHGlobal(envBlock);
+                envBlock = IntPtr.Zero;
+            }
+            stopSignal.Dispose();
+            CleanupOwnedTempDir(ownedTempDir);
+
+            if (shouldCleanupAcls && appContainerSid != IntPtr.Zero)
+            {
+                for (int i = grantedAcls.Count - 1; i >= 0; i--)
+                {
+                    if (!grantedAcls[i].IsPipe)
+                    {
+                        if (grantedAcls[i].NonInheritedOnly)
+                        {
+                            TryRevokeDirectoryNonInheritedAceFast(grantedAcls[i].Path, appContainerSid);
+                        }
+                        else
+                        {
+                            TryRevokeDirectoryAce(grantedAcls[i].Path, appContainerSid, grantedAcls[i].RestoreUnprotectedDacl);
+                        }
+                    }
+                }
+            }
+            if (appContainerSid != IntPtr.Zero)
+            {
+                FreeSid(appContainerSid);
+                appContainerSid = IntPtr.Zero;
+            }
+            if (ephemeralProfile)
+            {
+                try { DeleteAppContainerProfile(profileName); } catch { }
+            }
+        }
+    }
+
+    private static int RunLowIlCommand(RunnerOptions options)
     {
         IntPtr restrictedToken = IntPtr.Zero;
         IntPtr jobHandle = IntPtr.Zero;
@@ -374,7 +929,7 @@ internal static class Program
             string tokenMsg;
             if (!TryCreateLowIntegrityRestrictedToken(out restrictedToken, out actualIntegritySid, out tokenErr, out tokenMsg))
             {
-                ReportSpawnError(control, tokenErr, "restricted token setup failed: " + tokenMsg);
+                ReportSpawnError(control, options.ProtocolVersion, tokenErr, "restricted token setup failed: " + tokenMsg);
                 Console.Error.WriteLine("[aether-sandbox-runner] token error (" + tokenErr + "): " + tokenMsg);
                 return EXIT_TOKEN_ERROR;
             }
@@ -383,7 +938,7 @@ internal static class Program
             string jobMsg;
             if (!TryCreateHardenedJobObject(options.MaxProcesses, options.MaxMemoryMb, out jobHandle, out jobErr, out jobMsg))
             {
-                ReportSpawnError(control, jobErr, "job object setup failed: " + jobMsg);
+                ReportSpawnError(control, options.ProtocolVersion, jobErr, "job object setup failed: " + jobMsg);
                 Console.Error.WriteLine("[aether-sandbox-runner] job error (" + jobErr + "): " + jobMsg);
                 return EXIT_JOB_ERROR;
             }
@@ -394,7 +949,7 @@ internal static class Program
                 string tempMsg;
                 if (!TryPrepareSandboxTempDir(options.SandboxTempDir, out ownedTempDir, out tempErr, out tempMsg))
                 {
-                    ReportSpawnError(control, tempErr, "sandbox temp dir setup failed: " + tempMsg);
+                    ReportSpawnError(control, options.ProtocolVersion, tempErr, "sandbox temp dir setup failed: " + tempMsg);
                     Console.Error.WriteLine("[aether-sandbox-runner] temp dir error (" + tempErr + "): " + tempMsg);
                     return EXIT_LAUNCH_ERROR;
                 }
@@ -405,7 +960,7 @@ internal static class Program
             string handleMsg;
             if (!TryPrepareInheritableStdHandles(options.StdinMode == "pipe", out hStdIn, out hStdOut, out hStdErr, out handleErr, out handleMsg))
             {
-                ReportSpawnError(control, handleErr, "std handle setup failed: " + handleMsg);
+                ReportSpawnError(control, options.ProtocolVersion, handleErr, "std handle setup failed: " + handleMsg);
                 Console.Error.WriteLine("[aether-sandbox-runner] handle error (" + handleErr + "): " + handleMsg);
                 return EXIT_LAUNCH_ERROR;
             }
@@ -435,12 +990,11 @@ internal static class Program
                 out launchErr,
                 out launchMsg))
             {
-                ReportSpawnError(control, launchErr, launchMsg);
+                ReportSpawnError(control, options.ProtocolVersion, launchErr, launchMsg);
                 Console.Error.WriteLine("[aether-sandbox-runner] launch error (" + launchErr + "): " + launchMsg);
                 return assignedToJob ? EXIT_LAUNCH_ERROR : EXIT_JOB_ERROR;
             }
 
-            // Close runner's copies of inheritable std handles now that the child owns them.
             SafeCloseHandle(ref hStdIn);
             SafeCloseHandle(ref hStdOut);
             SafeCloseHandle(ref hStdErr);
@@ -449,10 +1003,14 @@ internal static class Program
             {
                 string startedJson = "{"
                     + "\"type\":\"started\","
-                    + "\"protocolVersion\":" + PROTOCOL_VERSION + ","
+                    + "\"protocolVersion\":" + options.ProtocolVersion + ","
+                    + "\"backend\":\"low-il\","
                     + "\"supervisorPid\":" + Process.GetCurrentProcess().Id + ","
                     + "\"pid\":" + childPid + ","
                     + "\"mode\":\"" + EscapeJson(options.Mode) + "\","
+                    + "\"fsMode\":\"read-only\","
+                    + "\"networkMode\":\"full\","
+                    + "\"networkIsolated\":false,"
                     + "\"integritySid\":\"" + EscapeJson(actualIntegritySid) + "\""
                     + "}";
                 control.WriteLine(startedJson);
@@ -501,7 +1059,6 @@ internal static class Program
             SafeCloseHandle(ref hStdIn);
             SafeCloseHandle(ref hStdOut);
             SafeCloseHandle(ref hStdErr);
-            // Closing the Job Object triggers KILL_ON_JOB_CLOSE for any remaining descendants.
             SafeCloseHandle(ref jobHandle);
             SafeCloseHandle(ref restrictedToken);
             if (envBlock != IntPtr.Zero)
@@ -513,6 +1070,941 @@ internal static class Program
             CleanupOwnedTempDir(ownedTempDir);
         }
     }
+
+    #region AppContainer Profile, ACL & Launch Helpers
+
+    private static bool TryCreateOrOpenAppContainerProfile(
+        string profileName,
+        out IntPtr appContainerSid,
+        out string sidString,
+        out int errorCode,
+        out string message)
+    {
+        appContainerSid = IntPtr.Zero;
+        sidString = null;
+        errorCode = 0;
+        message = null;
+
+        int hr = CreateAppContainerProfile(
+            profileName,
+            "Aether Sandbox",
+            "Aether OS Sandbox AppContainer Profile",
+            IntPtr.Zero,
+            0,
+            out appContainerSid);
+
+        if (hr == HRESULT_ERROR_ALREADY_EXISTS)
+        {
+            hr = DeriveAppContainerSidFromAppContainerName(profileName, out appContainerSid);
+        }
+
+        if (hr != 0 || appContainerSid == IntPtr.Zero)
+        {
+            errorCode = hr;
+            message = "Create/DeriveAppContainerProfile failed (HRESULT=0x" + hr.ToString("X8") + ")";
+            return false;
+        }
+
+        IntPtr sidStrPtr = IntPtr.Zero;
+        try
+        {
+            if (!ConvertSidToStringSidW(appContainerSid, out sidStrPtr) || sidStrPtr == IntPtr.Zero)
+            {
+                errorCode = Marshal.GetLastWin32Error();
+                message = "ConvertSidToStringSidW(AppContainer) failed: " + new Win32Exception(errorCode).Message;
+                FreeSid(appContainerSid);
+                appContainerSid = IntPtr.Zero;
+                return false;
+            }
+            sidString = Marshal.PtrToStringUni(sidStrPtr);
+            return true;
+        }
+        finally
+        {
+            if (sidStrPtr != IntPtr.Zero) LocalFree(sidStrPtr);
+        }
+    }
+
+    private static bool TryPrepareAppContainerTempDir(
+        string baseDir,
+        IntPtr appContainerSid,
+        out string ownedTempDir,
+        out int win32Error,
+        out string message)
+    {
+        ownedTempDir = null;
+        win32Error = 0;
+        message = null;
+
+        try
+        {
+            string fullBase = Path.GetFullPath(baseDir);
+            ownedTempDir = Directory.Exists(fullBase)
+                ? Path.Combine(fullBase, "aether-ac-" + Guid.NewGuid().ToString("N"))
+                : fullBase;
+            Directory.CreateDirectory(ownedTempDir);
+
+            bool modified;
+            if (!TryEnsureDirectoryAce(ownedTempDir, appContainerSid, FILE_ALL_ACCESS, false, out modified, out win32Error, out message))
+            {
+                CleanupOwnedTempDir(ownedTempDir);
+                ownedTempDir = null;
+                return false;
+            }
+            return true;
+        }
+        catch (Exception ex)
+        {
+            win32Error = 1;
+            message = ex.Message;
+            CleanupOwnedTempDir(ownedTempDir);
+            ownedTempDir = null;
+            return false;
+        }
+    }
+
+    private static string NormalizeExistingDir(string rawPath)
+    {
+        if (string.IsNullOrEmpty(rawPath)) return null;
+        try
+        {
+            string full = Path.GetFullPath(rawPath).TrimEnd('\\', '/');
+            if (full.Length == 2 && full[1] == ':') full += "\\";
+            if (Directory.Exists(full)) return full;
+            if (File.Exists(full))
+            {
+                string parent = Path.GetDirectoryName(full);
+                if (!string.IsNullOrEmpty(parent) && Directory.Exists(parent)) return parent;
+            }
+        }
+        catch
+        {
+            // Ignore malformed paths.
+        }
+        return null;
+    }
+
+    private static void AddNormalizedExistingDir(string rawPath, List<string> target, HashSet<string> seen)
+    {
+        string norm = NormalizeExistingDir(rawPath);
+        if (norm != null && seen.Add(norm))
+        {
+            target.Add(norm);
+        }
+    }
+
+    /// <summary>
+    /// Fast, zero-recursion DACL update on a single directory object via SetFileSecurityW.
+    /// Never walks child files/subdirectories (critical for high-level ancestor dirs like C:\Users\...).
+    /// </summary>
+    private static bool TryEnsureDirectoryNonInheritedAceFast(
+        string dirPath,
+        IntPtr trusteeSid,
+        uint accessMask,
+        out bool modified,
+        out int win32Error,
+        out string message)
+    {
+        modified = false;
+        win32Error = 0;
+        message = null;
+
+        IntPtr pOldDacl = IntPtr.Zero;
+        IntPtr pSd = IntPtr.Zero;
+        IntPtr pNewDacl = IntPtr.Zero;
+        IntPtr pWriteSd = IntPtr.Zero;
+        try
+        {
+            uint getStatus = GetNamedSecurityInfoW(
+                dirPath,
+                SE_FILE_OBJECT,
+                DACL_SECURITY_INFORMATION,
+                IntPtr.Zero,
+                IntPtr.Zero,
+                out pOldDacl,
+                IntPtr.Zero,
+                out pSd);
+            if (getStatus != 0)
+            {
+                win32Error = unchecked((int)getStatus);
+                message = "GetNamedSecurityInfoW(fast) failed";
+                return false;
+            }
+
+            if (DaclAlreadyContainsSidAce(pOldDacl, trusteeSid, accessMask, false))
+            {
+                return true;
+            }
+
+            IntPtr allAppsSid;
+            if (ConvertStringSidToSidW(ALL_APP_PACKAGES_SID, out allAppsSid) && allAppsSid != IntPtr.Zero)
+            {
+                try
+                {
+                    if (DaclAlreadyContainsSidAce(pOldDacl, allAppsSid, accessMask, false))
+                    {
+                        return true;
+                    }
+                }
+                finally
+                {
+                    LocalFree(allAppsSid);
+                }
+            }
+
+            EXPLICIT_ACCESS ea = new EXPLICIT_ACCESS();
+            ea.grfAccessPermissions = accessMask;
+            ea.grfAccessMode = GRANT_ACCESS;
+            ea.grfInheritance = NO_INHERITANCE;
+            ea.Trustee.pMultipleTrustee = IntPtr.Zero;
+            ea.Trustee.MultipleTrusteeOperation = NO_MULTIPLE_TRUSTEE;
+            ea.Trustee.TrusteeForm = TRUSTEE_IS_SID;
+            ea.Trustee.TrusteeType = TRUSTEE_IS_UNKNOWN;
+            ea.Trustee.ptstrName = trusteeSid;
+
+            uint mergeStatus = SetEntriesInAclW(1, ref ea, pOldDacl, out pNewDacl);
+            if (mergeStatus != 0)
+            {
+                win32Error = unchecked((int)mergeStatus);
+                message = "SetEntriesInAclW(fast) failed";
+                return false;
+            }
+
+            pWriteSd = Marshal.AllocHGlobal(64);
+            if (!InitializeSecurityDescriptor(pWriteSd, 1) || !SetSecurityDescriptorDacl(pWriteSd, true, pNewDacl, false))
+            {
+                win32Error = Marshal.GetLastWin32Error();
+                message = "InitializeSecurityDescriptor(fast) failed";
+                return false;
+            }
+
+            if (!SetFileSecurityW(dirPath, DACL_SECURITY_INFORMATION, pWriteSd))
+            {
+                win32Error = Marshal.GetLastWin32Error();
+                message = "SetFileSecurityW(fast) failed";
+                return false;
+            }
+
+            modified = true;
+            return true;
+        }
+        finally
+        {
+            if (pWriteSd != IntPtr.Zero) Marshal.FreeHGlobal(pWriteSd);
+            if (pNewDacl != IntPtr.Zero) LocalFree(pNewDacl);
+            if (pSd != IntPtr.Zero) LocalFree(pSd);
+        }
+    }
+
+    private static void TryRevokeDirectoryNonInheritedAceFast(string dirPath, IntPtr trusteeSid)
+    {
+        if (string.IsNullOrEmpty(dirPath) || !Directory.Exists(dirPath)) return;
+        IntPtr pOldDacl = IntPtr.Zero;
+        IntPtr pSd = IntPtr.Zero;
+        IntPtr pNewDacl = IntPtr.Zero;
+        IntPtr pWriteSd = IntPtr.Zero;
+        try
+        {
+            uint getStatus = GetNamedSecurityInfoW(
+                dirPath,
+                SE_FILE_OBJECT,
+                DACL_SECURITY_INFORMATION,
+                IntPtr.Zero,
+                IntPtr.Zero,
+                out pOldDacl,
+                IntPtr.Zero,
+                out pSd);
+            if (getStatus != 0 || pOldDacl == IntPtr.Zero) return;
+
+            EXPLICIT_ACCESS ea = new EXPLICIT_ACCESS();
+            ea.grfAccessPermissions = 0;
+            ea.grfAccessMode = REVOKE_ACCESS;
+            ea.grfInheritance = NO_INHERITANCE;
+            ea.Trustee.pMultipleTrustee = IntPtr.Zero;
+            ea.Trustee.MultipleTrusteeOperation = NO_MULTIPLE_TRUSTEE;
+            ea.Trustee.TrusteeForm = TRUSTEE_IS_SID;
+            ea.Trustee.TrusteeType = TRUSTEE_IS_UNKNOWN;
+            ea.Trustee.ptstrName = trusteeSid;
+
+            uint mergeStatus = SetEntriesInAclW(1, ref ea, pOldDacl, out pNewDacl);
+            if (mergeStatus != 0 || pNewDacl == IntPtr.Zero) return;
+
+            pWriteSd = Marshal.AllocHGlobal(64);
+            if (!InitializeSecurityDescriptor(pWriteSd, 1) || !SetSecurityDescriptorDacl(pWriteSd, true, pNewDacl, false))
+            {
+                return;
+            }
+            SetFileSecurityW(dirPath, DACL_SECURITY_INFORMATION, pWriteSd);
+        }
+        catch
+        {
+            // Best-effort cleanup.
+        }
+        finally
+        {
+            if (pWriteSd != IntPtr.Zero) Marshal.FreeHGlobal(pWriteSd);
+            if (pNewDacl != IntPtr.Zero) LocalFree(pNewDacl);
+            if (pSd != IntPtr.Zero) LocalFree(pSd);
+        }
+    }
+
+    private static bool TryEnsureDirectoryAce(
+        string dirPath,
+        IntPtr trusteeSid,
+        uint accessMask,
+        bool isDeny,
+        out bool modified,
+        out int win32Error,
+        out string message)
+    {
+        return TryEnsureDirectoryAceWithInheritance(
+            dirPath,
+            trusteeSid,
+            accessMask,
+            isDeny,
+            SUB_CONTAINERS_AND_OBJECTS_INHERIT,
+            out modified,
+            out win32Error,
+            out message);
+    }
+
+    private static bool TryEnsureDirectoryAceWithInheritance(
+        string dirPath,
+        IntPtr trusteeSid,
+        uint accessMask,
+        bool isDeny,
+        uint inheritanceFlags,
+        out bool modified,
+        out int win32Error,
+        out string message)
+    {
+        modified = false;
+        win32Error = 0;
+        message = null;
+
+        IntPtr pOldDacl = IntPtr.Zero;
+        IntPtr pSd = IntPtr.Zero;
+        IntPtr pNewDacl = IntPtr.Zero;
+        try
+        {
+            uint getStatus = GetNamedSecurityInfoW(
+                dirPath,
+                SE_FILE_OBJECT,
+                DACL_SECURITY_INFORMATION,
+                IntPtr.Zero,
+                IntPtr.Zero,
+                out pOldDacl,
+                IntPtr.Zero,
+                out pSd);
+            if (getStatus != 0)
+            {
+                win32Error = unchecked((int)getStatus);
+                message = "GetNamedSecurityInfoW failed: " + new Win32Exception(win32Error).Message;
+                return false;
+            }
+
+            if (DaclAlreadyContainsSidAce(pOldDacl, trusteeSid, accessMask, isDeny))
+            {
+                return true;
+            }
+
+            // System & shared program directories (e.g. C:\Windows\System32, C:\Program Files\...)
+            // already grant read+execute to ALL APPLICATION PACKAGES (S-1-15-2-1) and are not
+            // DACL-writable by non-admin users. Skip SetNamedSecurityInfoW when RO access is already satisfied.
+            if (!isDeny && (accessMask & ~(FILE_GENERIC_READ | FILE_GENERIC_EXECUTE)) == 0)
+            {
+                IntPtr allAppsSid;
+                if (ConvertStringSidToSidW(ALL_APP_PACKAGES_SID, out allAppsSid) && allAppsSid != IntPtr.Zero)
+                {
+                    try
+                    {
+                        if (DaclAlreadyContainsSidAce(pOldDacl, allAppsSid, accessMask, false))
+                        {
+                            return true;
+                        }
+                    }
+                    finally
+                    {
+                        LocalFree(allAppsSid);
+                    }
+                }
+            }
+
+            EXPLICIT_ACCESS ea = new EXPLICIT_ACCESS();
+            ea.grfAccessPermissions = accessMask;
+            ea.grfAccessMode = isDeny ? DENY_ACCESS : GRANT_ACCESS;
+            ea.grfInheritance = inheritanceFlags;
+            ea.Trustee.pMultipleTrustee = IntPtr.Zero;
+            ea.Trustee.MultipleTrusteeOperation = NO_MULTIPLE_TRUSTEE;
+            ea.Trustee.TrusteeForm = TRUSTEE_IS_SID;
+            ea.Trustee.TrusteeType = TRUSTEE_IS_UNKNOWN;
+            ea.Trustee.ptstrName = trusteeSid;
+
+            uint mergeStatus = SetEntriesInAclW(1, ref ea, pOldDacl, out pNewDacl);
+            if (mergeStatus != 0)
+            {
+                win32Error = unchecked((int)mergeStatus);
+                message = "SetEntriesInAclW failed: " + new Win32Exception(win32Error).Message;
+                return false;
+            }
+
+            uint setStatus = SetNamedSecurityInfoW(
+                dirPath,
+                SE_FILE_OBJECT,
+                DACL_SECURITY_INFORMATION,
+                IntPtr.Zero,
+                IntPtr.Zero,
+                pNewDacl,
+                IntPtr.Zero);
+            if (setStatus != 0)
+            {
+                win32Error = unchecked((int)setStatus);
+                message = "SetNamedSecurityInfoW(DACL) failed: " + new Win32Exception(win32Error).Message;
+                return false;
+            }
+
+            modified = true;
+            return true;
+        }
+        finally
+        {
+            if (pNewDacl != IntPtr.Zero) LocalFree(pNewDacl);
+            if (pSd != IntPtr.Zero) LocalFree(pSd);
+        }
+    }
+
+    private static bool TryGrantNamedPipeAce(
+        string pipePath,
+        IntPtr trusteeSid,
+        out bool modified,
+        out int win32Error,
+        out string message)
+    {
+        modified = false;
+        win32Error = 0;
+        message = null;
+
+        IntPtr pOldDacl = IntPtr.Zero;
+        IntPtr pSd = IntPtr.Zero;
+        IntPtr pNewDacl = IntPtr.Zero;
+        try
+        {
+            uint getStatus = GetNamedSecurityInfoW(
+                pipePath,
+                SE_FILE_OBJECT,
+                DACL_SECURITY_INFORMATION,
+                IntPtr.Zero,
+                IntPtr.Zero,
+                out pOldDacl,
+                IntPtr.Zero,
+                out pSd);
+            if (getStatus != 0)
+            {
+                win32Error = unchecked((int)getStatus);
+                message = "GetNamedSecurityInfoW(pipe) failed: " + new Win32Exception(win32Error).Message;
+                return false;
+            }
+
+            EXPLICIT_ACCESS ea = new EXPLICIT_ACCESS();
+            ea.grfAccessPermissions = PIPE_RW_ACCESS;
+            ea.grfAccessMode = GRANT_ACCESS;
+            ea.grfInheritance = NO_INHERITANCE;
+            ea.Trustee.pMultipleTrustee = IntPtr.Zero;
+            ea.Trustee.MultipleTrusteeOperation = NO_MULTIPLE_TRUSTEE;
+            ea.Trustee.TrusteeForm = TRUSTEE_IS_SID;
+            ea.Trustee.TrusteeType = TRUSTEE_IS_UNKNOWN;
+            ea.Trustee.ptstrName = trusteeSid;
+
+            uint mergeStatus = SetEntriesInAclW(1, ref ea, pOldDacl, out pNewDacl);
+            if (mergeStatus != 0)
+            {
+                win32Error = unchecked((int)mergeStatus);
+                message = "SetEntriesInAclW(pipe) failed: " + new Win32Exception(win32Error).Message;
+                return false;
+            }
+
+            uint setStatus = SetNamedSecurityInfoW(
+                pipePath,
+                SE_FILE_OBJECT,
+                DACL_SECURITY_INFORMATION,
+                IntPtr.Zero,
+                IntPtr.Zero,
+                pNewDacl,
+                IntPtr.Zero);
+            if (setStatus != 0)
+            {
+                win32Error = unchecked((int)setStatus);
+                message = "SetNamedSecurityInfoW(pipe) failed: " + new Win32Exception(win32Error).Message;
+                return false;
+            }
+
+            modified = true;
+            return true;
+        }
+        finally
+        {
+            if (pNewDacl != IntPtr.Zero) LocalFree(pNewDacl);
+            if (pSd != IntPtr.Zero) LocalFree(pSd);
+        }
+    }
+
+    private static bool TryProtectDirectoryReadOnlyForSid(
+        string dirPath,
+        IntPtr trusteeSid,
+        out bool modified,
+        out int win32Error,
+        out string message)
+    {
+        modified = false;
+        win32Error = 0;
+        message = null;
+
+        IntPtr pOldDacl = IntPtr.Zero;
+        IntPtr pSd = IntPtr.Zero;
+        IntPtr pStrippedDacl = IntPtr.Zero;
+        IntPtr pFinalDacl = IntPtr.Zero;
+        try
+        {
+            uint getStatus = GetNamedSecurityInfoW(
+                dirPath,
+                SE_FILE_OBJECT,
+                DACL_SECURITY_INFORMATION,
+                IntPtr.Zero,
+                IntPtr.Zero,
+                out pOldDacl,
+                IntPtr.Zero,
+                out pSd);
+            if (getStatus != 0)
+            {
+                win32Error = unchecked((int)getStatus);
+                message = "GetNamedSecurityInfoW(protect) failed: " + new Win32Exception(win32Error).Message;
+                return false;
+            }
+
+            // 1. Rebuild a clean DACL stripping EVERY ACE (explicit OR inherited) belonging to trusteeSid.
+            //    SetEntriesInAclW(REVOKE_ACCESS) leaves INHERITED_ACE entries intact, which would otherwise
+            //    get frozen as explicit ALLOW(F) when PROTECTED_DACL_SECURITY_INFORMATION is applied.
+            ACL_SIZE_INFORMATION sizeInfo = new ACL_SIZE_INFORMATION();
+            if (pOldDacl != IntPtr.Zero && !GetAclInformation(pOldDacl, out sizeInfo, (uint)Marshal.SizeOf(typeof(ACL_SIZE_INFORMATION)), 2))
+            {
+                win32Error = Marshal.GetLastWin32Error();
+                message = "GetAclInformation(protect) failed: " + new Win32Exception(win32Error).Message;
+                return false;
+            }
+
+            uint allocBytes = sizeInfo.AclBytesInUse + 256;
+            if (allocBytes < 256) allocBytes = 256;
+            pStrippedDacl = Marshal.AllocHGlobal((int)allocBytes);
+            if (!InitializeAcl(pStrippedDacl, allocBytes, 2))
+            {
+                win32Error = Marshal.GetLastWin32Error();
+                message = "InitializeAcl(protect) failed: " + new Win32Exception(win32Error).Message;
+                return false;
+            }
+
+            for (uint i = 0; i < sizeInfo.AceCount; i++)
+            {
+                IntPtr pAce;
+                if (!GetAce(pOldDacl, i, out pAce) || pAce == IntPtr.Zero) continue;
+                ACE_HEADER hdr = (ACE_HEADER)Marshal.PtrToStructure(pAce, typeof(ACE_HEADER));
+                if (hdr.AceType == ACCESS_ALLOWED_ACE_TYPE || hdr.AceType == ACCESS_DENIED_ACE_TYPE)
+                {
+                    IntPtr pAceSid = new IntPtr(pAce.ToInt64() + 8);
+                    if (EqualSid(pAceSid, trusteeSid))
+                    {
+                        continue; // Drop all inherited/explicit ACEs for this AppContainer SID
+                    }
+                }
+                if (!AddAce(pStrippedDacl, 2, 0xFFFFFFFF, pAce, hdr.AceSize))
+                {
+                    win32Error = Marshal.GetLastWin32Error();
+                    message = "AddAce(protect) failed: " + new Win32Exception(win32Error).Message;
+                    return false;
+                }
+            }
+
+            // 2. Grant strictly READ + EXECUTE only for this AppContainer SID
+            EXPLICIT_ACCESS roEa = new EXPLICIT_ACCESS();
+            roEa.grfAccessPermissions = FILE_GENERIC_READ | FILE_GENERIC_EXECUTE;
+            roEa.grfAccessMode = GRANT_ACCESS;
+            roEa.grfInheritance = SUB_CONTAINERS_AND_OBJECTS_INHERIT;
+            roEa.Trustee.pMultipleTrustee = IntPtr.Zero;
+            roEa.Trustee.MultipleTrusteeOperation = NO_MULTIPLE_TRUSTEE;
+            roEa.Trustee.TrusteeForm = TRUSTEE_IS_SID;
+            roEa.Trustee.TrusteeType = TRUSTEE_IS_UNKNOWN;
+            roEa.Trustee.ptstrName = trusteeSid;
+
+            uint grantStatus = SetEntriesInAclW(1, ref roEa, pStrippedDacl, out pFinalDacl);
+            if (grantStatus != 0)
+            {
+                win32Error = unchecked((int)grantStatus);
+                message = "SetEntriesInAclW(ro-hooks) failed: " + new Win32Exception(win32Error).Message;
+                return false;
+            }
+
+            // 3. Apply with PROTECTED_DACL so the parent workspace RW ACE cannot re-inherit into .git\hooks
+            uint setStatus = SetNamedSecurityInfoW(
+                dirPath,
+                SE_FILE_OBJECT,
+                DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION,
+                IntPtr.Zero,
+                IntPtr.Zero,
+                pFinalDacl,
+                IntPtr.Zero);
+            if (setStatus != 0)
+            {
+                win32Error = unchecked((int)setStatus);
+                message = "SetNamedSecurityInfoW(protected-hooks) failed: " + new Win32Exception(win32Error).Message;
+                return false;
+            }
+
+            modified = true;
+            return true;
+        }
+        finally
+        {
+            if (pFinalDacl != IntPtr.Zero) LocalFree(pFinalDacl);
+            if (pStrippedDacl != IntPtr.Zero) Marshal.FreeHGlobal(pStrippedDacl);
+            if (pSd != IntPtr.Zero) LocalFree(pSd);
+        }
+    }
+
+    private static void TryRevokeDirectoryAce(string dirPath, IntPtr trusteeSid, bool restoreUnprotected)
+    {
+        if (string.IsNullOrEmpty(dirPath) || !Directory.Exists(dirPath)) return;
+        IntPtr pOldDacl = IntPtr.Zero;
+        IntPtr pSd = IntPtr.Zero;
+        IntPtr pNewDacl = IntPtr.Zero;
+        try
+        {
+            uint getStatus = GetNamedSecurityInfoW(
+                dirPath,
+                SE_FILE_OBJECT,
+                DACL_SECURITY_INFORMATION,
+                IntPtr.Zero,
+                IntPtr.Zero,
+                out pOldDacl,
+                IntPtr.Zero,
+                out pSd);
+            if (getStatus != 0 || pOldDacl == IntPtr.Zero) return;
+
+            EXPLICIT_ACCESS ea = new EXPLICIT_ACCESS();
+            ea.grfAccessPermissions = 0;
+            ea.grfAccessMode = REVOKE_ACCESS;
+            ea.grfInheritance = SUB_CONTAINERS_AND_OBJECTS_INHERIT;
+            ea.Trustee.pMultipleTrustee = IntPtr.Zero;
+            ea.Trustee.MultipleTrusteeOperation = NO_MULTIPLE_TRUSTEE;
+            ea.Trustee.TrusteeForm = TRUSTEE_IS_SID;
+            ea.Trustee.TrusteeType = TRUSTEE_IS_UNKNOWN;
+            ea.Trustee.ptstrName = trusteeSid;
+
+            uint mergeStatus = SetEntriesInAclW(1, ref ea, pOldDacl, out pNewDacl);
+            if (mergeStatus != 0 || pNewDacl == IntPtr.Zero) return;
+
+            uint secInfo = DACL_SECURITY_INFORMATION;
+            if (restoreUnprotected)
+            {
+                secInfo |= UNPROTECTED_DACL_SECURITY_INFORMATION;
+            }
+
+            SetNamedSecurityInfoW(
+                dirPath,
+                SE_FILE_OBJECT,
+                secInfo,
+                IntPtr.Zero,
+                IntPtr.Zero,
+                pNewDacl,
+                IntPtr.Zero);
+        }
+        catch
+        {
+            // Best-effort ACL cleanup.
+        }
+        finally
+        {
+            if (pNewDacl != IntPtr.Zero) LocalFree(pNewDacl);
+            if (pSd != IntPtr.Zero) LocalFree(pSd);
+        }
+    }
+
+    private static bool DaclAlreadyContainsSidAce(IntPtr pDacl, IntPtr trusteeSid, uint requiredMask, bool isDeny)
+    {
+        if (pDacl == IntPtr.Zero || trusteeSid == IntPtr.Zero) return false;
+        ACL_SIZE_INFORMATION sizeInfo;
+        if (!GetAclInformation(pDacl, out sizeInfo, (uint)Marshal.SizeOf(typeof(ACL_SIZE_INFORMATION)), 2))
+        {
+            return false;
+        }
+        byte expectedType = isDeny ? ACCESS_DENIED_ACE_TYPE : ACCESS_ALLOWED_ACE_TYPE;
+        for (uint i = 0; i < sizeInfo.AceCount; i++)
+        {
+            IntPtr pAce;
+            if (!GetAce(pDacl, i, out pAce) || pAce == IntPtr.Zero) continue;
+            ACE_HEADER header = (ACE_HEADER)Marshal.PtrToStructure(pAce, typeof(ACE_HEADER));
+            if (header.AceType != expectedType) continue;
+            uint mask = unchecked((uint)Marshal.ReadInt32(pAce, 4));
+            if ((mask & requiredMask) != requiredMask) continue;
+            IntPtr pAceSid = new IntPtr(pAce.ToInt64() + 8);
+            if (EqualSid(pAceSid, trusteeSid))
+            {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private static bool TrySpawnAppContainerSuspendedAndAssignJob(
+        IntPtr appContainerSid,
+        List<string> capabilitySidStrings,
+        IntPtr jobHandle,
+        string applicationName,
+        string commandLine,
+        string cwd,
+        IntPtr envBlock,
+        IntPtr hStdIn,
+        IntPtr hStdOut,
+        IntPtr hStdErr,
+        out IntPtr hProcess,
+        out IntPtr hThread,
+        out uint childPid,
+        out bool jobAssignmentSucceeded,
+        out int win32Error,
+        out string message)
+    {
+        hProcess = IntPtr.Zero;
+        hThread = IntPtr.Zero;
+        childPid = 0;
+        jobAssignmentSucceeded = true;
+        win32Error = 0;
+        message = null;
+
+        uint baseFlags = CREATE_SUSPENDED | CREATE_NO_WINDOW | EXTENDED_STARTUPINFO_PRESENT;
+        if (envBlock != IntPtr.Zero)
+        {
+            baseFlags |= CREATE_UNICODE_ENVIRONMENT;
+        }
+
+        for (int attempt = 0; attempt < 2; attempt++)
+        {
+            uint flags = attempt == 0 ? baseFlags : (baseFlags | CREATE_BREAKAWAY_FROM_JOB);
+            PROCESS_INFORMATION pi;
+            if (!TryCreateAppContainerProcess(
+                appContainerSid,
+                capabilitySidStrings,
+                applicationName,
+                commandLine,
+                cwd,
+                envBlock,
+                flags,
+                hStdIn,
+                hStdOut,
+                hStdErr,
+                out pi,
+                out win32Error,
+                out message))
+            {
+                return false;
+            }
+
+            if (AssignProcessToJobObject(jobHandle, pi.hProcess))
+            {
+                hProcess = pi.hProcess;
+                hThread = pi.hThread;
+                childPid = pi.dwProcessId;
+                return true;
+            }
+
+            int assignErr = Marshal.GetLastWin32Error();
+            TerminateProcess(pi.hProcess, 1);
+            CloseHandle(pi.hThread);
+            CloseHandle(pi.hProcess);
+
+            if (attempt == 0 && assignErr == ERROR_ACCESS_DENIED)
+            {
+                continue;
+            }
+
+            jobAssignmentSucceeded = false;
+            win32Error = assignErr;
+            message = "AssignProcessToJobObject failed: " + new Win32Exception(assignErr).Message;
+            return false;
+        }
+
+        jobAssignmentSucceeded = false;
+        win32Error = (int)ERROR_ACCESS_DENIED;
+        message = "AssignProcessToJobObject failed after retry";
+        return false;
+    }
+
+    private static bool TryCreateAppContainerProcess(
+        IntPtr appContainerSid,
+        List<string> capabilitySidStrings,
+        string applicationName,
+        string commandLine,
+        string cwd,
+        IntPtr envBlock,
+        uint creationFlags,
+        IntPtr hStdIn,
+        IntPtr hStdOut,
+        IntPtr hStdErr,
+        out PROCESS_INFORMATION pi,
+        out int win32Error,
+        out string message)
+    {
+        pi = new PROCESS_INFORMATION();
+        win32Error = 0;
+        message = null;
+
+        var uniqueHandles = new List<IntPtr>(3);
+        AddUniqueHandle(uniqueHandles, hStdIn);
+        AddUniqueHandle(uniqueHandles, hStdOut);
+        AddUniqueHandle(uniqueHandles, hStdErr);
+
+        IntPtr attrList = IntPtr.Zero;
+        IntPtr handleArrayPtr = IntPtr.Zero;
+        IntPtr secCapPtr = IntPtr.Zero;
+        IntPtr capArrayPtr = IntPtr.Zero;
+        var convertedCapSids = new List<IntPtr>();
+        bool attrListInitialized = false;
+
+        try
+        {
+            // Convert requested network capability SIDs
+            if (capabilitySidStrings != null && capabilitySidStrings.Count > 0)
+            {
+                for (int i = 0; i < capabilitySidStrings.Count; i++)
+                {
+                    IntPtr capSid;
+                    if (!ConvertStringSidToSidW(capabilitySidStrings[i], out capSid) || capSid == IntPtr.Zero)
+                    {
+                        win32Error = Marshal.GetLastWin32Error();
+                        message = "ConvertStringSidToSidW(" + capabilitySidStrings[i] + ") failed: " + new Win32Exception(win32Error).Message;
+                        return false;
+                    }
+                    convertedCapSids.Add(capSid);
+                }
+
+                int itemSize = Marshal.SizeOf(typeof(SID_AND_ATTRIBUTES));
+                capArrayPtr = Marshal.AllocHGlobal(itemSize * convertedCapSids.Count);
+                for (int i = 0; i < convertedCapSids.Count; i++)
+                {
+                    SID_AND_ATTRIBUTES saa = new SID_AND_ATTRIBUTES();
+                    saa.Sid = convertedCapSids[i];
+                    saa.Attributes = SE_GROUP_ENABLED;
+                    Marshal.StructureToPtr(saa, new IntPtr(capArrayPtr.ToInt64() + (long)i * itemSize), false);
+                }
+            }
+
+            SECURITY_CAPABILITIES secCaps = new SECURITY_CAPABILITIES();
+            secCaps.AppContainerSid = appContainerSid;
+            secCaps.Capabilities = capArrayPtr;
+            secCaps.CapabilityCount = (uint)convertedCapSids.Count;
+            secCaps.Reserved = 0;
+
+            int secCapSize = Marshal.SizeOf(typeof(SECURITY_CAPABILITIES));
+            secCapPtr = Marshal.AllocHGlobal(secCapSize);
+            Marshal.StructureToPtr(secCaps, secCapPtr, false);
+
+            // 2 attributes: HANDLE_LIST + SECURITY_CAPABILITIES
+            IntPtr attrListSize = IntPtr.Zero;
+            InitializeProcThreadAttributeList(IntPtr.Zero, 2, 0, ref attrListSize);
+            if (attrListSize == IntPtr.Zero)
+            {
+                win32Error = Marshal.GetLastWin32Error();
+                message = "InitializeProcThreadAttributeList(size) failed: " + new Win32Exception(win32Error).Message;
+                return false;
+            }
+
+            attrList = Marshal.AllocHGlobal(attrListSize);
+            if (!InitializeProcThreadAttributeList(attrList, 2, 0, ref attrListSize))
+            {
+                win32Error = Marshal.GetLastWin32Error();
+                message = "InitializeProcThreadAttributeList failed: " + new Win32Exception(win32Error).Message;
+                return false;
+            }
+            attrListInitialized = true;
+
+            int ptrSize = IntPtr.Size;
+            int arrayBytes = uniqueHandles.Count * ptrSize;
+            handleArrayPtr = Marshal.AllocHGlobal(arrayBytes);
+            for (int i = 0; i < uniqueHandles.Count; i++)
+            {
+                Marshal.WriteIntPtr(handleArrayPtr, i * ptrSize, uniqueHandles[i]);
+            }
+
+            if (!UpdateProcThreadAttribute(
+                attrList,
+                0,
+                PROC_THREAD_ATTRIBUTE_HANDLE_LIST,
+                handleArrayPtr,
+                new IntPtr(arrayBytes),
+                IntPtr.Zero,
+                IntPtr.Zero))
+            {
+                win32Error = Marshal.GetLastWin32Error();
+                message = "UpdateProcThreadAttribute(HANDLE_LIST) failed: " + new Win32Exception(win32Error).Message;
+                return false;
+            }
+
+            if (!UpdateProcThreadAttribute(
+                attrList,
+                0,
+                PROC_THREAD_ATTRIBUTE_SECURITY_CAPABILITIES,
+                secCapPtr,
+                new IntPtr(secCapSize),
+                IntPtr.Zero,
+                IntPtr.Zero))
+            {
+                win32Error = Marshal.GetLastWin32Error();
+                message = "UpdateProcThreadAttribute(SECURITY_CAPABILITIES) failed: " + new Win32Exception(win32Error).Message;
+                return false;
+            }
+
+            STARTUPINFOEX siEx = new STARTUPINFOEX();
+            siEx.StartupInfo.cb = Marshal.SizeOf(typeof(STARTUPINFOEX));
+            siEx.StartupInfo.dwFlags = STARTF_USESTDHANDLES;
+            siEx.StartupInfo.hStdInput = hStdIn;
+            siEx.StartupInfo.hStdOutput = hStdOut;
+            siEx.StartupInfo.hStdError = hStdErr;
+            siEx.lpAttributeList = attrList;
+
+            var cmdBuilder = new StringBuilder(commandLine);
+            if (!CreateProcessW(
+                applicationName,
+                cmdBuilder,
+                IntPtr.Zero,
+                IntPtr.Zero,
+                true,
+                creationFlags,
+                envBlock,
+                cwd,
+                ref siEx,
+                out pi))
+            {
+                win32Error = Marshal.GetLastWin32Error();
+                message = "CreateProcessW(AppContainer) failed: " + new Win32Exception(win32Error).Message;
+                return false;
+            }
+
+            return true;
+        }
+        finally
+        {
+            if (attrListInitialized) DeleteProcThreadAttributeList(attrList);
+            if (attrList != IntPtr.Zero) Marshal.FreeHGlobal(attrList);
+            if (handleArrayPtr != IntPtr.Zero) Marshal.FreeHGlobal(handleArrayPtr);
+            if (secCapPtr != IntPtr.Zero) Marshal.FreeHGlobal(secCapPtr);
+            if (capArrayPtr != IntPtr.Zero) Marshal.FreeHGlobal(capArrayPtr);
+            for (int i = 0; i < convertedCapSids.Count; i++)
+            {
+                if (convertedCapSids[i] != IntPtr.Zero) LocalFree(convertedCapSids[i]);
+            }
+        }
+    }
+
+    #endregion
+
+    #region Low IL Restricted Token & Job Object Helpers
 
     private static bool TryCreateLowIntegrityRestrictedToken(
         out IntPtr restrictedToken,
@@ -614,10 +2106,6 @@ internal static class Program
         out int win32Error,
         out string message)
     {
-        // When launched from an elevated Administrator process, TokenOwner defaults to
-        // BUILTIN\Administrators and TokenDefaultDacl only grants Administrators+SYSTEM.
-        // Because LUA_TOKEN marks Administrators deny-only, the child would fail DLL init
-        // (0xC0000142) unless TokenOwner and TokenDefaultDacl include TokenUser.
         win32Error = 0;
         message = null;
 
@@ -655,7 +2143,6 @@ internal static class Program
             }
             string userSidStr = Marshal.PtrToStringUni(userSidStrPtr);
 
-            // Set TokenOwner = TokenUser (copy SID right after TOKEN_OWNER struct).
             int userSidLen = (int)GetLengthSid(userSid);
             int ownerStructSize = Marshal.SizeOf(typeof(TOKEN_OWNER));
             int ownerTotalSize = ownerStructSize + userSidLen;
@@ -668,10 +2155,8 @@ internal static class Program
             owner.Owner = ownerSidTarget;
             Marshal.StructureToPtr(owner, ownerBuf, false);
 
-            // Best-effort TokenOwner update (succeeds on both standard & elevated tokens when userSid matches).
             SetTokenInformation(restrictedToken, TokenOwner, ownerBuf, (uint)ownerTotalSize);
 
-            // Build clean DefaultDacl granting GENERIC_ALL to TokenUser and SYSTEM.
             string daclSddl = "D:(A;;GA;;;" + userSidStr + ")(A;;GA;;;SY)";
             uint sdSize;
             if (!ConvertStringSecurityDescriptorToSecurityDescriptorW(daclSddl, SDDL_REVISION_1, out sdPtr, out sdSize))
@@ -850,7 +2335,6 @@ internal static class Program
         try
         {
             string fullRequested = Path.GetFullPath(requestedDir);
-            // Never alter ACL/MIC labels on a pre-existing directory; always create a runner-owned empty directory.
             if (Directory.Exists(fullRequested))
             {
                 ownedTempDir = Path.Combine(fullRequested, "aether-sbx-" + Guid.NewGuid().ToString("N"));
@@ -921,7 +2405,68 @@ internal static class Program
         }
     }
 
+    private static string BuildGitCeilingDirectories(string cwd, List<string> rwDirs)
+    {
+        var ceilings = new List<string>();
+        var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+
+        string existing = Environment.GetEnvironmentVariable("GIT_CEILING_DIRECTORIES");
+        if (!string.IsNullOrEmpty(existing))
+        {
+            string[] parts = existing.Split(';');
+            for (int i = 0; i < parts.Length; i++)
+            {
+                string p = parts[i].Trim();
+                if (!string.IsNullOrEmpty(p) && seen.Add(p)) ceilings.Add(p);
+            }
+        }
+
+        Action<string> addParent = delegate(string dir)
+        {
+            if (string.IsNullOrEmpty(dir)) return;
+            try
+            {
+                string full = Path.GetFullPath(dir).TrimEnd('\\', '/');
+                string parent = Path.GetDirectoryName(full);
+                if (!string.IsNullOrEmpty(parent) && seen.Add(parent))
+                {
+                    ceilings.Add(parent);
+                }
+            }
+            catch { }
+        };
+
+        for (int i = 0; i < rwDirs.Count; i++) addParent(rwDirs[i]);
+        addParent(cwd);
+
+        return string.Join(";", ceilings.ToArray());
+    }
+
+    private static List<string> BuildGitSafeDirectories(string cwd, List<string> rwDirs)
+    {
+        var dirs = new List<string>();
+        var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        Action<string> addDir = delegate(string raw)
+        {
+            if (string.IsNullOrEmpty(raw)) return;
+            try
+            {
+                string full = Path.GetFullPath(raw).TrimEnd('\\', '/').Replace('\\', '/');
+                if (!string.IsNullOrEmpty(full) && seen.Add(full)) dirs.Add(full);
+            }
+            catch { }
+        };
+        addDir(cwd);
+        for (int i = 0; i < rwDirs.Count; i++) addDir(rwDirs[i]);
+        return dirs;
+    }
+
     private static IntPtr BuildUnicodeEnvironmentBlockWithTemp(string tempDir)
+    {
+        return BuildUnicodeEnvironmentBlockWithOverrides(tempDir, null, null);
+    }
+
+    private static IntPtr BuildUnicodeEnvironmentBlockWithOverrides(string tempDir, string gitCeilingDirs, List<string> gitSafeDirs)
     {
         var entries = new SortedDictionary<string, string>(StringComparer.OrdinalIgnoreCase);
         foreach (DictionaryEntry de in Environment.GetEnvironmentVariables())
@@ -933,8 +2478,32 @@ internal static class Program
                 entries[key] = val;
             }
         }
-        entries["TEMP"] = tempDir;
-        entries["TMP"] = tempDir;
+        if (!string.IsNullOrEmpty(tempDir))
+        {
+            entries["TEMP"] = tempDir;
+            entries["TMP"] = tempDir;
+        }
+        if (!string.IsNullOrEmpty(gitCeilingDirs))
+        {
+            entries["GIT_CEILING_DIRECTORIES"] = gitCeilingDirs;
+        }
+        if (gitSafeDirs != null && gitSafeDirs.Count > 0)
+        {
+            int count = 0;
+            string existingCount;
+            if (entries.TryGetValue("GIT_CONFIG_COUNT", out existingCount))
+            {
+                int parsed;
+                if (int.TryParse(existingCount, out parsed) && parsed > 0) count = parsed;
+            }
+            for (int i = 0; i < gitSafeDirs.Count; i++)
+            {
+                entries["GIT_CONFIG_KEY_" + count] = "safe.directory";
+                entries["GIT_CONFIG_VALUE_" + count] = gitSafeDirs[i];
+                count++;
+            }
+            entries["GIT_CONFIG_COUNT"] = count.ToString();
+        }
 
         var sb = new StringBuilder();
         foreach (KeyValuePair<string, string> kv in entries)
@@ -1017,7 +2586,6 @@ internal static class Program
         IntPtr self = GetCurrentProcess();
         if (!DuplicateHandle(self, current, self, out duplicated, 0, true, DUPLICATE_SAME_ACCESS))
         {
-            // Fallback to NUL if parent std handle cannot be duplicated.
             return TryOpenInheritableNullHandle(forWrite, out duplicated, out win32Error, out message);
         }
 
@@ -1243,6 +2811,10 @@ internal static class Program
         }
     }
 
+    #endregion
+
+    #region Common Utilities
+
     private static void AddUniqueHandle(List<IntPtr> list, IntPtr handle)
     {
         if (handle == IntPtr.Zero || handle == INVALID_HANDLE_VALUE) return;
@@ -1264,7 +2836,7 @@ internal static class Program
         }
         catch
         {
-            // Let CreateProcessAsUserW resolve via PATH / report Win32 error.
+            // Let CreateProcess resolve via PATH / report Win32 error.
         }
         return null;
     }
@@ -1342,12 +2914,12 @@ internal static class Program
         return sb.ToString();
     }
 
-    private static void ReportSpawnError(ControlPipeSession control, int win32Error, string message)
+    private static void ReportSpawnError(ControlPipeSession control, int protocolVersion, int win32Error, string message)
     {
         if (control == null) return;
         string json = "{"
             + "\"type\":\"spawn_error\","
-            + "\"protocolVersion\":" + PROTOCOL_VERSION + ","
+            + "\"protocolVersion\":" + protocolVersion + ","
             + "\"win32Error\":" + win32Error + ","
             + "\"message\":\"" + EscapeJson(message ?? string.Empty) + "\""
             + "}";
@@ -1409,6 +2981,8 @@ internal static class Program
         }
     }
 
+    #endregion
+
     #region Win32 Structs & P/Invoke
 
     [StructLayout(LayoutKind.Sequential)]
@@ -1416,6 +2990,15 @@ internal static class Program
     {
         public IntPtr Sid;
         public uint Attributes;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct SECURITY_CAPABILITIES
+    {
+        public IntPtr AppContainerSid;
+        public IntPtr Capabilities;
+        public uint CapabilityCount;
+        public uint Reserved;
     }
 
     [StructLayout(LayoutKind.Sequential)]
@@ -1440,6 +3023,41 @@ internal static class Program
     private struct TOKEN_DEFAULT_DACL
     {
         public IntPtr DefaultDacl;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct TRUSTEE
+    {
+        public IntPtr pMultipleTrustee;
+        public int MultipleTrusteeOperation;
+        public int TrusteeForm;
+        public int TrusteeType;
+        public IntPtr ptstrName;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct EXPLICIT_ACCESS
+    {
+        public uint grfAccessPermissions;
+        public int grfAccessMode;
+        public uint grfInheritance;
+        public TRUSTEE Trustee;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct ACL_SIZE_INFORMATION
+    {
+        public uint AceCount;
+        public uint AclBytesInUse;
+        public uint AclBytesFree;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct ACE_HEADER
+    {
+        public byte AceType;
+        public byte AceFlags;
+        public ushort AceSize;
     }
 
     [StructLayout(LayoutKind.Sequential)]
@@ -1620,6 +3238,98 @@ internal static class Program
 
     [DllImport("kernel32.dll", SetLastError = true)]
     private static extern void DeleteProcThreadAttributeList(IntPtr lpAttributeList);
+
+    [DllImport("kernel32.dll", SetLastError = true, CharSet = CharSet.Unicode)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool CreateProcessW(
+        string lpApplicationName,
+        StringBuilder lpCommandLine,
+        IntPtr lpProcessAttributes,
+        IntPtr lpThreadAttributes,
+        [MarshalAs(UnmanagedType.Bool)] bool bInheritHandles,
+        uint dwCreationFlags,
+        IntPtr lpEnvironment,
+        string lpCurrentDirectory,
+        ref STARTUPINFOEX lpStartupInfo,
+        out PROCESS_INFORMATION lpProcessInformation);
+
+    [DllImport("userenv.dll", CharSet = CharSet.Unicode)]
+    private static extern int CreateAppContainerProfile(
+        string pszAppContainerName,
+        string pszDisplayName,
+        string pszDescription,
+        IntPtr pCapabilities,
+        uint dwCapabilityCount,
+        out IntPtr ppSidAppContainerSid);
+
+    [DllImport("userenv.dll", CharSet = CharSet.Unicode)]
+    private static extern int DeriveAppContainerSidFromAppContainerName(
+        string pszAppContainerName,
+        out IntPtr ppsidAppContainerSid);
+
+    [DllImport("userenv.dll", CharSet = CharSet.Unicode)]
+    private static extern int DeleteAppContainerProfile(string pszAppContainerName);
+
+    [DllImport("advapi32.dll")]
+    private static extern IntPtr FreeSid(IntPtr pSid);
+
+    [DllImport("advapi32.dll")]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool EqualSid(IntPtr pSid1, IntPtr pSid2);
+
+    [DllImport("advapi32.dll", SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool GetAclInformation(
+        IntPtr pAcl,
+        out ACL_SIZE_INFORMATION pAclInformation,
+        uint nAclInformationLength,
+        int dwAclInformationClass);
+
+    [DllImport("advapi32.dll", SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool GetAce(IntPtr pAcl, uint dwAceIndex, out IntPtr pAce);
+
+    [DllImport("advapi32.dll", SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool InitializeAcl(IntPtr pAcl, uint nAclLength, uint dwAclRevision);
+
+    [DllImport("advapi32.dll", SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool AddAce(IntPtr pAcl, uint dwAceRevision, uint dwStartingAceIndex, IntPtr pAceList, uint nAceListLength);
+
+    [DllImport("advapi32.dll", SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool InitializeSecurityDescriptor(IntPtr pSecurityDescriptor, uint dwRevision);
+
+    [DllImport("advapi32.dll", SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool SetSecurityDescriptorDacl(
+        IntPtr pSecurityDescriptor,
+        [MarshalAs(UnmanagedType.Bool)] bool bDaclPresent,
+        IntPtr pDacl,
+        [MarshalAs(UnmanagedType.Bool)] bool bDaclDefaulted);
+
+    [DllImport("advapi32.dll", SetLastError = true, CharSet = CharSet.Unicode)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool SetFileSecurityW(string lpFileName, uint SecurityInformation, IntPtr pSecurityDescriptor);
+
+    [DllImport("advapi32.dll", CharSet = CharSet.Unicode)]
+    private static extern uint GetNamedSecurityInfoW(
+        string pObjectName,
+        uint ObjectType,
+        uint SecurityInfo,
+        IntPtr ppsidOwner,
+        IntPtr ppsidGroup,
+        out IntPtr ppDacl,
+        IntPtr ppSacl,
+        out IntPtr ppSecurityDescriptor);
+
+    [DllImport("advapi32.dll", CharSet = CharSet.Unicode)]
+    private static extern uint SetEntriesInAclW(
+        uint cCountOfExplicitEntries,
+        ref EXPLICIT_ACCESS pListOfExplicitEntries,
+        IntPtr OldAcl,
+        out IntPtr NewAcl);
 
     [DllImport("advapi32.dll", SetLastError = true)]
     [return: MarshalAs(UnmanagedType.Bool)]

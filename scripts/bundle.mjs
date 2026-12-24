@@ -1,5 +1,5 @@
 import { spawnSync } from 'node:child_process'
-import { chmodSync, copyFileSync, cpSync, existsSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs'
+import { chmodSync, copyFileSync, cpSync, existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import { createHash } from 'node:crypto'
 import { builtinModules } from 'node:module'
 import path from 'node:path'
@@ -10,6 +10,126 @@ import { createBuildManifest } from '../src/runtime/build-identity.ts'
 const root = fileURLToPath(new URL('../', import.meta.url))
 const outDir = path.join(root, 'dist-bundle')
 const runtimeDir = path.join(outDir, 'runtime')
+
+const SHA256_HEX = /^[a-f0-9]{64}$/
+const THUMBPRINT_HEX = /^[A-F0-9]{40}$/
+
+const NATIVE_WINDOWS_HELPERS = [
+  {
+    id: 'command-supervisor',
+    relDir: 'core/command-jobs/assets',
+    exeName: 'command-supervisor.exe',
+    shaName: 'command-supervisor.sha256',
+    sourceName: 'command-supervisor.cs',
+    defineSymbol: '__AETHER_PACKAGED_COMMAND_SUPERVISOR_SHA256__',
+  },
+  {
+    id: 'aether-sandbox-runner',
+    relDir: 'core/command-jobs/assets',
+    exeName: 'aether-sandbox-runner.exe',
+    shaName: 'aether-sandbox-runner.sha256',
+    sourceName: 'aether-sandbox-runner.cs',
+    defineSymbol: '__AETHER_PACKAGED_SANDBOX_RUNNER_SHA256__',
+  },
+  {
+    id: 'aether-desktop-cua',
+    relDir: 'tools/desktop/assets',
+    exeName: 'aether-desktop-cua.exe',
+    shaName: 'aether-desktop-cua.sha256',
+    sourceName: 'aether-desktop-cua.cs',
+    defineSymbol: '__AETHER_PACKAGED_DESKTOP_CUA_SHA256__',
+  },
+]
+
+function readVerifiedRegularFile(filePath, label) {
+  const stat = lstatSync(filePath, { throwIfNoEntry: false })
+  if (!stat || stat.isSymbolicLink() || !stat.isFile() || stat.size <= 0) {
+    throw new Error(`Native helper file must be a non-empty regular file (${label}): ${filePath}`)
+  }
+  return readFileSync(filePath)
+}
+
+function readSha256DigestFile(filePath, label) {
+  const raw = readVerifiedRegularFile(filePath, label).toString('utf8')
+  const digest = raw.trim().split(/\s+/, 1)[0]?.toLowerCase() ?? ''
+  if (!SHA256_HEX.test(digest)) {
+    throw new Error(`Malformed SHA-256 digest file (${label}): ${filePath}`)
+  }
+  return digest
+}
+
+function resolveNativeWindowsHelpers() {
+  const signedDirRaw = process.env.AETHER_SIGNED_NATIVE_ASSETS_DIR?.trim() || ''
+  if (!signedDirRaw) {
+    const resolved = NATIVE_WINDOWS_HELPERS.map(helper => {
+      const srcDir = path.join(root, 'src', helper.relDir)
+      const exePath = path.join(srcDir, helper.exeName)
+      const shaPath = path.join(srcDir, helper.shaName)
+      const sourcePath = path.join(srcDir, helper.sourceName)
+      const exeBytes = readVerifiedRegularFile(exePath, helper.exeName)
+      const actual = createHash('sha256').update(exeBytes).digest('hex')
+      const expected = readSha256DigestFile(shaPath, helper.shaName)
+      if (actual !== expected) {
+        throw new Error(`Windows native asset integrity check failed before bundle: ${helper.exeName} (expected ${expected}, got ${actual})`)
+      }
+      return { ...helper, relExe: `${helper.relDir}/${helper.exeName}`, exePath, shaPath, sourcePath, sha256: actual }
+    })
+    return { signed: false, publisher: null, helpers: resolved }
+  }
+
+  const signedDir = path.resolve(signedDirRaw)
+  const dirStat = lstatSync(signedDir, { throwIfNoEntry: false })
+  if (!dirStat || dirStat.isSymbolicLink() || !dirStat.isDirectory()) {
+    throw new Error(`AETHER_SIGNED_NATIVE_ASSETS_DIR must be a real directory: ${signedDir}`)
+  }
+  const canonicalSignedDir = realpathSync(signedDir)
+  const manifestPath = path.join(canonicalSignedDir, 'native-signing-manifest.json')
+  const manifest = JSON.parse(readVerifiedRegularFile(manifestPath, 'native-signing-manifest.json').toString('utf8'))
+  if (
+    !manifest ||
+    manifest.schemaVersion !== 1 ||
+    manifest.signed !== true ||
+    !manifest.publisher ||
+    typeof manifest.publisher.subject !== 'string' ||
+    !manifest.publisher.subject.trim() ||
+    typeof manifest.publisher.thumbprint !== 'string' ||
+    !THUMBPRINT_HEX.test(manifest.publisher.thumbprint.trim().toUpperCase()) ||
+    !manifest.assets ||
+    typeof manifest.assets !== 'object'
+  ) {
+    throw new Error(`Invalid native-signing-manifest.json in ${canonicalSignedDir}`)
+  }
+  const publisher = {
+    subject: manifest.publisher.subject.trim(),
+    thumbprint: manifest.publisher.thumbprint.trim().toUpperCase(),
+  }
+
+  const resolved = NATIVE_WINDOWS_HELPERS.map(helper => {
+    const relExe = `${helper.relDir}/${helper.exeName}`
+    const assetDir = path.join(canonicalSignedDir, helper.relDir)
+    const exePath = path.join(assetDir, helper.exeName)
+    const shaPath = path.join(assetDir, helper.shaName)
+    const sourcePath = path.join(root, 'src', helper.relDir, helper.sourceName)
+    const entry = manifest.assets[relExe]
+    const manifestSha = typeof entry?.sha256 === 'string'
+      ? entry.sha256.trim().toLowerCase().replace(/^sha256:/, '')
+      : ''
+    if (!SHA256_HEX.test(manifestSha)) {
+      throw new Error(`Signed native manifest missing valid SHA-256 for ${relExe}`)
+    }
+    const exeBytes = readVerifiedRegularFile(exePath, `signed ${helper.exeName}`)
+    const actual = createHash('sha256').update(exeBytes).digest('hex')
+    const fileSha = readSha256DigestFile(shaPath, `signed ${helper.shaName}`)
+    if (actual !== fileSha || actual !== manifestSha) {
+      throw new Error(
+        `Signed native asset SHA-256 mismatch for ${relExe}: binary=${actual}, sha256File=${fileSha}, manifest=${manifestSha}`,
+      )
+    }
+    return { ...helper, relExe, exePath, shaPath, sourcePath, sha256: actual }
+  })
+  console.log(`[bundle] Using signed Windows native helpers from ${canonicalSignedDir} (thumbprint=${publisher.thumbprint})`)
+  return { signed: true, publisher, helpers: resolved }
+}
 
 const ENTRYPOINTS = {
   main: 'src/main.ts',
@@ -60,6 +180,10 @@ if (patched.error) throw patched.error
 if (patched.status !== 0) process.exit(patched.status ?? 1)
 
 const before = createBuildManifest(root)
+const nativeHelperSelection = resolveNativeWindowsHelpers()
+const esbuildDefine = Object.fromEntries(
+  nativeHelperSelection.helpers.map(helper => [helper.defineSymbol, JSON.stringify(helper.sha256)]),
+)
 
 // Rebuild into a clean output directory so stale chunks or manifests never linger.
 rmSync(outDir, { recursive: true, force: true })
@@ -82,6 +206,7 @@ const esbuildResult = await esbuild({
   sourcemap: false,
   metafile: true,
   logLevel: 'warning',
+  define: esbuildDefine,
   external: [...EXTERNAL_RUNTIME_DEPENDENCIES, ...OPTIONAL_EXTERNAL_IMPORTS],
   banner: {
     js: "import { createRequire as __aetherCreateRequire } from 'node:module'; const require = __aetherCreateRequire(import.meta.url);",
@@ -97,44 +222,19 @@ const adminIcon = path.join(outDir, 'api/http/admin/icon.png')
 mkdirSync(path.dirname(adminIcon), { recursive: true })
 copyFileSync(path.join(root, 'src/api/http/admin/icon.png'), adminIcon)
 
-const commandSupervisorAssets = path.join(outDir, 'core/command-jobs/assets')
-mkdirSync(commandSupervisorAssets, { recursive: true })
-for (const name of [
-  'command-supervisor.exe',
-  'command-supervisor.sha256',
-  'command-supervisor.cs',
-  'aether-sandbox-runner.exe',
-  'aether-sandbox-runner.sha256',
-  'aether-sandbox-runner.cs',
-]) {
-  const source = path.join(root, 'src/core/command-jobs/assets', name)
-  const destination = path.join(commandSupervisorAssets, name)
-  if (!existsSync(destination) || !readFileSync(destination).equals(readFileSync(source))) {
-    copyFileSync(source, destination)
-  }
-  if (name === 'command-supervisor.exe' || name === 'aether-sandbox-runner.exe') {
-    const actual = createHash('sha256').update(readFileSync(destination)).digest('hex')
-    const expected = readFileSync(path.join(root, 'src/core/command-jobs/assets', name.replace(/\.exe$/, '.sha256')), 'utf8').trim().split(/\s+/, 1)[0]
-    if (actual !== expected) throw new Error(`Windows command asset integrity check failed during bundle: ${name}`)
-  }
-}
-
-const desktopCuaAssets = path.join(outDir, 'tools/desktop/assets')
-mkdirSync(desktopCuaAssets, { recursive: true })
-for (const name of [
-  'aether-desktop-cua.exe',
-  'aether-desktop-cua.sha256',
-  'aether-desktop-cua.cs',
-]) {
-  const source = path.join(root, 'src/tools/desktop/assets', name)
-  const destination = path.join(desktopCuaAssets, name)
-  if (!existsSync(destination) || !readFileSync(destination).equals(readFileSync(source))) {
-    copyFileSync(source, destination)
-  }
-  if (name === 'aether-desktop-cua.exe') {
-    const actual = createHash('sha256').update(readFileSync(destination)).digest('hex')
-    const expected = readFileSync(path.join(root, 'src/tools/desktop/assets', 'aether-desktop-cua.sha256'), 'utf8').trim().split(/\s+/, 1)[0]
-    if (actual !== expected) throw new Error(`Windows desktop CUA asset integrity check failed during bundle: ${name}`)
+for (const helper of nativeHelperSelection.helpers) {
+  const destDir = path.join(outDir, helper.relDir)
+  mkdirSync(destDir, { recursive: true })
+  const destExe = path.join(destDir, helper.exeName)
+  const destSha = path.join(destDir, helper.shaName)
+  const destSrc = path.join(destDir, helper.sourceName)
+  copyFileSync(helper.exePath, destExe)
+  copyFileSync(helper.shaPath, destSha)
+  copyFileSync(helper.sourcePath, destSrc)
+  const copiedExeSha = createHash('sha256').update(readFileSync(destExe)).digest('hex')
+  const copiedFileSha = readSha256DigestFile(destSha, helper.shaName)
+  if (copiedExeSha !== helper.sha256 || copiedFileSha !== helper.sha256) {
+    throw new Error(`Windows native asset integrity check failed during bundle copy: ${helper.exeName}`)
   }
 }
 
@@ -231,6 +331,13 @@ const bundleManifest = {
   bundledDependencies,
   capabilities: {
     imageDecoder: hasImageGeneration,
+  },
+  nativeAssets: {
+    signed: nativeHelperSelection.signed,
+    ...(nativeHelperSelection.publisher ? { publisher: nativeHelperSelection.publisher } : {}),
+    files: Object.fromEntries(
+      nativeHelperSelection.helpers.map(helper => [helper.relExe, { sha256: `sha256:${helper.sha256}` }]),
+    ),
   },
   assets: [
     'terminal/workspace-shell.mjs',

@@ -108,6 +108,56 @@ describe.each(['file', 'sqlite'] as const)('%s model gateway persistence', backe
     expect((await store().getModelById(model.id, 'default'))?.capabilities).toBeNull()
   })
 
+  it('persists displayName, imageHostModel, and mediaConfig updates for gateway media models and preserves them on reimport', async () => {
+    const gateway = {
+      ...entry.gateway,
+      models: [
+        { modelId: 'host-chat', modelKind: 'chat' as const },
+        { modelId: 'gpt-image-1', modelKind: 'image' as const, imageHostModel: 'host-chat', mediaConfig: { aspectRatio: '1:1', size: '1024x1024' } },
+        { modelId: 'veo-video', modelKind: 'video' as const, mediaConfig: { protocol: 'fal-queue' as const, operation: 'text-to-video' as const, duration: '4s' } },
+        { modelId: 'tts-voice', modelKind: 'audio' as const, mediaConfig: { protocol: 'elevenlabs-tts' as const, operation: 'text-to-speech' as const, voiceId: 'voice-a' } },
+      ],
+    }
+    await store().importGateways('default', [{ ...entry, gateway }])
+    const loaded = await store().getModels('default')
+    const image = loaded.find(item => item.modelId === 'gpt-image-1')!
+    expect(image.mediaConfig).toEqual({ aspectRatio: '1:1', size: '1024x1024' })
+
+    const updatedImage = await store().updateModel(image.id, 'default', {
+      displayName: 'Flare 图像',
+      imageHostModel: null,
+      mediaConfig: { aspectRatio: '16:9', size: '1792x1024', quality: 'high' },
+    })
+    expect(updatedImage).toMatchObject({
+      displayName: 'Flare 图像',
+      imageHostModel: null,
+      mediaConfig: { aspectRatio: '16:9', size: '1792x1024', quality: 'high' },
+    })
+
+    // Re-importing should fill missing metadata only, never overwrite user-edited mediaConfig.
+    await store().importGateways('default', [{
+      gateway: {
+        ...gateway,
+        models: [{ modelId: 'gpt-image-1', modelKind: 'image' as const, mediaConfig: { aspectRatio: '1:1', size: '512x512' } }],
+      },
+    }])
+    const afterReimport = await new ModelGatewayStore({ backend, fileRoot: fixture }).getModelById(image.id, 'default')
+    expect(afterReimport?.mediaConfig).toEqual({ aspectRatio: '16:9', size: '1792x1024', quality: 'high' })
+    expect(afterReimport?.displayName).toBe('Flare 图像')
+
+    const cleared = await store().updateModel(image.id, 'default', { displayName: '', mediaConfig: null })
+    expect(cleared?.displayName).toBe('gpt-image-1')
+    expect(cleared?.mediaConfig).toBeUndefined()
+
+    const video = loaded.find(item => item.modelId === 'veo-video')!
+    const audio = loaded.find(item => item.modelId === 'tts-voice')!
+    expect((await store().updateModel(video.id, 'default', { mediaConfig: { protocol: 'fal-queue', operation: 'text-to-video', duration: '8s', resolution: '1080p' } }))?.mediaConfig)
+      .toMatchObject({ duration: '8s', resolution: '1080p' })
+    expect((await store().updateModel(audio.id, 'default', { mediaConfig: { protocol: 'elevenlabs-tts', operation: 'text-to-speech', voiceId: 'voice-b', speed: 1.2 } }))?.mediaConfig)
+      .toMatchObject({ voiceId: 'voice-b', speed: 1.2 })
+    await expect(store().updateModel(video.id, 'default', { imageHostModel: 'host-chat' })).rejects.toMatchObject({ code: 'MODEL_GATEWAY_UNSUPPORTED' })
+  })
+
   it('rejects a conflicting key without redirecting the saved connection', async () => {
     await store().importGateways('default', [entry])
     const conflict = { ...entry, gateway: { ...entry.gateway, baseUrl: 'https://other.invalid/v1' }, secrets: { apiKey: 'different-secret' } }

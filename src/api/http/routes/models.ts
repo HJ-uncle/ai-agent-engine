@@ -14,7 +14,7 @@ import { resolveCapabilities, type ModelCapabilities } from '../../../core/model
 import { capabilityPatchFromInput, GATEWAY_CHAT_CAPABILITY_OVERRIDE_KEYS, mergeCapabilityOverrides, type CapabilityOverridePatch } from '../../../core/model-capabilities/overrides.js'
 import { effectiveContextWindow, hasConfiguredContextWindow } from '../../../core/context-budget.js'
 import { normalizeApiFormat, usesNativeOllama, type ApiFormat } from '../../../core/llm-adapter/protocol.js'
-import { ModelGatewayStore, resolveModelGatewayCredential } from '../../../storage/models/model-gateways.js'
+import { ModelGatewayStore, resolveModelGatewayCredential, type ModelGatewayModelPatch } from '../../../storage/models/model-gateways.js'
 import { ModelGatewayError } from '../../../core/model-gateways/contract.js'
 
 type ApiFormatInput = ApiFormat | null | ''
@@ -240,18 +240,49 @@ export async function modelsRoutes(fastify: FastifyInstance) {
       try { gatewayModel = await gatewayStore.getModelById(id, tenantId) }
       catch (error) { return modelReadFailure(error, request, reply) }
       if (gatewayModel) {
-        if (modelKindOf(gatewayModel) !== 'chat') return reply.code(400).send(fail(40001, '只有 chat 模型可以设置能力与参数配置。', { reason: 'MODEL_GATEWAY_UNSUPPORTED' }))
-        let patch: CapabilityOverridePatch | null | undefined
-        try { patch = capabilityPatchFromInput(data) }
-        catch (error) { return reply.code(400).send(fail(40001, error instanceof Error ? error.message : 'Invalid capability overrides', { reason: 'INVALID_CAPABILITY_OVERRIDES' })) }
-        const patchKeys = patch ? Object.keys(patch) : []
-        if (!patch || !patchKeys.length || Object.keys(data).some(key => key !== 'capabilities' && key !== 'capabilityOverrides')
-          || patchKeys.some(key => !GATEWAY_CHAT_CAPABILITY_OVERRIDE_KEYS.has(key as keyof ModelCapabilities))) {
-          return reply.code(400).send(fail(40001, '网关模型仅支持更新对话能力与推理参数（上下文窗口、最大输出、能力开关、默认温度、默认推理强度、可选推理档位与额外参数）；地址和凭据由所属网关管理。', { reason: 'MODEL_GATEWAY_UNSUPPORTED' }))
+        const allowedKeys = new Set(['displayName', 'capabilities', 'capabilityOverrides', 'imageHostModel', 'mediaConfig'])
+        if (Object.keys(data).some(key => !allowedKeys.has(key))) {
+          return reply.code(400).send(fail(40001, '网关模型仅支持更新模型自身参数（显示名称、对话能力与推理参数、图像调用模型及媒体默认参数）；地址和凭据由所属网关管理。', { reason: 'MODEL_GATEWAY_UNSUPPORTED' }))
+        }
+        const kind = modelKindOf(gatewayModel)
+        const gatewayPatch: ModelGatewayModelPatch = {}
+        if (data.displayName !== undefined) {
+          if (typeof data.displayName !== 'string' || data.displayName.trim().length > 128 || /[\u0000-\u001f\u007f]/.test(data.displayName)) {
+            return reply.code(400).send(fail(40001, '显示名称须为 0–128 个字符，不能包含控制字符。'))
+          }
+          gatewayPatch.displayName = data.displayName
+        }
+        if (data.capabilities !== undefined || data.capabilityOverrides !== undefined) {
+          if (kind !== 'chat') return reply.code(400).send(fail(40001, '只有 chat 模型可以设置能力与参数配置。', { reason: 'MODEL_GATEWAY_UNSUPPORTED' }))
+          let patch: CapabilityOverridePatch | null | undefined
+          try { patch = capabilityPatchFromInput(data) }
+          catch (error) { return reply.code(400).send(fail(40001, error instanceof Error ? error.message : 'Invalid capability overrides', { reason: 'INVALID_CAPABILITY_OVERRIDES' })) }
+          const patchKeys = patch ? Object.keys(patch) : []
+          if (!patch || !patchKeys.length || patchKeys.some(key => !GATEWAY_CHAT_CAPABILITY_OVERRIDE_KEYS.has(key as keyof ModelCapabilities))) {
+            return reply.code(400).send(fail(40001, '网关模型仅支持更新对话能力与推理参数（上下文窗口、最大输出、能力开关、默认温度、默认推理强度、可选推理档位与额外参数）；地址和凭据由所属网关管理。', { reason: 'MODEL_GATEWAY_UNSUPPORTED' }))
+          }
+          gatewayPatch.capabilities = patch
+        }
+        if (data.imageHostModel !== undefined) {
+          if (kind !== 'image') return reply.code(400).send(fail(40001, '只有 image 模型可以设置调用模型。', { reason: 'MODEL_GATEWAY_UNSUPPORTED' }))
+          try { gatewayPatch.imageHostModel = checkedImageHostModel(gatewayModel, data.imageHostModel) ?? null }
+          catch (error) { return modelWriteFailure(error, request, reply) }
+        }
+        if (data.mediaConfig !== undefined) {
+          if (kind === 'chat') return reply.code(400).send(fail(40001, '只有图像、视频或音频模型可以设置媒体默认参数。', { reason: 'MODEL_GATEWAY_UNSUPPORTED' }))
+          try { gatewayPatch.mediaConfig = data.mediaConfig === null ? null : (checkedMediaConfig(gatewayModel, data.mediaConfig) ?? null) }
+          catch (error) { return modelWriteFailure(error, request, reply) }
+        }
+        if (!Object.keys(gatewayPatch).length) {
+          return reply.code(400).send(fail(40001, '未提供可更新的网关模型参数。', { reason: 'MODEL_GATEWAY_UNSUPPORTED' }))
         }
         try {
-          const updated = await gatewayStore.updateCapabilities(id, tenantId, patch)
-          return reply.code(200).send(success(presentModel(updated!)))
+          const updated = await gatewayStore.updateModel(id, tenantId, gatewayPatch)
+          if (gatewayPatch.mediaConfig !== undefined || gatewayPatch.imageHostModel !== undefined) {
+            await resetModelVerification(tenantId, id)
+          }
+          const verifications = await listModelVerifications(tenantId)
+          return reply.code(200).send(success(presentModel(updated!, verifications.get(updated!.id))))
         } catch (error) { return modelWriteFailure(error, request, reply) }
       }
       let modelKind: ModelKind | undefined

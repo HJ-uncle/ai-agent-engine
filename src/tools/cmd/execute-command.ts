@@ -6,6 +6,7 @@ import { COMMAND_PTY_MAX_COLS, COMMAND_PTY_MAX_ROWS, COMMAND_PTY_MIN_COLS, COMMA
 import { getWorkspaceRuntimeMode } from '../../runtime/workspace-runtime.js'
 import { policyEngine, getSecurityMode, type PolicyDecision } from '../../security/policy-engine.js'
 import { resolveWindowsSandboxRunner } from '../../core/command-jobs/windows-sandbox-runner.js'
+import { resolveActiveSandboxAdapter } from '../../core/sandbox/registry.js'
 import { workspaceManager } from '../../workspace/index.js'
 import { commandLooksLikeShellLine, createCommandLaunchPlan } from '../../core/command-jobs/launch-plan.js'
 import { createCommandChangeObserver } from './command-change-observer.js'
@@ -156,7 +157,22 @@ async function evaluateCommandPreflight(
         }
       }
       try {
-        resolveWindowsSandboxRunner()
+        const resolved = await resolveActiveSandboxAdapter()
+        if (!resolved.adapter) {
+          if (process.platform === 'win32') {
+            resolveWindowsSandboxRunner()
+          }
+          throw Object.assign(
+            new Error(`OS sandbox adapter is unavailable on ${process.platform}`),
+            { code: 'SANDBOX_UNAVAILABLE' },
+          )
+        }
+        if (decision.sandbox.mode === 'workspace-write' && !resolved.capabilities.workspaceWriteFsEnforced) {
+          throw Object.assign(
+            new Error(`OS sandbox (${resolved.capabilities.mechanism}) does not enforce workspace-write mode`),
+            { code: 'SANDBOX_MODE_UNSUPPORTED' },
+          )
+        }
       } catch (error) {
         const sandboxErrorCode = error instanceof Error && 'code' in error && typeof (error as { code?: unknown }).code === 'string'
           ? (error as { code: string }).code

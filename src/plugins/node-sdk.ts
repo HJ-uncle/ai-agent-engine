@@ -1,42 +1,109 @@
-/** Loaded before plugin code. IPC contains requests/results only, never engine credentials. */
+/** Loaded before plugin code. Transport carries capability requests/results only, never engine credentials. */
 export function nodePluginSdk(context: Record<string, unknown>): string {
   return `const context = ${JSON.stringify(context).replace(/</g, '\\u003c')};
 const pending = new Map(); let seq = 0;
 const sdkError=(message,name='Error')=>{const error=new Error(message);error.name=name;error.stack=name+': '+message;return error};
+const capEnv = process.env || {};
+const capEndpoint = capEnv.AETHER_PLUGIN_CAP_ENDPOINT || '';
+const capToken = capEnv.AETHER_PLUGIN_CAP_TOKEN || '';
+if (process.env) {
+  delete process.env.AETHER_PLUGIN_CAP_ENDPOINT;
+  delete process.env.AETHER_PLUGIN_CAP_TOKEN;
+}
+let capSocket = null, capReady = false, capClosed = false, capBuffer = '';
+const capQueue = [];
+function handleMessage(message) {
+  if(message?.aetherCapability!==1)return;
+  const item=pending.get(message.id);if(!item)return;
+  if(message.event){
+    Promise.resolve().then(()=>item.onEvent?.(message.event)).then(()=>{
+      if(isTransportConnected() && pending.has(message.id))sendFrame({aetherCapability:1,id:message.id,ack:message.sequence});
+    }).catch(error=>{
+      if(isTransportConnected())sendFrame({aetherCapability:1,id:message.id,cancel:true});
+      settle(message.id,error instanceof Error?error:sdkError('流事件处理失败'));
+    });
+    return;
+  }
+  settle(message.id,message.error?sdkError(message.error):undefined,message.result);
+}
+function isTransportConnected() {
+  if (capEndpoint) return !capClosed;
+  return Boolean(process.connected);
+}
+function refTransport() {
+  if (capSocket) capSocket.ref?.();
+  else process.channel?.ref?.();
+}
+function unrefTransport() {
+  if (capSocket) capSocket.unref?.();
+  else process.channel?.unref?.();
+}
+function ensureSocket() {
+  if (!capEndpoint || capSocket || capClosed) return;
+  const net = process.getBuiltinModule ? process.getBuiltinModule('node:net') : null;
+  if (!net) { capClosed = true; return; }
+  capSocket = net.createConnection(capEndpoint);
+  capSocket.setEncoding('utf8');
+  capSocket.once('connect', () => {
+    capSocket.write(JSON.stringify({ aetherCapabilityAuth: 1, token: capToken }) + '\\n');
+    capReady = true;
+    while (capQueue.length) {
+      const next = capQueue.shift();
+      capSocket.write(next.line, err => next.cb?.(err));
+    }
+    if (!pending.size) unrefTransport();
+  });
+  capSocket.on('data', chunk => {
+    capBuffer += chunk;
+    let idx;
+    while ((idx = capBuffer.indexOf('\\n')) >= 0) {
+      const line = capBuffer.slice(0, idx).trim();
+      capBuffer = capBuffer.slice(idx + 1);
+      if (!line) continue;
+      try { handleMessage(JSON.parse(line)); } catch {}
+    }
+  });
+  const onClose = () => {
+    capClosed = true;
+    for (const id of pending.keys()) settle(id, sdkError('宿主连接已关闭'));
+  };
+  capSocket.once('error', onClose);
+  capSocket.once('close', onClose);
+}
+function sendFrame(frame, cb) {
+  if (capEndpoint) {
+    if (capClosed) { cb?.(new Error('closed')); return; }
+    ensureSocket();
+    const line = JSON.stringify(frame) + '\\n';
+    if (!capReady) { capQueue.push({ line, cb }); return; }
+    capSocket.write(line, err => cb?.(err));
+    return;
+  }
+  if (!process.connected) { cb?.(new Error('closed')); return; }
+  process.send(frame, err => cb?.(err));
+}
 const call = (capability, method, args = {}, options = {}) => new Promise((resolve, reject) => {
-  if (!process.connected) return reject(sdkError('宿主能力不可用'));
+  if (!isTransportConnected()) return reject(sdkError('宿主能力不可用'));
   if (options.signal?.aborted) return reject(sdkError('调用已取消','AbortError'));
   if (options.onEvent !== undefined && typeof options.onEvent !== 'function') return reject(new TypeError('onEvent 必须是函数'));
   const id = String(++seq);
   const cancel = () => {
     if (!pending.has(id)) return;
-    if (process.connected) process.send({aetherCapability:1,id,cancel:true},()=>{});
+    if (isTransportConnected()) sendFrame({aetherCapability:1,id,cancel:true});
     settle(id, sdkError('调用已取消','AbortError'));
   };
-  pending.set(id, {resolve, reject, onEvent:options.onEvent, cleanup:()=>options.signal?.removeEventListener('abort',cancel)}); process.channel?.ref();
+  pending.set(id, {resolve, reject, onEvent:options.onEvent, cleanup:()=>options.signal?.removeEventListener('abort',cancel)}); refTransport();
   options.signal?.addEventListener('abort', cancel, {once:true});
-  process.send({aetherCapability:1,id,capability,method,args}, error => {
+  sendFrame({aetherCapability:1,id,capability,method,args}, error => {
     if(error)settle(id,sdkError('宿主连接已关闭'));
   });
 });
-function settle(id,error,result){const item=pending.get(id);if(!item)return;pending.delete(id);item.cleanup();if(error)item.reject(error);else item.resolve(result);if(!pending.size)process.channel?.unref()}
-process.on('message', async message => {
-  if(message?.aetherCapability!==1)return;
-  const item=pending.get(message.id);if(!item)return;
-  if(message.event){
-    try{
-      await item.onEvent?.(message.event);
-      if(process.connected && pending.has(message.id))process.send({aetherCapability:1,id:message.id,ack:message.sequence},()=>{});
-    }catch(error){
-      if(process.connected)process.send({aetherCapability:1,id:message.id,cancel:true},()=>{});
-      settle(message.id,error instanceof Error?error:sdkError('流事件处理失败'));
-    }
-    return;
-  }
-  settle(message.id,message.error?sdkError(message.error):undefined,message.result);
-});
-process.on('disconnect',()=>{for(const id of pending.keys())settle(id,sdkError('宿主连接已关闭'))});
-process.channel?.unref();
+function settle(id,error,result){const item=pending.get(id);if(!item)return;pending.delete(id);item.cleanup();if(error)item.reject(error);else item.resolve(result);if(!pending.size)unrefTransport()}
+if (!capEndpoint) {
+  process.on('message', message => { handleMessage(message); });
+  process.on('disconnect',()=>{for(const id of pending.keys())settle(id,sdkError('宿主连接已关闭'))});
+  process.channel?.unref();
+}
 const bind=(capability,method)=>(args={})=>call(capability,method,args);
 const methods={skills:['skills.read',{list:'list',get:'get'}],session:['session.read',{messages:'messages'}],models:['models.read',{list:'list'}]};
 const sdk={call,context:async()=>({...context})};

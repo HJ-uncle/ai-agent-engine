@@ -1,5 +1,6 @@
 import fs from 'node:fs'
 import { checkedImageHostModel, checkedModelKind, modelKindOf } from '../../core/model-kind.js'
+import { checkedMediaConfig, type MediaModelConfig } from '../../core/media-models.js'
 import path from 'node:path'
 import { v4 as uuidv4 } from 'uuid'
 import { getUserAetherDir } from '../../core/aether-config.js'
@@ -30,11 +31,19 @@ export interface ModelGatewayImportResult {
   models: ModelConfig[]
 }
 
+export interface ModelGatewayModelPatch {
+  displayName?: string
+  capabilities?: CapabilityOverridePatch
+  imageHostModel?: string | null
+  mediaConfig?: MediaModelConfig | null
+}
+
 export interface ModelGatewaysStore {
   getModels(tenantId: string): Promise<ModelConfig[]>
   getModelById(id: string, tenantId: string): Promise<ModelConfig | null>
   importGateways(tenantId: string, entries: ModelGatewayImportEntry[]): Promise<ModelGatewayImportResult>
   updateCapabilities(id: string, tenantId: string, patch: CapabilityOverridePatch): Promise<ModelConfig | null>
+  updateModel(id: string, tenantId: string, patch: ModelGatewayModelPatch): Promise<ModelConfig | null>
 }
 
 export interface StoredModelGateway extends ModelGateway {
@@ -130,11 +139,64 @@ function gatewayImportedCapabilityPatch(input: ModelGatewayInput['models'][numbe
   return Object.keys(patch).length > 0 ? patch : undefined
 }
 
+function checkedGatewayDisplayName(value: string): string {
+  const trimmed = value.trim()
+  if (trimmed.length > 128 || /[\u0000-\u001f\u007f]/.test(value)) {
+    throw new ModelGatewayError('INVALID_GATEWAY_CONFIG', '显示名称须为 0–128 个字符，不能包含控制字符。', 'displayName')
+  }
+  return trimmed
+}
+
+function parseStoredMediaConfig(model: { modelId: string; modelKind?: unknown; provider?: string }, raw: unknown): MediaModelConfig | null {
+  if (!raw || typeof raw !== 'string') return null
+  try {
+    return checkedMediaConfig(model, JSON.parse(raw)) ?? null
+  } catch {
+    return null
+  }
+}
+
+function prepareGatewayModelUpdate(model: ModelConfig, patch: ModelGatewayModelPatch): {
+  displayName?: string
+  capabilities?: CapabilityOverridePatch
+  imageHostModel?: string | null
+  mediaConfig?: MediaModelConfig | null
+} {
+  const kind = modelKindOf(model)
+  const resolved: {
+    displayName?: string
+    capabilities?: CapabilityOverridePatch
+    imageHostModel?: string | null
+    mediaConfig?: MediaModelConfig | null
+  } = {}
+  if (patch.displayName !== undefined) {
+    const trimmed = checkedGatewayDisplayName(patch.displayName)
+    resolved.displayName = trimmed || model.modelId
+  }
+  if (patch.capabilities !== undefined) {
+    if (kind !== 'chat') throw new ModelGatewayError('MODEL_GATEWAY_UNSUPPORTED', '只有 chat 模型可以设置能力与参数配置。')
+    resolved.capabilities = patch.capabilities
+  }
+  if (patch.imageHostModel !== undefined) {
+    if (kind !== 'image') throw new ModelGatewayError('MODEL_GATEWAY_UNSUPPORTED', '只有 image 模型可以设置调用模型。')
+    resolved.imageHostModel = checkedImageHostModel(model, patch.imageHostModel) ?? null
+  }
+  if (patch.mediaConfig !== undefined) {
+    if (kind === 'chat') throw new ModelGatewayError('MODEL_GATEWAY_UNSUPPORTED', '只有图像、视频或音频模型可以设置媒体默认参数。')
+    resolved.mediaConfig = patch.mediaConfig === null ? null : (checkedMediaConfig(model, patch.mediaConfig) ?? null)
+  }
+  return resolved
+}
+
 function modelFromGateway(gateway: StoredModelGateway, input: ModelGatewayInput['models'][number], tenantId: string, id = uuidv4()): ModelConfig {
   const now = timestamp()
   const importedPatch = gatewayImportedCapabilityPatch(input)
+  const mediaConfig = input.mediaConfig && modelKindOf(input) !== 'chat'
+    ? checkedMediaConfig({ modelId: input.modelId, modelKind: input.modelKind, provider: gatewayProvider(gateway.key) }, input.mediaConfig)
+    : undefined
   return {
     id, tenantId, provider: gatewayProvider(gateway.key), modelId: input.modelId, modelKind: input.modelKind, imageHostModel: checkedImageHostModel(input, input.imageHostModel),
+    ...(mediaConfig ? { mediaConfig } : {}),
     apiKey: '', baseUrl: gateway.baseUrl, apiFormat: gateway.apiFormat,
     displayName: input.displayName ?? input.modelId, isEnabled: true,
     capabilities: importedPatch ? mergeCapabilityOverrides(null, importedPatch) : null, gatewayId: gateway.id, gatewayKey: gateway.key,
@@ -195,15 +257,41 @@ export class FileModelGatewaysStore implements ModelGatewaysStore {
   }
 
   async updateCapabilities(id: string, tenantId: string, patch: CapabilityOverridePatch): Promise<ModelConfig | null> {
+    return this.updateModel(id, tenantId, { capabilities: patch })
+  }
+
+  async updateModel(id: string, tenantId: string, patch: ModelGatewayModelPatch): Promise<ModelConfig | null> {
     return runSerialized(async () => {
       const document = readDocument(this.gatewaysFile)
       const models = document.models.map(item => ({ ...item }))
       const model = models.find(item => item.id === id && item.tenantId === tenantId && !item.deletedAt)
       if (!model) return null
-      if (modelKindOf(model) !== 'chat') throw new ModelGatewayError('MODEL_GATEWAY_UNSUPPORTED', '只有 chat 模型可以设置能力与参数配置。')
-      const capabilities = mergeCapabilityOverrides(model.capabilities, patch)
-      const changed = JSON.stringify(capabilities ?? null) !== JSON.stringify(model.capabilities ?? null)
-      if (changed) { model.capabilities = capabilities; model.updatedAt = timestamp(); writeJsonAtomic(this.gatewaysFile, { ...document, models }) }
+      const resolved = prepareGatewayModelUpdate(model, patch)
+      let changed = false
+      if (resolved.displayName !== undefined && resolved.displayName !== model.displayName) {
+        model.displayName = resolved.displayName
+        changed = true
+      }
+      if (resolved.capabilities !== undefined) {
+        const capabilities = mergeCapabilityOverrides(model.capabilities, resolved.capabilities)
+        if (JSON.stringify(capabilities ?? null) !== JSON.stringify(model.capabilities ?? null)) {
+          model.capabilities = capabilities
+          changed = true
+        }
+      }
+      if (resolved.imageHostModel !== undefined && resolved.imageHostModel !== (model.imageHostModel ?? null)) {
+        model.imageHostModel = resolved.imageHostModel
+        changed = true
+      }
+      if (resolved.mediaConfig !== undefined && JSON.stringify(resolved.mediaConfig ?? null) !== JSON.stringify(model.mediaConfig ?? null)) {
+        if (resolved.mediaConfig) model.mediaConfig = resolved.mediaConfig
+        else delete model.mediaConfig
+        changed = true
+      }
+      if (changed) {
+        model.updatedAt = timestamp()
+        writeJsonAtomic(this.gatewaysFile, { ...document, models })
+      }
       return model
     })
   }
@@ -246,6 +334,10 @@ export class FileModelGatewaysStore implements ModelGatewaysStore {
             if (model.modelKind == null && source.modelKind) { model.modelKind = source.modelKind; model.updatedAt = timestamp() }
             const host = reimportImageHost(model, source)
             if (host !== undefined && host !== model.imageHostModel) { model.imageHostModel = host; model.updatedAt = timestamp() }
+            if (model.mediaConfig == null && source.mediaConfig && modelKindOf(model) !== 'chat') {
+              const importedMedia = checkedMediaConfig(model, source.mediaConfig)
+              if (importedMedia) { model.mediaConfig = importedMedia; model.updatedAt = timestamp() }
+            }
             const importedPatch = gatewayImportedCapabilityPatch(source)
             if (importedPatch) {
               const nextCaps = mergeCapabilityOverrides(model.capabilities, importedPatch)
@@ -287,6 +379,7 @@ export class SqliteModelGatewaysStore implements ModelGatewaysStore {
       .then(async () => (await import('../sqlite/migrations/040_model_kind.js')).up(getDb()))
       .then(async () => (await import('../sqlite/migrations/041_image_host_model.js')).up(getDb()))
       .then(async () => (await import('../sqlite/migrations/043_multimodal_models.js')).up(getDb()))
+      .then(async () => (await import('../sqlite/migrations/047_model_gateway_media_config.js')).up(getDb()))
       .catch(error => { this.ready = undefined; throw error })
     return this.ready
   }
@@ -310,16 +403,51 @@ export class SqliteModelGatewaysStore implements ModelGatewaysStore {
   }
 
   async updateCapabilities(id: string, tenantId: string, patch: CapabilityOverridePatch): Promise<ModelConfig | null> {
+    return this.updateModel(id, tenantId, { capabilities: patch })
+  }
+
+  async updateModel(id: string, tenantId: string, patch: ModelGatewayModelPatch): Promise<ModelConfig | null> {
     await this.ensure()
     const model = await this.getModelById(id, tenantId)
     if (!model) return null
-    if (modelKindOf(model) !== 'chat') throw new ModelGatewayError('MODEL_GATEWAY_UNSUPPORTED', '只有 chat 模型可以设置能力与参数配置。')
-    const expr = sqliteCapabilityPatchExpression(patch)
+    const resolved = prepareGatewayModelUpdate(model, patch)
+    const updates: string[] = []
+    const args: Array<string | number | null> = []
+    if (resolved.displayName !== undefined) {
+      updates.push('display_name = ?')
+      args.push(resolved.displayName)
+    }
+    if (resolved.capabilities !== undefined) {
+      const expr = sqliteCapabilityPatchExpression(resolved.capabilities)
+      updates.push(`capabilities = ${expr.sql}`)
+      args.push(...expr.args)
+    }
+    if (resolved.imageHostModel !== undefined) {
+      updates.push('image_host_model = ?')
+      args.push(resolved.imageHostModel)
+    }
+    if (resolved.mediaConfig !== undefined) {
+      updates.push('media_config = ?')
+      args.push(resolved.mediaConfig ? JSON.stringify(resolved.mediaConfig) : null)
+    }
+    if (!updates.length) return model
     const result = await getDb().execute({
-      sql: `UPDATE model_gateway_models SET capabilities = ${expr.sql}, updated_at = unixepoch() WHERE id = ? AND tenant_id = ? AND deleted_at IS NULL RETURNING capabilities`,
-      args: [...expr.args, id, tenantId],
+      sql: `UPDATE model_gateway_models SET ${updates.join(', ')}, updated_at = unixepoch() WHERE id = ? AND tenant_id = ? AND deleted_at IS NULL RETURNING display_name, capabilities, image_host_model, media_config, updated_at`,
+      args: [...args, id, tenantId],
     })
-    return { ...model, capabilities: result.rows[0]?.capabilities ? JSON.parse(result.rows[0].capabilities as string) : null }
+    const row = result.rows[0]
+    if (!row) return null
+    const mediaConfig = parseStoredMediaConfig(model, row.media_config)
+    const next: ModelConfig = {
+      ...model,
+      displayName: row.display_name as string,
+      capabilities: row.capabilities ? JSON.parse(row.capabilities as string) : null,
+      imageHostModel: checkedImageHostModel(model, row.image_host_model),
+      updatedAt: row.updated_at as number,
+    }
+    if (mediaConfig) next.mediaConfig = mediaConfig
+    else delete next.mediaConfig
+    return next
   }
 
   async importGateways(tenantId: string, entries: ModelGatewayImportEntry[]): Promise<ModelGatewayImportResult> {
@@ -364,6 +492,13 @@ export class SqliteModelGatewaysStore implements ModelGatewaysStore {
             if (host !== undefined && previous.image_host_model !== host) await db.execute({
               sql: 'UPDATE model_gateway_models SET image_host_model = ?, updated_at = unixepoch() WHERE id = ?', args: [host, previous.id],
             })
+            if (previous.media_config == null && source.mediaConfig && modelKindOf({ modelId: source.modelId, modelKind: previous.model_kind ?? source.modelKind }) !== 'chat') {
+              const importedMedia = checkedMediaConfig({ modelId: source.modelId, modelKind: previous.model_kind ?? source.modelKind, provider: gatewayProvider(input.key) }, source.mediaConfig)
+              if (importedMedia) await db.execute({
+                sql: 'UPDATE model_gateway_models SET media_config = ?, updated_at = unixepoch() WHERE id = ? AND media_config IS NULL',
+                args: [JSON.stringify(importedMedia), previous.id],
+              })
+            }
             const importedPatch = gatewayImportedCapabilityPatch(source)
             if (importedPatch) {
               const previousCaps = previous.capabilities ? JSON.parse(previous.capabilities as string) : null
@@ -379,7 +514,7 @@ export class SqliteModelGatewaysStore implements ModelGatewaysStore {
             summary.existing.push({ id: previous.id as string, modelId: source.modelId })
           } else {
             const model = modelFromGateway({ ...input, id: gatewayId, tenantId, revision: 1, hasApiKey: false, configuredHeaders: [] }, source, tenantId)
-            await db.execute({ sql: `INSERT INTO model_gateway_models (id, tenant_id, gateway_id, model_id, display_name, is_enabled, capabilities, created_at, updated_at, model_kind, image_host_model) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`, args: [model.id, tenantId, gatewayId, model.modelId, model.displayName ?? model.modelId, 1, model.capabilities ? JSON.stringify(model.capabilities) : null, model.createdAt, model.updatedAt, model.modelKind ?? null, model.imageHostModel ?? null] })
+            await db.execute({ sql: `INSERT INTO model_gateway_models (id, tenant_id, gateway_id, model_id, display_name, is_enabled, capabilities, created_at, updated_at, model_kind, image_host_model, media_config) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`, args: [model.id, tenantId, gatewayId, model.modelId, model.displayName ?? model.modelId, 1, model.capabilities ? JSON.stringify(model.capabilities) : null, model.createdAt, model.updatedAt, model.modelKind ?? null, model.imageHostModel ?? null, model.mediaConfig ? JSON.stringify(model.mediaConfig) : null] })
             summary.created.push({ id: model.id, modelId: model.modelId })
           }
         }
@@ -401,9 +536,15 @@ export class SqliteModelGatewaysStore implements ModelGatewaysStore {
 }
 
 function mapGatewayModel(row: Record<string, unknown>): ModelConfig {
+  const modelKind = checkedModelKind(row.model_kind)
+  const provider = gatewayProvider(row.gateway_key as string)
+  const modelId = row.model_id as string
+  const mediaConfig = parseStoredMediaConfig({ modelId, modelKind, provider }, row.media_config)
   return {
-    id: row.id as string, tenantId: row.tenant_id as string, provider: gatewayProvider(row.gateway_key as string),
-    modelId: row.model_id as string, modelKind: checkedModelKind(row.model_kind), imageHostModel: checkedImageHostModel({ modelId: row.model_id as string, modelKind: row.model_kind }, row.image_host_model), apiKey: '', baseUrl: row.base_url as string,
+    id: row.id as string, tenantId: row.tenant_id as string, provider,
+    modelId, modelKind, imageHostModel: checkedImageHostModel({ modelId, modelKind: row.model_kind }, row.image_host_model),
+    ...(mediaConfig ? { mediaConfig } : {}),
+    apiKey: '', baseUrl: row.base_url as string,
     apiFormat: row.api_format as ModelConfig['apiFormat'], displayName: row.display_name as string,
     isEnabled: Boolean(row.is_enabled), capabilities: row.capabilities ? JSON.parse(row.capabilities as string) : null,
     gatewayId: row.gateway_id as string, gatewayKey: row.gateway_key as string,
@@ -413,7 +554,9 @@ function mapGatewayModel(row: Record<string, unknown>): ModelConfig {
 
 export function presentGatewayModel(model: ModelConfig) {
   return {
-    id: model.id, modelId: model.modelId, modelKind: modelKindOf(model), imageHostModel: model.imageHostModel, displayName: model.displayName,
+    id: model.id, modelId: model.modelId, modelKind: modelKindOf(model), imageHostModel: model.imageHostModel,
+    ...(model.mediaConfig ? { mediaConfig: model.mediaConfig } : {}),
+    displayName: model.displayName,
     provider: model.provider, baseUrl: model.baseUrl, apiFormat: model.apiFormat,
     isEnabled: model.isEnabled, createdAt: model.createdAt, updatedAt: model.updatedAt,
     ...(model.gatewayId ? { gatewayId: model.gatewayId, gatewayKey: model.gatewayKey } : {}),
@@ -432,4 +575,5 @@ export class ModelGatewayStore {
   getModelById(id: string, tenantId: string) { return this.store.getModelById(id, tenantId) }
   importGateways(tenantId: string, entries: ModelGatewayImportEntry[]) { return this.store.importGateways(tenantId, entries) }
   updateCapabilities(id: string, tenantId: string, patch: CapabilityOverridePatch) { return this.store.updateCapabilities(id, tenantId, patch) }
+  updateModel(id: string, tenantId: string, patch: ModelGatewayModelPatch) { return this.store.updateModel(id, tenantId, patch) }
 }

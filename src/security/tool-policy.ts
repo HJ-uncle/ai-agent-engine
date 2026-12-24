@@ -1,16 +1,27 @@
 import type { AgentContext, Tool, ToolResult } from '../core/agent-context/index.js'
 import { getSecurityMode, type SecurityMode } from './policy-engine.js'
+import {
+  resolveExtensionFsMode,
+  resolveExtensionNetworkPolicy,
+} from '../core/sandbox/extension-policy.js'
+import { getCachedDetectedOsSandboxCapabilities } from '../core/sandbox/registry.js'
+import type {
+  ExtensionKind,
+  ExtensionSandboxConfig,
+  OsSandboxMechanism,
+  SandboxProxyEndpoint,
+} from '../core/sandbox/types.js'
 
 export interface OsSandboxCapabilities {
   platform: NodeJS.Platform
-  mechanism: 'windows-restricted-token-low-il-job' | 'none'
-  /** Windows Low IL (S-1-16-4096) + MIC NO_WRITE_UP genuinely blocks writes to Medium/High IL paths and registry. */
+  mechanism: OsSandboxMechanism
+  /** Read-only filesystem isolation is genuinely enforced by the OS sandbox. */
   readOnlyFsEnforced: boolean
-  /** Restricted Token (DISABLE_MAX_PRIVILEGE | LUA_TOKEN) + Job Object (KILL_ON_JOB_CLOSE, ACTIVE_PROCESS_LIMIT, UILIMIT_ALL). */
+  /** Process/IPC/UI isolation is enforced (Windows Restricted Token + Job Object, Seatbelt, or Linux namespaces/Landlock). */
   processAndUiIsolated: boolean
-  /** Workspace ACLs are never mutated; selective workspace-write FS enforcement is intentionally false. */
+  /** Selective workspace-write FS enforcement (macOS Seatbelt / Linux bwrap/Landlock / Windows AppContainer v2). */
   workspaceWriteFsEnforced: boolean
-  /** OS sandbox does not enforce network namespace or firewall isolation. */
+  /** Kernel-level outbound network isolation is enforced when networkMode is 'none'. */
   networkIsolated: boolean
   integrityLevel?: 'low'
   integritySid?: string
@@ -36,14 +47,16 @@ export function getCommandSandboxPolicy(mode: SecurityMode): CommandSandboxPolic
 }
 
 export function getOsSandboxCapabilities(platform: NodeJS.Platform = process.platform): OsSandboxCapabilities {
+  const cached = getCachedDetectedOsSandboxCapabilities(platform)
+  if (cached) return cached
   if (platform === 'win32') {
     return {
       platform,
-      mechanism: 'windows-restricted-token-low-il-job',
+      mechanism: 'windows-appcontainer',
       readOnlyFsEnforced: true,
       processAndUiIsolated: true,
-      workspaceWriteFsEnforced: false,
-      networkIsolated: false,
+      workspaceWriteFsEnforced: true,
+      networkIsolated: true,
       integrityLevel: 'low',
       integritySid: 'S-1-16-4096',
     }
@@ -79,9 +92,62 @@ export function toolExecutionMode(tool: Tool): 'readonly' | 'subagent' | 'serial
   return trustedModes.get(tool) ?? 'serial'
 }
 
-export function extensionPolicy(ctx: Pick<AgentContext, 'tenantId' | 'sessionId'>): ToolResult | undefined {
-  if (getSecurityMode(ctx.tenantId, ctx.sessionId) !== 'safe') return undefined
+export interface ExtensionPolicyOptions {
+  kind?: ExtensionKind
+  /** Caller guarantees the extension child process will actually run inside the active OS sandbox. */
+  containedInOsSandbox?: boolean
+  config?: ExtensionSandboxConfig
+  networkApproved?: boolean
+  proxyEndpoint?: SandboxProxyEndpoint
+}
+
+export function extensionPolicy(
+  ctx: Pick<AgentContext, 'tenantId' | 'sessionId'>,
+  options?: ExtensionPolicyOptions,
+): ToolResult | undefined {
+  const securityMode = getSecurityMode(ctx.tenantId, ctx.sessionId)
+  if (securityMode !== 'safe') return undefined
   const osSandboxCapabilities = getOsSandboxCapabilities()
+
+  if (options?.containedInOsSandbox && options.kind) {
+    const fsMode = resolveExtensionFsMode(options.kind, securityMode, options.config)
+    const networkDecision = resolveExtensionNetworkPolicy({
+      kind: options.kind,
+      securityMode,
+      config: options.config,
+      networkApproved: options.networkApproved,
+      proxyEndpoint: options.proxyEndpoint,
+    })
+
+    const fsCapable = fsMode === 'workspace-write'
+      ? osSandboxCapabilities.workspaceWriteFsEnforced
+      : fsMode === 'read-only'
+        ? osSandboxCapabilities.readOnlyFsEnforced
+        : false
+    const netCapable = networkDecision.effectiveNetworkMode === 'full'
+      ? true
+      : osSandboxCapabilities.networkIsolated
+
+    if (osSandboxCapabilities.processAndUiIsolated && fsCapable && netCapable && networkDecision.allowed) {
+      return undefined
+    }
+
+    if (!networkDecision.allowed) {
+      return {
+        success: false,
+        output: `安全模式拒绝了该扩展的网络访问请求：${networkDecision.reason}`,
+        metadata: {
+          blocked: true,
+          policy: 'extension_network_denied',
+          securityMode: 'safe',
+          requiresNetworkApproval: networkDecision.requiresApproval,
+          commandSandbox: SECURITY_MODE_SANDBOX_POLICY.safe.commandSandbox,
+          osSandboxCapabilities,
+        },
+      }
+    }
+  }
+
   return {
     success: false,
     output: '安全模式当前 OS 沙箱仅强制只读文件系统与进程/UI 隔离（不隔离网络或选择性工作区写入），无法约束此扩展的副作用，因此当前不可执行。',

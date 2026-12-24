@@ -2,9 +2,18 @@ import path from 'node:path'
 import os from 'node:os'
 import type { ProjectConfigMode, RuntimeProfile } from '../core/runtime-profile.js'
 
-export type CliCommand = 'chat' | 'models' | 'models-export' | 'help'
+export type CliCommand =
+  | 'chat'
+  | 'models'
+  | 'models-export'
+  | 'session-export'
+  | 'session-inspect'
+  | 'session-import'
+  | 'session-rollback'
+  | 'help'
 export type CliToolProfile = 'code' | 'general'
 export type CliModelStore = 'sqlite' | 'file' | 'file-fallback'
+export type CliWorkspaceImportMode = 'auto' | 'direct-ref' | 'materialize' | 'skip'
 
 export interface CliOptions {
   command: CliCommand
@@ -29,6 +38,18 @@ export interface CliOptions {
   url?: string
   instanceToken?: string
   apiKey?: string
+  bundleFile?: string
+  rollbackTxId?: string
+  withWorkspace?: boolean
+  noScratch?: boolean
+  workspaceDir?: string
+  workspaceMode?: CliWorkspaceImportMode
+  overwriteWorkspace?: boolean
+  noOverwrite?: boolean
+  asCopy?: boolean
+  targetSessionId?: string
+  passphrase?: string
+  title?: string
 }
 
 export class CliUsageError extends Error {
@@ -59,6 +80,10 @@ export const CLI_INTERACTIVE_COMMANDS = `交互命令：
 export const CLI_USAGE = `用法：aether [chat] [选项] [消息]
        aether models [选项]
        aether models export --from-sqlite <文件> [--apply]
+       aether session export <sessionId> [-o <文件>] [--with-workspace] [--passphrase <口令>] [--json]
+       aether session inspect <文件> [--workspace-dir <目录>] [--passphrase <口令>] [--json]
+       aether session import <文件> [--workspace-mode auto|direct-ref|materialize|skip] [--workspace-dir <目录>] [--overwrite-workspace] [--as-copy] [--passphrase <口令>] [--json]
+       aether session rollback <txId> [--json]
        aether help
 
 启动方式：
@@ -149,6 +174,18 @@ export function parseCliArgs(argv: readonly string[]): CliOptions {
   let instanceToken: string | undefined
   let apiKey: string | undefined
   let prompt: string | undefined
+  let bundleFile: string | undefined
+  let withWorkspace = false
+  let noScratch = false
+  let workspaceDir: string | undefined
+  let workspaceMode: CliWorkspaceImportMode | undefined
+  let overwriteWorkspace = false
+  let noOverwrite = false
+  let asCopy = false
+  let targetSessionId: string | undefined
+  let passphrase: string | undefined
+  let title: string | undefined
+  let sessionMode = false
   const positional: string[] = []
   let afterSeparator = false
 
@@ -166,9 +203,20 @@ export function parseCliArgs(argv: readonly string[]): CliOptions {
       command = 'help'
       continue
     }
-    if (arg === 'models' && !positional.length && command === 'chat') {
+    if (arg === 'models' && !positional.length && command === 'chat' && !sessionMode) {
       command = 'models'
       continue
+    }
+    if (arg === 'session' && !positional.length && command === 'chat' && !sessionMode) {
+      sessionMode = true
+      continue
+    }
+    if (sessionMode && !positional.length && command === 'chat') {
+      if (arg === 'export') { command = 'session-export'; continue }
+      if (arg === 'inspect') { command = 'session-inspect'; continue }
+      if (arg === 'import') { command = 'session-import'; continue }
+      if (arg === 'rollback') { command = 'session-rollback'; continue }
+      throw new CliUsageError(`未知 session 子命令：${arg}（支持 export、inspect、import、rollback）`)
     }
     if (arg === 'chat' && !positional.length && command === 'chat') continue
     if ((arg === 'export' || arg === 'migrate') && !positional.length && command === 'models') { command = 'models-export'; continue }
@@ -252,6 +300,35 @@ export function parseCliArgs(argv: readonly string[]): CliOptions {
     if (arg === '--show-thinking') { showThinking = true; continue }
     if (arg === '--no-tools') { noTools = true; continue }
     if (arg === '--json') { json = true; continue }
+    if (arg === '-o' || arg === '--output') {
+      bundleFile = value(argv, index, arg); index += 1; continue
+    }
+    if (arg === '--with-workspace') { withWorkspace = true; continue }
+    if (arg === '--no-scratch') { noScratch = true; continue }
+    if (arg === '--workspace-dir') {
+      workspaceDir = value(argv, index, arg); index += 1; continue
+    }
+    if (arg === '--workspace-mode') {
+      const candidate = value(argv, index, arg)
+      if (candidate !== 'auto' && candidate !== 'direct-ref' && candidate !== 'materialize' && candidate !== 'skip') {
+        throw new CliUsageError('--workspace-mode 只能是 auto、direct-ref、materialize 或 skip')
+      }
+      workspaceMode = candidate
+      index += 1
+      continue
+    }
+    if (arg === '--overwrite-workspace') { overwriteWorkspace = true; continue }
+    if (arg === '--no-overwrite') { noOverwrite = true; continue }
+    if (arg === '--as-copy') { asCopy = true; continue }
+    if (arg === '--target-session') {
+      targetSessionId = value(argv, index, arg); index += 1; continue
+    }
+    if (arg === '--passphrase') {
+      passphrase = value(argv, index, arg); index += 1; continue
+    }
+    if (arg === '--title') {
+      title = value(argv, index, arg); index += 1; continue
+    }
     if (arg.startsWith('-')) throw new CliUsageError(`未知选项：${arg}`)
     positional.push(arg)
   }
@@ -259,6 +336,37 @@ export function parseCliArgs(argv: readonly string[]): CliOptions {
   const cwd = url && rawCwd !== undefined ? rawCwd : path.resolve(rawCwd ?? process.cwd())
 
   if (command === 'help') return { command, dataDir, cwd, tenantId, modelStore, runtimeProfile, configProfile, projectConfigMode, globalDir, sourceSqlite, apply, profile, showThinking, noTools, json, url, instanceToken, apiKey }
+  if (sessionMode && command === 'chat') {
+    throw new CliUsageError('aether session 需要子命令：export、inspect、import 或 rollback')
+  }
+  if (command === 'session-export') {
+    const resolvedSid = sessionId ?? positional[0]
+    if (!resolvedSid) throw new CliUsageError('aether session export 需要提供 <sessionId>')
+    return {
+      command, dataDir, cwd, tenantId, globalDir, profile, sessionId: resolvedSid,
+      showThinking, noTools, json, url, instanceToken, apiKey,
+      bundleFile: bundleFile ?? positional[1],
+      withWorkspace, noScratch, passphrase, title,
+    }
+  }
+  if (command === 'session-inspect' || command === 'session-import') {
+    const file = bundleFile ?? positional[0]
+    if (!file) throw new CliUsageError(`aether session ${command === 'session-inspect' ? 'inspect' : 'import'} 需要提供 <会话包文件>`)
+    return {
+      command, dataDir, cwd, tenantId, globalDir, profile,
+      showThinking, noTools, json, url, instanceToken, apiKey,
+      bundleFile: file, workspaceDir, workspaceMode, overwriteWorkspace, noOverwrite, asCopy, targetSessionId, passphrase,
+    }
+  }
+  if (command === 'session-rollback') {
+    const txId = positional[0]
+    if (!txId) throw new CliUsageError('aether session rollback 需要提供 <txId>')
+    return {
+      command, dataDir, cwd, tenantId, globalDir, profile,
+      showThinking, noTools, json, url, instanceToken, apiKey,
+      rollbackTxId: txId,
+    }
+  }
   if (command === 'models-export') {
     if (!sourceSqlite) throw new CliUsageError('models export 必须提供 --from-sqlite <文件>')
     if (prompt || positional.length) throw new CliUsageError('models export 不接受消息文本')

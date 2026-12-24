@@ -1,6 +1,6 @@
 {
   "name": "aether-engine",
-  "version": "2.2.3",
+  "version": "2.2.5",
   "type": "module",
   "author": "HJ-uncle",
   "files": [
@@ -20,6 +20,8 @@
     "dev:web": "cd multi-agent-console && npm start",
     "build": "tsx scripts/build.ts",
     "build:bundle": "node scripts/bundle.mjs",
+    "build:sandbox-runner": "node scripts/build-windows-sandbox-runner.mjs",
+    "verify:windows-sandbox-toolchains": "node scripts/verify-windows-appcontainer-toolchains.mjs",
     "prepack": "npm run build",
     "start:win": "chcp 65001 && node dist/main.js",
     "start": "node dist/main.js",

@@ -1,9 +1,21 @@
 import path from 'node:path'
 import fs from 'node:fs'
-import { spawn } from 'node:child_process'
+import os from 'node:os'
+import net from 'node:net'
+import crypto from 'node:crypto'
+import { spawn, type ChildProcess } from 'node:child_process'
 import { Transform } from 'node:stream'
 import { pipeline } from 'node:stream/promises'
 import { stopCommandProcessTree } from '../core/command-jobs/process-tree.js'
+import {
+  buildSandboxedExtensionEnv,
+  defaultSensitiveDenyReadPaths,
+  resolveExtensionFsMode,
+  resolveExtensionNetworkPolicy,
+  resolveWorkspaceSandboxCache,
+} from '../core/sandbox/extension-policy.js'
+import { resolveActiveSandboxAdapter } from '../core/sandbox/registry.js'
+import type { SandboxedProcessHandle, SandboxProxyEndpoint } from '../core/sandbox/types.js'
 import { validatePluginPath } from './service.js'
 import { validatePluginArguments } from './schema.js'
 import { nodePluginSdk } from './node-sdk.js'
@@ -48,15 +60,125 @@ function stderrPreview(filename: string): { stderr: string; stderrTruncated?: tr
     return { stderr: buffer.toString('utf8'), ...(size > length ? { stderrTruncated: true as const } : {}) }
   } finally { fs.closeSync(fd) }
 }
-function minimalEnvironment(): NodeJS.ProcessEnv {
-  // No NODE_OPTIONS, API keys, proxy credentials or application secrets cross this boundary.
-  const names = process.platform === 'win32' ? ['SystemRoot', 'WINDIR', 'TEMP', 'TMP'] : ['TMPDIR', 'LANG', 'LC_ALL']
-  const environment = Object.fromEntries(names.flatMap(name => process.env[name] === undefined ? [] : [[name, process.env[name]!]]))
-  // The desktop development host runs the engine with electron.exe in Node mode.
-  // Its child must keep that launch mode or Electron consumes/closes the stdin pipe.
-  // This is a host-selected runtime switch, never a copied user/plugin environment.
-  if (process.versions.electron) environment.ELECTRON_RUN_AS_NODE = '1'
-  return environment
+interface CapabilitySocketServer {
+  endpoint: string
+  token: string
+  proxyEndpoint?: SandboxProxyEndpoint
+  onMessage(handler: (message: unknown) => void): void
+  onDisconnect(handler: () => void): void
+  isConnected(): boolean
+  send(message: unknown, callback?: (error?: Error | null) => void): void
+  close(): void
+}
+
+async function createCapabilitySocketServer(): Promise<CapabilitySocketServer> {
+  const id = crypto.randomUUID()
+  const token = crypto.randomBytes(32).toString('hex')
+  const isWindows = process.platform === 'win32'
+  const endpoint = isWindows
+    ? `\\\\.\\pipe\\aether-plug-cap-${id}`
+    : path.join(os.tmpdir(), `aether-plug-cap-${id}.sock`)
+
+  let activeSocket: net.Socket | undefined
+  let authenticated = false
+  let buffer = ''
+  let messageHandler: ((message: unknown) => void) | undefined
+  let disconnectHandler: (() => void) | undefined
+
+  const server = net.createServer(socket => {
+    if (activeSocket) {
+      socket.destroy()
+      return
+    }
+    activeSocket = socket
+    socket.setEncoding('utf8')
+    socket.on('data', chunk => {
+      buffer += chunk
+      let idx: number
+      while ((idx = buffer.indexOf('\n')) >= 0) {
+        const line = buffer.slice(0, idx).trim()
+        buffer = buffer.slice(idx + 1)
+        if (!line) continue
+        let parsed: unknown
+        try { parsed = JSON.parse(line) } catch { socket.destroy(); return }
+        if (!authenticated) {
+          const auth = parsed as { aetherCapabilityAuth?: unknown; token?: unknown }
+          if (auth?.aetherCapabilityAuth !== 1 || typeof auth.token !== 'string' || auth.token.length !== token.length
+            || !crypto.timingSafeEqual(Buffer.from(auth.token), Buffer.from(token))) {
+            socket.destroy()
+            return
+          }
+          authenticated = true
+          continue
+        }
+        messageHandler?.(parsed)
+      }
+    })
+    socket.once('close', () => {
+      if (activeSocket === socket) activeSocket = undefined
+      authenticated = false
+      disconnectHandler?.()
+    })
+  })
+
+  await new Promise<void>((resolve, reject) => {
+    server.once('error', reject)
+    server.listen(endpoint, () => {
+      if (!isWindows) {
+        try { fs.chmodSync(endpoint, 0o600) } catch {}
+      }
+      resolve()
+    })
+  })
+
+  return {
+    endpoint,
+    token,
+    proxyEndpoint: isWindows ? undefined : { kind: 'uds', path: endpoint },
+    onMessage(handler) { messageHandler = handler },
+    onDisconnect(handler) { disconnectHandler = handler },
+    isConnected() { return Boolean(activeSocket && authenticated && !activeSocket.destroyed) },
+    send(message, callback) {
+      if (!activeSocket || !authenticated || activeSocket.destroyed) {
+        callback?.(new Error('Capability socket disconnected'))
+        return
+      }
+      activeSocket.write(JSON.stringify(message) + '\n', err => callback?.(err))
+    },
+    close() {
+      try { activeSocket?.destroy() } catch {}
+      try { server.close() } catch {}
+      if (!isWindows) {
+        try { if (fs.existsSync(endpoint)) fs.unlinkSync(endpoint) } catch {}
+      }
+    },
+  }
+}
+
+function minimalEnvironment(options: PluginRunOptions, capEnv?: Record<string, string>): NodeJS.ProcessEnv {
+  const securityMode = options.securityMode ?? 'standard'
+  const workspaceRoot = options.hostContext?.workspacePath ?? undefined
+  const cacheLayout = (options.sandbox?.reuseWorkspaceCache && workspaceRoot)
+    ? resolveWorkspaceSandboxCache({
+        kind: 'plugin',
+        workspaceRoot,
+        readOnly: resolveExtensionFsMode('plugin', securityMode, options.sandbox) === 'read-only',
+      })
+    : undefined
+  const built = buildSandboxedExtensionEnv({
+    kind: 'plugin',
+    mode: securityMode,
+    cacheLayout,
+    envAllowlist: options.sandbox?.envAllowlist,
+    envOverrides: options.sandbox?.envOverrides,
+    preserveElectronNode: true,
+  })
+  // Host-owned one-time capability socket credentials are injected directly (and immediately
+  // deleted by nodePluginSdk before user plugin code runs), keeping user envAllowlist strict.
+  if (capEnv) {
+    Object.assign(built.env, capEnv)
+  }
+  return built.env
 }
 function parseArtifacts(value: unknown): PluginArtifact[] {
   if (value === undefined) return []
@@ -106,16 +228,72 @@ export async function runPlugin(snapshot: PluginSnapshot, toolName: string, args
   const spool = fs.mkdtempSync(path.join(outputRoot, '.plugin-output-'))
   const stdoutFile = path.join(spool, 'stdout'), stderrFile = path.join(spool, 'stderr')
   const startedAt = Date.now()
+  const securityMode = options.securityMode ?? 'standard'
+  const wantsOsSandbox = securityMode === 'safe' || Boolean(options.sandbox && options.sandbox.fsMode !== 'none')
+  const resolvedSandbox = wantsOsSandbox ? await resolveActiveSandboxAdapter() : undefined
+  const useOsSandbox = Boolean(wantsOsSandbox && resolvedSandbox?.adapter)
+  const useSocketTransport = Boolean(options.capability) && (useOsSandbox || options.capabilityTransport === 'socket')
+  const capSocketServer = useSocketTransport ? await createCapabilitySocketServer() : undefined
+  let sandboxHandle: SandboxedProcessHandle | undefined
   try {
-    return await new Promise<PluginRunResult>((resolve, reject) => {
-      const sdk = options.capability ? ['--import', 'data:text/javascript;base64,' + Buffer.from(nodePluginSdk({ ...options.hostContext, sessionId: options.hostContext?.sessionId ?? null,
-        workspacePath: options.hostContext?.workspacePath ?? null, pluginId: snapshot.id, revision: snapshot.revision })).toString('base64')] : []
-      const child = spawn(process.execPath, [...(maxMemoryMb ? [`--max-old-space-size=${maxMemoryMb}`] : []), '--disable-proto=throw', '--no-addons', ...sdk, entry], {
-        cwd: options.cwd ?? snapshot.directory, env: minimalEnvironment(), windowsHide: true,
-        detached: process.platform !== 'win32', stdio: ['pipe', 'pipe', 'pipe', 'ipc'],
+    const sdk = options.capability ? ['--import', 'data:text/javascript;base64,' + Buffer.from(nodePluginSdk({ ...options.hostContext, sessionId: options.hostContext?.sessionId ?? null,
+      workspacePath: options.hostContext?.workspacePath ?? null, pluginId: snapshot.id, revision: snapshot.revision })).toString('base64')] : []
+    const nodeArgs = [...(maxMemoryMb ? [`--max-old-space-size=${maxMemoryMb}`] : []), '--disable-proto=throw', '--no-addons', ...sdk, entry]
+    const childEnv = minimalEnvironment(options, capSocketServer ? {
+      AETHER_PLUGIN_CAP_ENDPOINT: capSocketServer.endpoint,
+      AETHER_PLUGIN_CAP_TOKEN: capSocketServer.token,
+    } : undefined)
+    const childCwd = options.cwd ?? snapshot.directory
+
+    let child: ChildProcess
+    if (useOsSandbox && resolvedSandbox?.adapter) {
+      const fsMode = resolveExtensionFsMode('plugin', securityMode, options.sandbox)
+      const networkDecision = resolveExtensionNetworkPolicy({
+        kind: 'plugin',
+        securityMode,
+        config: options.sandbox,
+        proxyEndpoint: capSocketServer?.proxyEndpoint,
       })
+      const effectiveNetworkMode = capSocketServer?.proxyEndpoint && networkDecision.effectiveNetworkMode === 'none'
+        ? 'proxy-only'
+        : networkDecision.effectiveNetworkMode
+      const workspacePath = options.hostContext?.workspacePath ?? undefined
+      sandboxHandle = await resolvedSandbox.adapter.spawn({
+        command: process.execPath,
+        args: nodeArgs,
+        cwd: childCwd,
+        env: childEnv,
+        stdio: ['pipe', 'pipe', 'pipe'],
+        interactive: true,
+        spec: {
+          fsMode,
+          networkMode: effectiveNetworkMode,
+          writableRoots: fsMode === 'workspace-write' && workspacePath ? [workspacePath] : [],
+          readableRoots: [snapshot.directory, path.dirname(process.execPath), ...(workspacePath ? [workspacePath] : [])],
+          denyReadPaths: defaultSensitiveDenyReadPaths(),
+          proxyEndpoint: capSocketServer?.proxyEndpoint ?? networkDecision.proxyEndpoint,
+          maxMemoryMb: maxMemoryMb || undefined,
+          allowFallback: false,
+        },
+      })
+      child = sandboxHandle.child
+    } else {
+      child = spawn(process.execPath, nodeArgs, {
+        cwd: childCwd, env: childEnv, windowsHide: true,
+        detached: process.platform !== 'win32',
+        stdio: useSocketTransport ? ['pipe', 'pipe', 'pipe'] : ['pipe', 'pipe', 'pipe', 'ipc'],
+      })
+    }
+
+    return await new Promise<PluginRunResult>((resolve, reject) => {
       const { stdin: inputStream, stdout: outputStream, stderr: errorStream } = child
       if (!inputStream || !outputStream || !errorStream) { child.kill(); reject(new PluginError('PLUGIN_PIPE', '无法打开插件通信管道')); return }
+      const isCapConnected = () => capSocketServer ? capSocketServer.isConnected() : Boolean(child.connected)
+      const sendCapMessage = (payload: unknown, cb?: (error?: Error | null) => void) => {
+        if (capSocketServer) capSocketServer.send(payload, cb)
+        else if (child.connected) child.send(payload as Parameters<typeof child.send>[0], err => cb?.(err))
+        else cb?.(new Error('IPC disconnected'))
+      }
       const capabilityAbort = new AbortController()
       const capabilitySignal = options.signal ? AbortSignal.any([options.signal, capabilityAbort.signal]) : capabilityAbort.signal
       const pendingCapabilities = new Set<string>()
@@ -163,7 +341,7 @@ export async function runPlugin(snapshot: PluginSnapshot, toolName: string, args
         if (settled || stopping) return
         failure = error
         capabilityAbort.abort()
-        stopping = stopCommandProcessTree(child, startedAt).catch(cleanup => {
+        stopping = (sandboxHandle ? sandboxHandle.terminate() : stopCommandProcessTree(child, startedAt)).catch(cleanup => {
           failure = new PluginError('PLUGIN_CLEANUP', `${error.message}；进程树清理失败：${String(cleanup)}`, 500)
           try { child.kill() } catch { /* The original process may already have exited. */ }
         })
@@ -176,7 +354,7 @@ export async function runPlugin(snapshot: PluginSnapshot, toolName: string, args
       }
       const aborted = () => stop(new PluginError('PLUGIN_CANCELLED', '插件运行已取消', 409))
       const timer = timeoutMs ? setTimeout(() => stop(new PluginError('PLUGIN_TIMEOUT', `插件运行超过调用方设置的 ${timeoutMs}ms`)), timeoutMs) : undefined
-      child.on('message', message => {
+      const handleCapabilityMessage = (message: unknown) => {
         if (!object(message) || message.aetherCapability !== 1) return
         if (typeof message.id === 'string' && message.cancel === true) {
           capabilityControllers.get(message.id)?.abort(); return
@@ -198,7 +376,7 @@ export async function runPlugin(snapshot: PluginSnapshot, toolName: string, args
         let sequence = 0
         const request = { capability: message.capability, method: message.method, args: message.args }
         const onEvent: NonNullable<Parameters<NonNullable<PluginRunOptions['capability']>>[2]> = event => new Promise<void>((resolveEvent, rejectEvent) => {
-          if (requestSignal.aborted || settled || !child.connected) { rejectEvent(new PluginError('PLUGIN_CANCELLED', '流式调用已取消', 409)); return }
+          if (requestSignal.aborted || settled || !isCapConnected()) { rejectEvent(new PluginError('PLUGIN_CANCELLED', '流式调用已取消', 409)); return }
           const eventSequence = ++sequence
           const cleanup = () => { eventAcks.delete(id); requestSignal.removeEventListener('abort', onAbort) }
           const fail = () => { cleanup(); rejectEvent(new PluginError('PLUGIN_CANCELLED', '流式调用已取消', 409)) }
@@ -207,15 +385,21 @@ export async function runPlugin(snapshot: PluginSnapshot, toolName: string, args
           // Slow consumers apply backpressure; only cancellation or process exit stops them.
           eventAcks.set(id, { sequence: eventSequence, resolve: () => { cleanup(); resolveEvent() } })
           requestSignal.addEventListener('abort', onAbort, { once: true })
-          child.send({ aetherCapability: 1, id, event, sequence: eventSequence }, error => {
+          sendCapMessage({ aetherCapability: 1, id, event, sequence: eventSequence }, error => {
             if (error) { requestController.abort(); fail() }
           })
         })
         void Promise.resolve().then(() => options.capability!(request, requestSignal, onEvent))
           .then(result => ({ aetherCapability: 1, id, result }), error => ({ aetherCapability: 1, id, error: error instanceof PluginError ? error.message : '宿主能力调用失败' }))
-          .then(result => { if (!settled && child.connected) child.send(result, () => undefined) })
+          .then(result => { if (!settled && isCapConnected()) sendCapMessage(result) })
           .finally(() => { pendingCapabilities.delete(id); capabilityControllers.delete(id); eventAcks.delete(id) })
-      })
+      }
+      if (capSocketServer) {
+        capSocketServer.onMessage(handleCapabilityMessage)
+        capSocketServer.onDisconnect(() => capabilityAbort.abort())
+      } else {
+        child.on('message', handleCapabilityMessage)
+      }
       child.once('error', error => { failure = error })
       child.once('disconnect', () => capabilityAbort.abort())
       child.once('close', code => { void finish(code) })
@@ -225,6 +409,8 @@ export async function runPlugin(snapshot: PluginSnapshot, toolName: string, args
       inputStream.end(input)
     })
   } finally {
+    capSocketServer?.close()
+    sandboxHandle?.dispose()
     // Only remove the two files and the empty directory created by this invocation.
     if (path.dirname(spool) !== outputRoot || fs.lstatSync(spool).isSymbolicLink()) throw new Error('Unsafe plugin output cleanup')
     for (const filename of [stdoutFile, stderrFile]) if (fs.existsSync(filename)) fs.unlinkSync(filename)

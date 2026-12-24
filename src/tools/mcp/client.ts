@@ -18,6 +18,17 @@ import {
 import type { Tool, AgentContext, ToolResult } from '../../core/agent-context/index.js'
 import { guardedHttp, type NetworkContext } from '../../security/guarded-http.js'
 import { extensionPolicy } from '../../security/tool-policy.js'
+import { getSecurityMode } from '../../security/policy-engine.js'
+import {
+  buildSandboxedExtensionEnv,
+  defaultSensitiveDenyReadPaths,
+  isForbiddenSandboxEnvKey,
+  resolveExtensionFsMode,
+  resolveExtensionNetworkPolicy,
+  resolveWorkspaceSandboxCache,
+} from '../../core/sandbox/extension-policy.js'
+import { resolveActiveSandboxAdapter } from '../../core/sandbox/registry.js'
+import type { SandboxedProcessHandle } from '../../core/sandbox/types.js'
 import { spawn, type ChildProcessWithoutNullStreams } from 'node:child_process'
 import { validateOperationTimeout } from '../../core/utils/operation-timeout.js'
 import { stopCommandProcessTree } from '../../core/command-jobs/process-tree.js'
@@ -151,6 +162,7 @@ export class HTTPMCPClient implements MCPClient {
   private legacySse?: LegacySseSession
   private streamableSse?: StreamableSseSession
   private process?: ChildProcessWithoutNullStreams
+  private sandboxHandle?: SandboxedProcessHandle
   private processStartedAt = 0
   private stdioBuffer = Buffer.alloc(0)
   private stdioPending = new Map<number, PendingRpc>()
@@ -907,12 +919,87 @@ export class HTTPMCPClient implements MCPClient {
       if (!this.config.command) throw new Error('MCP stdio command is not configured')
       this.processStartedAt = Date.now()
       const launch = stdioCommand(this.config.command, this.config.args ?? [], this.config.env)
-      const child = spawn(launch.command, launch.args, {
-        env: launch.env,
-        stdio: ['pipe', 'pipe', 'pipe'],
-        windowsHide: true,
-        detached: process.platform !== 'win32',
+      const securityMode = getSecurityMode(this.securityContext.tenantId, this.securityContext.sessionId)
+      const sandboxConfig = this.config.sandbox
+      const wantsOsSandbox = securityMode === 'safe' || Boolean(sandboxConfig && sandboxConfig.fsMode !== 'none')
+      const networkDecision = resolveExtensionNetworkPolicy({
+        kind: 'mcp',
+        securityMode,
+        config: sandboxConfig,
       })
+      if (wantsOsSandbox && !networkDecision.allowed) {
+        throw new Error(`MCP server "${this.config.name}" blocked by network policy: ${networkDecision.reason}`)
+      }
+
+      const cwd = this.config.workspaceRoot ?? process.cwd()
+      const fsMode = resolveExtensionFsMode('mcp', securityMode, sandboxConfig)
+      const cacheLayout = (wantsOsSandbox && sandboxConfig?.reuseWorkspaceCache !== false)
+        ? resolveWorkspaceSandboxCache({
+            kind: 'mcp',
+            workspaceRoot: this.config.workspaceRoot,
+            readOnly: fsMode === 'read-only',
+          })
+        : undefined
+
+      let childEnv: NodeJS.ProcessEnv
+      if (securityMode === 'safe' || sandboxConfig) {
+        childEnv = buildSandboxedExtensionEnv({
+          kind: 'mcp',
+          mode: securityMode,
+          scratchDir: cacheLayout?.tmpDir,
+          cacheLayout,
+          envAllowlist: sandboxConfig?.envAllowlist,
+          envOverrides: {
+            ...(this.config.env ?? {}),
+            ...(sandboxConfig?.envOverrides ?? {}),
+          },
+        }).env
+      } else {
+        // Standard / full-access: strip internal engine tokens while preserving user-declared config.env.
+        const explicitConfigKeys = new Set(Object.keys(this.config.env ?? {}).map(k => k.toUpperCase()))
+        childEnv = {}
+        for (const [key, value] of Object.entries(launch.env)) {
+          if (value === undefined) continue
+          if (isForbiddenSandboxEnvKey(key) && !explicitConfigKeys.has(key.toUpperCase())) continue
+          childEnv[key] = value
+        }
+      }
+
+      let child: ChildProcessWithoutNullStreams
+      if (wantsOsSandbox) {
+        const resolved = await resolveActiveSandboxAdapter()
+        if (!resolved.adapter) {
+          throw new Error(`MCP server "${this.config.name}" requires OS sandbox in ${securityMode} mode, but no sandbox adapter is available on ${process.platform}`)
+        }
+        const handle = await resolved.adapter.spawn({
+          command: launch.command,
+          args: launch.args,
+          cwd,
+          env: childEnv,
+          stdio: ['pipe', 'pipe', 'pipe'],
+          interactive: true,
+          spec: {
+            fsMode,
+            networkMode: networkDecision.effectiveNetworkMode,
+            writableRoots: fsMode === 'workspace-write' && this.config.workspaceRoot ? [this.config.workspaceRoot] : [],
+            readableRoots: [cwd, ...(this.config.workspaceRoot ? [this.config.workspaceRoot] : [])],
+            denyReadPaths: defaultSensitiveDenyReadPaths(),
+            cacheDir: cacheLayout?.rootDir,
+            scratchDir: cacheLayout?.tmpDir,
+            proxyEndpoint: networkDecision.proxyEndpoint,
+            allowFallback: false,
+          },
+        })
+        this.sandboxHandle = handle
+        child = handle.child as ChildProcessWithoutNullStreams
+      } else {
+        child = spawn(launch.command, launch.args, {
+          env: childEnv,
+          stdio: ['pipe', 'pipe', 'pipe'],
+          windowsHide: true,
+          detached: process.platform !== 'win32',
+        })
+      }
       this.process = child
       child.stdout.on('data', chunk => { if (this.process === child) this.acceptStdioData(chunk) })
       // Drain diagnostics so a chatty MCP server cannot block on a full stderr pipe.
@@ -1014,6 +1101,8 @@ export class HTTPMCPClient implements MCPClient {
     this.stdioPending.clear()
     const child = this.process
     this.process = undefined
+    const sandboxHandle = this.sandboxHandle
+    this.sandboxHandle = undefined
     this.stdioBuffer = Buffer.alloc(0)
     this.sessionId = undefined
     this.closeStreamableSse()
@@ -1022,7 +1111,12 @@ export class HTTPMCPClient implements MCPClient {
       this.closeLegacySse(sse, new Error('MCP client disconnected'))
       await sse.reader?.cancel().catch(() => undefined)
     }
-    if (child) await stopCommandProcessTree(child, this.processStartedAt)
+    if (sandboxHandle) {
+      await sandboxHandle.terminate()
+      sandboxHandle.dispose()
+    } else if (child) {
+      await stopCommandProcessTree(child, this.processStartedAt)
+    }
   }
 
   async listTools(signal?: AbortSignal, options?: { forceRefresh?: boolean }): Promise<MCPToolDefinition[]> {

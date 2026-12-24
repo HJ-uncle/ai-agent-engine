@@ -1,0 +1,290 @@
+import fs from 'node:fs'
+import os from 'node:os'
+import path from 'node:path'
+import type { OsSandboxCapabilities } from '../../security/tool-policy.js'
+import { createCommandLaunchPlan } from '../command-jobs/launch-plan.js'
+import {
+  resolveWindowsSandboxRunner,
+  runWindowsSandboxSelfTest,
+  spawnSandboxedWindowsCommand,
+  type WindowsSandboxResolveOptions,
+} from '../command-jobs/windows-sandbox-runner.js'
+import type {
+  ProcessSandboxAdapter,
+  SandboxedProcessHandle,
+  SandboxedSpawnRequest,
+  SandboxSelfTestResult,
+} from './types.js'
+
+function isBroadOrSystemWindowsDir(dir: string): boolean {
+  const norm = path.win32.resolve(dir).replace(/[\\/]+$/, '').toLowerCase()
+  if (/^[a-z]:$/.test(norm)) return true
+  const systemRoot = (process.env.SystemRoot || 'C:\\Windows').replace(/[\\/]+$/, '').toLowerCase()
+  if (norm === systemRoot || norm.startsWith(`${systemRoot}\\`)) return true
+  const home = os.homedir().replace(/[\\/]+$/, '').toLowerCase()
+  if (norm === home) return true
+  const usersDir = path.win32.dirname(home).toLowerCase()
+  if (norm === usersDir) return true
+  const programFiles = (process.env.ProgramFiles || 'C:\\Program Files').replace(/[\\/]+$/, '').toLowerCase()
+  const programFilesX86 = (process.env['ProgramFiles(x86)'] || 'C:\\Program Files (x86)').replace(/[\\/]+$/, '').toLowerCase()
+  if (norm === programFiles || norm === programFilesX86) return true
+  const appData = (process.env.APPDATA || '').replace(/[\\/]+$/, '').toLowerCase()
+  const localAppData = (process.env.LOCALAPPDATA || '').replace(/[\\/]+$/, '').toLowerCase()
+  if ((appData && norm === appData) || (localAppData && norm === localAppData)) return true
+  return false
+}
+
+/**
+ * Expand a single toolchain directory into the smallest enclosing root needed for
+ * AppContainer read+execute access (e.g. `.../git/cmd` -> `.../git`, `.../python/Scripts` -> `.../python`,
+ * `.../toolchains/win32-x64/node` -> `.../toolchains/win32-x64`).
+ */
+export function expandWindowsToolchainRoot(dir: string): string {
+  const norm = path.win32.resolve(dir).replace(/[\\/]+$/, '')
+  const lower = norm.toLowerCase()
+  const base = path.win32.basename(lower)
+  const parent = path.win32.dirname(norm)
+  const parentBase = path.win32.basename(parent).toLowerCase()
+
+  // Bundled Aether toolchains tree: resources/toolchains/win32-x64/<tool>
+  if (parentBase === 'win32-x64' && path.win32.basename(path.win32.dirname(parent)).toLowerCase() === 'toolchains') {
+    return parent
+  }
+  // MinGit / Git for Windows: .../git/cmd or .../git/bin -> .../git (needs mingw64/ucrt64/usr siblings)
+  if (
+    (base === 'cmd' || base === 'bin') &&
+    (fs.existsSync(path.win32.join(parent, 'mingw64')) ||
+      fs.existsSync(path.win32.join(parent, 'ucrt64')) ||
+      fs.existsSync(path.win32.join(parent, 'usr')))
+  ) {
+    return parent
+  }
+  // Python virtual/embedded Scripts dir -> .../python
+  if (base === 'scripts' && fs.existsSync(path.win32.join(parent, 'python.exe'))) {
+    return parent
+  }
+  return norm
+}
+
+/**
+ * Collect safe read+execute directories for Windows AppContainer processes:
+ * - explicit `readableRoots`
+ * - current Node runtime & bundled Aether toolchains tree
+ * - `AETHER_OFFICE_RUNTIME_ROOT`, `AETHER_RG_PATH` parent, and narrow PATH toolchain entries
+ * Never includes drive roots, `C:\Windows`, or user home root.
+ */
+export function collectWindowsAppContainerRoDirs(request: {
+  cwd: string
+  command: string
+  env: NodeJS.ProcessEnv
+  readableRoots?: string[]
+}): string[] {
+  const candidates: string[] = []
+  if (request.readableRoots) candidates.push(...request.readableRoots)
+  if (request.cwd) candidates.push(request.cwd)
+
+  // Always allow reading the running Node runtime (and sibling bundled toolchains)
+  if (process.execPath) {
+    candidates.push(expandWindowsToolchainRoot(path.win32.dirname(process.execPath)))
+  }
+  if (request.command && path.win32.isAbsolute(request.command)) {
+    candidates.push(expandWindowsToolchainRoot(path.win32.dirname(request.command)))
+  }
+
+  const officeRoot = request.env.AETHER_OFFICE_RUNTIME_ROOT
+  if (officeRoot) candidates.push(officeRoot)
+  const rgPath = request.env.AETHER_RG_PATH
+  if (rgPath) candidates.push(path.win32.dirname(rgPath))
+
+  const pathKey = Object.keys(request.env).find(k => k.toUpperCase() === 'PATH')
+  const rawPath = pathKey ? request.env[pathKey] : undefined
+  if (rawPath) {
+    for (const rawEntry of rawPath.split(';')) {
+      const cleaned = rawEntry.trim().replace(/^"(.*)"$/, '$1')
+      if (!cleaned || !path.win32.isAbsolute(cleaned)) continue
+      const expanded = expandWindowsToolchainRoot(cleaned)
+      if (!isBroadOrSystemWindowsDir(expanded)) {
+        candidates.push(expanded)
+      }
+    }
+  }
+
+  const result: string[] = []
+  const seen = new Set<string>()
+  for (const raw of candidates) {
+    if (!raw) continue
+    let resolved: string
+    try {
+      resolved = path.win32.resolve(raw).replace(/[\\/]+$/, '')
+    } catch {
+      continue
+    }
+    if (isBroadOrSystemWindowsDir(resolved)) continue
+    if (!fs.existsSync(resolved)) continue
+    try {
+      const st = fs.statSync(resolved)
+      if (!st.isDirectory()) resolved = path.win32.dirname(resolved)
+    } catch {
+      continue
+    }
+    if (isBroadOrSystemWindowsDir(resolved)) continue
+    const key = resolved.toLowerCase()
+    if (seen.has(key)) continue
+    seen.add(key)
+    result.push(resolved)
+  }
+  return result
+}
+
+/**
+ * Windows OS sandbox adapter wrapping the hash-verified `aether-sandbox-runner.exe`
+ * Protocol v2 (Windows AppContainer + Hardened Job Object + per-directory ACL isolation
+ * + kernel network capability isolation), with Protocol v1 Low IL backward compatibility.
+ */
+export class WindowsSandboxAdapter implements ProcessSandboxAdapter {
+  readonly mechanism = 'windows-appcontainer' as const
+  readonly platform: NodeJS.Platform = 'win32'
+
+  constructor(private readonly options?: WindowsSandboxResolveOptions) {}
+
+  async probe(): Promise<OsSandboxCapabilities> {
+    if (process.platform !== 'win32') {
+      return {
+        platform: process.platform,
+        mechanism: 'none',
+        readOnlyFsEnforced: false,
+        processAndUiIsolated: false,
+        workspaceWriteFsEnforced: false,
+        networkIsolated: false,
+      }
+    }
+    try {
+      resolveWindowsSandboxRunner(this.options)
+      return {
+        platform: 'win32',
+        mechanism: this.mechanism,
+        readOnlyFsEnforced: true,
+        processAndUiIsolated: true,
+        workspaceWriteFsEnforced: true,
+        networkIsolated: true,
+        integrityLevel: 'low',
+        integritySid: 'S-1-16-4096',
+      }
+    } catch {
+      return {
+        platform: 'win32',
+        mechanism: 'none',
+        readOnlyFsEnforced: false,
+        processAndUiIsolated: false,
+        workspaceWriteFsEnforced: false,
+        networkIsolated: false,
+      }
+    }
+  }
+
+  async selfTest(): Promise<SandboxSelfTestResult> {
+    try {
+      const result = await runWindowsSandboxSelfTest({ ...this.options, protocolVersion: 2 })
+      return {
+        ok: result.ok,
+        mechanism: result.appContainerSupported ? 'windows-appcontainer' : 'windows-restricted-token-low-il-job',
+        detail: result.appContainerSupported
+          ? `Windows AppContainer v2 self-test passed (AppContainerSID=${result.appContainerSid}, LowIL=${result.integritySid})`
+          : `Windows Low IL sandbox self-test passed (SID=${result.integritySid})`,
+        readOnlyFsEnforced: true,
+        workspaceWriteFsEnforced: Boolean(result.appContainerSupported),
+        networkIsolated: Boolean(result.appContainerSupported),
+      }
+    } catch (error) {
+      return {
+        ok: false,
+        mechanism: 'none',
+        detail: error instanceof Error ? error.message : String(error),
+        readOnlyFsEnforced: false,
+        workspaceWriteFsEnforced: false,
+        networkIsolated: false,
+      }
+    }
+  }
+
+  async spawn(request: SandboxedSpawnRequest): Promise<SandboxedProcessHandle> {
+    const runnerPath = resolveWindowsSandboxRunner(this.options)
+    // If caller already built a Windows launch plan (e.g. CommandJobManager passing
+    // windowsVerbatimArguments explicitly), do not double-wrap via createCommandLaunchPlan.
+    const plan = request.windowsVerbatimArguments !== undefined
+      ? {
+          command: request.command,
+          args: request.args,
+          windowsVerbatimArguments: request.windowsVerbatimArguments,
+        }
+      : createCommandLaunchPlan(
+          request.command,
+          request.args,
+          request.cwd,
+          request.env,
+          'win32',
+        )
+
+    const fsMode: 'read-only' | 'workspace-write' =
+      request.spec.fsMode === 'workspace-write' ? 'workspace-write' : 'read-only'
+    const networkMode: 'none' | 'proxy-only' | 'full' = request.spec.networkMode ?? 'none'
+
+    const allowRwPaths = fsMode === 'workspace-write'
+      ? Array.from(new Set([
+          ...(request.spec.writableRoots ?? []),
+          ...(request.spec.cacheDir ? [request.spec.cacheDir] : []),
+        ].filter(Boolean)))
+      : []
+
+    const allowRoPaths = collectWindowsAppContainerRoDirs({
+      cwd: request.cwd,
+      command: plan.command,
+      env: request.env,
+      readableRoots: request.spec.readableRoots,
+    })
+
+    const allowPipePaths: string[] = []
+    if (request.spec.proxyEndpoint?.kind === 'uds' && request.spec.proxyEndpoint.path) {
+      allowPipePaths.push(request.spec.proxyEndpoint.path)
+    }
+
+    const handle = spawnSandboxedWindowsCommand({
+      runnerPath,
+      plan,
+      originalCommand: request.originalCommand ?? request.command,
+      cwd: request.cwd,
+      env: request.env,
+      interactive: request.interactive === true || request.stdio[0] === 'pipe',
+      protocolVersion: 2,
+      backend: 'appcontainer',
+      allowRoPaths,
+      allowRwPaths,
+      allowPipePaths,
+      cleanupAcls: true,
+      sandbox: {
+        mode: fsMode === 'workspace-write' ? 'workspace-write' : 'read-only',
+        fsMode,
+        networkMode,
+        allowFallback: request.spec.allowFallback,
+        maxProcesses: request.spec.maxProcesses,
+        maxMemoryMb: request.spec.maxMemoryMb,
+        sandboxTempDir: request.spec.scratchDir,
+      },
+    })
+
+    return {
+      child: handle.child,
+      mechanism: this.mechanism,
+      fsMode,
+      networkMode,
+      networkIsolated: networkMode !== 'full',
+      integrityLevel: 'low',
+      get integritySid() { return handle.appContainerSid ?? handle.integritySid },
+      started: handle.started,
+      getTargetPid: () => handle.getTargetPid(),
+      getSpawnError: () => handle.getSpawnError(),
+      terminate: () => handle.terminate(),
+      dispose: () => handle.dispose(),
+    }
+  }
+}

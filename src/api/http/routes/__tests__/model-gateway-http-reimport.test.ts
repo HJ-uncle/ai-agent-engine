@@ -393,6 +393,95 @@ describe.each(['file', 'sqlite'])('gateway context window HTTP (%s)', backend =>
       streamUsage: false,
     })
   })
+
+  it('imports and updates gateway image/video/audio mediaConfig, imageHostModel, and displayName', async () => {
+    const configured = {
+      ...gateway,
+      models: [
+        { modelId: 'host-chat', modelKind: 'chat' },
+        { modelId: 'gpt-image-flare', modelKind: 'image', imageHostModel: 'host-chat', mediaConfig: { aspectRatio: '1:1', size: '1024x1024', quality: 'low' } },
+        { modelId: 'veo-video', modelKind: 'video', mediaConfig: { protocol: 'fal-queue', operation: 'text-to-video', duration: '4s' } },
+        { modelId: 'tts-voice', modelKind: 'audio', mediaConfig: { protocol: 'elevenlabs-tts', operation: 'text-to-speech', voiceId: 'voice-1' } },
+      ],
+    }
+    const imported = await app.inject({
+      method: 'POST',
+      url,
+      payload: { ...body(configured), models: { work: ['host-chat', 'gpt-image-flare', 'veo-video', 'tts-voice'] } },
+    })
+    expect(imported.statusCode, imported.body).toBe(200)
+    const created = imported.json().data.gateways[0].created as Array<{ id: string; modelId: string }>
+    const imageId = created.find(m => m.modelId === 'gpt-image-flare')!.id
+    const chatId = created.find(m => m.modelId === 'host-chat')!.id
+    const videoId = created.find(m => m.modelId === 'veo-video')!.id
+    const audioId = created.find(m => m.modelId === 'tts-voice')!.id
+
+    const updatedImage = await app.inject({
+      method: 'PUT',
+      url: `/api/v1/models/${imageId}`,
+      payload: {
+        displayName: 'Flare Custom',
+        imageHostModel: null,
+        mediaConfig: { aspectRatio: '16:9', size: '1792x1024', quality: 'high', seed: 42 },
+      },
+    })
+    expect(updatedImage.statusCode, updatedImage.body).toBe(200)
+    expect(updatedImage.json().data).toMatchObject({
+      displayName: 'Flare Custom',
+      imageHostModel: null,
+      mediaConfig: { aspectRatio: '16:9', size: '1792x1024', quality: 'high', seed: 42 },
+    })
+
+    const updatedVideo = await app.inject({
+      method: 'PUT',
+      url: `/api/v1/models/${videoId}`,
+      payload: { mediaConfig: { protocol: 'fal-queue', operation: 'text-to-video', duration: '8s', resolution: '1080p' } },
+    })
+    expect(updatedVideo.statusCode, updatedVideo.body).toBe(200)
+    expect(updatedVideo.json().data.mediaConfig).toMatchObject({ duration: '8s', resolution: '1080p' })
+
+    const updatedAudio = await app.inject({
+      method: 'PUT',
+      url: `/api/v1/models/${audioId}`,
+      payload: { mediaConfig: { protocol: 'elevenlabs-tts', operation: 'text-to-speech', voiceId: 'voice-2', speed: 1.1 } },
+    })
+    expect(updatedAudio.statusCode, updatedAudio.body).toBe(200)
+    expect(updatedAudio.json().data.mediaConfig).toMatchObject({ voiceId: 'voice-2', speed: 1.1 })
+
+    const updatedChatName = await app.inject({
+      method: 'PUT',
+      url: `/api/v1/models/${chatId}`,
+      payload: { displayName: 'Host Chat Renamed' },
+    })
+    expect(updatedChatName.statusCode, updatedChatName.body).toBe(200)
+    expect(updatedChatName.json().data.displayName).toBe('Host Chat Renamed')
+
+    // Reject mediaConfig on chat model and imageHostModel on video model.
+    const rejectedChatMedia = await app.inject({
+      method: 'PUT',
+      url: `/api/v1/models/${chatId}`,
+      payload: { mediaConfig: { aspectRatio: '1:1' } },
+    })
+    expect(rejectedChatMedia.statusCode).toBe(400)
+    expect(rejectedChatMedia.json().data.reason).toBe('MODEL_GATEWAY_UNSUPPORTED')
+
+    const rejectedVideoHost = await app.inject({
+      method: 'PUT',
+      url: `/api/v1/models/${videoId}`,
+      payload: { imageHostModel: 'host-chat' },
+    })
+    expect(rejectedVideoHost.statusCode).toBe(400)
+    expect(rejectedVideoHost.json().data.reason).toBe('MODEL_GATEWAY_UNSUPPORTED')
+
+    // Reopen and confirm persisted mediaConfig is served by GET /api/v1/models.
+    await app.close(); await closeDb(); app = await openApp()
+    const list = (await app.inject('/api/v1/models')).json().data as Array<{ id: string; displayName?: string; imageHostModel?: string | null; mediaConfig?: unknown }>
+    expect(list.find(m => m.id === imageId)).toMatchObject({
+      displayName: 'Flare Custom',
+      imageHostModel: null,
+      mediaConfig: { aspectRatio: '16:9', size: '1792x1024', quality: 'high', seed: 42 },
+    })
+  })
 })
 
 // The previous schema had no HTTP policy column. Reuse its identity only when a fresh import matches.

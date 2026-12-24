@@ -64,11 +64,11 @@ describe('OS sandbox tool-policy & policy-engine integration', () => {
     const winCaps = getOsSandboxCapabilities('win32')
     expect(winCaps).toEqual({
       platform: 'win32',
-      mechanism: 'windows-restricted-token-low-il-job',
+      mechanism: 'windows-appcontainer',
       readOnlyFsEnforced: true,
       processAndUiIsolated: true,
-      workspaceWriteFsEnforced: false,
-      networkIsolated: false,
+      workspaceWriteFsEnforced: true,
+      networkIsolated: true,
       integrityLevel: 'low',
       integritySid: 'S-1-16-4096',
     })
@@ -157,7 +157,7 @@ describe('OS sandbox tool-policy & policy-engine integration', () => {
     const ctx = createCtx(tmpDir, sessionId)
     workspaceManager.init(ctx)
 
-    // 1. Healthy sandbox runner executes whitelist command inside enforced Low IL read-only sandbox
+    // 1. Healthy sandbox runner executes whitelist command inside enforced Windows AppContainer read-only sandbox
     const okRes = await cmdTool.execute({ command: 'echo', args: ['sandbox-safe-ok'] }, ctx)
     expect(okRes.success).toBe(true)
     expect(okRes.output).toContain('sandbox-safe-ok')
@@ -165,10 +165,11 @@ describe('OS sandbox tool-policy & policy-engine integration', () => {
       requestedMode: 'read-only',
       effectiveMode: 'read-only',
       enforced: true,
-      mechanism: 'windows-restricted-token-low-il-job',
+      mechanism: 'windows-appcontainer',
       integrityLevel: 'low',
-      integritySid: 'S-1-16-4096',
+      networkIsolated: true,
     })
+    expect((okRes.metadata?.sandbox as { integritySid?: string } | undefined)?.integritySid).toMatch(/^S-1-15-2-/)
 
     // 2. Tampered sandbox binary in safe mode MUST Fail-Closed back to user confirmation (never run unsandboxed)
     const packagedPath = resolveWindowsSandboxRunner()

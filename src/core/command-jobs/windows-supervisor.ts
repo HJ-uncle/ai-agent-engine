@@ -8,7 +8,14 @@ import { buildWindowsCommandLine, type CommandLaunchPlan } from './launch-plan.j
 const SPEC_ENV_NAME = 'AETHER_CMD_SUPERVISOR_SPEC'
 const SHA256_HEX = /^[a-f0-9]{64}$/
 
-export const PACKAGED_COMMAND_SUPERVISOR_SHA256 = '26f1c1ccecd094761f3e196fb49773b682687cce270c67af60ef5700b5dff15b'
+declare const __AETHER_PACKAGED_COMMAND_SUPERVISOR_SHA256__: string | undefined
+
+const DEFAULT_PACKAGED_COMMAND_SUPERVISOR_SHA256 = '26f1c1ccecd094761f3e196fb49773b682687cce270c67af60ef5700b5dff15b'
+
+export const PACKAGED_COMMAND_SUPERVISOR_SHA256: string =
+  typeof __AETHER_PACKAGED_COMMAND_SUPERVISOR_SHA256__ === 'string' && SHA256_HEX.test(__AETHER_PACKAGED_COMMAND_SUPERVISOR_SHA256__)
+    ? __AETHER_PACKAGED_COMMAND_SUPERVISOR_SHA256__
+    : DEFAULT_PACKAGED_COMMAND_SUPERVISOR_SHA256
 
 const supervisedHandles = new WeakMap<ChildProcess, WindowsSupervisedCommandHandle>()
 

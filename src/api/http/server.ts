@@ -32,6 +32,7 @@ import { todoRoutes } from './routes/todos.js'
 import { changeRoutes } from './routes/changes.js'
 import { cronRoutes } from './routes/cron.js'
 import { sessionRoutes } from './routes/sessions.js'
+import { sessionPortabilityRoutes } from './routes/session-portability.js'
 import { securityRoutes } from './routes/security.js'
 import { lspRoutes } from './routes/lsp.js'
 import { codegraphRoutes } from './routes/codegraph.js'
@@ -155,6 +156,7 @@ export async function buildServer(startup: RequestAuthenticationStartup = {}, pa
     await api.register(changeRoutes)
     await api.register(cronRoutes)
     await api.register(sessionRoutes)
+    await api.register(sessionPortabilityRoutes)
     await api.register(tenantRoutes)
     await api.register(securityRoutes)
     await api.register(lspRoutes)
