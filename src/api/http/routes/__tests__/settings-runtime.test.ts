@@ -109,9 +109,9 @@ describe('settings reflect actual runtime limits', () => {
     expect(await systemConfigStore.get('MAX_ITERATIONS')).toBeNull()
   })
 
-  it('reports effective OSM compression overrides and the same defensive ratio clamp as ReAct', async () => {
-    vi.stubEnv('OSM_MODE', 'max')
-    expect((await settings()).runtimeLimits.compression).toEqual({ configuredRatio: 0.92, effectiveRatio: 0.7 })
+  it('reports compression ratio with the same defensive ratio clamp as ReAct', async () => {
+    vi.stubEnv('OSM_MODE', 'balanced')
+    expect((await settings()).runtimeLimits.compression).toEqual({ configuredRatio: 0.92, effectiveRatio: 0.92 })
     vi.stubEnv('OSM_MODE', 'off')
     vi.stubEnv('COMPRESS_THRESHOLD_RATIO', '2')
     expect((await settings()).runtimeLimits.compression).toEqual({ configuredRatio: 2, effectiveRatio: 0.95 })

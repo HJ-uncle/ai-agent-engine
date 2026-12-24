@@ -198,7 +198,7 @@ describe('GET/PUT /config/file', () => {
         scope: 'user',
         config: {
           defaultSecurityMode: 'standard',
-          osmMode: 'methodology',
+          osmMode: 'off',
           projectDocMaxBytes: 65536,
           agent: { contextWindowBudget: 256000, toolOutputMaxChars: 8000 },
           agents: { enabled: true, defaultReasoningEffort: 'high' },
@@ -218,7 +218,7 @@ describe('GET/PUT /config/file', () => {
     const persistedUser = JSON.parse(fs.readFileSync(path.join(root, 'global', 'aether.json'), 'utf8'))
     expect(persistedUser).toEqual({
       defaultSecurityMode: 'standard',
-      osmMode: 'methodology',
+      osmMode: 'off',
       projectDocMaxBytes: 65536,
       agent: { contextWindowBudget: 256000, toolOutputMaxChars: 8000 },
       agents: { enabled: true, defaultReasoningEffort: 'high' },
@@ -296,13 +296,13 @@ describe('GET/PUT /config/file', () => {
   it('redacts disallowed env entries on read and respects session workspace binding and admin RBAC', async () => {
     fs.mkdirSync(path.join(root, 'global'), { recursive: true })
     fs.writeFileSync(path.join(root, 'global', 'aether.json'), JSON.stringify({
-      osmMode: 'max',
+      osmMode: 'balanced',
       env: { REASONING_EFFORT: 'medium', OPENAI_API_KEY: 'secret-must-not-return' },
     }), 'utf8')
 
     const readUser = await app.inject({ method: 'GET', url: '/api/v1/config/file?scope=user' })
     expect(readUser.statusCode).toBe(200)
-    expect(readUser.json().data.config).toEqual({ osmMode: 'max', env: { REASONING_EFFORT: 'medium' } })
+    expect(readUser.json().data.config).toEqual({ osmMode: 'balanced', env: { REASONING_EFFORT: 'medium' } })
     expect(readUser.json().data.redactedEnvKeys).toEqual(['OPENAI_API_KEY'])
     expect(readUser.body).not.toContain('secret-must-not-return')
 

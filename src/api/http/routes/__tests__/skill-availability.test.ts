@@ -57,19 +57,16 @@ afterEach(async () => {
 })
 
 describe('Skill picker availability', () => {
-  it.each([
-    [undefined, false], ['off', false], ['balanced', false], ['methodology', true], ['max', true],
-  ] as const)('mode %s exposes only enabled skills allowed by the runtime', async (mode, showMethodology) => {
+  it.each([undefined, 'off', 'balanced'] as const)('mode %s exposes only enabled skills', async (mode) => {
     vi.stubEnv('OSM_MODE', mode)
     const names = (await listSkills()).map(skill => skill.name)
     expect(names).toContain('aether-office')
-    // The policy is an exact set, not a blanket os-* prefix ban.
     expect(names).toContain('os-custom-helper')
     expect(names).not.toContain('disabled-example')
-    for (const name of methodologySkills) expect(names.includes(name)).toBe(showMethodology)
+    for (const name of methodologySkills) expect(names).toContain(name)
   })
 
-  it('keeps methodology and disabled entries in the management catalog', async () => {
+  it('keeps disabled entries in the management catalog', async () => {
     vi.stubEnv('OSM_MODE', 'balanced')
     for (const query of ['', 'all=1']) {
       const skills = await listSkills(query)
@@ -94,9 +91,9 @@ describe('Skill picker availability', () => {
     expect(skills.map(skill => skill.name)).not.toContain('disabled-example')
   })
 
-  it('uses the current mode when the menu reloads after a settings change', async () => {
+  it('does not hide enabled skills even when legacy methodology env values are set', async () => {
     vi.stubEnv('OSM_MODE', 'balanced')
-    expect((await listSkills('available=1&reload=1')).map(skill => skill.name)).not.toContain('os-tdd')
+    expect((await listSkills('available=1&reload=1')).map(skill => skill.name)).toContain('os-tdd')
     vi.stubEnv('OSM_MODE', 'methodology')
     expect((await listSkills('available=1&reload=1')).map(skill => skill.name)).toContain('os-tdd')
   })

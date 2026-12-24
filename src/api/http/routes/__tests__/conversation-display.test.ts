@@ -166,6 +166,23 @@ it('classifies peer-agent deliveries separately from human turns in display inde
   ])
 })
 
+it('defers large SQLite tool bodies in full and display reads while preserving exact body lookup', async () => {
+  const toolText = 'sqlite tool output '.repeat(4_000)
+  const history = new SQLiteConversationHistory()
+  await history.append({ id: 'sqlite-defer-user', role: 'user', content: 'inspect' }, scope)
+  await history.append({ id: 'sqlite-defer-tool', role: 'tool', toolCallId: 'sqlite-defer-call', toolName: 'read_file', content: toolText }, scope)
+  await history.append({ id: 'sqlite-defer-answer', role: 'assistant', content: 'done' }, scope)
+
+  const lightweight = await history.getFullHistory(scope, { deferBodies: true })
+  const deferred = lightweight.find(message => message.id === 'sqlite-defer-tool')!
+  expect(deferred.content).toBe('')
+  expect(deferred.deferredBody).toEqual({ sessionId: scope.sessionId, messageId: 'sqlite-defer-tool', bytes: Buffer.byteLength(toolText) })
+
+  const page = await history.getDisplayHistory(scope, { limit: 1, deferBodies: true })
+  expect(page.messages.find(message => message.id === 'sqlite-defer-tool')?.deferredBody).toEqual(deferred.deferredBody)
+  expect((await history.getMessageById('sqlite-defer-tool', scope.tenantId, scope.sessionId))?.content).toBe(toolText)
+})
+
 it('tracks SQLite mutations durably while disclosing compaction loss', async () => {
   const history = new SQLiteConversationHistory()
   await history.append({ id: 'sql-u1', role: 'user', content: 'first' }, scope)
@@ -213,6 +230,28 @@ it('serves complete navigation during a running root and strips private provider
   expect(response.json().data.messages.map((message: Message) => message.id)).toEqual(['user', 'answer'])
   expect(response.body).not.toContain('PRIVATE_PROVIDER_PROMPT')
   expect((await rootRunStore.get(scope.tenantId, run.runId))?.status).toBe('running')
+})
+
+it('reuses a stable navigation index and refreshes it when the revision changes', async () => {
+  write([row('index-u1', 'user', 1, 'first'), row('index-a1', 'assistant', 2, 'answer', 'index-u1'),
+    row('index-u2', 'user', 3, 'second'), row('index-a2', 'assistant', 4, 'answer', 'index-u2')])
+  const http = await server()
+  const first = await http.inject(`/conversation/display?sessionId=${scope.sessionId}&limit=1&initialDisplay=1`)
+  expect(first.statusCode, first.body).toBe(200)
+  const initial = first.json().data
+  expect(initial.turns.map((turn: { userMessageId: string }) => turn.userMessageId)).toEqual(['index-u1', 'index-u2'])
+
+  const omitted = await http.inject(`/conversation/display?sessionId=${scope.sessionId}&anchorMessageId=index-u2&limit=1&initialDisplay=1&includeTurns=0&indexRevision=${encodeURIComponent(initial.revision)}&indexMutationRevision=${encodeURIComponent(initial.mutationRevision)}`)
+  expect(omitted.statusCode, omitted.body).toBe(200)
+  const compact = omitted.json().data
+  expect(compact).toMatchObject({ turnsOmitted: true, loadedTurnIds: ['index-u2'] })
+  expect(compact).not.toHaveProperty('turns')
+  expect(compact.messages.map((message: Message) => message.id)).toEqual(['index-u2', 'index-a2'])
+
+  const stale = await http.inject(`/conversation/display?sessionId=${scope.sessionId}&limit=1&initialDisplay=1&includeTurns=0&indexRevision=stale&indexMutationRevision=${encodeURIComponent(initial.mutationRevision)}`)
+  expect(stale.statusCode, stale.body).toBe(200)
+  expect(stale.json().data.turns.map((turn: { userMessageId: string }) => turn.userMessageId)).toEqual(['index-u1', 'index-u2'])
+  expect(stale.json().data).not.toHaveProperty('turnsOmitted')
 })
 
 it('rejects missing anchors and malformed limits without silently opening a different turn', async () => {

@@ -3,22 +3,14 @@
  *
  * Layer 2 —— 从单布尔 `SUPERPOWER_ENABLED` 升级为四档 `OSM_MODE`：
  *
- *   off          — 关闭：仅 CORE 工具集，基准数值，无方法论注入
- *   balanced     — 均衡：全量工具，倍率 ×2，无方法论注入
- *   methodology  — OpenSpec 方法论：全量工具，倍率 ×2，注入 bootstrap，创建 artifact 目录
- *   max          — OpenSpec 极致：全量工具，倍率 ×5，注入 bootstrap，artifact 目录，压缩阈值放宽到 0.7
+ *   off          — 关闭：仅 CORE 工具集，基准数值
+ *   balanced     — 均衡：全量工具，倍率 ×2
  *
  * 所有细节由下方 `OSM_MODE_CONFIG` 单一真相表驱动；辅助函数
  * （`applyOSMMultiplier` / `getOSMCompressRatio` /
  *  `resolveDefaultAllowedTools`）均通过它派发逻辑，避免散落。
  *
- * 兼容层：`SUPERPOWER_ENABLED` 仍作为 soft alias 存在一个 minor 周期：
- *   - true  → methodology（首次解析时打一次 deprecation warn）
- *   - false → off
- *   `OSM_MODE` 一旦被识别为合法值即优先使用。
- *
- * 方法论骨架（brainstorm / TDD / review 流程）由 Layer 2 的
- * os-* 技能包 + `superpower-bootstrap.ts` 的系统提示词前置注入 承担。
+ * 兼容层：`SUPERPOWER_ENABLED` 仅保留一次性告警提示并回退到 `balanced`。
  */
 
 import type { Logger } from 'pino'
@@ -27,13 +19,13 @@ import { normalizeToolName } from '../tools/tool-profile.js'
 import { isDefaultTool, OPTIONAL_TOOL_EXPOSURES } from '../tools/tool-exposure.js'
 
 // ── 模式枚举 ─────────────────────────────────────────────────────────────
-export type OSMMode = 'off' | 'balanced' | 'methodology' | 'max'
+export type OSMMode = 'off' | 'balanced'
 
 /** @deprecated Use OSMMode */
 export type SuperpowerMode = OSMMode
 
 export const OSM_MODES: readonly OSMMode[] = [
-  'off', 'balanced', 'methodology', 'max',
+  'off', 'balanced',
 ] as const
 
 export function isValidMode(v: unknown): v is OSMMode {
@@ -57,7 +49,7 @@ export const OSM_CORE_TOOLS: ReadonlySet<string> = new Set([
   'todo_list', 'todo_create', 'todo_update', 'todo_delete',
 ])
 
-// ── 增强工具（仅在 balanced/methodology/max 可用，用于一致性自检）───────
+// ── 增强工具（仅在 balanced 可用，用于一致性自检）───────────────────────
 export const OSM_ONLY_TOOLS: ReadonlySet<string> = new Set([
   // 破坏性操作
   'delete_file',
@@ -92,12 +84,6 @@ interface OSMModeConfig {
   allowAllTools: boolean
   /** 数值字段倍率 */
   multipliers: Readonly<Record<OSMMultiplierField, number>>
-  /** 压缩阈值：undefined 表示遵从调用方 baseRatio，数字则直接覆盖 */
-  compressRatio?: number
-  /** 是否注入方法论 bootstrap */
-  methodology: boolean
-  /** 是否在 workspace 自动创建 .ae/openspec/ 变更目录骨架 */
-  artifactDirs: boolean
 }
 
 /**
@@ -108,30 +94,10 @@ export const OSM_MODE_CONFIG: Readonly<Record<OSMMode, OSMModeConfig>> = {
   off: {
     allowAllTools: false,
     multipliers: { tokenBudget: 1, maxIterations: 1, toolOutputMaxChars: 1, historyMaxTokens: 1 },
-    compressRatio: undefined,
-    methodology: false,
-    artifactDirs: false,
   },
   balanced: {
     allowAllTools: true,
     multipliers: { tokenBudget: 2, maxIterations: 2, toolOutputMaxChars: 2, historyMaxTokens: 2 },
-    compressRatio: undefined,
-    methodology: false,
-    artifactDirs: false,
-  },
-  methodology: {
-    allowAllTools: true,
-    multipliers: { tokenBudget: 2, maxIterations: 2, toolOutputMaxChars: 2, historyMaxTokens: 2 },
-    compressRatio: undefined,
-    methodology: true,
-    artifactDirs: true,
-  },
-  max: {
-    allowAllTools: true,
-    multipliers: { tokenBudget: 5, maxIterations: 4, toolOutputMaxChars: 4, historyMaxTokens: 4 },
-    compressRatio: 0.7,
-    methodology: true,
-    artifactDirs: true,
   },
 }
 
@@ -154,7 +120,7 @@ export function __resetOSMWarnFlagsForTests(): void {
  * 优先级：
  *   1. `OSM_MODE` 取值合法 → 使用它
  *   2. 否则若 `OSM_MODE` 有值但非法 → warn 一次并降级到 legacy
- *   3. legacy `SUPERPOWER_ENABLED=true` → methodology（打 deprecation）
+ *   3. legacy `SUPERPOWER_ENABLED=true` → balanced（打 deprecation，methodology/max 已下线）
  *   4. legacy `SUPERPOWER_ENABLED=false` 或未设置 → off
  *
  * 每次调用都从 `process.env` 读取，保证 PUT /settings 热更新生效。
@@ -179,17 +145,17 @@ export function resolveOSMMode(log: Logger = defaultLogger): OSMMode {
     )
   }
 
-  // 3. legacy true → methodology（一次性 deprecation warn）
+  // 3. legacy true → balanced（一次性 deprecation warn；methodology/max 已下线）
   if (rawLegacy === 'true') {
     if (!__legacyWarned) {
       __legacyWarned = true
       log.warn(
         {},
-        'DEPRECATION: SUPERPOWER_ENABLED is deprecated; use OSM_MODE (off|balanced|methodology|max). ' +
-        'Mapping: true→methodology, false→off. Will be removed in the next minor release.',
+        'DEPRECATION: SUPERPOWER_ENABLED is deprecated; use OSM_MODE (off|balanced). ' +
+        'methodology/max modes have been removed; falling back to balanced.',
       )
     }
-    return 'methodology'
+    return 'balanced'
   }
 
   // 4. 默认 balanced（legacy=false / 未设置 / 任意其它字符串）
@@ -227,14 +193,10 @@ export function applyOSMMultiplier(
 export const applySuperpowerMultiplier = applyOSMMultiplier
 
 /**
- * 获取当前模式下的压缩阈值比率。
- *   max → 0.7（宽松，留更多上下文）
- *   off / balanced / methodology → 返回传入的 baseRatio 不变
+ * 获取当前模式下的压缩阈值比率（已移除 max 模式覆写，恒返回传入的 baseRatio）。
  */
 export function getOSMCompressRatio(baseRatio: number): number {
-  const mode = resolveOSMMode()
-  const override = OSM_MODE_CONFIG[mode].compressRatio
-  return override !== undefined ? override : baseRatio
+  return baseRatio
 }
 
 /** @deprecated Use getOSMCompressRatio */
@@ -243,7 +205,7 @@ export const getSuperpowerCompressRatio = getOSMCompressRatio
 /**
  * 根据 OSM 开关计算最终的工具白名单。
  *
- * 开启全量工具的模式（balanced / methodology / max）：
+ * 开启全量工具的模式（balanced）：
  *   完全尊重显式配置，不做任何干预（undefined = 全量）
  *
  * 关闭的模式（off）：全局安全阀
@@ -276,42 +238,6 @@ export function resolveDefaultAllowedTools(
   const intersected = explicitAllowedTools.filter(t => OSM_CORE_TOOLS.has(t))
   // 交集为空时退化为核心工具集（避免 Agent 完全失去工具）
   return intersected.length > 0 ? intersected : [...OSM_CORE_TOOLS]
-}
-
-// ── OSM 方法论技能集合 ────────────────────────────────────────────────────
-
-/**
- * OpenSpec 方法论技能集合（精确匹配，不依赖命名约定）。
- *
- * 仅在 methodology / max 档可见；off / balanced 档将这些技能从
- * `list_skills` / `get_skill` 可见列表中过滤掉，避免干扰模型或浪费 Token。
- *
- * 维护规则：新增 os-* 技能时在此集合中同步添加；技能重命名时更新此处，
- * 而无需搜索散落的 `startsWith('os-')` 调用。
- */
-export const OSM_METHODOLOGY_SKILL_IDS: ReadonlySet<string> = new Set([
-  'os-using-superpowers',
-  'os-brainstorming',
-  'os-writing-plans',
-  'os-tdd',
-  'os-systematic-debugging',
-  'os-subagent-driven-dev',
-  'os-verification-before-completion',
-])
-
-/**
- * 判断某技能在当前（或指定）OSM 模式下是否应向 Agent 暴露。
- *
- * - 非方法论技能（不在 OSM_METHODOLOGY_SKILL_IDS 中）→ 恒为 `true`
- * - 方法论技能 → 仅 `methodology` / `max` 返回 `true`
- *
- * @param skillName 技能名称（与 ExternalSkill.name 一致）
- * @param mode      目标档位（省略时实时读取 process.env）
- */
-export function isOsmSkillVisible(skillName: string, mode?: OSMMode): boolean {
-  if (!OSM_METHODOLOGY_SKILL_IDS.has(skillName)) return true
-  const m = mode !== undefined ? mode : resolveOSMMode()
-  return OSM_MODE_CONFIG[m].methodology
 }
 
 // ── 启动期自检 ────────────────────────────────────────────────────────────

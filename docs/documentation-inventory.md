@@ -23,28 +23,6 @@
 | 文件 | 状态 | 当前阅读入口 |
 |---|---|---|
 | [.aether/AE.md](<../.aether/AE.md>) | 运行指令/协作约定（不作为产品手册改写） | 本文件；相关专题见文档首页 |
-| [.aether/skills/os-brainstorming/SKILL.md](<../.aether/skills/os-brainstorming/SKILL.md>) | 运行指令/协作约定（不作为产品手册改写） | 本文件；相关专题见文档首页 |
-| [.aether/skills/os-brainstorming/scripts/frame-template.html](<../.aether/skills/os-brainstorming/scripts/frame-template.html>) | 运行指令/协作约定（不作为产品手册改写） | 本文件；相关专题见文档首页 |
-| [.aether/skills/os-brainstorming/spec-document-reviewer-prompt.md](<../.aether/skills/os-brainstorming/spec-document-reviewer-prompt.md>) | 运行指令/协作约定（不作为产品手册改写） | 本文件；相关专题见文档首页 |
-| [.aether/skills/os-brainstorming/visual-companion.md](<../.aether/skills/os-brainstorming/visual-companion.md>) | 运行指令/协作约定（不作为产品手册改写） | 本文件；相关专题见文档首页 |
-| [.aether/skills/os-subagent-driven-dev/SKILL.md](<../.aether/skills/os-subagent-driven-dev/SKILL.md>) | 运行指令/协作约定（不作为产品手册改写） | 本文件；相关专题见文档首页 |
-| [.aether/skills/os-subagent-driven-dev/code-quality-reviewer-prompt.md](<../.aether/skills/os-subagent-driven-dev/code-quality-reviewer-prompt.md>) | 运行指令/协作约定（不作为产品手册改写） | 本文件；相关专题见文档首页 |
-| [.aether/skills/os-subagent-driven-dev/implementer-prompt.md](<../.aether/skills/os-subagent-driven-dev/implementer-prompt.md>) | 运行指令/协作约定（不作为产品手册改写） | 本文件；相关专题见文档首页 |
-| [.aether/skills/os-subagent-driven-dev/spec-reviewer-prompt.md](<../.aether/skills/os-subagent-driven-dev/spec-reviewer-prompt.md>) | 运行指令/协作约定（不作为产品手册改写） | 本文件；相关专题见文档首页 |
-| [.aether/skills/os-systematic-debugging/SKILL.md](<../.aether/skills/os-systematic-debugging/SKILL.md>) | 运行指令/协作约定（不作为产品手册改写） | 本文件；相关专题见文档首页 |
-| [.aether/skills/os-systematic-debugging/condition-based-waiting.md](<../.aether/skills/os-systematic-debugging/condition-based-waiting.md>) | 运行指令/协作约定（不作为产品手册改写） | 本文件；相关专题见文档首页 |
-| [.aether/skills/os-systematic-debugging/defense-in-depth.md](<../.aether/skills/os-systematic-debugging/defense-in-depth.md>) | 运行指令/协作约定（不作为产品手册改写） | 本文件；相关专题见文档首页 |
-| [.aether/skills/os-systematic-debugging/root-cause-tracing.md](<../.aether/skills/os-systematic-debugging/root-cause-tracing.md>) | 运行指令/协作约定（不作为产品手册改写） | 本文件；相关专题见文档首页 |
-| [.aether/skills/os-systematic-debugging/test-academic.md](<../.aether/skills/os-systematic-debugging/test-academic.md>) | 运行指令/协作约定（不作为产品手册改写） | 本文件；相关专题见文档首页 |
-| [.aether/skills/os-systematic-debugging/test-pressure-1.md](<../.aether/skills/os-systematic-debugging/test-pressure-1.md>) | 运行指令/协作约定（不作为产品手册改写） | 本文件；相关专题见文档首页 |
-| [.aether/skills/os-systematic-debugging/test-pressure-2.md](<../.aether/skills/os-systematic-debugging/test-pressure-2.md>) | 运行指令/协作约定（不作为产品手册改写） | 本文件；相关专题见文档首页 |
-| [.aether/skills/os-systematic-debugging/test-pressure-3.md](<../.aether/skills/os-systematic-debugging/test-pressure-3.md>) | 运行指令/协作约定（不作为产品手册改写） | 本文件；相关专题见文档首页 |
-| [.aether/skills/os-tdd/SKILL.md](<../.aether/skills/os-tdd/SKILL.md>) | 运行指令/协作约定（不作为产品手册改写） | 本文件；相关专题见文档首页 |
-| [.aether/skills/os-using-superpowers/SKILL.md](<../.aether/skills/os-using-superpowers/SKILL.md>) | 运行指令/协作约定（不作为产品手册改写） | 本文件；相关专题见文档首页 |
-| [.aether/skills/os-using-superpowers/references/agent-engine-tools.md](<../.aether/skills/os-using-superpowers/references/agent-engine-tools.md>) | 运行指令/协作约定（不作为产品手册改写） | 本文件；相关专题见文档首页 |
-| [.aether/skills/os-verification-before-completion/SKILL.md](<../.aether/skills/os-verification-before-completion/SKILL.md>) | 运行指令/协作约定（不作为产品手册改写） | 本文件；相关专题见文档首页 |
-| [.aether/skills/os-writing-plans/SKILL.md](<../.aether/skills/os-writing-plans/SKILL.md>) | 运行指令/协作约定（不作为产品手册改写） | 本文件；相关专题见文档首页 |
-| [.aether/skills/os-writing-plans/plan-document-reviewer-prompt.md](<../.aether/skills/os-writing-plans/plan-document-reviewer-prompt.md>) | 运行指令/协作约定（不作为产品手册改写） | 本文件；相关专题见文档首页 |
 | [.env.example](<../.env.example>) | 现行指南 | 本文件；相关专题见文档首页 |
 | [AGENTS.md](<../AGENTS.md>) | 运行指令/协作约定（不作为产品手册改写） | 本文件；相关专题见文档首页 |
 | [README.md](<../README.md>) | 现行指南 | 本文件；相关专题见文档首页 |
@@ -166,7 +144,6 @@
 | [openspec/specs/prompt-template/spec.md](<../openspec/specs/prompt-template/spec.md>) | 实现契约 | 本文件；相关专题见文档首页 |
 | [openspec/specs/security-sandbox/spec.md](<../openspec/specs/security-sandbox/spec.md>) | 实现契约 | 本文件；相关专题见文档首页 |
 | [openspec/specs/stream-pipeline/spec.md](<../openspec/specs/stream-pipeline/spec.md>) | 实现契约 | 本文件；相关专题见文档首页 |
-| [openspec/specs/superpower-methodology/spec.md](<../openspec/specs/superpower-methodology/spec.md>) | 实现契约 | 本文件；相关专题见文档首页 |
 | [openspec/specs/superpower-mode/spec.md](<../openspec/specs/superpower-mode/spec.md>) | 实现契约 | 本文件；相关专题见文档首页 |
 | [openspec/specs/task-queue/spec.md](<../openspec/specs/task-queue/spec.md>) | 实现契约 | 本文件；相关专题见文档首页 |
 | [openspec/specs/tool-registry/spec.md](<../openspec/specs/tool-registry/spec.md>) | 实现契约 | 本文件；相关专题见文档首页 |

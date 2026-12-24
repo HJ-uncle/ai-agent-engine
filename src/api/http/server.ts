@@ -50,7 +50,6 @@ import { workbenchRoutes } from './routes/workbench.js'
 import { mediaRoutes } from './routes/media.js'
 import { commandJobs } from '../../core/command-jobs/index.js'
 import { mediaJobs } from '../../core/media-jobs/index.js'
-import { timelineExporter } from '../../core/media-export/index.js'
 import { closeKnowledgeDb } from '../../storage/knowledge/db.js'
 import { cronScheduler } from '../../scheduler/cron-scheduler.js'
 import { configureRequestAuthentication, isRequestAuthenticationRequired, globalRequestMiddleware, loggingMiddleware, authMiddlewareHook, type RequestAuthenticationStartup } from './middleware.js'
@@ -87,7 +86,6 @@ export async function buildServer(startup: RequestAuthenticationStartup = {}, pa
   fastify.addHook('onRequest', authMiddlewareHook)
   await commandJobs.initialize()
   await mediaJobs.initialize()
-  await timelineExporter.initialize()
   await initializeOwnedExecutionStartup()
   let ownedShutdown: Promise<void> | undefined
   // SSE replies cannot finish until their producers stop. Fastify's onClose

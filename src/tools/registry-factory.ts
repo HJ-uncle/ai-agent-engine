@@ -70,9 +70,6 @@ import {
   resolveDefaultAllowedTools,
   runOSMSelfCheck,
   logOSMSelfCheck,
-  resolveOSMMode,
-  OSM_MODE_CONFIG,
-  isOsmSkillVisible,
 } from '../core/osm.js'
 import { logger } from '../observability/index.js'
 import { throwIfAborted } from '../core/utils/abort.js'
@@ -310,7 +307,7 @@ export async function createToolRegistry(opts: RegistryFactoryOptions = {}): Pro
   }
 
   const shouldRegister = (toolName: string): boolean => {
-    // OSM is a default methodology/tool selection, not an explicit toolkit opt-in.
+    // OSM is a default tool selection, not an explicit toolkit opt-in.
     // The registry insertion gate still enforces profile and Agent/request ceilings.
     if (toolkitNames.has(toolName)) return true
     if (toolName === 'plan_update') return true
@@ -357,20 +354,6 @@ export async function createToolRegistry(opts: RegistryFactoryOptions = {}): Pro
   // 6. 外部 Skill 工具（按 allowedSkills 过滤；合并 inlineSkills）
   let externalSkills = skillsRegistry.getSkills(opts.workspaceRoot)
 
-  // ── OSM 方法论 过滤 ──────────────────────────────────────────
-  // methodology / max 档以外，隐藏所有方法论技能（os-* 系列），
-  // 避免在 Balanced/Off 模式下干扰 Agent 或浪费 Token。
-  // 使用 isOsmSkillVisible() 精确匹配，不依赖命名约定。
-  const mode = resolveOSMMode()
-  const osmHiddenSkills: string[] = []
-  if (!OSM_MODE_CONFIG[mode].methodology) {
-    externalSkills = externalSkills.filter(s => {
-      if (isOsmSkillVisible(s.name, mode)) return true
-      osmHiddenSkills.push(s.name)
-      return false
-    })
-  }
-
   // ── 合并客户端透传的 inline skill ────────────────────────────────────────
   // 策略：本地 SKILLS_ROOT 已有的 name 优先（保留 .skill 包的真实文件实现），
   // 仅当本地没有同名 skill 时才把 inline 版本追加进去（虚拟 skill，仅做能力可见）。
@@ -411,7 +394,7 @@ export async function createToolRegistry(opts: RegistryFactoryOptions = {}): Pro
   // External/user skills remain visible: they may have independent implementations.
   if (!registry.has('office_document')) externalSkills = externalSkills.filter(skill => !(skill.builtin && skill.name === 'aether-office'))
 
-  createSkillTools(externalSkills, { osmMode: mode, hiddenSkills: osmHiddenSkills }).forEach((tool) => {
+  createSkillTools(externalSkills).forEach((tool) => {
     registry.register(trustBuiltinTool(tool, 'readonly'), compactBuiltinToolDefinition(tool))
     if (registry.has(tool.name)) skillTools.push(tool.name)
   })

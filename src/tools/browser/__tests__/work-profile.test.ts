@@ -20,7 +20,7 @@ beforeEach(() => {
 afterEach(() => { browserBridge.dispose(); clearSecurityMode(identity.tenantId, sessionId); vi.restoreAllMocks(); vi.unstubAllEnvs() })
 
 describe('Work executable browser capabilities', () => {
-  it.each(['balanced', 'methodology', 'max'])('registers the shared browser without removing Work services in %s', async mode => {
+  it.each(['balanced'])('registers the shared browser without removing Work services in %s', async mode => {
     vi.stubEnv('OSM_MODE', mode)
     const { registry, toolCategories } = await createToolRegistry({ toolProfile: 'general' })
     for (const name of BROWSER_TOOL_NAMES) expect(registry.has(name), name).toBe(true)

@@ -285,12 +285,12 @@ describe('ReActStrategy', () => {
   })
 
   // ── 3b. Explicit maxIterations must not be amplified by Superpower mode ────
-  // Regression guard (openspec change: superpower-methodology-and-tiers, 任务 11.2)：
-  // subagent 等调用方会显式传 maxSteps→maxIterations，一旦被 max 模式 ×4 放大，
-  // 子代理会跑出预期边界。显式值必须原样使用。
-  it('respects explicit maxIterations even under SUPERPOWER_MODE=max', async () => {
+  // Regression guard:
+  // subagent 等调用方会显式传 maxSteps→maxIterations，不应被 OSM 倍率放大，
+  // 显式值必须原样使用。
+  it('respects explicit maxIterations even under SUPERPOWER_MODE=balanced', async () => {
     const prev = process.env.SUPERPOWER_MODE
-    process.env.SUPERPOWER_MODE = 'max'
+    process.env.SUPERPOWER_MODE = 'balanced'
     try {
       const alwaysToolCall: LLMResponse = {
         content: '',
@@ -315,7 +315,7 @@ describe('ReActStrategy', () => {
       const strategy = new ReActStrategy(llm, { maxIterations: 3 })
       const results = await collectYields(strategy.run('Loop', ctx))
 
-      // 若 Superpower 放大了显式 cap，llm.complete 会被调用 12 次（3×4）；
+      // 若 OSM 放大了显式 cap，llm.stream 会被调用超过 3 次（balanced ×2 = 6 次）；
       // 现在必须维持 3 次，且默认在最后一步进入软收尾。
       expect(llm.stream).toHaveBeenCalledTimes(3)
       expect(results.join('')).toContain('达到步数上限')

@@ -216,19 +216,7 @@ describe('SkillsRegistry / SDK 真实部署路径 - 模拟 Wuzu Client 子进程
 
     const names = reg.getSkills().map(s => s.name)
     console.log(`[test] 已加载 ${names.length} 个 skills: ${names.join(', ')}`)
-
-    const OSM_SKILLS = [
-      'os-using-superpowers',
-      'os-brainstorming',
-      'os-writing-plans',
-      'os-tdd',
-      'os-systematic-debugging',
-      'os-subagent-driven-dev',
-      'os-verification-before-completion',
-    ]
-    for (const skill of OSM_SKILLS) {
-      expect(names, `缺少 OSM skill: ${skill}`).toContain(skill)
-    }
+    expect(names.every(name => !name.startsWith('os-'))).toBe(true)
 
     reg.stop()
   })
@@ -249,7 +237,7 @@ describe('SkillsRegistry / 集成 - 真实 SKILLs 目录 + cwd 自动探测', ()
     else delete process.env.SKILLS_ROOT
   })
 
-  it('cwd = 仓库根目录时，自动探测到 .aether/skills（旧 SKILLs/ 回退）并加载全部 OSM 技能', () => {
+  it('cwd = 仓库根目录时，自动探测到 .aether/skills（旧 SKILLs/ 回退）且不包含已下线的 os-* 技能', () => {
     const aetherSkills = path.join(process.cwd(), '.aether', 'skills')
     const legacySkills = path.join(process.cwd(), 'SKILLs')
     if (!fs.existsSync(aetherSkills) && !fs.existsSync(legacySkills)) {
@@ -262,18 +250,7 @@ describe('SkillsRegistry / 集成 - 真实 SKILLs 目录 + cwd 自动探测', ()
     expect(resolved).toBeTruthy()
 
     const names = reg.getSkills().map(s => s.name)
-    const OSM_SKILLS = [
-      'os-using-superpowers',
-      'os-brainstorming',
-      'os-writing-plans',
-      'os-tdd',
-      'os-systematic-debugging',
-      'os-subagent-driven-dev',
-      'os-verification-before-completion',
-    ]
-    for (const skill of OSM_SKILLS) {
-      expect(names, `缺少 skill: ${skill}`).toContain(skill)
-    }
+    expect(names.every(name => !name.startsWith('os-'))).toBe(true)
 
     reg.stop()
   })

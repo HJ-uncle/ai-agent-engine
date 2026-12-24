@@ -1,6 +1,6 @@
 import { REMOVED_TOOL_NAMES } from './tool-exposure.js'
 
-/** Profiles select executable capabilities; OSM remains a separate prompt/methodology setting. */
+/** Profiles select executable capabilities; OSM remains a separate default tool-budget setting. */
 export type ToolProfile = 'general' | 'code'
 
 const LEGACY_TOOL_NAMES: Readonly<Record<string, string>> = {

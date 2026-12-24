@@ -24,7 +24,7 @@ it('only the desktop owner gets an aggregate idle snapshot, failing closed on mi
     expect(unavailable.statusCode).toBe(503)
     expect(unavailable.json().data).toEqual({ idle: false, engineSchema: null, engineProfile: null })
     await db.execute('CREATE TABLE root_runs(state TEXT)')
-    const statuses = { subagent_runs: 'queued', jobs: 'pending', cron_runs: 'claimed', command_jobs: 'cancelling', media_jobs: 'polling', media_export_jobs: 'running' }
+    const statuses = { subagent_runs: 'queued', jobs: 'pending', cron_runs: 'claimed', command_jobs: 'cancelling', media_jobs: 'polling' }
     for (const table of Object.keys(statuses)) await db.execute(`CREATE TABLE ${table}(status TEXT)`)
     expect((await run()).json().data).toEqual({ version: 1, instanceId: 'test', idle: true, engineSchema: null, engineProfile: null })
     for (const [table, status] of Object.entries(statuses)) {

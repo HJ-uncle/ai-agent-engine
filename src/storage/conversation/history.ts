@@ -1,6 +1,6 @@
 import { compressionCoverage, prefixCompactionDigest } from './compression.js'
 import type { CompressionPreview, PrefixCompactionAnchor, PrefixCompactionResult } from '../../core/agent-context/types.js'
-import type { ConversationArchive, ConversationConditionalAppend, ConversationHistory, ConversationToolCallAnchor, Message, AgentContext } from '../../core/agent-context/index.js'
+import type { ConversationArchive, ConversationConditionalAppend, ConversationHistory, ConversationHistoryReadOptions, ConversationToolCallAnchor, Message, AgentContext } from '../../core/agent-context/index.js'
 import { getDb } from '../sqlite/db.js'
 import type { VisualReceipt } from '../../core/agent-loop/visual-receipt.js'
 import { advanceVisualStatements, assertLive, visualEpoch, visualStale, withVisualGuard, type VisualGuard } from './visual-epoch.js'
@@ -75,7 +75,7 @@ function restoreMicroCompactedTool(message: Message): Message {
   }
 }
 
-function rowToMessage(row: Row): Message & { conversationId?: string } {
+function rowToMessage(row: Row, options: { deferBodies?: boolean; deferReasoning?: boolean; sessionId?: string } = {}): Message & { conversationId?: string } {
   const role = row['role'] as string
   let content: any = row['content'] as string
   // tool 消息的 content 是工具输出字符串，永远保持原始字符串，不自动 JSON.parse
@@ -113,6 +113,16 @@ function rowToMessage(row: Row): Message & { conversationId?: string } {
     createdAt: created_at != null ? Number(created_at) * 1000 : 0,
     ...(conversation_id ? { conversationId: conversation_id } : {}),
     ...(model_id ? { modelId: model_id } : {}),
+  }
+  const deferredBytes = Number(row['deferred_body_bytes'])
+  if (options.deferBodies && role === 'tool' && options.sessionId && msg.id && Number.isSafeInteger(deferredBytes) && deferredBytes > 0) {
+    msg.content = ''
+    msg.deferredBody = { sessionId: options.sessionId, messageId: msg.id, bytes: deferredBytes }
+  }
+  const deferredReasoningBytes = Number(row['deferred_reasoning_bytes'])
+  if (options.deferReasoning && role === 'assistant' && options.sessionId && msg.id && Number.isSafeInteger(deferredReasoningBytes) && deferredReasoningBytes > 0) {
+    delete msg.reasoningContent
+    msg.deferredReasoning = { sessionId: options.sessionId, messageId: msg.id, bytes: deferredReasoningBytes }
   }
 
   if (metadata_raw) {
@@ -373,10 +383,9 @@ export class SQLiteConversationHistory implements ConversationHistory {
     await appendSQLiteVisual(getDb(), ctx, line, guard)
   }
 
-  async getFullHistory(ctx: Ctx): Promise<Message[]> {
-    return this.getRawMessages(ctx)
+  async getFullHistory(ctx: Ctx, options: ConversationHistoryReadOptions = {}): Promise<Message[]> {
+    return this.getRawMessages(ctx, options)
   }
-
   async hasSessionHistory(ctx: Ctx): Promise<boolean> {
     const db = getDb()
     await ensureUsageArchive(db)
@@ -479,12 +488,22 @@ export class SQLiteConversationHistory implements ConversationHistory {
     const tx = await db.transaction('read')
     try {
       // Reading rows and mutation counter in the same transaction prevents a stale cache authority.
-      const result = await tx.execute({ sql: `SELECT * FROM conversations WHERE tenant_id=? AND session_id=? ORDER BY created_at ASC,id ASC`,
-        args: [ctx.tenantId, ctx.sessionId] })
+      const threshold = 16 * 1024, reasoningThreshold = 1024
+      const sql = options.deferBodies === true || options.deferReasoning === true
+        ? `SELECT id,message_id,role,
+             ${options.deferBodies === true ? `CASE WHEN role='tool' AND length(CAST(content AS BLOB)) >= ${threshold} THEN '' ELSE content END` : 'content'} AS content,
+             ${options.deferBodies === true ? `CASE WHEN role='tool' AND length(CAST(content AS BLOB)) >= ${threshold} THEN length(CAST(content AS BLOB)) ELSE NULL END` : 'NULL'} AS deferred_body_bytes,
+             ${options.deferReasoning === true ? `CASE WHEN role='assistant' AND length(CAST(reasoning_content AS BLOB)) >= ${reasoningThreshold} THEN '' ELSE reasoning_content END` : 'reasoning_content'} AS reasoning_content,
+             ${options.deferReasoning === true ? `CASE WHEN role='assistant' AND length(CAST(reasoning_content AS BLOB)) >= ${reasoningThreshold} THEN length(CAST(reasoning_content AS BLOB)) ELSE NULL END` : 'NULL'} AS deferred_reasoning_bytes,
+             tool_call_id,tool_call_name,tool_name,tool_args,tokens,token_usage,model_id,metadata,created_at,conversation_id
+           FROM conversations WHERE tenant_id=? AND session_id=? ORDER BY created_at ASC,id ASC`
+        : `SELECT * FROM conversations WHERE tenant_id=? AND session_id=? ORDER BY created_at ASC,id ASC`
+      const result = await tx.execute({ sql, args: [ctx.tenantId, ctx.sessionId] })
       const marker = (await tx.execute({ sql: `SELECT identity,revision FROM conversation_display_revisions WHERE tenant_id=? AND session_id=?`,
         args: [ctx.tenantId, ctx.sessionId] })).rows[0]
       const all = result.rows.map(row => {
-        const message = restoreMicroCompactedTool(rowToMessage(row))
+        const message = restoreMicroCompactedTool(rowToMessage(row, options.deferBodies === true || options.deferReasoning === true
+          ? { deferBodies: options.deferBodies === true, deferReasoning: options.deferReasoning === true, sessionId: ctx.sessionId } : undefined))
         return { ...message, id: message.id || `sqlite-row:${row.id}` }
       })
       const userMessages = all.filter(message => message.role === 'user')
@@ -508,18 +527,22 @@ export class SQLiteConversationHistory implements ConversationHistory {
     finally { tx.close() }
   }
 
-  private async getRawMessages(ctx: Ctx): Promise<Message[]> {
+  private async getRawMessages(ctx: Ctx, options: ConversationHistoryReadOptions = {}): Promise<Message[]> {
     const db = getDb()
     await ensureUsageArchive(db)
-    const result = await db.execute({
-      sql: `SELECT *
-            FROM conversations
-            WHERE tenant_id = ? AND session_id = ?
-            ORDER BY created_at ASC, id ASC`,
-      args: [ctx.tenantId, ctx.sessionId],
-    })
+    const threshold = 16 * 1024, reasoningThreshold = 1024
+    const sql = options.deferBodies === true || options.deferReasoning === true
+      ? `SELECT id,message_id,role,
+           ${options.deferBodies === true ? `CASE WHEN role='tool' AND length(CAST(content AS BLOB)) >= ${threshold} THEN '' ELSE content END` : 'content'} AS content,
+           ${options.deferBodies === true ? `CASE WHEN role='tool' AND length(CAST(content AS BLOB)) >= ${threshold} THEN length(CAST(content AS BLOB)) ELSE NULL END` : 'NULL'} AS deferred_body_bytes,
+           ${options.deferReasoning === true ? `CASE WHEN role='assistant' AND length(CAST(reasoning_content AS BLOB)) >= ${reasoningThreshold} THEN '' ELSE reasoning_content END` : 'reasoning_content'} AS reasoning_content,
+           ${options.deferReasoning === true ? `CASE WHEN role='assistant' AND length(CAST(reasoning_content AS BLOB)) >= ${reasoningThreshold} THEN length(CAST(reasoning_content AS BLOB)) ELSE NULL END` : 'NULL'} AS deferred_reasoning_bytes,
+           tool_call_id,tool_call_name,tool_name,tool_args,tokens,token_usage,model_id,metadata,created_at,conversation_id
+         FROM conversations WHERE tenant_id=? AND session_id=? ORDER BY created_at ASC,id ASC`
+      : `SELECT * FROM conversations WHERE tenant_id=? AND session_id=? ORDER BY created_at ASC,id ASC`
+    const result = await db.execute({ sql, args: [ctx.tenantId, ctx.sessionId] })
     const allRows = result.rows
-    const allMessages = allRows.map(rowToMessage)
+    const allMessages = allRows.map(row => rowToMessage(row, options.deferBodies === true || options.deferReasoning === true ? { deferBodies: options.deferBodies === true, deferReasoning: options.deferReasoning === true, sessionId: ctx.sessionId } : undefined))
 
     // 清理孤立的模型消息，但读取历史不能丢失已产生的调用用量。
     // ⚠️ 注意：绝不能在“找不到 user 消息”时删除整个会话！
@@ -572,7 +595,7 @@ export class SQLiteConversationHistory implements ConversationHistory {
             ORDER BY created_at ASC, id ASC`,
       args: [conversationId, tenantId],
     })
-    return result.rows.map(rowToMessage)
+    return result.rows.map(row => rowToMessage(row))
   }
 
   /** 获取单条消息 */
@@ -870,7 +893,7 @@ export class SQLiteConversationHistory implements ConversationHistory {
       assertCompressionContext(ctx)
       await ensureUsageArchive(db)
       const result = await db.execute(readStatement)
-      const allMessages = result.rows.map(rowToMessage)
+      const allMessages = result.rows.map(row => rowToMessage(row))
       const tokensBefore = estimateModelHistoryTokens(allMessages)
       const splitIdx = compressionSplitIndex(allMessages, keepRecent)
       const pinned = maintenance ? await maintenancePinnedIds(allMessages, maintenance) : new Set<string>()
@@ -944,7 +967,7 @@ export class SQLiteConversationHistory implements ConversationHistory {
         try {
           assertCompressionContext(ctx)
           const currentRows = (await tx.execute(readStatement)).rows
-          const currentMessages = currentRows.map(rowToMessage)
+          const currentMessages = currentRows.map(row => rowToMessage(row))
           const latestSummarySeq = currentRows.reduce((max, row, index) =>
             currentMessages[index]?.metadata?.isCompactSummary ? Math.max(max, Number(row.id)) : max, 0)
           if (latestSummarySeq > anchor.floorSeq) {
@@ -960,7 +983,7 @@ export class SQLiteConversationHistory implements ConversationHistory {
           const pinnedSet = new Set(anchor.retainedUuids)
           const currentPrefixRows = currentRows.filter(row => Number(row.id) <= anchor.leafSeq && !pinnedSet.has(String(row.message_id)))
           const currentPinnedRows = currentRows.filter(row => pinnedSet.has(String(row.message_id)))
-          const currentPrefixMessages = currentPrefixRows.map(rowToMessage)
+          const currentPrefixMessages = currentPrefixRows.map(row => rowToMessage(row))
           if (!currentPrefixRows.length || currentPrefixRows.length !== anchor.olderCount) {
             await tx.rollback()
             return { installed: false, reason: 'prefix_mutated' }
@@ -985,7 +1008,7 @@ export class SQLiteConversationHistory implements ConversationHistory {
             }
           }
           const tailRows = currentRows.filter(row => Number(row.id) > anchor.leafSeq || pinnedSet.has(String(row.message_id)))
-          const tailMessages = tailRows.map(rowToMessage)
+          const tailMessages = tailRows.map(row => rowToMessage(row))
           const preTokens = estimateModelHistoryTokens(currentMessages)
           const { summary: summaryContent, visualEvidence } = withVisualEvidence(input.summary, currentPrefixMessages)
           const retainedContext = collectRetainedContext(currentPrefixMessages, {

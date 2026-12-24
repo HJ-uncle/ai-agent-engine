@@ -49,24 +49,10 @@ describe('SQLiteConversationHistory / maxTokens 动态倍率', () => {
     })
   })
 
-  it('methodology 模式 → maxTokens ×2', () => {
-    withEnv({ OSM_MODE: 'methodology', SUPERPOWER_ENABLED: undefined, HISTORY_MAX_TOKENS: '20000' }, () => {
-      const h = new SQLiteConversationHistory()
-      expect((h as any).maxTokens).toBe(40000)
-    })
-  })
-
-  it('max 模式 → maxTokens ×4', () => {
-    withEnv({ OSM_MODE: 'max', SUPERPOWER_ENABLED: undefined, HISTORY_MAX_TOKENS: '20000' }, () => {
-      const h = new SQLiteConversationHistory()
-      expect((h as any).maxTokens).toBe(80000)
-    })
-  })
-
   it('显式传入 maxTokens 时不被倍率放大（子代理/测试固定 cap）', () => {
-    withEnv({ OSM_MODE: 'max', SUPERPOWER_ENABLED: undefined, HISTORY_MAX_TOKENS: '20000' }, () => {
+    withEnv({ OSM_MODE: 'balanced', SUPERPOWER_ENABLED: undefined, HISTORY_MAX_TOKENS: '20000' }, () => {
       const h = new SQLiteConversationHistory(5000)
-      expect((h as any).maxTokens).toBe(5000)  // ×4 = 20000 时说明有 bug
+      expect((h as any).maxTokens).toBe(5000)
     })
   })
 
@@ -76,9 +62,9 @@ describe('SQLiteConversationHistory / maxTokens 动态倍率', () => {
       h = new SQLiteConversationHistory()
       expect(h.maxTokens).toBe(20000)
     })
-    withEnv({ OSM_MODE: 'max', SUPERPOWER_ENABLED: undefined, HISTORY_MAX_TOKENS: '20000' }, () => {
+    withEnv({ OSM_MODE: 'balanced', SUPERPOWER_ENABLED: undefined, HISTORY_MAX_TOKENS: '20000' }, () => {
       h = new SQLiteConversationHistory()
-      expect(h.maxTokens).toBe(80000)  // 同一进程内无需重启
+      expect(h.maxTokens).toBe(40000)  // 同一进程内无需重启
     })
   })
 })

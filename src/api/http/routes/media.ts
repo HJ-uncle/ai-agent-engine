@@ -12,8 +12,6 @@ import {
   type SessionMediaAssetStore,
 } from '../../../storage/media-assets/index.js'
 import { mediaJobs, MediaJobError, type MediaJobManager } from '../../../core/media-jobs/index.js'
-import { mediaGraphService, MediaGraphError, type MediaGraphService } from '../../../core/media-graph/index.js'
-import { timelineExporter, MediaExportError, type TimelineExporter, type TimelineExportSpec } from '../../../core/media-export/index.js'
 import { MediaModelConfigError } from '../../../core/media-models.js'
 import { fail, success } from '../response.js'
 
@@ -22,9 +20,7 @@ const getTenantId = (req: FastifyRequest): string => (req as any).authContext?.t
 function mediaFailure(error: unknown, request: FastifyRequest, reply: FastifyReply) {
   if (
     error instanceof MediaAssetError ||
-    error instanceof MediaJobError ||
-    error instanceof MediaGraphError ||
-    error instanceof MediaExportError
+    error instanceof MediaJobError
   ) {
     const code = error.statusCode * 100
     return reply.code(error.statusCode).send(fail(code, error.message, { reason: error.code }))
@@ -39,15 +35,11 @@ function mediaFailure(error: unknown, request: FastifyRequest, reply: FastifyRep
 export interface MediaRoutesOptions {
   assets?: SessionMediaAssetStore
   jobs?: MediaJobManager
-  graph?: MediaGraphService
-  exporter?: TimelineExporter
 }
 
 export async function mediaRoutes(fastify: FastifyInstance, options: MediaRoutesOptions = {}) {
   const assets = options.assets ?? sessionMediaAssets
   const jobs = options.jobs ?? mediaJobs
-  const graph = options.graph ?? mediaGraphService
-  const exporter = options.exporter ?? timelineExporter
   const history = createConversationHistory()
 
   // ── Media Assets ────────────────────────────────────────────────────────────
@@ -335,106 +327,4 @@ export async function mediaRoutes(fastify: FastifyInstance, options: MediaRoutes
       }
     },
   )
-
-  // ── Execution Graph & Timeline ──────────────────────────────────────────────
-
-  fastify.get<{ Querystring: { sessionId?: string } }>('/media/graph', async (request, reply) => {
-    const sessionId = request.query.sessionId?.trim()
-    if (!sessionId) return reply.code(400).send(fail(40001, 'sessionId 不能为空。'))
-    try {
-      const state = await graph.get(getTenantId(request), sessionId)
-      return reply.code(200).send(success(state))
-    } catch (err) {
-      return mediaFailure(err, request, reply)
-    }
-  })
-
-  fastify.put<{
-    Body: {
-      sessionId?: string
-      expectedRevision?: number
-      nodes?: any[]
-      edges?: any[]
-      timeline?: any
-    }
-  }>('/media/graph', async (request, reply) => {
-    const body = request.body ?? {}
-    const sessionId = body.sessionId?.trim()
-    if (!sessionId) return reply.code(400).send(fail(40001, 'sessionId 不能为空。'))
-    try {
-      const saved = await graph.save(getTenantId(request), sessionId, {
-        expectedRevision: body.expectedRevision,
-        nodes: body.nodes ?? [],
-        edges: body.edges ?? [],
-        timeline: body.timeline,
-      })
-      return reply.code(200).send(success(saved))
-    } catch (err) {
-      return mediaFailure(err, request, reply)
-    }
-  })
-
-  fastify.post<{
-    Body: {
-      sessionId?: string
-      targetNodeId?: string
-      force?: boolean
-      runKey?: string
-      waitForCompletion?: boolean
-    }
-  }>('/media/graph/execute', async (request, reply) => {
-    const body = request.body ?? {}
-    const sessionId = body.sessionId?.trim()
-    const targetNodeId = body.targetNodeId?.trim()
-    if (!sessionId || !targetNodeId) {
-      return reply.code(400).send(fail(40001, 'sessionId 和 targetNodeId 均为必填项。'))
-    }
-    try {
-      const result = await graph.executeNode(getTenantId(request), sessionId, targetNodeId, {
-        force: body.force === true,
-        runKey: body.runKey,
-        waitForCompletion: body.waitForCompletion !== false,
-      })
-      return reply.code(200).send(success(result))
-    } catch (err) {
-      return mediaFailure(err, request, reply)
-    }
-  })
-
-  // ── FFmpeg Capability & Timeline MP4 Export ─────────────────────────────────
-
-  fastify.get('/media/export/capabilities', async (_request, reply) => {
-    const caps = await exporter.checkCapabilities()
-    return reply.code(200).send(success(caps))
-  })
-
-  fastify.get<{ Querystring: { sessionId?: string } }>('/media/exports', async (request, reply) => {
-    const sessionId = request.query.sessionId?.trim()
-    if (!sessionId) return reply.code(400).send(fail(40001, 'sessionId 不能为空。'))
-    try {
-      const list = await exporter.listExports(getTenantId(request), sessionId)
-      return reply.code(200).send(success(list))
-    } catch (err) {
-      return mediaFailure(err, request, reply)
-    }
-  })
-
-  fastify.post<{
-    Body: {
-      sessionId?: string
-      spec?: TimelineExportSpec
-    }
-  }>('/media/exports', async (request, reply) => {
-    const body = request.body ?? {}
-    const sessionId = body.sessionId?.trim()
-    if (!sessionId || !body.spec) {
-      return reply.code(400).send(fail(40001, 'sessionId 和 spec 均为必填项。'))
-    }
-    try {
-      const result = await exporter.exportTimeline(getTenantId(request), sessionId, body.spec)
-      return reply.code(200).send(success(result))
-    } catch (err) {
-      return mediaFailure(err, request, reply)
-    }
-  })
 }

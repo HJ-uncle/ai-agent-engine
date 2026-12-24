@@ -11,9 +11,6 @@ import { SessionMediaAssetStore } from '../../../../storage/media-assets/index.j
 import { MediaJobManager } from '../../../../core/media-jobs/manager.js'
 import { assertTrustedProviderUrl } from '../../../../core/media-jobs/adapters.js'
 import { checkedMediaConfig, defaultVideoConfig } from '../../../../core/media-models.js'
-import { MediaGraphService } from '../../../../core/media-graph/store.js'
-import { validateMediaGraph } from '../../../../core/media-graph/validator.js'
-import { TimelineExporter } from '../../../../core/media-export/exporter.js'
 import { modelsRoutes } from '../models.js'
 import { mediaRoutes } from '../media.js'
 
@@ -72,7 +69,7 @@ async function readJsonBody(req: http.IncomingMessage): Promise<any> {
   return text ? JSON.parse(text) : {}
 }
 
-describe('Media extended operations, graph execution, and resilience', () => {
+describe('Media extended operations and resilience', () => {
   const prevAuth = process.env.AUTH_ENABLED
   const prevKey = process.env.MODEL_ENCRYPTION_KEY
   let fixture = ''
@@ -123,8 +120,6 @@ describe('Media extended operations, graph execution, and resilience', () => {
   async function buildApp(
     assets: SessionMediaAssetStore,
     jobs: MediaJobManager,
-    graph: MediaGraphService,
-    exporter: TimelineExporter,
   ) {
     const fastify = Fastify({ logger: false })
     // Allow tests to simulate different tenants via x-test-tenant header
@@ -137,7 +132,7 @@ describe('Media extended operations, graph execution, and resilience', () => {
     app = fastify
     await fastify.register(modelsRoutes)
     await fastify.register(async (api) => {
-      await api.register(mediaRoutes, { assets, jobs, graph, exporter })
+      await api.register(mediaRoutes, { assets, jobs })
     }, { prefix: '/api/v1' })
     return fastify
   }
@@ -242,10 +237,8 @@ describe('Media extended operations, graph execution, and resilience', () => {
 
     const assets = new SessionMediaAssetStore({ db: getDb(), root: path.join(fixture, 'assets') })
     const jobs = new MediaJobManager({ db: getDb(), assets, pollIntervalMs: 20 })
-    const exporter = new TimelineExporter({ db: getDb(), assets })
-    const graph = new MediaGraphService({ db: getDb(), assets, jobs, exporter })
     activeManager = jobs
-    const fastify = await buildApp(assets, jobs, graph, exporter)
+    const fastify = await buildApp(assets, jobs)
 
     const t2vModel = (await fastify.inject({
       method: 'POST',
@@ -459,10 +452,8 @@ describe('Media extended operations, graph execution, and resilience', () => {
 
     const assets = new SessionMediaAssetStore({ db: getDb(), root: path.join(fixture, 'assets') })
     const jobs = new MediaJobManager({ db: getDb(), assets, pollIntervalMs: 25 })
-    const exporter = new TimelineExporter({ db: getDb(), assets })
-    const graph = new MediaGraphService({ db: getDb(), assets, jobs, exporter })
     activeManager = jobs
-    const fastify = await buildApp(assets, jobs, graph, exporter)
+    const fastify = await buildApp(assets, jobs)
 
     const img = await assets.ingestBuffer(REAL_1X1_PNG, { tenantId: 'default', sessionId: 'sess-r', kind: 'image', role: 'uploaded', name: 'f.png' })
 
@@ -592,299 +583,5 @@ describe('Media extended operations, graph execution, and resilience', () => {
     const dlAfter = await jobs2.waitForTerminal('default', 'sess-r', 'mj_dl_restart', 5000)
     expect(dlAfter.status).toBe('succeeded')
     expect(dlAfter.outputAssetId).toBeTruthy()
-  })
-
-  it('executes storyboard (with parse-error recovery), image generation/edit, parallel out-of-order videos, transcription, multi-node cycle rejection, and cross-tenant isolation', async () => {
-    // Multi-node cycle A -> B -> A rejected
-    expect(() => validateMediaGraph(
-      [
-        { id: 'imgA', kind: 'image', label: 'A' },
-        { id: 'imgB', kind: 'image', label: 'B' },
-      ],
-      [
-        { id: 'e1', fromNodeId: 'imgA', fromPort: 'still_frame', toNodeId: 'imgB', toPort: 'base_image' },
-        { id: 'e2', fromNodeId: 'imgB', fromPort: 'still_frame', toNodeId: 'imgA', toPort: 'base_image' },
-      ],
-    )).toThrow(/循环依赖/)
-
-    let chatAttempt = 0
-    const imageRequests: Array<{ url: string; body: any }> = []
-    let videoSubmits = 0
-    const videoCompletionOrder: string[] = []
-    let releaseShot1 = false
-    const { server, origin } = await startServer(async (req, res) => {
-      if (req.method === 'POST' && req.url === '/v1/chat/completions') {
-        chatAttempt++
-        const content = chatAttempt === 1
-          ? '这里是一段不合格的纯文本分镜，不是 JSON'
-          : JSON.stringify({
-              title: '两镜短片',
-              scenes: [
-                { title: '第一镜', prompt: 'sunrise over misty mountains', narration: '清晨薄雾散开。' },
-                { title: '第二镜', prompt: 'golden harbor boats sailing', narration: '小船驶出金色港湾。' },
-              ],
-            })
-        res.writeHead(200, { 'content-type': 'application/json' }).end(JSON.stringify({
-          id: `chat-${chatAttempt}`,
-          object: 'chat.completion',
-          choices: [{ index: 0, message: { role: 'assistant', content }, finish_reason: 'stop' }],
-        }))
-        return
-      }
-      if (req.method === 'POST' && req.url === '/v1/images/generations') {
-        const body = await readJsonBody(req)
-        imageRequests.push({ url: req.url, body })
-        res.writeHead(200, { 'content-type': 'application/json' }).end(JSON.stringify({
-          data: [{ b64_json: REAL_1X1_PNG.toString('base64') }],
-        }))
-        return
-      }
-      if (req.method === 'POST' && req.url === '/fal-ai/veo3.1/image-to-video') {
-        const body = await readJsonBody(req)
-        videoSubmits++
-        const tag = String(body.prompt).includes('mountains') ? 'shot1' : 'shot2'
-        res.writeHead(200, { 'content-type': 'application/json' }).end(JSON.stringify({
-          request_id: tag,
-          status: 'IN_PROGRESS',
-          status_url: `${origin}/status/${tag}`,
-          response_url: `${origin}/result/${tag}`,
-        }))
-        return
-      }
-      if (req.method === 'GET' && req.url?.startsWith('/status/shot')) {
-        const tag = req.url.split('/').pop()!
-        if (tag === 'shot2') {
-          if (!videoCompletionOrder.includes('shot2')) {
-            videoCompletionOrder.push('shot2')
-            releaseShot1 = true
-          }
-          res.writeHead(200, { 'content-type': 'application/json' }).end(JSON.stringify({ status: 'COMPLETED' }))
-          return
-        }
-        if (tag === 'shot1' && releaseShot1) {
-          if (!videoCompletionOrder.includes('shot1')) videoCompletionOrder.push('shot1')
-          res.writeHead(200, { 'content-type': 'application/json' }).end(JSON.stringify({ status: 'COMPLETED' }))
-          return
-        }
-        res.writeHead(200, { 'content-type': 'application/json' }).end(JSON.stringify({ status: 'IN_PROGRESS' }))
-        return
-      }
-      if (req.method === 'GET' && req.url?.startsWith('/result/shot')) {
-        res.writeHead(200, { 'content-type': 'application/json' }).end(JSON.stringify({
-          video: { url: `${origin}/cdn/clip.mp4` },
-        }))
-        return
-      }
-      if (req.method === 'GET' && req.url === '/cdn/clip.mp4') {
-        res.writeHead(200, { 'content-type': 'video/mp4', 'content-length': String(FAKE_MP4.length) }).end(FAKE_MP4)
-        return
-      }
-      if (req.method === 'POST' && req.url?.startsWith('/v1/text-to-speech/')) {
-        res.writeHead(200, { 'content-type': 'audio/wav', 'content-length': String(FAKE_WAV.length) }).end(FAKE_WAV)
-        return
-      }
-      if (req.method === 'POST' && req.url === '/v1/audio/transcriptions') {
-        res.writeHead(200, { 'content-type': 'application/json' }).end(JSON.stringify({
-          text: '清晨薄雾散开。小船驶出金色港湾。',
-          segments: [{ id: 0, start: 0, end: 2.0, text: '清晨薄雾散开。小船驶出金色港湾。' }],
-        }))
-        return
-      }
-      res.writeHead(404).end()
-    })
-    httpServers.push(server)
-
-    const assets = new SessionMediaAssetStore({ db: getDb(), root: path.join(fixture, 'assets') })
-    const jobs = new MediaJobManager({ db: getDb(), assets, pollIntervalMs: 25 })
-    // Use an explicitly broken FFmpeg path for the exporter so we can also assert 503 FFMPEG_UNAVAILABLE
-    const brokenExporter = new TimelineExporter({
-      db: getDb(),
-      assets,
-      ffmpegPath: path.join(fixture, 'no-ffmpeg.exe'),
-      ffprobePath: path.join(fixture, 'no-ffprobe.exe'),
-    })
-    const graph = new MediaGraphService({ db: getDb(), assets, jobs, exporter: brokenExporter })
-    activeManager = jobs
-    const fastify = await buildApp(assets, jobs, graph, brokenExporter)
-
-    const chatModel = (await fastify.inject({
-      method: 'POST',
-      url: '/api/v1/models',
-      payload: { provider: 'openai', modelId: 'gpt-4o-mini', modelKind: 'chat', baseUrl: `${origin}/v1`, apiKey },
-    })).json().data
-    await fastify.inject({ method: 'PUT', url: `/api/v1/models/${chatModel.id}`, payload: { isEnabled: true } })
-
-    const imgModel = (await fastify.inject({
-      method: 'POST',
-      url: '/api/v1/models',
-      payload: {
-        provider: 'openai',
-        modelId: 'gpt-image-1',
-        modelKind: 'image',
-        baseUrl: `${origin}/v1`,
-        apiKey,
-        mediaConfig: { aspectRatio: '16:9', quality: 'high' },
-      },
-    })).json().data
-    const vidModel = (await fastify.inject({
-      method: 'POST',
-      url: '/api/v1/models',
-      payload: { provider: 'fal', modelId: 'fal-ai/veo3.1/image-to-video', modelKind: 'video', baseUrl: origin, apiKey },
-    })).json().data
-    const ttsModel = (await fastify.inject({
-      method: 'POST',
-      url: '/api/v1/models',
-      payload: {
-        provider: 'elevenlabs',
-        modelId: 'eleven_multilingual_v2',
-        modelKind: 'audio',
-        baseUrl: `${origin}/v1`,
-        apiKey,
-        mediaConfig: { protocol: 'elevenlabs-tts', operation: 'text-to-speech', voiceId: 'v-zh' },
-      },
-    })).json().data
-    const sttCreate = await fastify.inject({
-      method: 'POST',
-      url: '/api/v1/models',
-      payload: {
-        provider: 'openai',
-        modelId: 'whisper-1',
-        modelKind: 'audio',
-        baseUrl: `${origin}/v1`,
-        apiKey,
-        mediaConfig: { protocol: 'openai-audio-transcription', operation: 'audio-transcription', timestamps: true },
-      },
-    })
-    expect(sttCreate.statusCode, sttCreate.body).toBe(200)
-    const sttModel = sttCreate.json().data
-    expect(sttModel?.id, sttCreate.body).toBeTruthy()
-
-    // Save full 6-kind graph
-    const save1 = await fastify.inject({
-      method: 'PUT',
-      url: '/api/v1/media/graph',
-      payload: {
-        sessionId: 'sess-full',
-        expectedRevision: 0,
-        nodes: [
-          { id: 'sb', kind: 'storyboard', label: 'AI分镜', modelRecordId: chatModel.id, text: '制作一个两镜晨曦海港短片', params: { sceneCount: 2 } },
-          { id: 'img1', kind: 'image', label: '静帧1', modelRecordId: imgModel.id, params: { sceneIndex: 1 } },
-          { id: 'img2', kind: 'image', label: '静帧2', modelRecordId: imgModel.id, params: { sceneIndex: 2 } },
-          { id: 'vid1', kind: 'video', label: '镜头1', modelRecordId: vidModel.id, params: { sceneIndex: 1 } },
-          { id: 'vid2', kind: 'video', label: '镜头2', modelRecordId: vidModel.id, params: { sceneIndex: 2 } },
-          { id: 'nar', kind: 'narration', label: '旁白', modelRecordId: ttsModel.id },
-          { id: 'stt', kind: 'transcription', label: '字幕转写', modelRecordId: sttModel.id },
-          { id: 'film', kind: 'film', label: '成片' },
-        ],
-        edges: [
-          { id: 'e1', fromNodeId: 'sb', fromPort: 'storyboard_text', toNodeId: 'img1', toPort: 'prompt' },
-          { id: 'e2', fromNodeId: 'sb', fromPort: 'storyboard_text', toNodeId: 'img2', toPort: 'prompt' },
-          { id: 'e3', fromNodeId: 'sb', fromPort: 'storyboard_text', toNodeId: 'vid1', toPort: 'prompt' },
-          { id: 'e4', fromNodeId: 'sb', fromPort: 'storyboard_text', toNodeId: 'vid2', toPort: 'prompt' },
-          { id: 'e5', fromNodeId: 'img1', fromPort: 'still_frame', toNodeId: 'vid1', toPort: 'first_frame' },
-          { id: 'e6', fromNodeId: 'img2', fromPort: 'still_frame', toNodeId: 'vid2', toPort: 'first_frame' },
-          { id: 'e7', fromNodeId: 'sb', fromPort: 'storyboard_text', toNodeId: 'nar', toPort: 'script' },
-          { id: 'e8', fromNodeId: 'nar', fromPort: 'audio_track', toNodeId: 'stt', toPort: 'audio_source' },
-          { id: 'e9', fromNodeId: 'vid1', fromPort: 'video_clip', toNodeId: 'film', toPort: 'video_clips' },
-          { id: 'e10', fromNodeId: 'vid2', fromPort: 'video_clip', toNodeId: 'film', toPort: 'video_clips' },
-          { id: 'e11', fromNodeId: 'nar', fromPort: 'audio_track', toNodeId: 'film', toPort: 'audio_tracks' },
-        ],
-        timeline: {
-          width: 640,
-          height: 360,
-          fps: 30,
-          includeClipAudio: false,
-          clips: [
-            { slotId: 'c1', nodeId: 'vid1', assetId: '' },
-            { slotId: 'c2', nodeId: 'vid2', assetId: '' },
-          ],
-          audioTracks: [{ trackId: 'a1', nodeId: 'nar', assetId: '', role: 'narration', offsetMs: 0, volume: 1 }],
-        },
-      },
-    })
-    expect(save1.statusCode, save1.body).toBe(200)
-
-    // Optimistic concurrency conflict check (409)
-    const conflictRes = await fastify.inject({
-      method: 'PUT',
-      url: '/api/v1/media/graph',
-      payload: { sessionId: 'sess-full', expectedRevision: 0, nodes: [], edges: [] },
-    })
-    expect(conflictRes.statusCode).toBe(409)
-
-    // First storyboard attempt returns invalid non-JSON -> blocks downstream paid image/video generation!
-    const badSb = await fastify.inject({
-      method: 'POST',
-      url: '/api/v1/media/graph/execute',
-      payload: { sessionId: 'sess-full', targetNodeId: 'vid1' },
-    })
-    expect(badSb.statusCode).toBe(422)
-    expect(badSb.json().data?.reason).toBe('STORYBOARD_PARSE_FAILED')
-    expect(imageRequests.length).toBe(0)
-    expect(videoSubmits).toBe(0)
-
-    // Second attempt returns valid structured storyboard -> executes img1+img2 (passing size/quality), then vid1+vid2 concurrently (shot2 completes before shot1!), then fails cleanly at film export because FFmpeg is unavailable (503)
-    const filmExec = await fastify.inject({
-      method: 'POST',
-      url: '/api/v1/media/graph/execute',
-      payload: { sessionId: 'sess-full', targetNodeId: 'film' },
-    })
-    expect(filmExec.statusCode, filmExec.body).toBe(503)
-    expect(filmExec.json().data?.reason).toBe('FFMPEG_UNAVAILABLE')
-    expect(imageRequests.length).toBe(2)
-    expect(imageRequests[0].body.size).toBe('1536x1024')
-    expect(imageRequests[0].body.quality).toBe('high')
-    // Both video shots ran concurrently at the same dependency level, and shot2 finished before shot1!
-    expect(videoSubmits).toBe(2)
-    expect(videoCompletionOrder).toEqual(['shot2', 'shot1'])
-
-    // Execute transcription node downstream of narration
-    const sttExec = await fastify.inject({
-      method: 'POST',
-      url: '/api/v1/media/graph/execute',
-      payload: { sessionId: 'sess-full', targetNodeId: 'stt' },
-    })
-    expect(sttExec.statusCode, sttExec.body).toBe(200)
-    const sttNode = sttExec.json().data.graph.nodes.find((n: any) => n.id === 'stt')
-    expect(sttNode.outputText).toBe('清晨薄雾散开。小船驶出金色港湾。')
-    expect(sttNode.outputSubtitles).toContain('00:00:00,000 --> 00:00:02,000')
-
-    // Cross-tenant isolation: tenant-b cannot see tenant-default's assets, jobs, or graph
-    const tenantBAssets = await fastify.inject({
-      method: 'GET',
-      url: '/api/v1/media/assets?sessionId=sess-full',
-      headers: { 'x-test-tenant': 'tenant-b' },
-    })
-    expect(tenantBAssets.statusCode).toBe(200)
-    expect(tenantBAssets.json().data).toEqual([])
-
-    const tenantBGraph = await fastify.inject({
-      method: 'GET',
-      url: '/api/v1/media/graph?sessionId=sess-full',
-      headers: { 'x-test-tenant': 'tenant-b' },
-    })
-    expect(tenantBGraph.json().data.nodes).toEqual([])
-
-    const firstAsset = (await assets.listBySession('default', 'sess-full'))[0]
-    const crossAssetRead = await fastify.inject({
-      method: 'GET',
-      url: `/api/v1/media/assets/${firstAsset.assetId}?sessionId=sess-full`,
-      headers: { 'x-test-tenant': 'tenant-b' },
-    })
-    expect(crossAssetRead.statusCode).toBe(404)
-
-    // TimelineExporter.initialize() recovers crashed 'running' export jobs
-    const now = Date.now()
-    await brokenExporter.listExports('default', 'sess-full')
-    await getDb().execute({
-      sql: `INSERT INTO media_export_jobs (export_id, tenant_id, session_id, status, spec, created_at, updated_at)
-            VALUES ('mx_crashed', 'default', 'sess-full', 'running', '{}', ?, ?)`,
-      args: [now, now],
-    })
-    await brokenExporter.initialize()
-    const exportsAfter = await brokenExporter.listExports('default', 'sess-full')
-    const recovered = exportsAfter.find(e => e.exportId === 'mx_crashed')
-    expect(recovered?.status).toBe('failed')
-    expect(recovered?.errorCode).toBe('INTERRUPTED_BY_RESTART')
   })
 })

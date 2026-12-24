@@ -89,8 +89,8 @@ export interface AetherConfig {
   projectDocFallbackFilenames?: string[]
   /** 默认安全模式：safe | standard | full-access（→ DEFAULT_SECURITY_MODE） */
   defaultSecurityMode?: 'safe' | 'standard' | 'full-access'
-  /** OSM 能力档位：off | balanced | methodology | max（→ OSM_MODE） */
-  osmMode?: 'off' | 'balanced' | 'methodology' | 'max'
+  /** OSM 能力档位：off | balanced（→ OSM_MODE） */
+  osmMode?: 'off' | 'balanced'
   /** 技能根目录覆盖（→ SKILLS_ROOT），默认自动探测 .ae/skills → .aether/skills → SKILLs/ */
   skillsPath?: string
   agent?: AetherAgentConfig

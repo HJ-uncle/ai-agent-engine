@@ -323,7 +323,7 @@ const ENUM_VALUES: Record<string, readonly string[]> = {
   sqliteSchema: ['full', 'coordination-only'],
   projectConfigMode: ['trusted', 'instructions-only', 'disabled'],
   defaultSecurityMode: ['safe', 'standard', 'full-access'],
-  osmMode: ['off', 'balanced', 'methodology', 'max'],
+  osmMode: ['off', 'balanced'],
 }
 
 const AGENT_INTEGER_BOUNDS: Record<string, readonly [number, number]> = {

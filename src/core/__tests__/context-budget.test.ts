@@ -24,7 +24,7 @@ describe('per-request context policy', () => {
 
   it('applies an explicit policy without resurrecting legacy TOKEN_BUDGET or OSM multiplication', () => {
     vi.stubEnv('TOKEN_BUDGET', '900')
-    vi.stubEnv('OSM_MODE', 'max')
+    vi.stubEnv('OSM_MODE', 'balanced')
     vi.stubEnv('CONTEXT_WINDOW_BUDGET', '400000')
     expect(explicitContextWindowBudget()).toBe(400_000)
     expect(effectiveContextWindow(1_000_000)).toBe(400_000)

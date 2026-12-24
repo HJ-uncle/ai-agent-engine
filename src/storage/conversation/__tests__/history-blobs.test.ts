@@ -44,6 +44,18 @@ describe('private history evidence blobs', () => {
     expect(store.hydrate(encoded)).not.toHaveProperty('storageBlobs')
   })
 
+  it('can defer selected body refs without reading or publishing the blob', async () => {
+    const encoded = JSON.parse(await store.encode(row()))
+    const read = vi.spyOn(store as any, 'read')
+    const result = store.hydrateDeferred(encoded, undefined, path => path[0] === 'payload' && path[1] === 'content')
+
+    expect(read).not.toHaveBeenCalled()
+    expect(result.deferred).toEqual([{ path: ['payload', 'content'], bytes: Buffer.byteLength(body) }])
+    expect(result.row).not.toHaveProperty('storageBlobs')
+    expect((result.row as any).payload.content).toBeNull()
+    expect(store.hydrate(encoded).payload.content).toBe(body)
+  })
+
   it('preserves legacy rows and application values resembling a storage reference', async () => {
     const input = { ...row(), payload: { id: 'm', content: 'short', metadata: { hash: 'not-a-storage-ref', path: ['content'], codec: 'gzip', storageBlobs: 'app-owned' } } }
     expect(store.hydrate(input)).toBe(input)

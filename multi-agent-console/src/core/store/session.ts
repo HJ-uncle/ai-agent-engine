@@ -36,14 +36,14 @@ interface SessionState {
   settingsTab: string
   maxAskUserCount: number
   thinkingMode: boolean
-  osmMode: 'off' | 'balanced' | 'methodology' | 'max'
+  osmMode: 'off' | 'balanced'
   securityMode: SecurityMode
   chatInputValues: Record<string, string> // New: map of sessionId to its chat input value
 
   // Actions
   setMaxAskUserCount: (max: number) => void
   setThinkingMode: (enabled: boolean) => void
-  setOsmMode: (mode: 'off' | 'balanced' | 'methodology' | 'max') => void
+  setOsmMode: (mode: 'off' | 'balanced') => void
   setSecurityMode: (mode: SecurityMode) => void
   setChatInputValue: (sessionId: string, value: string) => void
   addSession: (agentId?: string) => string

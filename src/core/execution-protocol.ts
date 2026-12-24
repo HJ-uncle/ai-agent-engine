@@ -55,6 +55,6 @@ export function buildExecutionProtocol(
     has('deliver_files') ? 'Validate final artifacts before deliver_files; register final deliverables only, not logs or intermediates.' : '',
     has('deliver_files') ? isCodeAgent
       ? 'Code final prose must embed real final images in Markdown; registration does not embed them. Keep referenced files.'
-      : 'Work displays cards only for registered images, audio/video media and Office documents (DOCX/XLSX/PPTX/PDF); do not duplicate those cards or repeat their download links in final Markdown. Plain text/Markdown/HTML files do NOT render as cards—always include a clickable workspace file link/path in the reply prose so users can click to preview them in the right pane, and never tell users to "see the card below" for them.' : '',
+      : 'Work renders deliverable cards only for registered generated images, audio/video media, and Office/PDF documents: doc, docx, pdf, ppt, pptx, xls, xlsm, xlsx. Register final deliverables in those types via deliver_files after validation (do not duplicate their bare filename lists in prose). All other files (including .csv, .tsv, .md, .mdx, .html, .txt, .json, .png, .jpg, .jpeg, .gif, .webp, .avif, .svg, code, and archives) do NOT render as file cards—highlight them in the reply body with clickable relative/workspace links (e.g. `[打开说明](./path.ext)` or inline path) and never claim they have a card below.' : '',
   ].filter(Boolean).join('\n')
 }

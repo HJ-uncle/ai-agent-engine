@@ -18,7 +18,7 @@ import type { Message } from '../../../core/agent-context/types.js'
 import { commandJobs } from '../../../core/command-jobs/index.js'
 import { mediaJobs } from '../../../core/media-jobs/index.js'
 import { mcpSessionPool } from '../../../tools/mcp/session-pool.js'
-import { hasUnfinishedRun, publicDisplayPage } from '../initial-display.js'
+import { boundDisplayPageBytes, displayRunSelectors, publicDisplayPage, DISPLAY_PAGE_BYTE_BUDGET } from '../initial-display.js'
 import { activeStreams } from '../../../core/stream-pipeline/stream-bus.js'
 import { publicSessionHistoryMessages } from '../history-projection.js'
 import { createAdapterFromResolved, resolveModelConfig, type ResolvedModelConfig } from '../../../core/llm-adapter/resolve-model.js'
@@ -250,20 +250,35 @@ export async function conversationRoutes(fastify: FastifyInstance) {
     return reply.code(200).send(response)
   })
 
+  // Read one durable history row by identity. Actions such as retry/truncate
+  // must not fall back to materializing a whole long transcript just to resolve
+  // the clicked message; the full history route remains the compatibility path.
+  fastify.get<{ Querystring: { sessionId?: string; messageId?: string } }>('/conversation/message', async (request, reply) => {
+    const { sessionId, messageId } = request.query
+    if (typeof sessionId !== 'string' || !sessionId || typeof messageId !== 'string' || !messageId)
+      return reply.code(400).send(fail(40001, 'sessionId and messageId are required'))
+    const tenantId = getTenantId(request)
+    const message = await history.getMessageById(messageId, tenantId, sessionId)
+    if (!message || message.id !== messageId) return reply.code(404).send(fail(40400, 'Message not found'))
+    const [visible] = await publicSessionHistoryMessages(tenantId, [message], sessionId)
+    if (!visible) return reply.code(404).send(fail(40400, 'Message not found'))
+    return reply.send(success(visible))
+  })
+
   fastify.get<{ Querystring: { sessionId?: string; messageId?: string } }>('/conversation/message-body', async (request, reply) => {
     const { sessionId, messageId } = request.query
     if (typeof sessionId !== 'string' || !sessionId || typeof messageId !== 'string' || !messageId)
       return reply.code(400).send(fail(40001, 'sessionId and messageId are required'))
     const tenantId = getTenantId(request)
     const message = await history.getMessageById(messageId, tenantId, sessionId)
-    const [visible] = message?.role === 'tool' && message.id === messageId
+    const [visible] = message && ['user', 'assistant', 'tool'].includes(message.role) && message.id === messageId
       ? await publicSessionHistoryMessages(tenantId, [message], sessionId) : []
     if (!visible) return reply.code(404).send(fail(40400, 'Message not found'))
     return reply.send(success(visible))
   })
 
   // Display history is independent of the compact model projection, including during a live run.
-  fastify.get<{ Querystring: { sessionId?: string; anchorMessageId?: string; limit?: string; groupRootFollowups?: string; groupSteers?: string; initialDisplay?: string } }>('/conversation/display', async (request, reply) => {
+  fastify.get<{ Querystring: { sessionId?: string; anchorMessageId?: string; limit?: string; groupRootFollowups?: string; groupSteers?: string; initialDisplay?: string; includeTurns?: string; indexRevision?: string; indexMutationRevision?: string } }>('/conversation/display', async (request, reply) => {
     const { sessionId, anchorMessageId } = request.query
     const limit = request.query.limit === undefined ? 2 : Number(request.query.limit)
     if (!sessionId || !Number.isSafeInteger(limit) || limit < 1 || limit > 20 || anchorMessageId === '')
@@ -277,12 +292,22 @@ export async function conversationRoutes(fastify: FastifyInstance) {
     const tenantId = getTenantId(request)
     try {
       await projectPendingSubagents(history, tenantId)
-      const display = await history.getDisplayHistory({ tenantId, sessionId }, { anchorMessageId, limit,
+      const lightweight = request.query.initialDisplay === '1' && !activeStreams.has(`${tenantId}:${sessionId}`)
+        && !(await rootRunStore.hasUnfinished(tenantId, sessionId))
+      const display = await history.getDisplayHistory({ tenantId, sessionId }, { anchorMessageId, limit, deferBodies: lightweight, deferReasoning: lightweight,
         ...(request.query.groupRootFollowups === 'true' || request.query.groupRootFollowups === '1' ? { groupRootFollowups: true,
           ...(request.query.groupSteers === 'true' || request.query.groupSteers === '1' ? { groupSteers: true } : {}) } : {}) })
-      const lightweight = request.query.initialDisplay === '1' && !activeStreams.has(`${tenantId}:${sessionId}`)
-        && !hasUnfinishedRun(await rootRunStore.list(tenantId, sessionId))
-      return reply.send(success(await publicDisplayPage(tenantId, sessionId, display, lightweight)))
+      const publicPage = await publicDisplayPage(tenantId, sessionId, display, lightweight)
+      const page = lightweight ? boundDisplayPageBytes(publicPage, DISPLAY_PAGE_BYTE_BUDGET, anchorMessageId) : publicPage
+      const rootRuns = await rootRunStore.listForDisplay(tenantId, sessionId, displayRunSelectors(page))
+      const includeTurns = request.query.includeTurns !== '0' || request.query.indexRevision !== display.revision
+        || request.query.indexMutationRevision !== display.mutationRevision
+      // The navigation index is identical for every page while the revision is
+      // stable. Do not serialize thousands of turn previews on every scroll
+      // request; the renderer will reuse its validated index and only ingest
+      // the selected body page. A stale revision automatically gets a fresh
+      // index, so appends/deletes cannot strand the scroll catalog.
+      return reply.send(success({ ...page, ...(includeTurns ? { turns: page.turns } : { turns: undefined, turnsOmitted: true }), rootRuns }))
     } catch (error) {
       if (error instanceof DisplayHistoryAnchorNotFoundError) return reply.code(404).send(fail(40400, error.message))
       throw error

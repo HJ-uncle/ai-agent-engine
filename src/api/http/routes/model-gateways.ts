@@ -106,8 +106,6 @@ export async function modelGatewayRoutes(fastify: FastifyInstance) {
       mediaTurnOverridesSlots: ['image'],
       mediaJobs: true,
       mediaAssetsStream: true,
-      mediaGraph: true,
-      mediaExport: true,
     }))
   })
 

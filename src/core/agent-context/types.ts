@@ -5,6 +5,7 @@ import type { ResolvedModelConfig } from '../llm-adapter/resolve-model.js'
 import type { LLMRequestAttemptEvent } from '../llm-adapter/types.js'
 import type { RunObserver, SubagentWireEvent } from '../subagent/types.js'
 import type { AuthContext } from '../../auth/types.js'
+import type { RootRun } from '../../storage/root-runs/index.js'
 
 // ─── JSON Schema ───────────────────────────────────────────────────────────────
 
@@ -76,6 +77,12 @@ export interface Message {
   modelId?: string      // real model name used for this message
   clientMessageId?: string
   metadata?: any        // extra business metadata
+  /** UI-only lazy tool body descriptor; never sent to a model provider. */
+  deferredBody?: { sessionId: string; messageId: string; bytes: number }
+  /** UI-only lazy user/assistant content descriptor; never sent to a model provider. */
+  deferredContent?: { sessionId: string; messageIds: string[]; bytes: number }
+  /** UI-only lazy reasoning descriptor for display history; never sent to a model provider. */
+  deferredReasoning?: { sessionId: string; messageId: string; bytes: number }
 }
 
 // ─── Tool Types ────────────────────────────────────────────────────────────────
@@ -211,7 +218,7 @@ export interface ConversationHistory {
   /** Returns windowed messages for LLM context (applying token window). */
   getHistory(ctx: Pick<AgentContext, 'tenantId' | 'sessionId' | 'inheritContext'>): Promise<Message[]>
   /** Returns ALL stored messages without any windowing/truncation. */
-  getFullHistory(ctx: Pick<AgentContext, 'tenantId' | 'sessionId'>): Promise<Message[]>
+  getFullHistory(ctx: Pick<AgentContext, 'tenantId' | 'sessionId'>, options?: ConversationHistoryReadOptions): Promise<Message[]>
   /** Whether the target session already contains durable history rows. */
   hasSessionHistory?(ctx: Pick<AgentContext, 'tenantId' | 'sessionId'>): Promise<boolean>
   /** Atomically populate a brand-new forked session with remapped messages. Rejects if target already has history. */
@@ -354,11 +361,22 @@ export interface HistorySearchResult {
   backend: 'jsonl' | 'sqlite'
 }
 
+export interface ConversationHistoryReadOptions {
+  /** Keep large content-addressed tool bodies out of the returned projection. */
+  deferBodies?: boolean
+  /** Keep large assistant reasoning out of the returned display projection. */
+  deferReasoning?: boolean
+}
+
 export interface ConversationDisplayOptions {
   anchorMessageId?: string
   limit?: number
   /** Display controller followups inside their existing root turn; legacy user-message paging is the default. */
   groupRootFollowups?: boolean
+  /** Return large tool bodies as validated deferred references for UI bootstrap. */
+  deferBodies?: boolean
+  /** Return large assistant reasoning as validated deferred references for UI bootstrap. */
+  deferReasoning?: boolean
 }
 
 export type ConversationDisplayTurnOrigin = 'human' | 'peer' | 'system'
@@ -382,6 +400,10 @@ export interface ConversationDisplayHistory {
   mutationRevision: string
   backend: 'jsonl' | 'sqlite'
   completeness: 'complete' | 'sqlite_compacted'
+  /** True when the lightweight page stopped before the requested turn count. */
+  pageTruncated?: boolean
+  /** Root-run metadata for the materialized turns; older clients may omit it. */
+  rootRuns?: RootRun[]
 }
 
 export interface ConversationArchive {

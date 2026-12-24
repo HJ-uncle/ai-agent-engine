@@ -72,13 +72,13 @@ describe('selected skill reference reads without workspace expansion', () => {
   })
 
   it('suggests only unique visible names without reading main or reference content', async () => {
-    const [, tool] = createSkillTools([skill, skill], { hiddenSkills: ['aether-offica'] })
+    const [, tool] = createSkillTools([skill, skill])
     expect(tool.parameters.properties?.name).toMatchObject({ enum: [skill.name] })
     for (const resource of [undefined, 'references/documents.md']) {
       for (const name of ['AETHER_OFFICE', 'aether-ofice', 'aether-offcie', 'aether-offica', 'unknown', null]) {
         const result = await tool.execute({ name, resource }, {} as never)
         expect(result.success).toBe(false)
-        const expected = !name || name === 'unknown' || name === 'aether-offica' ? '?' : skill.name
+        const expected = !name || name === 'unknown' ? '?' : skill.name
         expect(result.output.split('\n')[0]).toBe(`INVALID_SKILL_NAME: ${expected}`)
       }
     }

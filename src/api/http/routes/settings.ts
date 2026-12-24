@@ -257,7 +257,7 @@ export async function settingsRoutes(fastify: FastifyInstance) {
       __legacyWriteWarned = true
       engineLogger.warn(
         {},
-        'DEPRECATION: PUT /settings with SUPERPOWER_ENABLED is deprecated; use SUPERPOWER_MODE. Will be removed in the next minor release.',
+        'DEPRECATION: PUT /settings with SUPERPOWER_ENABLED is deprecated; use OSM_MODE (off | balanced). Will be removed in the next minor release.',
       )
     }
 

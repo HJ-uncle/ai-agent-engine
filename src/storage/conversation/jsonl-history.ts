@@ -23,7 +23,7 @@ import path from 'node:path'
 import crypto from 'node:crypto'
 import { assertCompressionContext, withSessionHistoryLock, withSessionHistoryCompression, awaitCompressionSummary } from './serialization.js'
 import { createInterface } from 'node:readline'
-import type { AgentContext, CompactionArchiveEvidence, ConversationArchive, ConversationConditionalAppend, ConversationHistory, ConversationToolCallAnchor, HistorySearchOptions, HistorySearchResult, Message } from '../../core/agent-context/types.js'
+import type { AgentContext, CompactionArchiveEvidence, ConversationArchive, ConversationConditionalAppend, ConversationHistory, ConversationToolCallAnchor, HistorySearchOptions, HistorySearchResult, ConversationHistoryReadOptions, Message } from '../../core/agent-context/types.js'
 import { estimateTokens } from '../../core/utils/tokens.js'
 import { estimateModelHistoryTokens, estimateModelMessageTokens } from '../../core/utils/model-context.js'
 import { toolResultTextLength } from '../../core/utils/multimodal-context.js'
@@ -187,13 +187,23 @@ function collectUpdate(updates: Map<string, JsonlRow>, row: JsonlRow): void {
 
 function applyUpdate(message: Message, update: JsonlRow, archive = false): void {
   const compacted = message.role === 'tool' && update.content === CLEARED_TOOL_RESULT
+  const deferredBody = (message as Message & { deferredBody?: { sessionId: string; messageId: string; bytes: number } }).deferredBody
   const originalContent = update.archiveContent ?? message.content
   const originalTokens = update.archiveTokens ?? message.tokens
-  if (compacted && update.archiveReference && (update.archiveReference.version !== 1
+  // A display page may intentionally leave a large blob-backed tool body on
+  // disk. Its public message has an empty content plus deferredBody, so it is
+  // not a valid hash source for the authenticated compaction reference. The
+  // full/archive read still validates the reference after hydrating the body;
+  // the lightweight read must not turn a deferred body into a whole-page 500.
+  const canValidateArchive = !deferredBody || update.archiveContent !== undefined
+  if (compacted && update.archiveReference && canValidateArchive && (update.archiveReference.version !== 1
     || update.archiveReference.messageId !== message.id
     || update.archiveReference.contentHash !== crypto.createHash('sha256').update(JSON.stringify(originalContent)).digest('hex')))
     throw new Error('Compacted tool archive reference does not match its source')
-  if (update.content !== undefined) message.content = compacted && archive ? originalContent : update.content
+  if (update.content !== undefined && !(compacted && deferredBody)) {
+    message.content = compacted && archive ? originalContent : update.content
+    if (!compacted) delete (message as Message & { deferredBody?: unknown }).deferredBody
+  }
   if (typeof update.tokens === 'number') message.tokens = compacted && archive ? originalTokens : update.tokens
   if (update.metadata !== undefined) message.metadata = update.metadata
   const carriesClearedEvidence = update.metadata && typeof update.metadata === 'object' && Object.hasOwn(update.metadata, CLEARED_TOOL_EVIDENCE_KEY)
@@ -526,7 +536,8 @@ export class JSONLConversationHistory implements ConversationHistory {
     }
   }
 
-  private async loadSession(ctx: Ctx): Promise<SessionState> {
+  private async loadSession(ctx: Ctx, options: ConversationHistoryReadOptions = {}): Promise<SessionState> {
+    const deferBodies = options.deferBodies === true
     const key = this.sessionKey(ctx)
     const file = this.filePath(ctx)
     let stat: fs.Stats | null = null
@@ -537,7 +548,7 @@ export class JSONLConversationHistory implements ConversationHistory {
     }
 
     const cached = this.states.get(key)
-    if (cached && stat && this.matchesFile(cached, stat)) {
+    if (!deferBodies && cached && stat && this.matchesFile(cached, stat)) {
       this.states.delete(key); this.states.set(key, cached)
       return cached
     }
@@ -571,7 +582,7 @@ export class JSONLConversationHistory implements ConversationHistory {
     }
 
     if (!stat) {
-      this.cacheState(key, state)
+      if (!deferBodies) this.cacheState(key, state)
       return state
     }
 
@@ -664,7 +675,7 @@ export class JSONLConversationHistory implements ConversationHistory {
       if (row.conversationId && deletedConvIds.has(row.conversationId)) continue
       state.archiveIds.add(row.uuid)
       if (row.dbSeq <= summaryFloor && !retainedUuids.has(row.uuid)) continue
-      const msg = this.rowToMessage(row)
+      const msg = this.rowToMessage(row, { deferBodies })
       const upd = updates.get(row.uuid)
       if (upd) applyUpdate(msg, upd)
       state.messages.push(msg)
@@ -694,12 +705,18 @@ export class JSONLConversationHistory implements ConversationHistory {
 
     state.lastUuid = lastUuid
     if (stat.size) this.cacheBilling(key, this.fileRevision(stat), billing.totals())
-    this.cacheState(key, state)
+    if (!deferBodies) this.cacheState(key, state)
     return state
   }
 
-  private rowToMessage(row: JsonlRow): Message {
-    row = this.blobs.hydrate(row)
+  private rowToMessage(row: JsonlRow, options: { deferBodies?: boolean; deferReasoning?: boolean } = {}): Message {
+    let deferredBytes = 0
+    const rowRole = row.payload && typeof row.payload.role === 'string' ? row.payload.role : row.type
+    if (options.deferBodies && rowRole === 'tool') {
+      const hydrated = this.blobs.hydrateDeferred(row, undefined, path => path[0] === 'payload' && path[1] === 'content')
+      row = hydrated.row
+      deferredBytes = hydrated.deferred.reduce((total, ref) => total + ref.bytes, 0)
+    } else row = this.blobs.hydrate(row)
     const p = (row.payload ?? {}) as Record<string, unknown>
     const msg: Message = {
       id: (p.id as string) ?? row.uuid,
@@ -709,6 +726,11 @@ export class JSONLConversationHistory implements ConversationHistory {
     if (typeof p.modelInputContent === 'string' || Array.isArray(p.modelInputContent)) msg.modelInputContent = p.modelInputContent
     if (typeof p.tokens === 'number') msg.tokens = p.tokens
     if (typeof p.reasoningContent === 'string') msg.reasoningContent = p.reasoningContent
+    const reasoningBytes = typeof p.reasoningContent === 'string' ? Buffer.byteLength(p.reasoningContent) : 0
+    if (options.deferReasoning && msg.role === 'assistant' && reasoningBytes >= 1024 && msg.id) {
+      delete msg.reasoningContent
+      msg.deferredReasoning = { sessionId: row.sessionId, messageId: msg.id, bytes: reasoningBytes }
+    }
     const providerReasoning = normalizeProviderReasoning(p.providerReasoning)
     if (providerReasoning) msg.providerReasoning = providerReasoning
     if (p.toolCall !== undefined) msg.toolCall = p.toolCall as Message['toolCall']
@@ -722,6 +744,12 @@ export class JSONLConversationHistory implements ConversationHistory {
       ;(msg as unknown as Record<string, unknown>).conversationId = p.conversationId
     }
     ;(msg as unknown as Record<string, unknown>).dbId = row.dbSeq
+    if (deferredBytes > 0 && msg.role === 'tool') {
+      msg.content = ''
+      ;(msg as Message & { deferredBody?: { sessionId: string; messageId: string; bytes: number } }).deferredBody = {
+        sessionId: row.sessionId, messageId: msg.id!, bytes: deferredBytes
+      }
+    }
     return msg
   }
 
@@ -1097,8 +1125,8 @@ export class JSONLConversationHistory implements ConversationHistory {
     return visualGeneration(scope, Number(result.rows[0].retired))
   }
 
-  async getFullHistory(ctx: Ctx): Promise<Message[]> {
-    const state = await this.loadSession(ctx)
+  async getFullHistory(ctx: Ctx, options: ConversationHistoryReadOptions = {}): Promise<Message[]> {
+    const state = await this.loadSession(ctx, options)
     return state.messages
   }
 
@@ -1474,7 +1502,7 @@ export class JSONLConversationHistory implements ConversationHistory {
         for (const id of loadedTurnIds) {
           for (const range of cached.ranges.get(id) ?? []) {
             for await (const { row } of forwardScopedRows(handle, range.end, ctx, range.start)) {
-              const message = this.rowToMessage(row)
+              const message = this.rowToMessage(row, { deferBodies: options.deferBodies === true, deferReasoning: options.deferReasoning === true })
               const edits = cached.edits.get(row.uuid)
               if (edits) {
                 const overrides = new Map<string, JsonlRow>()
@@ -1552,7 +1580,7 @@ export class JSONLConversationHistory implements ConversationHistory {
         // Bodies outside the window stay on disk, including large blob-backed tool output.
         if (row.type !== 'user' && row.type !== 'system' && !currentUser) continue
         const needsBody = row.type === 'user' || row.type === 'system' || selected.has(currentUser ?? '')
-        const message = needsBody ? this.rowToMessage(row) : undefined, update = updates.get(row.uuid)
+        const message = needsBody ? this.rowToMessage(row, { deferBodies: options.deferBodies === true, deferReasoning: options.deferReasoning === true }) : undefined, update = updates.get(row.uuid)
         if (message && update) applyUpdate(message, update, true)
         if (message?.role === 'system' && message.metadata?.isCompactSummary) {
           completeness = 'sqlite_compacted'

@@ -32,15 +32,15 @@ flowchart TD
 | 项目 | 当前默认/边界 | 源码 |
 | --- | --- | --- |
 | 工具配置 | `general/code` 是服务端能力 profile，历史称 Work/Code；不代表当前客户端提供两个独立主界面，也不是安全级别 | [tool-profile.ts](../src/tools/tool-profile.ts) |
-| OSM | 默认 `balanced`；`off/balanced/methodology/max`；只有后两者注入方法论 | [osm.ts](../src/core/osm.ts)、[osm-bootstrap.ts](../src/core/osm-bootstrap.ts) |
+| OSM | 默认 `balanced`；仅支持 `off/balanced`（原 `methodology/max` 与 `os-*` 技能包已下线，遗留值回退 `balanced`） | [osm.ts](../src/core/osm.ts) |
 | 总迭代、累计请求 Token | 普通 chat 不设默认硬上限；`MAX_ITERATIONS/TOKEN_BUDGET` 为保留配置，不再约束产品请求；内部调用仍可显式传有限上限 | [react.ts](../src/core/agent-loop/react.ts)、[settings.ts](../src/api/http/routes/settings.ts) |
 | 单请求上下文 | 默认 `CONTEXT_WINDOW_BUDGET=268000`；取它、已知模型窗口、Work 显式上下文预算的最小值 | [context-budget.ts](../src/core/context-budget.ts) |
-| 压缩触发比 | 默认 `0.92`，有效正值最高 `0.95`；OSM max 使用 `0.7`，即更早触发 | [react.ts](../src/core/agent-loop/react.ts) |
-| 工具输出投影 | `general` 基数 4000 字符，OSM off×1、balanced/methodology×2、max×4；`code` 默认 65536 字符；部分工具另有分页/文件大小限制 | [tool-output-limit.ts](../src/core/agent-loop/tool-output-limit.ts) |
+| 压缩触发比 | 默认 `0.92`，有效正值最高 `0.95`（`getOSMCompressRatio` 恒返回传入比率） | [react.ts](../src/core/agent-loop/react.ts) |
+| 工具输出投影 | `general` 基数 4000 字符，OSM off×1、balanced×2；`code` 默认 65536 字符；部分工具另有分页/文件大小限制 | [tool-output-limit.ts](../src/core/agent-loop/tool-output-limit.ts) |
 | 子代理并发 | 内部调度默认 5；仅作为运行时排队保护，设置可热更新且降低时不杀死正在运行的任务；不属于模型能力或 `~/.aether` 启动配置 | [concurrency.ts](../src/core/subagent/concurrency.ts)、[pool.ts](../src/core/subagent/pool.ts) |
 | 安全模式 | 未配置为 `standard`；非法默认配置降为 `safe` | [policy-engine.ts](../src/security/policy-engine.ts) |
 
-OSM 表仍保留旧倍率 helper；不能由此推导“所有任务预算自动乘 2/5”。无累计上限也不等于无限模型上下文、无限内存或无权限检查。
+OSM 表仍保留旧倍率 helper；不能由此推导“所有任务预算自动乘 2”。无累计上限也不等于无限模型上下文、无限内存或无权限检查。
 
 ## 统一启动合约与工作区切换
 
@@ -190,7 +190,7 @@ CLI、本地直接启动 Engine、Aether 桌面内置 Engine 使用同一套启�
 
 工具存在于目录、允许执行、向模型公开定义是三层不同状态。`load_tools` 仅补充已有授权定义，不能恢复权限；当前 canonical 名称为 `read_file/execute_cmd/glob/grep`，旧名称只在配置归一化中处理。默认 `general` 会话的管理能力由[会话工具包](session-toolkits.md)显式选择；服务端 `code` profile 不启用管理包。会话计划 `plan_update` 是可信内置能力，不等于后台队列；后台命令用 `command_output/wait_command/wait_commands/cancel_command`，子代理用各自控制工具。当前清单见[系统工具](docs/system-tools.md)。
 
-技能从部署、全局、项目及内置层合并，项目同名项覆盖，禁用项目项不会让全局同名项复活。生成配置使用 `.ae`，旧 `.aether` 层按读取规则保留。`os-*` 只在 methodology/max 可见；内置 `aether-office` 是另一类能力，不能说 Work 不使用任何 skill。`GET /skills?available=1` 给普通账号运行目录，管理列表/详情/修改仍受 admin/skill-manager 限制；无工作区时只列共享/部署/内置技能。路径不得越过授权工作区或跟随逃逸链接。源码：[skills-registry.ts](../src/skills/skills-registry.ts)、[project-skills.ts](../src/skills/project-skills.ts)、[skill-imports.ts](../src/api/http/routes/skill-imports.ts)。
+技能从部署、全局、项目及内置层合并，项目同名项覆盖，禁用项目项不会让全局同名项复活。生成配置使用 `.ae`，旧 `.aether` 层按读取规则保留。原 `os-*` 方法论技能包已下线；内置 `aether-office` 是另一类能力，不能说 Work 不使用任何 skill。`GET /skills?available=1` 给普通账号运行目录，管理列表/详情/修改仍受 admin/skill-manager 限制；无工作区时只列共享/部署/内置技能。路径不得越过授权工作区或跟随逃逸链接。源码：[skills-registry.ts](../src/skills/skills-registry.ts)、[project-skills.ts](../src/skills/project-skills.ts)、[skill-imports.ts](../src/api/http/routes/skill-imports.ts)。
 
 MCP 支持 stdio、HTTP、SSE、streamableHttp；项目默认 `.ae/mcp.json`，全局 `~/.aether/mcp.json`，显式 `MCP_CONFIG_PATH` 优先。服务器绑定在构造客户端前过滤，`[]` 禁用发现。工具名为 `mcp_<serverId>_<tool>`；单服务失败不影响其余服务。发现阶段默认 15 秒；工具调用缺省不设 deadline，显式 `timeoutMs=0` 也为无期限；仍响应取消并受网络/扩展权限边界。stdio 和长 SSE 在发现后释放，调用时按需重连；没有按 spec 旧文案描述的定时刷新/自动重连守护循环。源码：[loader.ts](../src/tools/mcp/loader.ts)、[client.ts](../src/tools/mcp/client.ts)、[mcp-config.ts](../src/storage/mcp/mcp-config.ts)。
 
@@ -204,6 +204,6 @@ Pino 默认 info，生产 JSON，开发 pretty；请求 logger 注入身份字�
 
 ## 核对范围与未承诺事项
 
-本指南每节链接当前实现；[OpenSpec 当前契约](../openspec/specs/)同步更新对应域。账号、插件、部署与 HTTP 总表由各自维护文档负责。源码中的旧注释、历史 research/test-reports 的成功数量和测量值不能当作本次验收。当前可见的注释漂移包括 osm.ts 的旧默认 off 描述、osm-bootstrap.ts 的缺失技能返回空描述、MCP loader 的内联仅远端描述；本文按实际执行分支记录，未在文档任务中修改产品源码。
+本指南每节链接当前实现；[OpenSpec 当前契约](../openspec/specs/)同步更新对应域。账号、插件、部署与 HTTP 总表由各自维护文档负责。源码中的旧注释、历史 research/test-reports 的成功数量和测量值不能当作本次验收。当前可见的注释漂移包括 osm.ts 的旧默认 off 描述、MCP loader 的内联仅远端描述；本文按实际执行分支记录，未在文档任务中修改产品源码。
 
 未作承诺：跨机器完整恢复原进程、无人工授权恢复已停止任务、所有 shell 副作用可回滚、所有模型支持同一思考开关、知识库向量检索、OS 级强隔离、远端提供商缓存命中率或新鲜真实模型验证。需要这些能力时必须分别核对实现和运行证据。

@@ -201,7 +201,7 @@ describe('HTTP automatic compaction progress while the summarizer is pending', (
     })
     vi.spyOn(ReActStrategy.prototype, 'run').mockImplementation(async function* (_prompt, agentCtx) {
       const invocation = ++invocationCount
-      await agentCtx.history.append({ id: agentCtx.userMessageId, role: 'user', content: `Verified task round ${invocation}.`,
+      await agentCtx.history.append({ id: agentCtx.userMessageId, role: 'user', content: 'Continue the verified task.',
         conversationId: agentCtx.turnId } as StoredMessage, agentCtx)
       await persistAnswer(agentCtx)
       yield '\x00__usage__' + JSON.stringify({ currentPromptTokens: invocation === 1 ? 95_000 : 1_000, contextWindow: 100_000, modelId: model })

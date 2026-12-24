@@ -1881,57 +1881,20 @@ export default function ChatArea() {
 
   const { modal, message: messageApi } = App.useApp();
 
-  const handleOSMModeChange = async (mode: any) => {
+  const handleOSMModeChange = async (mode: 'off' | 'balanced') => {
     if (mode === osmMode) return;
 
-    const MODE_CN: Record<string, string> = {
+    const MODE_CN: Record<'off' | 'balanced', string> = {
       off: '低耗',
       balanced: '均衡',
-      methodology: '方法论',
-      max: '极致'
     };
 
-    const performUpdate = async () => {
-      try {
-        setOsmMode(mode);
-        await settingsApi.update({ OSM_MODE: mode });
-        messageApi.success(`已切换到 ${MODE_CN[mode]} 模式`);
-      } catch (err) {
-        messageApi.error("保存失败，请重试");
-      }
-    };
-
-    if (mode === "max") {
-      modal.confirm({
-        title: "确认切换到 极致 模式？",
-        icon: <ExclamationCircleOutlined style={{ color: "#faad14" }} />,
-        width: 560,
-        content: (
-          <div style={{ lineHeight: 1.8 }}>
-            <p style={{ marginBottom: 12 }}>
-              极致模式是最重量级设定，适合长自治任务，非日常默认。启用后：
-            </p>
-            <ul style={{ paddingLeft: 20, marginBottom: 12 }}>
-              <li>Token 预算 × 5、迭代次数 × 4、工具输出上限 × 4、历史窗口 × 4</li>
-              <li>全量工具可用（含 <code>run_command</code> / <code>delete_file</code> /
-                <code> web_fetch</code> / <code>http_request</code> /
-                <code> subagent</code> 等高风险工具）</li>
-              <li>压缩阈值放宽到 0.7，长会话 token 消耗显著上升</li>
-              <li>自动注入 OpenSpec 方法论 (OSM)，简单任务也会走提案 / 设计 / TDD 流程</li>
-            </ul>
-            <p style={{ color: '#d46b08', marginBottom: 0 }}>
-              建议仅在受信任工作区 + 并发可控的环境启用。
-              如只要方法论但不想 ×5，选 <b>方法论 (Methodology)</b> 即可。
-            </p>
-          </div>
-        ),
-        okText: "确认切换到 极致",
-        cancelText: "取消",
-        okButtonProps: { danger: true },
-        onOk: performUpdate,
-      });
-    } else {
-      performUpdate();
+    try {
+      setOsmMode(mode);
+      await settingsApi.update({ OSM_MODE: mode });
+      messageApi.success(`已切换到 ${MODE_CN[mode]} 模式`);
+    } catch {
+      messageApi.error("保存失败，请重试");
     }
   };
 
@@ -3165,10 +3128,8 @@ export default function ChatArea() {
                   items: [
                     { key: 'off', label: '低耗 - 核心工具，保守消耗' },
                     { key: 'balanced', label: '均衡 - 全量工具，日常工程' },
-                    { key: 'methodology', label: '方法论 - 全量工具 + OSM 注入' },
-                    { key: 'max', label: '极致 - 性能爆发，长自治任务' },
                   ],
-                  onClick: ({ key }) => handleOSMModeChange(key),
+                  onClick: ({ key }) => handleOSMModeChange(key as 'off' | 'balanced'),
                   selectedKeys: [osmMode],
                 }}
               >
@@ -3202,10 +3163,7 @@ export default function ChatArea() {
                       userSelect: "none",
                     }}
                   >
-                    {osmMode === 'off' ? 'OSM 方法论' : `模式: ${
-                      osmMode === 'balanced' ? '均衡' : 
-                      osmMode === 'methodology' ? '方法论' : '极致'
-                    }`}
+                    {osmMode === 'off' ? '低耗模式' : '模式: 均衡'}
                   </span>
                 </div>
               </Dropdown>

@@ -241,6 +241,10 @@ export class RootRunStore {
           seq INTEGER PRIMARY KEY AUTOINCREMENT, tenant_id TEXT NOT NULL, session_id TEXT NOT NULL,
           run_id TEXT NOT NULL UNIQUE, turn_id TEXT NOT NULL, state TEXT NOT NULL)`)
         await db.execute('CREATE INDEX IF NOT EXISTS root_runs_session ON root_runs(tenant_id, session_id, seq)')
+        // Display paging resolves only the runs that belong to the materialized
+        // page. Keep the turn lookup indexed so loading an older page does not
+        // rescan the complete run ledger for a long session.
+        await db.execute('CREATE INDEX IF NOT EXISTS root_runs_session_turn ON root_runs(tenant_id, session_id, turn_id, seq)')
         await ensureUserAdmissionSchema(db)
         await ensureServerAdmissionSchema(db)
         await ensureRootContinuationSchema(db)
@@ -266,7 +270,7 @@ export class RootRunStore {
     return { ...result, pending: result.pending.map(publicPending),
       ...(result.status === 'waiting' && _deferredToolCalls?.length
         ? { deferredToolCallIds: [...new Set(_deferredToolCalls.map(item => item.toolCall.id))] }
-        : { deferredToolCallIds: undefined }),
+        : {}),
       ...(result.error?.code === 'PERMISSION_REQUIRED' ? { error: { ...result.error, message: publicPermissionText(result.error.message) } } : {}),
       requestConfig: publicRequestConfig(request) }
   }
@@ -277,12 +281,56 @@ export class RootRunStore {
     return rows.rows.map(row => this.public({ ...JSON.parse(String(row.state)), seq: Number(row.seq) }))
   }
 
+  /**
+   * Return only the root-run cards needed by a display page. The normal
+   * snapshot path still uses list(), because recovery needs the whole ledger;
+   * display paging must not pay that cost again for every older page.
+   */
+  async listForDisplay(tenantId: string, sessionId: string, selectors: {
+    runIds?: readonly string[]
+    turnIds?: readonly string[]
+    userMessageIds?: readonly string[]
+  }): Promise<RootRun[]> {
+    const runIds = [...new Set((selectors.runIds ?? []).filter(Boolean))]
+    const turnIds = [...new Set((selectors.turnIds ?? []).filter(Boolean))]
+    const userMessageIds = [...new Set((selectors.userMessageIds ?? []).filter(Boolean))]
+    const groups: string[] = [], args: Array<string> = [tenantId, sessionId]
+    const addIn = (column: string, values: readonly string[]): void => {
+      if (!values.length) return
+      groups.push(`${column} IN (${values.map(() => '?').join(',')})`)
+      args.push(...values)
+    }
+    addIn('run_id', runIds)
+    addIn('turn_id', turnIds)
+    // userMessageId is stored inside the state envelope for historical
+    // compatibility, so this branch is a fallback for old rows whose turn_id
+    // was not preserved correctly.
+    addIn("json_extract(state,'$.userMessageId')", userMessageIds)
+    if (!groups.length) return []
+    const db = await this.ready()
+    const rows = await db.execute({
+      sql: `SELECT seq,state FROM root_runs WHERE tenant_id=? AND session_id=? AND (${groups.join(' OR ')}) ORDER BY seq`,
+      args,
+    })
+    return rows.rows.map(row => this.public({ ...JSON.parse(String(row.state)), seq: Number(row.seq) }))
+  }
+
   async listStored(tenantId: string, sessionId: string): Promise<StoredRun[]> {
     const db = await this.ready()
     const rows = await db.execute({ sql: 'SELECT seq,state FROM root_runs WHERE tenant_id=? AND session_id=? ORDER BY seq', args: [tenantId, sessionId] })
     return rows.rows.map(row => ({ ...JSON.parse(String(row.state)), seq: Number(row.seq) }))
   }
 
+  /** Check whether a display request must preserve the live/full-history path
+   * without decoding every root-run JSON envelope. */
+  async hasUnfinished(tenantId: string, sessionId: string): Promise<boolean> {
+    const db = await this.ready()
+    const rows = await db.execute({
+      sql: "SELECT 1 FROM root_runs WHERE tenant_id=? AND session_id=? AND (json_extract(state,'$.status') IN ('running','waiting') OR json_extract(state,'$.compaction.phase')='running') LIMIT 1",
+      args: [tenantId, sessionId],
+    })
+    return rows.rows.length > 0
+  }
   async hasSessionRuns(tenantId: string, sessionId: string): Promise<boolean> {
     const db = await this.ready()
     const rows = await db.execute({ sql: 'SELECT 1 FROM root_runs WHERE tenant_id=? AND session_id=? LIMIT 1', args: [tenantId, sessionId] })

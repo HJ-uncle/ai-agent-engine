@@ -209,7 +209,7 @@ describe('executable tool profiles', () => {
     expect(createSubagentToolRegistry(code.registry, true).has('workbench_context')).toBe(true)
   })
 
-  it.each(['off', 'balanced', 'methodology', 'max'])('keeps code capabilities independent of OSM %s', async mode => {
+  it.each(['off', 'balanced'])('keeps code capabilities independent of OSM %s', async mode => {
     vi.stubEnv('OSM_MODE', mode)
     const result = await createToolRegistry({ toolProfile: 'code' })
     expect(result.registry.list().map(item => item.name).sort()).toEqual([...CODE_BUILTIN_TOOLS, 'load_tools'].filter(isDefaultTool).sort())

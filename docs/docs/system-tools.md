@@ -55,6 +55,6 @@ install_package、list_packages、get_time、calculate、get_tool_details、get_
 
 内置 research 角色只读，不执行命令/脚本、不写文件、不建立索引；executor 处理实际产物；general 处理混合任务。模板可启动多个实例，不代表只允许三个子代理。默认父会话并发 5，配置最高 16；等待回执不等同任务成功。
 
-普通技能读接口与管理权限分开。OSM off/balanced 隐藏 os-* 方法论技能，methodology/max 才启用；普通办公与项目技能仍由绑定和访问范围决定。技能内容不是身份、工具权限或外部发送授权的替代品。
+普通技能读接口与管理权限分开。原 OSM `os-*` 方法论技能包与 `methodology` / `max` 模式已下线；当前普通办公与项目技能仍由绑定和访问范围决定。技能内容不是身份、工具权限或外部发送授权的替代品。
 
 本次是源码目录核对，未运行所有工具或验证第三方 MCP、宿主浏览器、Office 运行环境。

@@ -13,7 +13,6 @@ import type { ToolProfile } from '../../../tools/tool-profile.js'
 import { getRequestToolProfile } from '../tool-profile.js'
 import { createToolRegistry } from '../../../tools/registry-factory.js'
 import { resolveOSMMode, isValidMode, OSM_MODES } from '../../../core/osm.js'
-import { prependBootstrapToSystemPrompt } from '../../../core/osm-bootstrap.js'
 import { getProjectContextBlock } from '../../../core/project-context.js'
 import { tenantConfigStore } from '../../../storage/sqlite/tenant-config.js'
 import { estimateTokens } from '../../../core/utils/tokens.js'
@@ -213,10 +212,7 @@ export async function messagesRoutes(fastify: FastifyInstance) {
     const skillsPrompt = buildSkillsSystemPrompt(externalSkills)
     // ── 项目上下文（AE.md）注入（与 chat 路由保持一致）─────────────────────────
     const projectContextBlock = getProjectContextBlock(workspaceRoot, workspaceRoot)
-    const finalSystemPrompt = prependBootstrapToSystemPrompt(
-      [effectiveSystemPrompt, skillsPrompt, projectContextBlock].filter(Boolean).join('\n\n'),
-      reqLogger,
-    )
+    const finalSystemPrompt = [effectiveSystemPrompt, skillsPrompt, projectContextBlock].filter(Boolean).join('\n\n')
 
     // RAG for new message if provided
     let ragPrompt = ''

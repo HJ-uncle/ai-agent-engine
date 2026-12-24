@@ -16,14 +16,14 @@ import { isDefaultTool, OPTIONAL_TOOL_EXPOSURES } from '../../tools/tool-exposur
 import { normalizeToolName } from '../../tools/tool-profile.js'
 
 /**
- * OSM 核心逻辑单元测试（Layer 2 — 四档模式 + legacy 兼容）
+ * OSM 核心逻辑单元测试（Layer 2 — 双档模式 + legacy 兼容）
  *
  * 关注点：
- *   1. 模式解析优先级（MODE 合法 > legacy true→methodology > 其它→off）
+ *   1. 模式解析优先级（MODE 合法 > 其它→balanced）
  *   2. 一次性 deprecation / invalid-mode 告警
- *   3. 倍率表按模式派发（off/balanced/methodology/max）
- *   4. 压缩阈值：只有 max 覆盖为 0.7
- *   5. resolveDefaultAllowedTools 的 4 象限语义（off 收敛 CORE / 其它直通）
+ *   3. 倍率表按模式派发（off/balanced）
+ *   4. 压缩阈值：恒返回传入的 baseRatio
+ *   5. resolveDefaultAllowedTools 的 4 象限语义（off 收敛 CORE / balanced 直通）
  *   6. 启动自检三类违规识别
  *   7. isOSMEnabled 作为 mode !== 'off' 的 thin alias 工作
  */
@@ -66,7 +66,7 @@ describe('OSM / resolveOSMMode', () => {
   })
 
   it('OSM_MODE 合法值直接生效', () => {
-    for (const m of ['off', 'balanced', 'methodology', 'max'] as const) {
+    for (const m of ['off', 'balanced'] as const) {
       withMode(m, () => expect(resolveOSMMode()).toBe(m))
     }
   })
@@ -77,23 +77,26 @@ describe('OSM / resolveOSMMode', () => {
     })
   })
 
-  it('OSM_MODE 非法值 → 降级到 legacy → balanced（legacy 缺失）', () => {
-    const warn = vi.fn()
-    const log = { warn, debug: vi.fn() } as any
-    withEnv({ OSM_MODE: 'turbo', SUPERPOWER_ENABLED: undefined }, () => {
-      expect(resolveOSMMode(log)).toBe('balanced')
-    })
-    expect(warn).toHaveBeenCalledTimes(1)
+  it('OSM_MODE 非法值（含已下线的 methodology/max）→ warn 并回退 balanced', () => {
+    for (const invalid of ['turbo', 'methodology', 'max']) {
+      __resetOSMWarnFlagsForTests()
+      const warn = vi.fn()
+      const log = { warn, debug: vi.fn() } as any
+      withEnv({ OSM_MODE: invalid, SUPERPOWER_ENABLED: undefined }, () => {
+        expect(resolveOSMMode(log)).toBe('balanced')
+      })
+      expect(warn).toHaveBeenCalledTimes(1)
+    }
   })
 
-  it('OSM_MODE 非法值 + legacy true → methodology', () => {
+  it('legacy true → balanced（methodology/max 已下线）', () => {
+    withLegacy('true', () => expect(resolveOSMMode()).toBe('balanced'))
+  })
+
+  it('OSM_MODE 非法值 + legacy true → balanced', () => {
     withEnv({ OSM_MODE: 'turbo', SUPERPOWER_ENABLED: 'true' }, () => {
-      expect(resolveOSMMode()).toBe('methodology')
+      expect(resolveOSMMode()).toBe('balanced')
     })
-  })
-
-  it('legacy true → methodology', () => {
-    withLegacy('true', () => expect(resolveOSMMode()).toBe('methodology'))
   })
 
   it('legacy 任意非 "true" 值 → balanced', () => {
@@ -128,7 +131,7 @@ describe('OSM / resolveOSMMode', () => {
   it('MODE 合法时不打 deprecation（即使 legacy=true 同时存在）', () => {
     const warn = vi.fn()
     const log = { warn, debug: vi.fn() } as any
-    withEnv({ OSM_MODE: 'max', SUPERPOWER_ENABLED: 'true' }, () => {
+    withEnv({ OSM_MODE: 'balanced', SUPERPOWER_ENABLED: 'true' }, () => {
       resolveOSMMode(log)
     })
     expect(warn).not.toHaveBeenCalled()
@@ -137,14 +140,12 @@ describe('OSM / resolveOSMMode', () => {
 
 // ─────────────────────────────────────────────────────────────────────────
 describe('OSM / isOSMEnabled (deprecated thin alias)', () => {
-  it('mode off → false；其它 → true', () => {
+  it('mode off → false；balanced → true', () => {
     withMode('off', () => expect(isOSMEnabled()).toBe(false))
     withMode('balanced', () => expect(isOSMEnabled()).toBe(true))
-    withMode('methodology', () => expect(isOSMEnabled()).toBe(true))
-    withMode('max', () => expect(isOSMEnabled()).toBe(true))
   })
 
-  it('legacy true → true（映射到 methodology）', () => {
+  it('legacy true → true（回退到 balanced）', () => {
     withLegacy('true', () => expect(isOSMEnabled()).toBe(true))
   })
 })
@@ -169,50 +170,25 @@ describe('OSM / applyOSMMultiplier', () => {
     })
   })
 
-  it('methodology 倍率等同于 balanced', () => {
-    withMode('methodology', () => {
-      expect(applyOSMMultiplier('tokenBudget', 60000)).toBe(120000)
-      expect(applyOSMMultiplier('maxIterations', 50)).toBe(100)
-    })
-  })
-
-  it('max 按字段不对称放大（tokenBudget ×5，其它 ×4）', () => {
-    withMode('max', () => {
-      expect(applyOSMMultiplier('tokenBudget', 60000)).toBe(300000)    // ×5
-      expect(applyOSMMultiplier('maxIterations', 50)).toBe(200)         // ×4
-      expect(applyOSMMultiplier('toolOutputMaxChars', 4000)).toBe(16000)// ×4
-      expect(applyOSMMultiplier('historyMaxTokens', 20000)).toBe(80000) // ×4
-    })
-  })
-
-  it('legacy true 下对应 methodology 的 ×2（不再是 ×5）', () => {
+  it('legacy true 下对应 balanced 的 ×2', () => {
     withLegacy('true', () => {
       expect(applyOSMMultiplier('tokenBudget', 60000)).toBe(120000)
     })
   })
 
   it('边界：base=0 返回 0；负数直通', () => {
-    withMode('max', () => {
+    withMode('balanced', () => {
       expect(applyOSMMultiplier('tokenBudget', 0)).toBe(0)
-      expect(applyOSMMultiplier('tokenBudget', -10)).toBe(-50)
+      expect(applyOSMMultiplier('tokenBudget', -10)).toBe(-20)
     })
   })
 })
 
 // ─────────────────────────────────────────────────────────────────────────
 describe('OSM / getOSMCompressRatio', () => {
-  it('off / balanced / methodology → 直返 baseRatio', () => {
+  it('off / balanced → 直返 baseRatio', () => {
     withMode('off', () => expect(getOSMCompressRatio(0.5)).toBe(0.5))
     withMode('balanced', () => expect(getOSMCompressRatio(0.5)).toBe(0.5))
-    withMode('methodology', () => expect(getOSMCompressRatio(0.5)).toBe(0.5))
-  })
-
-  it('max → 固定覆盖为 0.7（放宽）', () => {
-    withMode('max', () => {
-      expect(getOSMCompressRatio(0.5)).toBe(0.7)
-      expect(getOSMCompressRatio(0.1)).toBe(0.7)
-      expect(getOSMCompressRatio(0.9)).toBe(0.7)
-    })
   })
 })
 
@@ -250,7 +226,7 @@ describe('OSM / resolveDefaultAllowedTools', () => {
     })
   })
 
-  for (const m of ['balanced', 'methodology', 'max'] as const) {
+  for (const m of ['balanced'] as const) {
     describe(`${m} 模式（全量工具，尊重调用方）`, () => {
       it('undefined → undefined', () => {
         withMode(m, () => expect(resolveDefaultAllowedTools(undefined)).toBeUndefined())
@@ -273,31 +249,9 @@ describe('OSM / resolveDefaultAllowedTools', () => {
 
 // ─────────────────────────────────────────────────────────────────────────
 describe('OSM / OSM_MODE_CONFIG 结构契约', () => {
-  it('off 关闭全量工具，其它都开', () => {
+  it('off 关闭全量工具，balanced 开启', () => {
     expect(OSM_MODE_CONFIG.off.allowAllTools).toBe(false)
     expect(OSM_MODE_CONFIG.balanced.allowAllTools).toBe(true)
-    expect(OSM_MODE_CONFIG.methodology.allowAllTools).toBe(true)
-    expect(OSM_MODE_CONFIG.max.allowAllTools).toBe(true)
-  })
-
-  it('methodology / max 开启方法论注入；off / balanced 关闭', () => {
-    expect(OSM_MODE_CONFIG.off.methodology).toBe(false)
-    expect(OSM_MODE_CONFIG.balanced.methodology).toBe(false)
-    expect(OSM_MODE_CONFIG.methodology.methodology).toBe(true)
-    expect(OSM_MODE_CONFIG.max.methodology).toBe(true)
-  })
-
-  it('artifactDirs 与 methodology 位同步', () => {
-    for (const m of ['off', 'balanced', 'methodology', 'max'] as const) {
-      expect(OSM_MODE_CONFIG[m].artifactDirs).toBe(OSM_MODE_CONFIG[m].methodology)
-    }
-  })
-
-  it('只有 max 有 compressRatio 覆盖', () => {
-    expect(OSM_MODE_CONFIG.off.compressRatio).toBeUndefined()
-    expect(OSM_MODE_CONFIG.balanced.compressRatio).toBeUndefined()
-    expect(OSM_MODE_CONFIG.methodology.compressRatio).toBeUndefined()
-    expect(OSM_MODE_CONFIG.max.compressRatio).toBe(0.7)
   })
 })
 

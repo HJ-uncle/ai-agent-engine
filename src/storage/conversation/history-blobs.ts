@@ -144,13 +144,28 @@ export class HistoryBlobStore {
 
   /** Synchronous decoding also serves the exact-byte physical scanner. No decoded-body cache is retained. */
   hydrate<T extends object>(input: T & { tenantId: string }, expectedTenant?: string): T {
+    return this.hydrateDeferred(input, expectedTenant).row
+  }
+
+  /**
+   * Hydrate a row while leaving selected content-addressed bodies on their
+   * validated null placeholders. Display bootstrap uses this to return a
+   * message identity plus byte count without inflating a large tool result.
+   */
+  hydrateDeferred<T extends object>(
+    input: T & { tenantId: string },
+    expectedTenant?: string,
+    defer?: (path: ReadonlyArray<string | number>, ref: { bytes: number }) => boolean,
+  ): { row: T; deferred: Array<{ path: Array<string | number>; bytes: number }> } {
     const row = input as unknown as Row
-    if (!record(row) || typeof row.tenantId !== 'string' || expectedTenant !== undefined && row.tenantId !== expectedTenant) throw new Error('Invalid history blob row tenant')
+    if (!record(row) || typeof row.tenantId !== 'string' || expectedTenant !== undefined && row.tenantId !== expectedTenant)
+      throw new Error('Invalid history blob row tenant')
     const envelope = row.storageBlobs
-    if (envelope === undefined) return input
+    if (envelope === undefined) return { row: input, deferred: [] }
     if (!record(envelope) || envelope.version !== 1 || envelope.tenant !== digest(row.tenantId) || !Array.isArray(envelope.refs)
       || !envelope.refs.length || envelope.refs.length > 4096) throw new Error('Invalid history blob envelope')
-    const result = structuredClone(row), seen = new Set<string>()
+
+    const result = structuredClone(row), seen = new Set<string>(), refs: BlobReference[] = []
     let total = 0
     for (const ref of envelope.refs) {
       if (!record(ref) || !Array.isArray(ref.path) || !ref.path.length || ref.path.some(key => !validKey(key))
@@ -159,8 +174,15 @@ export class HistoryBlobStore {
         || !Number.isSafeInteger(ref.bytes) || ref.bytes < 0 || ref.bytes > MAX_BYTES
         || seen.has(JSON.stringify(ref.path)) || (total += ref.bytes) > MAX_ROW_BYTES) throw new Error('Invalid history blob field')
       seen.add(JSON.stringify(ref.path))
+      refs.push(ref)
     }
-    for (const ref of envelope.refs) {
+
+    const deferred: Array<{ path: Array<string | number>; bytes: number }> = []
+    for (const ref of refs) {
+      if (defer?.(ref.path, ref)) {
+        deferred.push({ path: [...ref.path], bytes: ref.bytes })
+        continue
+      }
       let parent: any = result
       for (const key of ref.path.slice(0, -1)) {
         if (!parent || typeof parent !== 'object' || !Object.hasOwn(parent, key)
@@ -175,6 +197,6 @@ export class HistoryBlobStore {
       parent[key] = this.read(envelope.tenant, ref)
     }
     delete result.storageBlobs
-    return result as unknown as T
+    return { row: result as unknown as T, deferred }
   }
 }

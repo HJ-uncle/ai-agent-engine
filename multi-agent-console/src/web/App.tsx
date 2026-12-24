@@ -321,11 +321,8 @@ export default function App() {
       try {
         const settings = await settingsApi.get()
         if (settings) {
-          let mode = settings.OSM_MODE || settings.SUPERPOWER_MODE
-          if (!mode) {
-            const legacy = settings.SUPERPOWER_ENABLED
-            mode = (legacy === true || legacy === 'true') ? 'methodology' : 'off'
-          }
+          const rawMode = settings.OSM_MODE || settings.SUPERPOWER_MODE
+          const mode = rawMode === 'off' || rawMode === 'balanced' ? rawMode : 'balanced'
           useSessionStore.getState().setOsmMode(mode)
         }
       } catch { /* 忽略错误 */ }

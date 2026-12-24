@@ -13,8 +13,7 @@ const idleSql = (withoutJobs: boolean) => `SELECT NOT (
   EXISTS (${withoutJobs ? jobsExist : "SELECT 1 FROM jobs WHERE COALESCE(status,'') NOT IN ('done','failed','cancelled')"}) OR
   EXISTS (SELECT 1 FROM cron_runs WHERE COALESCE(status,'') NOT IN ('succeeded','failed','cancelled','interrupted','skipped')) OR
   EXISTS (SELECT 1 FROM command_jobs WHERE COALESCE(status,'') NOT IN ('succeeded','failed','cancelled','timed_out','interrupted')) OR
-  EXISTS (SELECT 1 FROM media_jobs WHERE COALESCE(status,'') NOT IN ('succeeded','failed','cancelled','needs_reconcile')) OR
-  EXISTS (SELECT 1 FROM media_export_jobs WHERE COALESCE(status,'') NOT IN ('succeeded','failed'))
+  EXISTS (SELECT 1 FROM media_jobs WHERE COALESCE(status,'') NOT IN ('succeeded','failed','cancelled','needs_reconcile'))
 ) AS idle`
 
 export function registerUpdateReadiness(app: FastifyInstance, busy: () => boolean): void {

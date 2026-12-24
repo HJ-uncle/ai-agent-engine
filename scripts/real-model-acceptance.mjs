@@ -87,7 +87,7 @@ function cleanEnvironment() {
 function launchEnvironment() {
   return { ...cleanEnvironment(), AETHER_IDE_ENGINE_ENTRY: join(engineRoot, 'dist', 'main.js'), AUTH_ENABLED: 'false',
     HISTORY_BACKEND: 'jsonl', LLM_PROVIDER: 'openai', LLM_PRIMARY_MODEL: modelId, LLM_MODEL: modelId, LLM_FALLBACK_MODEL: '',
-    DEFAULT_SECURITY_MODE: 'full-access', OSM_MODE: 'methodology', MAX_ITERATIONS: '32', ENABLE_LONG_TERM_MEMORY: 'false',
+    DEFAULT_SECURITY_MODE: 'full-access', OSM_MODE: 'balanced', MAX_ITERATIONS: '32', ENABLE_LONG_TERM_MEMORY: 'false',
     AETHER_GLOBAL_DIR: join(fixture, 'global'), WORKSPACE_ROOT: join(fixture, 'workspace'),
     MCP_CONFIG_PATH: join(fixture, 'workspace', '.aether', 'mcp.json'), SKILLS_ROOT: join(fixture, 'builtin-skills'),
     QA_LOG_DIR: join(fixture, 'qa'), LOG_LEVEL: 'warn' }
@@ -142,7 +142,7 @@ async function seedIsolatedModel(model) {
     await initDb()
     await new ModelsStore().createModel(model)
     for (const [name, value] of Object.entries({ LLM_PROVIDER: model.provider, LLM_PRIMARY_MODEL: modelId, LLM_MODEL: modelId,
-      LLM_FALLBACK_MODEL: '', DEFAULT_SECURITY_MODE: 'full-access', OSM_MODE: 'methodology', MAX_ITERATIONS: '32', HISTORY_BACKEND: 'jsonl' })) {
+      LLM_FALLBACK_MODEL: '', DEFAULT_SECURITY_MODE: 'full-access', OSM_MODE: 'balanced', MAX_ITERATIONS: '32', HISTORY_BACKEND: 'jsonl' })) {
       await systemConfigStore.set(name, value, false)
     }
     closeDb()

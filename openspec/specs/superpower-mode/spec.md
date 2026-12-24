@@ -8,27 +8,25 @@ Describe the current OpenSpec Methodology configuration that supersedes the old 
 
 ### Requirement: Current mode resolution
 
-The engine SHALL support off, balanced, methodology and max through the resolver in osm.ts.
+The engine SHALL support off and balanced through the resolver in osm.ts. The former methodology and max modes (along with the os-* methodology skill pack and automatic `.ae/openspec/` artifact dir creation) have been retired.
 
 #### Scenario: Configured mode
 
 - **WHEN** OSM_MODE is nonempty, otherwise SUPERPOWER_MODE is nonempty, and the selected value is valid
 - **THEN** that mode SHALL be used.
-- **WHEN** the selected mode is invalid
-- **THEN** the resolver SHALL warn and consult the legacy boolean.
+- **WHEN** the selected mode is invalid (including removed methodology/max)
+- **THEN** the resolver SHALL warn once and fall back to balanced.
 - **WHEN** SUPERPOWER_ENABLED=true and no valid selected mode exists
-- **THEN** methodology SHALL be used.
+- **THEN** the resolver SHALL warn once and fall back to balanced.
 - **OTHERWISE** balanced SHALL be the effective fallback, including legacy false/unset.
 
-Some source comments still mention off as the fallback; the return value is authoritative.
+### Requirement: Capability controls
 
-### Requirement: Separate method and capability controls
-
-off SHALL narrow the default tool set. balanced SHALL not inject methodology. methodology/max SHALL enable the methodology bootstrap and artifact directories.
+off SHALL narrow the default tool set. balanced SHALL leave explicit tool selection intact while still respecting profile, allowedTools, management packages and trusted security checks.
 
 #### Scenario: Capability ceiling remains
 
-- **WHEN** balanced/methodology/max is selected
+- **WHEN** balanced is selected
 - **THEN** profile, explicit allowedTools, selected management packages and trusted security checks SHALL still apply
 - **AND** allowAllTools metadata SHALL NOT be interpreted as all registered tools being universally authorized.
 
@@ -42,8 +40,8 @@ Documentation SHALL distinguish legacy multiplier helpers from active request li
 - **THEN** its cumulative RequestBudget SHALL remain unbounded by default
 - **AND** old multiplier table fields SHALL NOT imply an automatic finite total-token/iteration cap.
 
-Work tool-output defaults are 4000 characters multiplied by 1/2/2/4 for off/balanced/methodology/max. Code uses its independent default of 65536 characters. max uses a 0.7 context-compression trigger, which means earlier compaction than the normal 0.92.
+Work tool-output defaults are multiplied by 1/2 for off/balanced. Code uses its independent default of 65536 characters. `getOSMCompressRatio` returns the configured ratio unchanged.
 
 ## Source map
 
-[Mode resolution/config](../../../src/core/osm.ts), [tool output limit](../../../src/core/agent-loop/tool-output-limit.ts), [context factory](../../../src/core/agent-context/factory.ts), [chat](../../../src/api/http/routes/chat.ts), [methodology specification](../superpower-methodology/spec.md). Old src/core/superpower.ts and a separate multi-agent-console are not current implementation anchors.
+[Mode resolution/config](../../../src/core/osm.ts), [tool output limit](../../../src/core/agent-loop/tool-output-limit.ts), [context factory](../../../src/core/agent-context/factory.ts), [chat](../../../src/api/http/routes/chat.ts). Old src/core/superpower.ts and a separate multi-agent-console are not current implementation anchors.

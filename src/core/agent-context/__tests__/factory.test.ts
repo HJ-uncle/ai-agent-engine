@@ -9,10 +9,8 @@ import { __resetOSMWarnFlagsForTests } from '../../osm.js'
  * Agent-context factory 测试
  *
  * 关注点：
- *   1. methodology / max 模式 → 创建 .ae/openspec/changes/
- *   2. off / balanced 模式     → 不创建
- *   3. mkdir 失败不抛错，只 warn
- *   4. 预算保持 Layer-1 bugfix：options.tokenBudget 显式传入时不被倍率放大
+ *   1. off / balanced 模式均不自动创建 .ae/openspec/changes/
+ *   2. 预算保持 Layer-1 bugfix：options.tokenBudget 显式传入时不被倍率放大
  */
 
 function withEnv(vars: Record<string, string | undefined>, fn: () => void) {
@@ -59,43 +57,19 @@ afterEach(() => {
 })
 
 describe('createAgentContext / artifact directories', () => {
-  it('methodology 模式 → 创建 .ae/openspec/changes 目录', () => {
-    withEnv({ SUPERPOWER_MODE: 'methodology', SUPERPOWER_ENABLED: undefined }, () => {
-      const d = deps()
-      const ctx = createAgentContext(d)
-      const p = path.join(ctx.workspaceDir, '.ae', 'openspec', 'changes')
-      expect(fs.existsSync(p)).toBe(true)
-      expect(fs.statSync(p).isDirectory()).toBe(true)
-      expect(fs.existsSync(path.join(ctx.workspaceDir, '.openspec'))).toBe(false)
-    })
-  })
-
-  it('max 模式 → 同样创建目录', () => {
-    withEnv({ SUPERPOWER_MODE: 'max', SUPERPOWER_ENABLED: undefined }, () => {
-      const d = deps()
-      const ctx = createAgentContext(d)
-      expect(fs.existsSync(path.join(ctx.workspaceDir, '.ae', 'openspec', 'changes'))).toBe(true)
-    })
-  })
-
-  it('balanced 模式 → 不创建 .ae/openspec/changes', () => {
-    withEnv({ SUPERPOWER_MODE: 'balanced', SUPERPOWER_ENABLED: undefined }, () => {
-      const d = deps()
-      const ctx = createAgentContext(d)
-      expect(fs.existsSync(path.join(ctx.workspaceDir, '.ae', 'openspec', 'changes'))).toBe(false)
-    })
-  })
-
-  it('off 模式 → 不创建 .ae/openspec/changes', () => {
-    withEnv({ SUPERPOWER_MODE: 'off', SUPERPOWER_ENABLED: undefined }, () => {
-      const d = deps()
-      const ctx = createAgentContext(d)
-      expect(fs.existsSync(path.join(ctx.workspaceDir, '.ae', 'openspec', 'changes'))).toBe(false)
-    })
+  it('不再自动创建 .ae/openspec/changes（含旧的 methodology/max 环境变量）', () => {
+    for (const mode of ['off', 'balanced', 'methodology', 'max']) {
+      withEnv({ SUPERPOWER_MODE: mode, SUPERPOWER_ENABLED: undefined }, () => {
+        const d = deps()
+        const ctx = createAgentContext(d)
+        expect(fs.existsSync(path.join(ctx.workspaceDir, '.ae', 'openspec', 'changes'))).toBe(false)
+        expect(fs.existsSync(path.join(ctx.workspaceDir, '.openspec'))).toBe(false)
+      })
+    }
   })
 
   it('已存在的子目录保留 + 不抛错', () => {
-    withEnv({ SUPERPOWER_MODE: 'methodology', SUPERPOWER_ENABLED: undefined }, () => {
+    withEnv({ SUPERPOWER_MODE: 'balanced', SUPERPOWER_ENABLED: undefined }, () => {
       const d = deps()
       // 预先创建并写入哨兵文件
       const pre = path.join(tmpRoot, 'default', d.sessionId, '.ae', 'openspec', 'changes')
@@ -112,14 +86,14 @@ describe('createAgentContext / artifact directories', () => {
 
 describe('createAgentContext / tokenBudget', () => {
   it('Code mode ignores configured local token budgets', () => {
-    withEnv({ SUPERPOWER_MODE: 'max', SUPERPOWER_ENABLED: undefined, TOKEN_BUDGET: '60000' }, () => {
+    withEnv({ SUPERPOWER_MODE: 'balanced', SUPERPOWER_ENABLED: undefined, TOKEN_BUDGET: '60000' }, () => {
       const ctx = createAgentContext({ ...deps(), toolProfile: 'code', tokenBudget: 30000 })
       expect(ctx.tokenBudget).toBeUndefined()
     })
   })
 
   it('options.tokenBudget 显式传入时不被倍率放大（子代理预算保真）', () => {
-    withEnv({ SUPERPOWER_MODE: 'max', SUPERPOWER_ENABLED: undefined }, () => {
+    withEnv({ SUPERPOWER_MODE: 'balanced', SUPERPOWER_ENABLED: undefined }, () => {
       const d = { ...deps(), tokenBudget: 30000 }
       const ctx = createAgentContext(d)
       expect(ctx.tokenBudget).toBe(30000)
@@ -127,7 +101,7 @@ describe('createAgentContext / tokenBudget', () => {
   })
 
   it('未传入时 → 忽略 env，不设置本地上限', () => {
-    withEnv({ SUPERPOWER_MODE: 'max', SUPERPOWER_ENABLED: undefined, TOKEN_BUDGET: '60000' }, () => {
+    withEnv({ SUPERPOWER_MODE: 'balanced', SUPERPOWER_ENABLED: undefined, TOKEN_BUDGET: '60000' }, () => {
       const ctx = createAgentContext(deps())
       expect(ctx.tokenBudget).toBeUndefined()
     })

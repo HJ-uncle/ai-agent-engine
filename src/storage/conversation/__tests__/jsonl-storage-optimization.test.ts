@@ -3,6 +3,7 @@ import os from 'node:os'
 import path from 'node:path'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { JSONLConversationHistory } from '../jsonl-history.js'
+import type { Message } from '../../../core/agent-context/types.js'
 
 let root: string
 const ctx = { tenantId: 'storage-tenant', sessionId: 'storage-session' }
@@ -66,6 +67,20 @@ describe('JSONL storage optimization preserves public history', () => {
     expect(String(current.metadata?.outputPreview).length).toBeLessThanOrEqual(2048)
     expect((await restart().getArchive(ctx)).messages[0].content).toEqual(content)
     expect((await restart().searchArchive(ctx, { messageId: 'image', limit: 1 })).messages[0].content).toEqual(content)
+  })
+
+  it('keeps lightweight display reads working after compacting a blob-backed tool body', async () => {
+    const history = restart(), toolText = 'large tool output '.repeat(12000)
+    await history.append({ id: 'user', role: 'user', content: 'inspect the output' }, ctx)
+    await history.append({ id: 'tool', role: 'tool', content: toolText, toolCallId: 'call', toolName: 'read_file' }, ctx)
+    await history.append({ id: 'answer', role: 'assistant', content: 'done' }, ctx)
+    await history.microCompactToolResults(ctx, { keepRecent: 0 })
+
+    const display = await restart().getDisplayHistory(ctx, { limit: 1, deferBodies: true })
+    const tool = display.messages.find(message => message.id === 'tool') as Message & { deferredBody?: unknown }
+    expect(tool.content).toBe('')
+    expect(tool.deferredBody).toMatchObject({ sessionId: ctx.sessionId, messageId: 'tool', bytes: Buffer.byteLength(toolText) })
+    expect((await restart().getDisplayHistory(ctx, { limit: 1 })).messages.find(message => message.id === 'tool')?.content).toBe(toolText)
   })
 
   it('references the latest explicit edit, then handles repeated compaction, edit and deletion', async () => {
@@ -139,3 +154,4 @@ describe('JSONL storage optimization preserves public history', () => {
     expect((await restart().getArchive(ctx)).messages[0].content).toBe('durable result')
   })
 })
+

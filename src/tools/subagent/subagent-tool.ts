@@ -16,7 +16,6 @@ import { getDocumentMetadata, searchChunks } from '../../storage/knowledge/kb-re
 import { getProjectContextBlock } from '../../core/project-context.js'
 import { getSecurityMode, setSecurityMode, clearSecurityMode } from '../../security/policy-engine.js'
 import { skillsRegistry, buildSkillsSystemPrompt } from '../../skills/index.js'
-import { resolveOSMMode, OSM_MODE_CONFIG } from '../../core/osm.js'
 import { normalizeAllowedTools } from '../tool-profile.js'
 import { REMOVED_TOOL_NAMES } from '../tool-exposure.js'
 import { KNOWLEDGE_READ_TOOLS, MANAGEMENT_TOOL_NAMES } from '../toolkits.js'
@@ -45,43 +44,13 @@ import { loadConfiguredAgent } from '../../core/subagent/project-agents.js'
  * 创建一个子代理来执行特定任务，支持自定义系统提示词与模型。
  * 子代理会在独立的会话中运行，完成后返回结果。
  *
- * 可选 `role` 参数（方法论模式下推荐使用）：
- *   - `implementer`          — 执行 TDD 实现
- *   - `spec-reviewer`        — 对照 spec 审查实现
- *   - `code-quality-reviewer`— 代码质量审查
- * 设置 role 时会自动加载 `SKILLs/os-subagent-driven-dev/<role>-prompt.md`
- * 作为默认系统提示词基底；调用方如另外给了 `systemPrompt` 则 append 到其后。
+ * 可选 `role` 参数：
+ *   - `implementer`          — 实现角色（允许写操作）
+ *   - `spec-reviewer`        — 规格审查角色（只读）
+ *   - `code-quality-reviewer`— 代码质量审查角色（只读）
  */
 export const ROLE_VALUES = ['implementer', 'spec-reviewer', 'code-quality-reviewer'] as const
 export type SubagentRole = typeof ROLE_VALUES[number]
-
-const ROLE_SKILL_DIR = 'os-subagent-driven-dev'
-
-/**
- * 根据 role 名加载对应的 prompt 模板。
- * 定位路径：skillsRegistry 中 `os-subagent-driven-dev` 技能 SKILL.md
- *           所在目录下的 `<role>-prompt.md`。
- * 找不到时返回 null（调用方会 warn + 回退默认行为）。
- */
-export function __loadRoleTemplateForTests(role: SubagentRole): string | null {
-  return loadRoleTemplate(role)
-}
-
-function loadRoleTemplate(role: SubagentRole): string | null {
-  const bundleSkill = skillsRegistry.getSkills().find(
-    (s) => s.name.toLowerCase() === ROLE_SKILL_DIR.toLowerCase() ||
-      (s.skillMdPath && path.basename(path.dirname(s.skillMdPath)).toLowerCase() === ROLE_SKILL_DIR),
-  )
-  if (!bundleSkill || !bundleSkill.skillMdPath) return null
-  const promptPath = path.join(path.dirname(bundleSkill.skillMdPath), `${role}-prompt.md`)
-  try {
-    if (!fs.existsSync(promptPath)) return null
-    const raw = fs.readFileSync(promptPath, 'utf-8')
-    return raw.trim() ? raw : null
-  } catch {
-    return null
-  }
-}
 
 /** Only known read operations belong to research roles; arbitrary MCP/script tools may mutate external state. */
 const RESEARCH_TOOLS = new Set([
@@ -324,8 +293,6 @@ export async function executeSubagent(rawArgs: unknown, ctx: AgentContext, optio
       : continueTask ? prior!.modelId : configuredAgent ? prior?.modelId || configuredAgent.model || configuredDefaultModel || ctx.subagentModel || inheritedModel
         : configuredDefaultModel || ctx.subagentModel || prior?.modelId || inheritedModel
     const description = (typeof args.description === 'string' && args.description.trim() ? args.description.trim() : continueTask ? prior!.description : task.replace(/\s+/g, ' ')).slice(0, 100)
-    const mode = resolveOSMMode(ctx.logger)
-    const rolePrompt = role && OSM_MODE_CONFIG[mode].methodology ? loadRoleTemplate(role) : null
     const systemPrompt = saved?.systemPrompt ?? [
       '独立子代理：沿用上下文执行最新用户任务。relativePathRoot 不变；跨目录用回执绝对路径或直接拼接指定绝对目录与文件名，不试默认根或搜同名。',
       readOnly ? '这是只读调研任务。仅使用提供的只读与任务管理工具。' : '只能使用本次明确提供的工具目录，遵守继承的工作区、安全模式和授权边界。',
@@ -339,7 +306,6 @@ export async function executeSubagent(rawArgs: unknown, ctx: AgentContext, optio
       configuredAgent?.developerInstructions,
       configuredAgent?.systemPrompt,
       builtinTemplate?.systemPrompt,
-      rolePrompt,
       taskText ? suppliedPrompt : undefined,
     ].filter(Boolean).join('\n\n')
     // A current, server-validated @Agent selection may use that Agent's own

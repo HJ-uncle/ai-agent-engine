@@ -142,7 +142,7 @@ describe('runtime profile', () => {
     fs.mkdirSync(managedDir, { recursive: true })
     fs.writeFileSync(path.join(managedDir, 'settings.json'), JSON.stringify({
       modelStore: 'sqlite',
-      osmMode: 'methodology',
+      osmMode: 'off',
       projectConfigMode: 'instructions-only',
     }), 'utf8')
     try {
@@ -387,13 +387,13 @@ describe('runtime profile', () => {
       const env: NodeJS.ProcessEnv = {
         AETHER_GLOBAL_DIR: globalDir,
         PROGRAMDATA: programData,
-        OSM_MODE: 'max',
+        OSM_MODE: 'off',
         DEFAULT_SECURITY_MODE: 'full-access',
         AETHER_INSTANCE_TOKEN: 'inherited-token',
       }
       const launch = resolveRuntimeLaunchConfig({ workspaceRoot: project, env })
       // OSM_MODE has no managedRequirement, so explicit env wins over managed.env default.
-      expect(env.OSM_MODE).toBe('max')
+      expect(env.OSM_MODE).toBe('off')
       expect(launch.sources.osmMode.source).toBe('explicit')
       // DEFAULT_SECURITY_MODE is an operator-requirement and overrides explicit env.
       expect(env.DEFAULT_SECURITY_MODE).toBe('safe')

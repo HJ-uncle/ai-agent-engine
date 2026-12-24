@@ -20,7 +20,6 @@ import type { FastifyInstance, FastifyRequest } from 'fastify'
 import fs from 'node:fs'
 import path from 'node:path'
 import { projectDataPath } from '../../../core/project-storage.js'
-import { isOsmSkillVisible, resolveOSMMode } from '../../../core/osm.js'
 import { projectSkillRoots, withProjectSkillDeletion } from '../../../skills/project-skills.js'
 import { createHash, randomUUID } from 'node:crypto'
 import { z } from 'zod'
@@ -292,9 +291,8 @@ export async function skillImportRoutes(fastify: FastifyInstance) {
     // ?reload=1：强制重扫磁盘（NFS 等共享卷上 fs.watch 可能不触发时的兜底）
     if (request.query.reload === '1') skillsRegistry.reload()
     // Pickers use the runtime's effective catalog; management keeps hidden and disabled entries.
-    const mode = resolveOSMMode()
     const list = availableOnly
-      ? skillsRegistry.getPickerSkills(projectRoot).filter((skill) => (!scope || skill.scope === scope) && isOsmSkillVisible(skill.name, mode))
+      ? skillsRegistry.getPickerSkills(projectRoot).filter((skill) => !scope || skill.scope === scope)
       : request.query.all === '1'
       ? [...skillsRegistry.getAllSkillsByScope(projectRoot, 'global'), ...skillsRegistry.getAllSkillsByScope(projectRoot, 'project')]
         .filter((skill, index, all) => all.findIndex((candidate) => managementSkillId(candidate) === managementSkillId(skill)) === index)
