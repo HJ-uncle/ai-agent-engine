@@ -5,6 +5,7 @@ import { PluginService } from '../service.js'
 import { getPluginTemplate } from '../templates.js'
 import { invokePluginCapability, publishedCapabilityAccess, publishedCapabilityDispatcher, type CapabilityCall } from '../capability-runtime.js'
 import { runPlugin } from '../runtime.js'
+import * as catalog from '../../storage/models/capability-discovery.js'
 
 const mocks = vi.hoisted(() => ({ models: vi.fn(), resolve: vi.fn(), adapter: vi.fn(), complete: vi.fn(), archive: vi.fn(), message: vi.fn() }))
 vi.mock('../../storage/sqlite/models.js', () => ({ ModelsStore: class { getModels = mocks.models } }))
@@ -82,9 +83,23 @@ describe('plugin host capability boundary', () => {
     await grant()
     await expect(call({ capability: 'settings.read', method: '__proto__', args: {} })).rejects.toMatchObject({ code: 'PLUGIN_METHOD' })
   })
+  it('returns only the effective public subset of a saved connection’s catalog to plugins', async () => {
+    await grant()
+    mocks.models.mockResolvedValueOnce([{ id: 'configured', modelId: 'deepseek-flash', provider: 'custom', isEnabled: true,
+      apiKey: 'SECRET-MUST-NOT-LEAK', baseUrl: 'https://private.invalid/v1', capabilities: { vision: false } }])
+    const declarations = vi.spyOn(catalog, 'listCatalogCapabilities').mockResolvedValueOnce(new Map([['configured',
+      { vision: true, toolCalling: false, thinking: false, contextWindow: 65536, maxOutputTokens: 4096 }]]))
+    try {
+      expect(await call({ capability: 'models.read', method: 'list', args: {} })).toEqual({ models: [{
+        id: 'configured', modelId: 'deepseek-flash', name: 'deepseek-flash', provider: 'custom',
+        capabilities: { vision: false, thinking: false, toolCalling: false, contextWindow: 65536, jsonMode: true, streamUsage: true },
+      }] })
+      expect(declarations).toHaveBeenCalledTimes(1)
+    } finally { declarations.mockRestore() }
+  })
   it('uses configured models, never exposes keys and rejects model overrides', async () => {
     await grant()
-    expect(await call({ capability: 'models.read', method: 'list', args: {} })).toEqual({ models: [{ id: 'configured', modelId: 'local-model', name: 'local-model', provider: 'openai' }] })
+    expect(await call({ capability: 'models.read', method: 'list', args: {} })).toEqual({ models: [{ id: 'configured', modelId: 'local-model', name: 'local-model', provider: 'openai', capabilities: {} }] })
     expect(await call({ capability: 'ai.run', method: 'run', args: { modelId: 'configured', prompt: '分析会话' } })).toEqual({ text: '分析完成', model: 'local-model', usage: { inputTokens: 10, outputTokens: 5 } })
     expect(mocks.resolve).toHaveBeenCalledWith({ tenantId: 'tenant-a', model: 'configured' })
     expect(mocks.complete).toHaveBeenCalledWith([{ role: 'user', content: '分析会话' }], expect.objectContaining({ model: 'local-model', contextWindow: 32_000, unboundedOutput: true, thinkingEnabled: false, thinkingConfig: null, responseThinkingField: null }))

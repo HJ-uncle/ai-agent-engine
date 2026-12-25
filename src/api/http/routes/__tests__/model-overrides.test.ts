@@ -174,12 +174,18 @@ describe('D1 model capability updates', () => {
     expect(cleared.json().data.capabilityOverrides.extraParams).toBeUndefined()
     expect(cleared.json().data.capabilityOverrides.maxOutputTokens).toBeUndefined()
 
+    // Provider-specific effort names are valid; reserved toggles and malformed names are not.
+    const custom = await patch({ capabilityOverrides: { defaultReasoningEffort: 'extreme' } })
+    expect(custom.statusCode).toBe(200)
+    expect(custom.json().data.capabilityOverrides.defaultReasoningEffort).toBe('extreme')
+
     // Reject reserved/invalid values before modifying stored model.
     for (const bad of [
       { maxOutputTokens: 0 },
       { defaultTemperature: -0.1 },
       { defaultTemperature: 2.5 },
-      { defaultReasoningEffort: 'extreme' },
+      { defaultReasoningEffort: 'off' },
+      { defaultReasoningEffort: 'bad effort' },
       { extraParams: { api_key: 'leak' } },
       { extraParams: { model: 'other' } },
       { extraParams: { messages: [] } },
@@ -187,6 +193,7 @@ describe('D1 model capability updates', () => {
     ]) {
       expect((await patch({ capabilityOverrides: bad })).statusCode).toBe(400)
     }
+    expect((await store.getModelById(id, 'default'))?.capabilities?.defaultReasoningEffort).toBe('extreme')
   })
 
   it('cannot overwrite another tenant or a deleted model', async () => {

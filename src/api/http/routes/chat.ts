@@ -101,7 +101,7 @@ import { tenantConfigStore } from '../../../storage/sqlite/tenant-config.js'
 import { estimateTokens } from '../../../core/utils/tokens.js'
 import { searchChunks } from '../../../storage/knowledge/kb-repo.js'
 import { ModelsStore } from '../../../storage/sqlite/models.js'
-import { catalogCapabilitiesFor } from '../../../storage/models/capability-discovery.js'
+import { readCatalogSnapshot } from '../../../storage/models/capability-discovery.js'
 import { findModelForUse } from '../../../storage/models/credential-view.js'
 import { ModelGatewayStore, resolveModelGatewayCredential } from '../../../storage/models/model-gateways.js'
 import { resolveCapabilities, loadDbCapabilityOverrides } from '../../../core/model-capabilities/index.js'
@@ -1615,10 +1615,11 @@ export async function chatRoutes(fastify: FastifyInstance, options: ChatRouteOpt
 
     // ── 统一能力检测（vision/thinking/toolCalling/...） ────────────────────
     // Only an explicit window changes the budget policy; a directory value is a model limit.
-    const discovered = await catalogCapabilitiesFor(selectedRecord, {
+    const catalogSnapshot = await readCatalogSnapshot(selectedRecord, {
       model: resolvedModel, provider: modelProvider, apiKey: modelApiKey, baseUrl: modelBaseUrl,
       apiFormat: modelApiFormat, extraHeaders: requestedExtraHeaders,
     })
+    const discovered = catalogSnapshot?.facts
     const dbCapOverrides = gatewayModel?.capabilities ?? modelInfo?.capabilities ?? await loadDbCapabilityOverrides(currentModelName)
     const modelWindowConfigured = hasConfiguredContextWindow(requestedCapabilities) || hasConfiguredContextWindow(dbCapOverrides)
     const modelCaps = resolveCapabilities({
@@ -1786,7 +1787,7 @@ export async function chatRoutes(fastify: FastifyInstance, options: ChatRouteOpt
       reqLogger.warn({ model: currentModelName }, 'Thinking mode 已请求但能力注册表声明该模型不支持 thinking')
     }
 
-    const resolveChatModel = () => resolveModelConfig({ tenantId, model: resolvedModel, overrides: {
+    const resolveChatModel = () => resolveModelConfig({ tenantId, model: resolvedModel, catalogSnapshot, overrides: {
       apiKey: modelApiKey, baseUrl: modelBaseUrl, provider: modelProvider, apiFormat: modelApiFormat,
       // Do not turn an automatic catalog window into an explicit child-agent override.
       capabilities: discovered ? requestedCapabilities : modelCaps, extraHeaders: gatewayModel ? undefined : requestedExtraHeaders,

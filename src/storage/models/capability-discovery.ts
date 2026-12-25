@@ -34,6 +34,20 @@ async function ready(): Promise<Client> {
   return db
 }
 
+// Validate persisted facts independently, so a single damaged row cannot add
+// request parameters to a model or hide the other connections' declarations.
+function readFacts(raw: unknown): CatalogCapabilities | undefined {
+  let value: unknown
+  try { value = JSON.parse(String(raw)) } catch { return undefined }
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return undefined
+  const facts: CatalogCapabilities = {}
+  for (const [key, item] of Object.entries(value)) {
+    if ((key === 'vision' || key === 'thinking' || key === 'toolCalling') && typeof item === 'boolean') facts[key] = item
+    if ((key === 'contextWindow' || key === 'maxOutputTokens') && Number.isSafeInteger(item) && item > 0) facts[key] = item
+  }
+  return Object.keys(facts).length ? facts : undefined
+}
+
 export async function listCatalogCapabilities(models: Subject[]): Promise<Map<string, CatalogCapabilities>> {
   const result = new Map<string, CatalogCapabilities>()
   const scoped = models.filter(model => model[scope])
@@ -49,18 +63,23 @@ export async function listCatalogCapabilities(models: Subject[]): Promise<Map<st
     for (const row of rows) {
       const id = String(row.model_record_id)
       if (row.scope !== expected.get(id)) continue
-      const facts = JSON.parse(String(row.facts)) as CatalogCapabilities | null
+      const facts = readFacts(row.facts)
       if (facts) result.set(id, facts)
     }
   } catch { /* Optional catalog data must not prevent a connection from working. */ }
   return result
 }
 
-export async function catalogCapabilitiesFor(
+/** A single chat turn should not change capabilities between attachment handling and adapter creation. */
+export type CatalogSnapshot = { readonly [scope]: string; readonly facts?: CatalogCapabilities }
+
+export async function readCatalogSnapshot(
   model?: ModelForUse | null,
   request?: Partial<Pick<ModelForUse, 'provider' | 'apiKey' | 'baseUrl' | 'apiFormat' | 'extraHeaders'>> & { model?: string },
-): Promise<CatalogCapabilities | undefined> {
-  if (!model || !(model as Subject)[scope]) return undefined
+  previous?: CatalogSnapshot,
+): Promise<CatalogSnapshot | undefined> {
+  const binding = (model as Subject | null | undefined)?.[scope]
+  if (!model || !binding) return undefined
   // A per-request credential/endpoint override is not the saved connection.
   // Imported gateways reject those overrides and always bind their own route.
   if (request && !model.gatewayId && (
@@ -71,13 +90,21 @@ export async function catalogCapabilitiesFor(
     || (request.apiFormat !== undefined && request.apiFormat !== model.apiFormat)
     || (request.extraHeaders !== undefined && request.extraHeaders !== model.extraHeaders)
   )) return undefined
-  return (await listCatalogCapabilities([model])).get(model.id)
+  if (previous?.[scope] === binding) return previous
+  return { [scope]: binding, facts: (await listCatalogCapabilities([model])).get(model.id) }
 }
 
+export async function catalogCapabilitiesFor(model: ModelForUse | null | undefined): Promise<CatalogCapabilities | undefined> {
+  return (await readCatalogSnapshot(model))?.facts
+}
+
+let lastRefreshStart = 0
 export async function refreshCatalogCapabilities(model: ModelForUse, credentials: Pick<ModelForUse, 'apiKey' | 'extraHeaders'> = model) {
   const binding = (model as Subject)[scope]
   if (!binding) return { status: 'unsupported' as const }
-  const started = Date.now()
+  // Two windows can issue refreshes in the same millisecond.
+  const started = Math.max(Date.now(), lastRefreshStart + 1)
+  lastRefreshStart = started
   try {
     const facts = await fetchCatalogCapabilities(model, credentials)
     const db = await ready()

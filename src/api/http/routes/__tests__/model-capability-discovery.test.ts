@@ -4,9 +4,11 @@ import Fastify, { type FastifyInstance } from 'fastify'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { modelsRoutes } from '../models.js'
 import { modelGatewayRoutes } from '../model-gateways.js'
-import { closeDb, initDb } from '../../../../storage/sqlite/db.js'
+import { closeDb, getDb, initDb } from '../../../../storage/sqlite/db.js'
+import { ModelsStore } from '../../../../storage/sqlite/models.js'
+import { readCatalogSnapshot, refreshCatalogCapabilities } from '../../../../storage/models/capability-discovery.js'
 import { resolveModelConfig } from '../../../../core/llm-adapter/resolve-model.js'
-import { parseCatalogCapabilities } from '../../../../core/model-capabilities/discovery.js'
+import { fetchCatalogCapabilities, parseCatalogCapabilities } from '../../../../core/model-capabilities/discovery.js'
 
 vi.hoisted(() => { process.env.ENCRYPTION_KEY = 'db'.repeat(32) })
 const root = path.resolve('.e2e-tmp', 'catalog-discovery')
@@ -84,6 +86,39 @@ describe.each(['sqlite', 'file'])('DeepSeek catalog on %s connections', backend 
     expect(upstream).toHaveBeenCalledTimes(1)
   })
 
+  it('keeps a turn consistent while the newer refresh wins, without carrying facts across credential changes', async () => {
+    const { id } = (await post('models', connection)).json().data
+    await update(id, { isEnabled: true })
+    const saved = (await new ModelsStore().getModelById(id, tenant))!
+    const catalogSnapshot = await readCatalogSnapshot(saved)
+    expect(catalogSnapshot?.facts).toEqual(facts)
+    let release!: (response: Response) => void
+    upstream.mockImplementationOnce(() => new Promise<Response>(resolve => { release = resolve }))
+    const slow = refreshCatalogCapabilities(saved)
+    upstream.mockResolvedValueOnce(Response.json({ data: [{ id: connection.modelId, input_modalities: ['text'] }] }))
+    expect((await refreshCatalogCapabilities(saved)).discoveredCapabilities).toEqual({ vision: false })
+    release(Response.json({ data: [entry] }))
+    await slow
+    const resolve = () => resolveModelConfig({ tenantId: tenant, model: id, catalogSnapshot })
+    expect((await resolve()).discoveredCapabilities).toEqual(facts)
+    expect((await resolveModelConfig({ tenantId: tenant, model: id })).discoveredCapabilities).toEqual({ vision: false })
+    await update(id, { apiKey: 'fixture-catalog-key-replaced' })
+    expect((await resolve()).discoveredCapabilities).toBeUndefined()
+  })
+
+  it('isolates a damaged cache row and drops unexpected fields on read', async () => {
+    const { id } = (await post('models', connection)).json().data
+    const other = (await post('models', { ...connection, provider: 'openai' })).json().data
+    const write = (record: string, value: string) => getDb().execute({
+      sql: 'UPDATE model_catalog_capabilities SET facts = ? WHERE tenant_id = ? AND model_record_id = ?', args: [value, tenant, record],
+    })
+    await write(id, '{')
+    await write(other.id, JSON.stringify({ vision: true, toolCalling: 'true', contextWindow: -1, extraParams: { seed: 123 } }))
+    const models = await list()
+    expect(models.find((model: { id: string }) => model.id === id).discoveredCapabilities).toBeUndefined()
+    expect(models.find((model: { id: string }) => model.id === other.id).discoveredCapabilities).toEqual({ vision: true })
+  })
+
   it('isolates tenants, same-name connections, protocol changes and rotated secrets even with the same masked suffix', async () => {
     const { id } = (await post('models', connection)).json().data
     const other = (await post('models', { ...connection, provider: 'openai', discoverCapabilities: false })).json().data
@@ -107,6 +142,23 @@ describe.each(['sqlite', 'file'])('DeepSeek catalog on %s connections', backend 
     const headers = new Headers(upstream.mock.calls.at(-1)![1]?.headers)
     expect(headers.get('x-api-key')).toBe('fixture-catalog-key-second-1234')
     expect(headers.has('authorization')).toBe(false)
+  })
+
+  it('binds a headers-only connection to the saved header version without adding fallback credentials', async () => {
+    const token = 'fixture-private-token'
+    const created = await post('models', { ...connection, apiKey: undefined, extraHeaders: { 'x-access-token': token } })
+    expect(created.statusCode, created.body).toBe(200)
+    expect(created.body).not.toContain(token)
+    const { id } = created.json().data
+    expect((await list())[0].discoveredCapabilities).toEqual(facts)
+    const headers = new Headers(upstream.mock.calls[0][1]?.headers)
+    expect(headers.get('x-access-token')).toBe(token)
+    expect(headers.has('authorization') || headers.has('x-api-key')).toBe(false)
+    expect((await update(id, { isEnabled: true })).statusCode).toBe(200)
+    expect((await resolveModelConfig({ tenantId: tenant, model: id })).capabilities.vision).toBe(true)
+    expect((await update(id, { extraHeaders: { 'x-access-token': 'fixture-new-token' } })).statusCode).toBe(200)
+    expect((await list())[0].discoveredCapabilities).toBeUndefined()
+    expect(upstream).toHaveBeenCalledTimes(1)
   })
 
   it('keeps the last good declaration on transport failure, clears it for ID-only lists, and never lets a failed lookup block a save', async () => {
@@ -148,4 +200,24 @@ it('rejects ambiguous/mismatched declarations and never turns malformed fields i
   expect(parse({ ...entry, api_capabilities: { anthropic_messages: {} } })).toBeUndefined()
   expect(parse({ ...entry, input_modalities: ['image', false], context_window: -1, max_output_tokens: 'infinite' })).toEqual({ toolCalling: false })
   expect(parse({ ...entry, input_modalities: ['text'], api_capabilities: { chat_completions: { context_window: 32768 } } })).toEqual({ vision: false, contextWindow: 32768, maxOutputTokens: 8192 })
+})
+
+it('reads only the saved gateway path over HTTP and rejects redirects or oversized responses', async () => {
+  const server = Fastify({ logger: false })
+  const seen: string[] = []
+  server.addHook('onRequest', async request => { seen.push(`${request.method} ${request.url}`) })
+  server.get('/team/anthropic/v1/models', async (request, reply) => {
+    if (request.headers['x-api-key'] !== connection.apiKey || request.headers.authorization) return reply.code(403).send()
+    return { data: [{ ...entry, api_capabilities: { anthropic_messages: { tool_calling: false } } }] }
+  })
+  server.get('/redirect/models', async (_, reply) => reply.code(302).header('location', '/other/models').send())
+  server.get('/large/models', async () => ({ data: [entry], padding: ' '.repeat(2 * 1024 * 1024) }))
+  const origin = await server.listen({ host: '127.0.0.1', port: 0 })
+  try {
+    const read = (path: string) => fetchCatalogCapabilities({ ...connection, apiFormat: 'auto', baseUrl: origin + path }, connection)
+    await expect(read('/team/anthropic')).resolves.toEqual(facts)
+    await expect(read('/redirect')).rejects.toThrow()
+    await expect(read('/large')).rejects.toThrow()
+    expect(seen).toEqual(['GET /team/anthropic/v1/models', 'GET /redirect/models', 'GET /large/models'])
+  } finally { await server.close() }
 })

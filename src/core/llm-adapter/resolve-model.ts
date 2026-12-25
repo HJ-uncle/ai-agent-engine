@@ -1,5 +1,5 @@
 import { ModelsStore } from '../../storage/sqlite/models.js'
-import { catalogCapabilitiesFor } from '../../storage/models/capability-discovery.js'
+import { readCatalogSnapshot, type CatalogSnapshot } from '../../storage/models/capability-discovery.js'
 import type { CatalogCapabilities } from '../model-capabilities/discovery.js'
 import { findModelForUse } from '../../storage/models/credential-view.js'
 import { loadDbCapabilityOverrides, resolveCapabilities, type ModelCapabilities } from '../model-capabilities/index.js'
@@ -29,6 +29,7 @@ export interface ResolveModelOptions {
   tenantId: string
   model?: string
   parent?: ResolvedModelConfig
+  catalogSnapshot?: CatalogSnapshot
   overrides?: CreateAdapterOptions & {
     reasoningEffort?: string
     thinkingEnabled?: boolean
@@ -37,7 +38,7 @@ export interface ResolveModelOptions {
   }
 }
 
-export async function resolveModelConfig({tenantId, model, parent, overrides}: ResolveModelOptions): Promise<ResolvedModelConfig> {
+export async function resolveModelConfig({ tenantId, model, parent, overrides, catalogSnapshot }: ResolveModelOptions): Promise<ResolvedModelConfig> {
   const requested = model?.trim() || overrides?.model || parent?.model
   // A child may address the same connection by its ID or upstream model name.
   // Thinking overrides derive a new in-memory config; neither needs the credential store.
@@ -100,7 +101,7 @@ export async function resolveModelConfig({tenantId, model, parent, overrides}: R
   const resolvedModel = resolved.model ?? requested ?? 'gpt-4o-mini'
   const provider = resolved.provider ?? 'openai'
   const dbOverrides = gatewayRecord?.capabilities ?? record?.capabilities ?? await loadDbCapabilityOverrides(resolvedModel)
-  const discovered = await catalogCapabilitiesFor(selected, resolved)
+  const discovered = (await readCatalogSnapshot(selected, resolved, catalogSnapshot))?.facts
   const contextWindowConfigured = hasConfiguredContextWindow(overrides?.capabilities) || hasConfiguredContextWindow(dbOverrides)
   const capabilities = resolveCapabilities({
     model: resolvedModel, provider, baseUrl: resolved.baseUrl, apiFormat: resolved.apiFormat,
