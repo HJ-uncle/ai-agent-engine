@@ -751,6 +751,48 @@ export class WorkspaceManager {
     }
   }
 
+  /** Validate an automation workspace directory against server path, private-root,
+   * and (for AI tools) existing user-authorized binding boundaries. */
+  validateAutomationWorkspacePath(
+    tenantId: string,
+    workspaceRoot: string,
+    options: { requireExistingBinding?: boolean; callerSessionId?: string } = {},
+  ): string {
+    this.validateId(tenantId, 'tenantId')
+    const bindings = this.readBindings()
+    const desktop = process.env.AETHER_DESKTOP_OWNED === '1' && !this.isAuthenticated(tenantId)
+    const canonical = this.validateSelectedDirectory(tenantId, workspaceRoot, bindings, !desktop)
+    if (path.parse(canonical).root === canonical) {
+      throw new Error('项目目录不能直接设为系统根目录')
+    }
+    const actual = canonicalFilePathSync(canonical)
+    const privateRoot = this.canonicalPrivateRoot()
+    if (this.isContained(privateRoot, actual) || this.isContained(actual, privateRoot)) {
+      throw new Error('项目目录不能指向引擎内部工作区目录')
+    }
+    if (options.requireExistingBinding) {
+      const prefix = `${tenantId}\u0000`
+      const authorizedRoots: string[] = []
+      if (options.callerSessionId) {
+        const callerBound = bindings.get(`${prefix}${options.callerSessionId}`)
+        if (callerBound) authorizedRoots.push(callerBound)
+      }
+      for (const [key, boundRoot] of bindings.entries()) {
+        if (key.startsWith(prefix)) authorizedRoots.push(boundRoot)
+      }
+      const allowed = authorizedRoots.some(root => {
+        try { return this.isContained(canonicalFilePathSync(root), actual) } catch { return false }
+      })
+      if (!allowed) {
+        throw Object.assign(
+          new Error('未授权的新项目目录只能由用户在自动化界面选择，或请先在当前会话中打开该项目目录。'),
+          { statusCode: 403, code: 'CRON_WORKSPACE_UNAUTHORIZED' },
+        )
+      }
+    }
+    return canonical
+  }
+
   /** Catalogue discovery checks the same directory boundary as binding, without
    * changing any session selection. Single-user desktop contexts already allow
    * explicit local projects; authenticated engines require the operator roots. */

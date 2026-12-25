@@ -8,10 +8,21 @@ import { withFileLocks } from '../shared/file-version.js'
 import { PluginError, type CreatePluginInput, type PluginManifest, type PluginPermissionDiff, type PluginRecord, type PluginSnapshot, type UpdatePluginInput } from './types.js'
 import { describePluginRecord, type DescribedPluginRecord } from './metadata.js'
 import { pluginContributionsSchema } from './contributions.js'
-import { validateNativePluginDocument } from './native-ui.js'
+import { validateNativeFragment, validateNativePluginDocument } from './native-ui.js'
 import { notifyPluginChanged } from './change-events.js'
 import { normalizePluginCapabilityRequests, pluginCapabilityIdSchema, type PluginCapabilityId, PLUGIN_CAPABILITIES } from './capabilities.js'
 import { revokePluginSessionPermissions } from './session-grants.js'
+import { decrypt, encrypt } from '../utils/encryption.js'
+import {
+  applyPluginSettingsDefaults,
+  computeSettingsDiff,
+  secretSettingKeys,
+  validatePluginSettingsSchema,
+  validatePluginSettingsValues,
+  type PluginSettingsSnapshot,
+  type UpdatePluginSettingsInput,
+  type UpdatePluginSettingsResult,
+} from './settings-schema.js'
 
 /** Derive a stable origin fingerprint from an import source object for same-origin upgrade detection. */
 export function normalizePluginOriginFingerprint(source?: Record<string, unknown>, manifestId?: string): string | undefined {
@@ -97,6 +108,7 @@ const manifestSchema = z.object({
   network: z.object({ allowHosts: z.array(z.string().trim().min(1).max(255)).max(32).optional() }).strict().optional(),
   tools: z.array(toolManifestSchema),
   contributes: pluginContributionsSchema.optional(),
+  settingsSchema: z.record(z.unknown()).optional(),
   permissions: z.object({ requested: z.array(pluginCapabilityIdSchema).max(PLUGIN_CAPABILITIES.length) }).strict().optional(),
 }).strict()
 
@@ -140,6 +152,9 @@ export function validatePluginInput(input: CreatePluginInput): CreatePluginInput
   const parsed = manifestSchema.safeParse(input?.manifest)
   if (!parsed.success) fail('PLUGIN_MANIFEST', parsed.error.issues.slice(0, 5).map(manifestIssue).join('\n'))
   const manifest = parsed.data as PluginManifest
+  if (manifest.settingsSchema !== undefined) {
+    manifest.settingsSchema = validatePluginSettingsSchema(manifest.settingsSchema)
+  }
   if (manifest.permissions) {
     const requested = normalizePluginCapabilityRequests(manifest.permissions)
     manifest.permissions = { requested }
@@ -148,7 +163,9 @@ export function validatePluginInput(input: CreatePluginInput): CreatePluginInput
   const hasPassiveBundle = Boolean(
     manifest.contributes?.pages?.length
     || manifest.contributes?.skills?.length
-    || manifest.contributes?.connectors?.length,
+    || manifest.contributes?.connectors?.length
+    || manifest.contributes?.markdownFences?.length
+    || manifest.contributes?.diffAnnotations?.length,
   )
   if (manifest.tools.length === 0 && !hasPassiveBundle) {
     fail('PLUGIN_MANIFEST', 'manifest.tools: 至少需要声明 1 个工具，或在 manifest.contributes 中声明 pages / skills / connectors')
@@ -197,7 +214,7 @@ export function validatePluginInput(input: CreatePluginInput): CreatePluginInput
         if (!html.trim()) fail('PLUGIN_MANIFEST', `${field}: ${JSON.stringify(page.entry)} 为空；请提供可运行的自包含 HTML 页面`)
         if (new Set(page.tools ?? []).size !== (page.tools ?? []).length) fail('PLUGIN_MANIFEST', 'manifest.contributes.pages: tools 不可重复')
         page.tools?.forEach(assertTool)
-        if (page.kind === 'native') validateNativePluginDocument(html, new Set(page.tools ?? []), commands)
+        if (page.kind === 'native') validateNativePluginDocument(html, new Set(page.tools ?? []), commands, new Set(manifest.permissions?.requested ?? []))
       }
     }
     for (const target of [...contributions.navigation ?? [], ...contributions.workspaceTabs ?? [], ...contributions.services ?? [], ...contributions.commands ?? [], ...contributions.views ?? [], ...contributions.settings ?? []]) {
@@ -232,6 +249,63 @@ export function validatePluginInput(input: CreatePluginInput): CreatePluginInput
       }
       if (!allowHosts.size || !allowHosts.has(parsedUrl.hostname.toLowerCase())) {
         fail('PLUGIN_MANIFEST', `${field}.url: 主机 ${parsedUrl.hostname} 未在 manifest.network.allowHosts 白名单中声明`)
+      }
+    }
+    const requestedSet = new Set(manifest.permissions?.requested ?? [])
+    for (const fence of contributions.markdownFences ?? []) {
+      const field = `manifest.contributes.markdownFences[${JSON.stringify(fence.id)}]`
+      if (new Set(fence.languages).size !== fence.languages.length) {
+        fail('PLUGIN_MANIFEST', `${field}.languages: 语言标识不可重复`)
+      }
+      if (new Set(fence.tools ?? []).size !== (fence.tools ?? []).length) {
+        fail('PLUGIN_MANIFEST', `${field}.tools: 工具白名单不可重复`)
+      }
+      fence.tools?.forEach(assertTool)
+      if (fence.renderer === 'native-template') {
+        validatePluginPath(fence.entry!)
+        if (!fence.entry!.endsWith('.json')) fail('PLUGIN_MANIFEST', `${field}.entry: 必须指向包内 .json NativeFragment 模板`)
+        const source = input.files[fence.entry!]
+        if (typeof source !== 'string' || !source.trim()) fail('PLUGIN_MANIFEST', `${field}.entry: files 中缺少非空模板 ${JSON.stringify(fence.entry)}`)
+        validateNativeFragment(source, new Set(fence.tools ?? []), commands)
+      } else {
+        assertTool(fence.tool)
+      }
+    }
+    const renderedTools = new Set<string>()
+    for (const renderer of contributions.toolRenderers ?? []) {
+      const field = `manifest.contributes.toolRenderers[${JSON.stringify(renderer.id)}]`
+      if (!tools.has(renderer.tool)) {
+        fail('PLUGIN_MANIFEST', `${field}.tool: 仅允许为本插件 manifest.tools 中已声明的工具配置结果卡片（${renderer.tool} 不存在）`)
+      }
+      if (renderedTools.has(renderer.tool)) {
+        fail('PLUGIN_MANIFEST', `${field}.tool: 工具 ${renderer.tool} 已绑定其他结果卡片`)
+      }
+      renderedTools.add(renderer.tool)
+      if (new Set(renderer.tools ?? []).size !== (renderer.tools ?? []).length) {
+        fail('PLUGIN_MANIFEST', `${field}.tools: 工具白名单不可重复`)
+      }
+      renderer.tools?.forEach(assertTool)
+      validatePluginPath(renderer.entry)
+      if (!renderer.entry.endsWith('.json')) fail('PLUGIN_MANIFEST', `${field}.entry: 必须指向包内 .json NativeFragment 模板`)
+      const source = input.files[renderer.entry]
+      if (typeof source !== 'string' || !source.trim()) fail('PLUGIN_MANIFEST', `${field}.entry: files 中缺少非空模板 ${JSON.stringify(renderer.entry)}`)
+      validateNativeFragment(source, new Set(renderer.tools ?? []), commands)
+    }
+    for (const annotation of contributions.diffAnnotations ?? []) {
+      const field = `manifest.contributes.diffAnnotations[${JSON.stringify(annotation.id)}]`
+      if (annotation.tool) {
+        assertTool(annotation.tool)
+        if (!requestedSet.has('workspace.read')) {
+          fail('PLUGIN_MANIFEST', `${field}: tool 模式 Diff 批注必须声明 workspace.read 权限`)
+        }
+        if (annotation.trigger === 'on-open' && manifest.executionMode !== 'persistent') {
+          fail('PLUGIN_MANIFEST', `${field}: trigger="on-open" 仅允许 executionMode="persistent" 的热进程插件使用`)
+        }
+      }
+      for (const rule of annotation.rules ?? []) {
+        if (rule.command && !commands.has(rule.command)) {
+          fail('PLUGIN_MANIFEST', `${field}.rules: 引用的命令 ${rule.command} 不存在`)
+        }
       }
     }
   }
@@ -709,10 +783,134 @@ export class PluginService {
     }
     return removed
   }
+  private readSettingsMeta(directory: string): { version: number; updatedAt?: number } {
+    const metaFile = path.join(directory, '.settings-meta.json')
+    if (!fs.existsSync(metaFile)) return { version: 0 }
+    try {
+      const parsed = readJson<{ version?: number; updatedAt?: number }>(metaFile)
+      return { version: typeof parsed.version === 'number' && Number.isInteger(parsed.version) && parsed.version >= 0 ? parsed.version : 0, updatedAt: parsed.updatedAt }
+    } catch { return { version: 0 } }
+  }
+  private readSettingsSecretsStore(directory: string): Record<string, string> {
+    const file = path.join(directory, '.settings-secrets.json')
+    if (!fs.existsSync(file)) return {}
+    try {
+      const parsed = readJson<{ version?: number; entries?: Record<string, string> }>(file)
+      return parsed && parsed.version === 1 && object(parsed.entries) ? { ...parsed.entries } as Record<string, string> : {}
+    } catch { return {} }
+  }
+  private async writeSettingsSecretsStore(directory: string, entries: Record<string, string>): Promise<void> {
+    const file = path.join(directory, '.settings-secrets.json')
+    const tmp = `${file}.tmp.${process.pid}.${randomUUID()}`
+    fs.writeFileSync(tmp, JSON.stringify({ version: 1, entries }, null, 2), { encoding: 'utf8', mode: 0o600 })
+    fs.renameSync(tmp, file)
+  }
+  resolveSettingSecret(tenantId: string, id: string, key: string): string | undefined {
+    const record = this.record(tenantId, id)
+    const secrets = secretSettingKeys(record.manifest.settingsSchema)
+    if (!secrets.has(key)) return undefined
+    const store = this.readSettingsSecretsStore(this.directory(tenantId, id))
+    const encrypted = store[key]
+    if (typeof encrypted !== 'string' || !encrypted) return undefined
+    try { return decrypt(encrypted) } catch { return undefined }
+  }
   async getSettings(tenantId: string, id: string): Promise<Record<string, unknown>> {
-    this.record(tenantId, id)
+    const record = this.record(tenantId, id)
     const file = path.join(this.directory(tenantId, id), 'settings.json')
-    return fs.existsSync(file) ? readJson<Record<string, unknown>>(file) : {}
+    const raw = fs.existsSync(file) ? readJson<Record<string, unknown>>(file) : {}
+    return applyPluginSettingsDefaults(record.manifest.settingsSchema, raw)
+  }
+  async getSettingsSnapshot(tenantId: string, id: string): Promise<PluginSettingsSnapshot> {
+    const record = this.record(tenantId, id)
+    const dir = this.directory(tenantId, id)
+    const file = path.join(dir, 'settings.json')
+    const raw = fs.existsSync(file) ? readJson<Record<string, unknown>>(file) : {}
+    const schema = record.manifest.settingsSchema ?? null
+    const meta = this.readSettingsMeta(dir)
+    const allowedSecrets = secretSettingKeys(schema)
+    const secretStore = this.readSettingsSecretsStore(dir)
+    const secretKeysConfigured = Object.keys(secretStore).filter(k => allowedSecrets.has(k) && typeof secretStore[k] === 'string' && secretStore[k].length > 0).sort()
+    return {
+      pluginId: id,
+      revision: record.revision,
+      settingsVersion: meta.version,
+      schema,
+      values: applyPluginSettingsDefaults(schema, raw),
+      secretKeysConfigured,
+    }
+  }
+  async updateSettings(tenantId: string, id: string, input: UpdatePluginSettingsInput): Promise<UpdatePluginSettingsResult> {
+    const dir = this.directory(tenantId, id)
+    const file = path.join(dir, 'settings.json')
+    const metaFile = path.join(dir, '.settings-meta.json')
+    return withFileLocks([path.join(dir, 'record.json')], async () => {
+      const record = this.record(tenantId, id)
+      const schema = record.manifest.settingsSchema ?? null
+      const meta = this.readSettingsMeta(dir)
+      if (input.expectedSettingsVersion !== undefined && input.expectedSettingsVersion !== meta.version) {
+        fail('PLUGIN_SETTINGS_CONFLICT', '插件设置已被其他窗口修改，请刷新后重试', 409)
+      }
+      const prevRaw = fs.existsSync(file) ? readJson<Record<string, unknown>>(file) : {}
+      const prevPublic = applyPluginSettingsDefaults(schema, prevRaw)
+      const mode = input.mode ?? 'patch'
+      let nextToStore: Record<string, unknown> = prevPublic
+      if (input.values !== undefined) {
+        if (mode === 'replace') {
+          nextToStore = validatePluginSettingsValues(schema, input.values, { partial: false })
+        } else {
+          const patchChecked = validatePluginSettingsValues(schema, input.values, { partial: true })
+          nextToStore = validatePluginSettingsValues(schema, { ...prevPublic, ...patchChecked }, { partial: false })
+        }
+      }
+      const allowedSecrets = secretSettingKeys(schema)
+      const secretStore = this.readSettingsSecretsStore(dir)
+      const touchedSecrets: string[] = []
+      if (input.secrets) {
+        for (const [key, plaintext] of Object.entries(input.secrets)) {
+          if (!allowedSecrets.has(key)) fail('PLUGIN_SECRET_KEY', `敏感配置字段 ${key} 未在 manifest.settingsSchema 中声明为 x-secret`, 400)
+          if (typeof plaintext !== 'string' || !plaintext.trim() || plaintext.length > 16_384) {
+            fail('PLUGIN_SECRET_VALUE', `敏感配置字段 ${key} 必须为非空字符串（≤16 KiB）`, 400)
+          }
+          secretStore[key] = encrypt(plaintext)
+          touchedSecrets.push(key)
+        }
+      }
+      if (input.clearSecrets) {
+        for (const key of input.clearSecrets) {
+          if (!allowedSecrets.has(key)) fail('PLUGIN_SECRET_KEY', `敏感配置字段 ${key} 未声明`, 400)
+          if (key in secretStore) {
+            delete secretStore[key]
+            touchedSecrets.push(key)
+          }
+        }
+      }
+      const nextPublic = applyPluginSettingsDefaults(schema, nextToStore)
+      const diff = computeSettingsDiff(schema, prevPublic, nextPublic, touchedSecrets)
+      const nextVersion = (diff.changedKeys.length > 0 || touchedSecrets.length > 0) ? meta.version + 1 : meta.version
+      if (input.values !== undefined) await atomicJson(file, nextToStore)
+      if (touchedSecrets.length > 0) await this.writeSettingsSecretsStore(dir, secretStore)
+      if (nextVersion !== meta.version) {
+        await atomicJson(metaFile, { version: nextVersion, updatedAt: Date.now() })
+        notifyPluginChanged(this.rootDir, tenantId, id, {
+          reason: 'settings',
+          settingsVersion: nextVersion,
+          changedKeys: diff.changedKeys,
+          hotReload: diff.hotReloaded,
+        })
+      }
+      const secretKeysConfigured = Object.keys(secretStore).filter(k => allowedSecrets.has(k) && typeof secretStore[k] === 'string' && secretStore[k].length > 0).sort()
+      return {
+        pluginId: id,
+        revision: record.revision,
+        settingsVersion: nextVersion,
+        schema,
+        values: nextPublic,
+        secretKeysConfigured,
+        changedKeys: diff.changedKeys,
+        hotReloaded: diff.hotReloaded,
+        restartedKeys: diff.restartedKeys,
+      }
+    })
   }
   async setAgentDisabledTools(tenantId: string, id: string, tools: string[], expectedRevision?: number): Promise<DescribedPluginRecord> {
     const parsed = z.array(z.string().min(1)).parse(tools)
@@ -722,9 +920,27 @@ export class PluginService {
     })
   }
   async setSettings(tenantId: string, id: string, value: Record<string, unknown>): Promise<Record<string, unknown>> {
-    const file = path.join(this.directory(tenantId, id), 'settings.json')
-    return withFileLocks([path.join(this.directory(tenantId, id), 'record.json')], async () => {
-      this.record(tenantId, id); await atomicJson(file, value); return value
+    const dir = this.directory(tenantId, id)
+    const file = path.join(dir, 'settings.json')
+    const metaFile = path.join(dir, '.settings-meta.json')
+    return withFileLocks([path.join(dir, 'record.json')], async () => {
+      const record = this.record(tenantId, id)
+      const schema = record.manifest.settingsSchema ?? null
+      const prevRaw = fs.existsSync(file) ? readJson<Record<string, unknown>>(file) : {}
+      const prevPublic = applyPluginSettingsDefaults(schema, prevRaw)
+      const validated = validatePluginSettingsValues(schema, value, { partial: false })
+      await atomicJson(file, validated)
+      const nextPublic = applyPluginSettingsDefaults(schema, validated)
+      const diff = computeSettingsDiff(schema, prevPublic, nextPublic)
+      const nextVersion = this.readSettingsMeta(dir).version + 1
+      await atomicJson(metaFile, { version: nextVersion, updatedAt: Date.now() })
+      notifyPluginChanged(this.rootDir, tenantId, id, {
+        reason: 'settings',
+        settingsVersion: nextVersion,
+        changedKeys: diff.changedKeys,
+        hotReload: diff.hotReloaded,
+      })
+      return nextPublic
     })
   }
   private async change(tenantId: string, id: string, action: (record: PluginRecord) => Promise<PluginRecord>): Promise<DescribedPluginRecord> {
@@ -797,8 +1013,11 @@ export class PluginService {
     if (expected.publishedAt !== undefined && process.env.AETHER_PLUGIN_VERIFY_ALWAYS !== '1') {
       try {
         const metaStat = fs.lstatSync(snapshotFile)
-        const entryFiles = [...new Set(saved.manifest.tools.flatMap(tool => tool.entry ? [path.resolve(directory, tool.entry)] : []))]
-        const entryStats = entryFiles.map(file => {
+        const trackedFiles = [...new Set([
+          ...Object.keys(saved.files).map(rel => path.resolve(directory, rel)),
+          ...saved.manifest.tools.flatMap(tool => tool.entry ? [path.resolve(directory, tool.entry)] : []),
+        ])]
+        const entryStats = trackedFiles.map(file => {
           const stat = fs.lstatSync(file)
           return { file, size: stat.size, mtimeMs: stat.mtimeMs }
         })

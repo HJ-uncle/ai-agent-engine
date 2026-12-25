@@ -13,7 +13,7 @@ afterEach(() => { vi.restoreAllMocks(); vi.clearAllMocks() })
 const header = '# 代码图索引（codegraph）'
 const schema = { type: 'object', properties: { action: { type: 'string', enum: ['status', 'files'] }, path: { type: 'string' } }, required: ['action', 'path'] }
 
-function fixture(exposeSchema = true) {
+function fixture(exposeSchema = true, ctxOverrides: Partial<AgentContext> = {}) {
   const history: Message[] = []
   const requestHistories: Message[][] = []
   const requests: LLMAdapterOptions[] = []
@@ -39,6 +39,7 @@ function fixture(exposeSchema = true) {
     history: { append: vi.fn(async (message: Message) => { history.push(message); return message.id ?? 'saved' }),
       getHistory: vi.fn(async () => [...history]), getRawTokenCount: vi.fn(async () => 0) },
     logger: { debug: vi.fn(), info: vi.fn(), warn: vi.fn(), error: vi.fn() },
+    ...ctxOverrides,
   } as unknown as AgentContext
   vi.mocked(prepareCodegraphRequestContext).mockImplementation(async context => {
     // Loading occurs after yielding: sampling the schemas before awaiting this
@@ -135,6 +136,17 @@ describe('codegraph discovery at the shared ReAct request boundary', () => {
       expect(request.tools?.some(tool => tool.name === 'codegraph')).toBe(false)
       expect(turnContextText(f.requestHistories[i], request)).not.toContain(header)
       expect(request.systemPrompt).not.toContain(header)
+    }
+  })
+
+  it('auto-discovers codegraph for Aether Work, Aether Code, and custom Agents alike when authorized', async () => {
+    for (const agentId of [undefined, 'builtin:developer', 'custom-code-agent']) {
+      vi.mocked(prepareCodegraphRequestContext).mockClear()
+      const f = fixture(true, { agentId })
+      await f.run()
+      expect(prepareCodegraphRequestContext).toHaveBeenCalled()
+      expect(f.requests[0].tools?.some(tool => tool.name === 'codegraph')).toBe(true)
+      expect(turnContextText(f.requestHistories[0], f.requests[0])).toContain(header)
     }
   })
 })

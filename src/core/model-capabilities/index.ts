@@ -4,10 +4,11 @@
  * 单一真相源，集中管理所有 LLM 模型的能力开关：vision / thinking / toolCalling
  * / jsonMode / search / caching / video / audio / parallelTools 等。
  *
- * 三级优先级（从高到低）：
+ * 四级优先级（从高到低）：
  *   1. request 级别：API/SDK 请求体里传入的 capabilities 字段
  *   2. db 级别：system_config 中的 MODEL_CAPABILITIES_<MODEL_ID> JSON
- *   3. builtin 级别：本文件 DEFAULT_RULES 内置的模式匹配规则
+ *   3. catalog 级别：当前连接的上游模型声明（容量为硬上限）
+ *   4. builtin 级别：本文件 DEFAULT_RULES 内置的模式匹配规则
  *
  * 使用方式：
  *   import { resolveCapabilities, capabilityRegistry } from '@/core/model-capabilities'
@@ -22,6 +23,7 @@
  *   })
  */
 
+import type { CatalogCapabilities } from './discovery.js'
 import { usesNativeOllama, type ApiFormat } from '../llm-adapter/protocol.js'
 
 /** 模型能力清单（全部为可选 boolean，未声明视为未知/false） */
@@ -96,6 +98,7 @@ export interface ResolveInput {
   baseUrl?: string
   provider?: string
   apiFormat?: ApiFormat
+  discovered?: CatalogCapabilities
   /** request 级别 override，最高优先级 */
   overrides?: Partial<ModelCapabilities> | null
   /** db 级别 override（可在 chat.ts 中传入） */
@@ -326,6 +329,8 @@ export class ModelCapabilityRegistry {
       }
     }
 
+    if (input.discovered) result = { ...result, ...stripUndef(input.discovered) }
+
     // db 级别 override（中优先级）
     if (input.dbOverrides) {
       result = { ...result, ...stripUndef(input.dbOverrides) }
@@ -336,6 +341,16 @@ export class ModelCapabilityRegistry {
       result = { ...result, ...stripUndef(input.overrides) }
     }
 
+    // User limits can narrow a declared capacity, but cannot expand it.
+    if (input.discovered) {
+      for (const key of ['contextWindow', 'maxOutputTokens'] as const) {
+        const limit = input.discovered[key]
+        if (limit !== undefined) {
+          const value = result[key]
+          result[key] = typeof value === 'number' && Number.isSafeInteger(value) && value > 0 ? Math.min(value, limit) : limit
+        }
+      }
+    }
     return result
   }
 }

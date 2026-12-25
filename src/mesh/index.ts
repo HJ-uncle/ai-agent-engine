@@ -9,7 +9,14 @@ export {
   verifyHandshakeResponse,
 } from './pairing.js'
 export { LanMulticastDiscovery, listLocalLanIPv4Addresses } from './mdns-discovery.js'
-export { buildLocalSessionCatalog, collectLocalGitRemotes, diffSessionCatalogs } from './catalog.js'
+export {
+  buildLocalSessionCatalog,
+  buildLocalSessionCatalogForPeer,
+  collectLocalGitRemotes,
+  diffSessionCatalogs,
+  resolveLocalSessionTenantId,
+  resolvePeerImportTenantId,
+} from './catalog.js'
 export {
   applyWorkspaceDeltaArchive,
   assertSafeRelativePosixPath,

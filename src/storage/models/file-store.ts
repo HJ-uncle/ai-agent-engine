@@ -1,3 +1,4 @@
+import { bindCatalogScope } from './capability-discovery.js'
 import fs from 'node:fs'
 import path from 'node:path'
 import { v4 as uuidv4 } from 'uuid'
@@ -189,7 +190,7 @@ function materializeModel(stored: StoredModel, secrets: SecretsDocument, forUse 
   const encrypted = referencedKey(stored, secrets)
   const extraHeaders = includeHeaders ? storedImageHeaders(model, secrets.values[imageHeaderRef(stored.id)]) : undefined
   const apiKey = replacementKey ?? (forUse ? keyForModelUse(model, encrypted, extraHeaders) : storedModelKey(encrypted))
-  return { ...model, apiKey, ...(extraHeaders ? { extraHeaders } : {}) }
+  return bindCatalogScope({ ...model, apiKey, ...(extraHeaders ? { extraHeaders } : {}) }, encrypted, secrets.values[imageHeaderRef(stored.id)])
 }
 
 function storedModel(data: Omit<ModelConfig, 'id' | 'createdAt' | 'updatedAt'>, id: string, timestamp: number, secretRef: string): StoredModel {

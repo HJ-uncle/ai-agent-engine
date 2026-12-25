@@ -5,6 +5,7 @@ import { PDFParse } from 'pdf-parse'
 import PDFDocument from 'pdfkit'
 import type { AgentContext } from '../../../core/agent-context/index.js'
 import type { FileHandler, ReadOptions, ReadResult } from './interface.js'
+import { normalizeLineRange } from '../text-page.js'
 
 export class PdfHandler implements FileHandler {
   extensions = ['.pdf']
@@ -25,16 +26,11 @@ export class PdfHandler implements FileHandler {
       const totalLines = lines.length
 
       // 分页逻辑
-      let startLine = options?.startLine ?? 1
-      let endLine = options?.endLine ?? (options?.startLine ? startLine + 299 : 300)
-
-      if (options?.mode === 'full') {
-        startLine = 1
-        endLine = totalLines
-      }
-
-      startLine = Math.max(1, startLine)
-      endLine = Math.min(totalLines, endLine)
+      const { startLine, endLine } = options?.mode === 'full'
+        ? { startLine: 1, endLine: totalLines }
+        : normalizeLineRange(totalLines, options?.startLine, options?.endLine, {
+            defaultEndLine: start => options?.startLine !== undefined && options.startLine === start ? start + 299 : 300
+          })
 
       const slice = lines.slice(startLine - 1, endLine)
       const displayContent = slice

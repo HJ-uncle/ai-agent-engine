@@ -149,7 +149,7 @@ describe('Cron schema v2 and storage',()=>{
 })
 describe('Shared Cron service, HTTP and AI tool contract',()=>{
   it('offers truthful capabilities tied to the startup auth boundary and refuses unsupported dispatch',async()=>{
-    await up29(db);expect(cronCapabilities()).toMatchObject({executionSupported:true,manualRun:false,authEnabledDispatch:false,overlapPolicy:'skip',missedRunPolicy:'skip'})
+    await up29(db);expect(cronCapabilities()).toMatchObject({executionSupported:true,manualRun:true,authEnabledDispatch:false,overlapPolicy:'skip',missedRunPolicy:'skip'})
     vi.stubEnv('AUTH_ENABLED','true');configureRequestAuthentication();vi.stubEnv('AUTH_ENABLED','false')
     expect(cronCapabilities()).toMatchObject({executionSupported:false,reason:'authenticated_dispatch_not_supported'})
     await expect(service.create('default',{name:'Denied',message:'Synthetic',configuration})).rejects.toThrow('not supported')

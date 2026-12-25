@@ -3,6 +3,8 @@ import {
   MeshError,
   meshService,
   type DeviceClass,
+  type MeshLocalEvent,
+  type MeshNodeRole,
   type MeshSyncDirection,
   type MeshWorkspaceSyncMode,
   type PeerTrustLevel,
@@ -42,6 +44,70 @@ function mapError(reply: FastifyReply, error: unknown) {
 }
 
 export async function meshLocalRoutes(fastify: FastifyInstance): Promise<void> {
+  const activeSseCleanups = new Set<() => void>()
+  fastify.addHook('onClose', async () => {
+    for (const cleanup of Array.from(activeSseCleanups)) cleanup()
+  })
+
+  // GET /api/v1/mesh/local/events (SSE real-time state push for desktop/web clients)
+  fastify.get('/mesh/local/events', async (req, reply) => {
+    reply.hijack()
+    const res = reply.raw
+    res.writeHead(200, {
+      'Content-Type': 'text/event-stream; charset=utf-8',
+      'Cache-Control': 'no-cache, no-transform',
+      Connection: 'keep-alive',
+      'X-Accel-Buffering': 'no',
+    })
+
+    let closed = false
+    const send = (event: MeshLocalEvent) => {
+      if (closed || res.writableEnded) return
+      try {
+        // Omit `id:` so desktop EngineHost SSE parser forwards payloads directly without chat cursor checks.
+        res.write(`event: mesh\ndata: ${JSON.stringify(event)}\n\n`)
+      } catch {
+        cleanup()
+      }
+    }
+
+    const heartbeat = setInterval(() => {
+      if (closed || res.writableEnded) return
+      try {
+        res.write(': ping\n\n')
+      } catch {
+        cleanup()
+      }
+    }, 20_000)
+    heartbeat.unref?.()
+
+    const unsubscribe = meshService.subscribeEvents(send)
+    const cleanup = () => {
+      if (closed) return
+      closed = true
+      activeSseCleanups.delete(cleanup)
+      clearInterval(heartbeat)
+      unsubscribe()
+      try {
+        if (!res.writableEnded) res.end()
+      } catch {
+        /* ignore */
+      }
+    }
+    activeSseCleanups.add(cleanup)
+    req.raw.on('close', cleanup)
+    res.on('close', cleanup)
+
+    // Immediately push current authoritative snapshot so UI synchronizes on connect.
+    send({
+      kind: 'snapshot',
+      timestamp: Date.now(),
+      status: meshService.getStatus(),
+      trusted: meshService.listPeers(),
+      discovered: meshService.listDiscoveredPeers(),
+    })
+  })
+
   // GET /api/v1/mesh/local/status
   fastify.get('/mesh/local/status', async (_req, reply) => {
     try {
@@ -56,6 +122,7 @@ export async function meshLocalRoutes(fastify: FastifyInstance): Promise<void> {
     try {
       const body = (req.body && typeof req.body === 'object' ? req.body : {}) as Partial<{
         enabled: boolean
+        role: MeshNodeRole
         displayName: string
         deviceClass: DeviceClass
         listenHost: string

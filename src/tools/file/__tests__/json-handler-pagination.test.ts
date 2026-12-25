@@ -64,12 +64,15 @@ describe('JSON explicit pagination uses original source lines', () => {
     expect(page.content?.split('\n').at(-1)).toBe('302 | source-302')
   })
 
-  it('clamps an end beyond EOF, returns the last actual line, and rejects a start beyond EOF', async () => {
+  it('clamps an end beyond EOF, returns the last actual line, and resets a start beyond EOF to line 1', async () => {
     seed('{\n"a":1\n}')
     const page = await handler.read(file, ctx, { startLine: 3, endLine: 100 })
     expect(page.content).toContain('第 3-3 行，共 3 行')
     expect(page.data).toBe('}')
-    await expect(handler.read(file, ctx, { startLine: 4 })).rejects.toThrow('beyond the file')
+    const adjusted = await handler.read(file, ctx, { startLine: 4 })
+    expect(adjusted.content).toContain('第 1-3 行，共 3 行')
+    expect(adjusted.content).toContain('已自动调整为有效范围')
+    expect(adjusted.data).toBe('{\n"a":1\n}')
   })
 
   it('treats an empty file as one empty source line, matching exact reading', async () => {
@@ -99,15 +102,26 @@ describe('JSON explicit pagination uses original source lines', () => {
     expect(page.content).not.toContain('"last"')
   })
 
-  it.each([0, -1, 1.5, Number.NaN, Number.POSITIVE_INFINITY, Number.MAX_SAFE_INTEGER + 1])('rejects invalid line argument %s instead of falling back to full content', async value => {
-    seed('{"secret":"not a fallback"}')
-    await expect(handler.read(file, ctx, { startLine: value })).rejects.toThrow('positive safe integers')
-    await expect(handler.read(file, ctx, { endLine: value })).rejects.toThrow('positive safe integers')
+  it('clamps startLine 0 to line 1 while rejecting endLine 0 and other invalid values', async () => {
+    seed('{\n"a":1\n}')
+    const adjusted = await handler.read(file, ctx, { startLine: 0 })
+    expect(adjusted.content).toContain('第 1-3 行，共 3 行')
+    expect(adjusted.content).toContain('已自动调整为有效范围')
+    await expect(handler.read(file, ctx, { endLine: 0 })).rejects.toThrow('positive safe integer')
   })
 
-  it('rejects a reversed explicit interval', async () => {
+  it.each([-1, 1.5, Number.NaN, Number.POSITIVE_INFINITY, Number.MAX_SAFE_INTEGER + 1])('rejects invalid line argument %s instead of falling back to full content', async value => {
+    seed('{"secret":"not a fallback"}')
+    await expect(handler.read(file, ctx, { startLine: value })).rejects.toThrow('non-negative safe integer')
+    await expect(handler.read(file, ctx, { endLine: value })).rejects.toThrow('positive safe integer')
+  })
+
+  it('swaps a reversed explicit interval into ascending order', async () => {
     seed('{\n"a":1\n}')
-    await expect(handler.read(file, ctx, { startLine: 3, endLine: 2 })).rejects.toThrow('must not be before')
+    const adjusted = await handler.read(file, ctx, { startLine: 3, endLine: 2 })
+    expect(adjusted.content).toContain('第 2-3 行，共 3 行')
+    expect(adjusted.content).toContain('已自动调整为有效范围')
+    expect(adjusted.data).toBe('"a":1\n}')
   })
 })
 
@@ -146,7 +160,7 @@ describe('unpaged JSON compatibility and outer file identity', () => {
     expect(fs.readFileSync(file, 'utf8')).toBe(raw)
     const invalid = await readFileTool.execute({ path: file, mode: 'auto', start_line: -1, end_line: 1 }, ctx)
     expect(invalid.success).toBe(false)
-    expect(invalid.output).toContain('positive safe integers')
+    expect(invalid.output).toContain('non-negative safe integers')
     expect(invalid.output).not.toContain('sales')
   })
 })

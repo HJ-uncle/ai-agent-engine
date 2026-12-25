@@ -1,4 +1,6 @@
 import { ModelsStore } from '../../storage/sqlite/models.js'
+import { catalogCapabilitiesFor } from '../../storage/models/capability-discovery.js'
+import type { CatalogCapabilities } from '../model-capabilities/discovery.js'
 import { findModelForUse } from '../../storage/models/credential-view.js'
 import { loadDbCapabilityOverrides, resolveCapabilities, type ModelCapabilities } from '../model-capabilities/index.js'
 import { createLLMAdapter, resolveAdapterOptionsWithDbConfig, type CreateAdapterOptions } from './factory.js'
@@ -15,6 +17,7 @@ export interface ResolvedModelConfig extends CreateAdapterOptions {
   readonly connectionId?: string
   readonly provider: string
   readonly capabilities: ModelCapabilities
+  readonly discoveredCapabilities?: CatalogCapabilities
   readonly contextWindowConfigured?: boolean
   readonly reasoningEffort?: string
   readonly thinkingEnabled?: boolean
@@ -45,7 +48,7 @@ export async function resolveModelConfig({tenantId, model, parent, overrides}: R
     if (!overrides) return parent
     const capabilities = overrides.capabilities ? resolveCapabilities({
       model: parent.model, provider: parent.provider, baseUrl: parent.baseUrl, apiFormat: parent.apiFormat,
-      dbOverrides: parent.capabilities, overrides: overrides.capabilities,
+      dbOverrides: parent.capabilities, overrides: overrides.capabilities, discovered: parent.discoveredCapabilities,
     }) : parent.capabilities
     const contextWindowConfigured = parent.contextWindowConfigured || hasConfiguredContextWindow(overrides.capabilities)
     const thinkingEnabled = overrides.thinkingEnabled ?? parent.thinkingEnabled
@@ -97,10 +100,11 @@ export async function resolveModelConfig({tenantId, model, parent, overrides}: R
   const resolvedModel = resolved.model ?? requested ?? 'gpt-4o-mini'
   const provider = resolved.provider ?? 'openai'
   const dbOverrides = gatewayRecord?.capabilities ?? record?.capabilities ?? await loadDbCapabilityOverrides(resolvedModel)
+  const discovered = await catalogCapabilitiesFor(selected, resolved)
   const contextWindowConfigured = hasConfiguredContextWindow(overrides?.capabilities) || hasConfiguredContextWindow(dbOverrides)
   const capabilities = resolveCapabilities({
     model: resolvedModel, provider, baseUrl: resolved.baseUrl, apiFormat: resolved.apiFormat,
-    dbOverrides,
+    dbOverrides, discovered,
     overrides: overrides?.capabilities,
   })
   // Preserve intent across model changes without copying another provider's wire parameters.
@@ -110,6 +114,7 @@ export async function resolveModelConfig({tenantId, model, parent, overrides}: R
     : overrides?.reasoningEffort ?? parent?.reasoningEffort ?? capabilities.defaultReasoningEffort
   const whitelist = capabilities.thinking ? (await store.getWhitelists()).find(value => value.modelId === resolvedModel && value.thinkingMode) : undefined
   return Object.freeze({
+    ...(discovered ? { discoveredCapabilities: discovered } : {}),
     ...resolved, model: resolvedModel, connectionId: selected?.id, provider, capabilities, contextWindowConfigured, thinkingEnabled, reasoningEffort,
     thinkingConfig: thinkingEnabled === false ? null : overrides?.thinkingConfig !== undefined ? overrides.thinkingConfig : (reasoningEffort && resolveThinkingFamily(resolvedModel, provider, resolved.baseUrl) === 'deepseek' ? { reasoning_effort: reasoningEffort } : whitelist?.thinkingConfig),
     responseThinkingField: thinkingEnabled === false ? null : overrides?.responseThinkingField !== undefined ? overrides.responseThinkingField : whitelist?.responseThinkingField,

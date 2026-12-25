@@ -14,7 +14,7 @@ import { PluginError } from '../../../plugins/types.js'
 import { PLUGIN_CAPABILITY_CATALOGUE, pluginCapabilityIdSchema } from '../../../plugins/capabilities.js'
 import { assertCapability, capabilityCallSchema, invokePluginCapability, publishedCapabilityAccess, streamPluginCapability, type CapabilityAccess, type PluginExecutionContext } from '../../../plugins/capability-runtime.js'
 import { grantPluginSessionPermission } from '../../../plugins/session-grants.js'
-import { closeDevPlugin, closeAllDevPlugins, devCapabilityAccess, getDevPlugin, invokeDevPlugin, invokeDevPluginCapability, streamDevPluginCapability, openDevPlugin, refreshDevPlugin, setDevPluginPermissionGrants, subscribeDevPluginChanges } from '../../../plugins/dev-session.js'
+import { closeDevPlugin, closeAllDevPlugins, devCapabilityAccess, getDevPlugin, getDevPluginSettings, invokeDevPlugin, invokeDevPluginCapability, streamDevPluginCapability, openDevPlugin, refreshDevPlugin, setDevPluginPermissionGrants, subscribeDevPluginChanges, updateDevPluginSettings } from '../../../plugins/dev-session.js'
 import type { CreatePluginInput, UpdatePluginInput } from '../../../plugins/types.js'
 import type { AuthContext } from '../../../auth/types.js'
 import { fail, success } from '../response.js'
@@ -197,6 +197,21 @@ export async function pluginRoutes(app: FastifyInstance) {
     const tid = assertDevPluginApi(request)
     const id = z.object({ id: z.string().uuid() }).parse(request.params).id
     return success(refreshDevPlugin(tid, id))
+  })
+  const updateSettingsBody = z.object({
+    expectedSettingsVersion: z.number().int().min(0).optional(),
+    mode: z.enum(['patch', 'replace']).optional(),
+    values: z.record(z.unknown()).optional(),
+    secrets: z.record(z.string()).optional(),
+    clearSecrets: z.array(z.string().min(1)).max(32).optional(),
+  }).strict()
+  app.get('/plugins/dev/:id/settings', async request => {
+    const tid = assertDevPluginApi(request), id = z.object({ id: z.string().uuid() }).parse(request.params).id
+    return success({ settings: getDevPluginSettings(tid, id) })
+  })
+  app.put('/plugins/dev/:id/settings', async request => {
+    const tid = assertDevPluginApi(request), id = z.object({ id: z.string().uuid() }).parse(request.params).id
+    return success({ settings: updateDevPluginSettings(tid, id, updateSettingsBody.parse(request.body)) })
   })
   app.put('/plugins/dev/:id/permissions', async request => {
     const tid = assertDevPluginApi(request), id = z.object({ id: z.string().uuid() }).parse(request.params).id
@@ -403,6 +418,14 @@ export async function pluginRoutes(app: FastifyInstance) {
     if (input.enabled !== undefined) plugin = await service.setEnabled(tid, id, input.enabled)
     if (input.allowAiAutoInvoke !== undefined) plugin = await service.setAllowAiAutoInvoke(tid, id, input.allowAiAutoInvoke)
     return success({ plugin })
+  })
+  app.get('/plugins/:id/settings', async request => {
+    const tid = tenant(request), id = pluginId(request)
+    return success({ settings: await service.getSettingsSnapshot(tid, id) })
+  })
+  app.put('/plugins/:id/settings', async request => {
+    const tid = tenant(request), id = pluginId(request)
+    return success({ settings: await service.updateSettings(tid, id, updateSettingsBody.parse(request.body)) })
   })
   app.put('/plugins/:id/permissions', async request => {
     const tid = tenant(request), id = pluginId(request)

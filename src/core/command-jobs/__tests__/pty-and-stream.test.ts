@@ -10,7 +10,7 @@ import path from 'node:path'
 import { afterAll, afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { CommandJobManager, commandJobs } from '../manager.js'
 import { CommandOutputSubscriber, splitUtf8Safe } from '../output-stream.js'
-import type { CommandJobLaunch, CommandJobOutput, CommandJobScope, CommandOutputDeltaEvent } from '../types.js'
+import type { CommandJobLaunch, CommandJobOutput, CommandJobScope, CommandJobSnapshot, CommandOutputDeltaEvent } from '../types.js'
 import { CurrentTurnProjection, decodeStreamChunk } from '../../stream-pipeline/stream-projection.js'
 import { StreamBus, busToIterable } from '../../stream-pipeline/stream-bus.js'
 import { commandJobRoutes } from '../../../api/http/routes/command-jobs.js'
@@ -405,6 +405,57 @@ describe('StreamProjection & StreamBus commandOutputDelta integration', () => {
     expect(bus.snapshot().projection.some(env => 'commandOutputDelta' in env)).toBe(true)
     bus.end()
     await iterable.return?.()
+  })
+
+  it('decodes __command_job__, projects latest foreground snapshot, and clears on toolResult/toolEnd/terminal run', async () => {
+    const jobV1: CommandJobSnapshot = {
+      schemaVersion: 1,
+      jobId: 'job-fg-1',
+      sessionId: 'sess-1',
+      ownerSessionId: 'sess-1',
+      toolCallId: 'call-fg-1',
+      version: 1,
+      status: 'running',
+      command: 'npm',
+      args: ['test'],
+      cwd: '/tmp/project',
+      background: false,
+      createdAt: 1000,
+      updatedAt: 1000,
+      exitCode: null,
+      signal: null,
+      cursor: 0,
+      earliestCursor: 0,
+    }
+    const decoded = decodeStreamChunk('\x00__command_job__' + JSON.stringify(jobV1))
+    expect(decoded).toEqual({ commandJob: jobV1 })
+
+    const projection = new CurrentTurnProjection()
+    projection.apply({ toolCall: { toolCallId: 'call-fg-1', name: 'execute_cmd' } })
+    projection.apply({ commandJob: { ...jobV1, version: 2, updatedAt: 2000 } })
+    // Stale lower-version snapshot must not overwrite newer version
+    projection.apply({ commandJob: jobV1 })
+
+    const during = projection.snapshot()
+    const projectedJob = during.find(env => 'commandJob' in env)?.commandJob as CommandJobSnapshot | undefined
+    expect(projectedJob?.jobId).toBe('job-fg-1')
+    expect(projectedJob?.version).toBe(2)
+
+    // toolResult clears live commandJob slot and prevents late frames from reviving it
+    projection.apply({ toolResult: { toolCallId: 'call-fg-1', output: 'ok' } })
+    expect(projection.snapshot().some(env => 'commandJob' in env)).toBe(false)
+    projection.apply({ commandJob: { ...jobV1, version: 3, updatedAt: 3000 } })
+    expect(projection.snapshot().some(env => 'commandJob' in env)).toBe(false)
+
+    // Terminal run frame also clears live commandJob slot
+    const bus = new StreamBus(new AbortController(), { maxReplayEvents: 16 })
+    const jobV2 = { ...jobV1, jobId: 'job-fg-2', toolCallId: 'call-fg-2' }
+    expect(bus.publishTransient('\x00__command_job__' + JSON.stringify(jobV2))).toBe(true)
+    expect(bus.events.length).toBe(0)
+    expect(bus.snapshot().projection.some(env => 'commandJob' in env)).toBe(true)
+    await bus.publish('\x00__run__' + JSON.stringify({ runId: 'r1', status: 'cancelled' }))
+    expect(bus.snapshot().projection.some(env => 'commandJob' in env)).toBe(false)
+    bus.end()
   })
 })
 

@@ -12,6 +12,8 @@ import { up as up43 } from './migrations/043_multimodal_models.js'
 import { up as up44 } from './migrations/044_conversation_search_fts.js'
 import { up as up46 } from './migrations/046_task_plan_goals.js'
 import { up as up47 } from './migrations/047_model_gateway_media_config.js'
+import { up as up48 } from './migrations/048_cron_manual_run.js'
+import { up as up49 } from './migrations/049_cron_p1_enhancements.js'
 import { up as up45 } from './migrations/045_agent_reasoning_effort.js'
 import { up as up42 } from './migrations/042_model_image_headers.js'
 import { up as up41 } from './migrations/041_image_host_model.js'
@@ -60,7 +62,7 @@ const migrations = [
   up11, up12, up13, up14, up15, up16, up17, up18, up19, up20,
   up21, up22, up23, up24, up25, up26, up27, up28, up29, up30,
   up31, up32, up33, up34, up35, up36, up37, up38, up39, up40,
-  up41, up42, up43, up44, up45, up46, up47,
+  up41, up42, up43, up44, up45, up46, up47, up48, up49,
 ] as const
 type AppliedSchema = Readonly<{ engineSchema: number; engineProfile: 'full' | 'coordination-only' }>
 let applied: { epoch: number; schema: AppliedSchema } | undefined

@@ -13,6 +13,7 @@ import { up as addModelId } from '../../../../storage/sqlite/migrations/012_add_
 import { up as addMetadata } from '../../../../storage/sqlite/migrations/015_add_metadata.js'
 import { up as createUsageArchive } from '../../../../storage/sqlite/migrations/025_conversation_usage_archive.js'
 import { createConversationHistory } from '../../../../storage/conversation/factory.js'
+import { withSessionHistoryLock } from '../../../../storage/conversation/serialization.js'
 import { activeStreams, StreamBus } from '../../../../core/stream-pipeline/stream-bus.js'
 import { rootRunStore } from '../../../../storage/root-runs/index.js'
 import { ChangeStore } from '../../../../storage/changes/index.js'
@@ -165,4 +166,40 @@ it('keeps SQLite initial display small while preserving deferred bodies and full
   expect(full.history.find((row: { id: string }) => row.id === 'sqlite-answer-2').reasoningContent).toBe(reasoningText)
   expect(full.displayHistory).toBeUndefined()
 })
+
+it('serves /chat/snapshot for a completed session without blocking behind another session history lock', async () => {
+  const history = createConversationHistory()
+  const run = await rootRunStore.create(ctx.tenantId, ctx.sessionId, 'fixture-model', [], {})
+  const turn = { conversationId: run.turnId }
+  await history.append({ ...turn, id: run.userMessageId, role: 'user', content: '并发读取测试' }, ctx)
+  await history.append({ ...turn, id: run.assistantMessageId, role: 'assistant', content: '并发读取结果' }, ctx)
+  await rootRunStore.update(ctx.tenantId, run.runId, { status: 'succeeded' })
+
+  let entered!: () => void
+  let release!: () => void
+  const enteredPromise = new Promise<void>(resolve => { entered = resolve })
+  const holdPromise = new Promise<void>(resolve => { release = resolve })
+  const otherSessionWork = withSessionHistoryLock(ctx.tenantId, 'other-running-session', async () => {
+    entered()
+    await holdPromise
+  })
+  await enteredPromise
+
+  try {
+    const response = await app.inject({
+      method: 'GET',
+      url: `/chat/snapshot?sessionId=${ctx.sessionId}&initialDisplay=1&displayMode=window`,
+      headers: { 'x-tenant': ctx.tenantId },
+    })
+    expect(response.statusCode).toBe(200)
+    const data = response.json().data
+    expect(data.source).toBe('persisted')
+    expect(data.finished).toBe(true)
+    expect(data.history.at(-1).content).toBe('并发读取结果')
+  } finally {
+    release()
+    await otherSessionWork
+  }
+})
+
 

@@ -1,3 +1,4 @@
+import { bindCatalogScope } from './capability-discovery.js'
 import fs from 'node:fs'
 import { checkedImageHostModel, checkedModelKind, modelKindOf } from '../../core/model-kind.js'
 import { checkedMediaConfig, type MediaModelConfig } from '../../core/media-models.js'
@@ -241,11 +242,15 @@ export class FileModelGatewaysStore implements ModelGatewaysStore {
 
   async getModels(tenantId: string): Promise<ModelConfig[]> {
     const document = readDocument(this.gatewaysFile)
+    const revisions = new Map(document.gateways.filter(g => g.tenantId === tenantId).map(g => [g.id, g.revision]))
     return document.models.filter(model => model.tenantId === tenantId && !model.deletedAt)
+      .map(model => bindCatalogScope(model, revisions.get(model.gatewayId!)))
   }
 
   async getModelById(id: string, tenantId: string): Promise<ModelConfig | null> {
-    return readDocument(this.gatewaysFile).models.find(model => model.id === id && model.tenantId === tenantId && !model.deletedAt) ?? null
+    const document = readDocument(this.gatewaysFile)
+    const model = document.models.find(model => model.id === id && model.tenantId === tenantId && !model.deletedAt)
+    return model ? bindCatalogScope(model, document.gateways.find(g => g.tenantId === tenantId && g.id === model.gatewayId)?.revision) : null
   }
 
   async getCredential(model: ModelConfig): Promise<{ apiKey: string; extraHeaders: Record<string, string> }> {
@@ -292,7 +297,7 @@ export class FileModelGatewaysStore implements ModelGatewaysStore {
         model.updatedAt = timestamp()
         writeJsonAtomic(this.gatewaysFile, { ...document, models })
       }
-      return model
+      return bindCatalogScope(model, document.gateways.find(g => g.tenantId === tenantId && g.id === model.gatewayId)?.revision)
     })
   }
 
@@ -386,13 +391,13 @@ export class SqliteModelGatewaysStore implements ModelGatewaysStore {
 
   async getModels(tenantId: string): Promise<ModelConfig[]> {
     await this.ensure()
-    const result = await getDb().execute({ sql: `SELECT m.*, g.gateway_key, g.base_url, g.api_format FROM model_gateway_models m JOIN model_gateways g ON g.id = m.gateway_id WHERE m.tenant_id = ? AND m.deleted_at IS NULL ORDER BY m.created_at DESC`, args: [tenantId] })
+    const result = await getDb().execute({ sql: `SELECT m.*, g.gateway_key, g.base_url, g.api_format, g.revision AS gateway_revision FROM model_gateway_models m JOIN model_gateways g ON g.id = m.gateway_id WHERE m.tenant_id = ? AND m.deleted_at IS NULL ORDER BY m.created_at DESC`, args: [tenantId] })
     return result.rows.map(mapGatewayModel)
   }
 
   async getModelById(id: string, tenantId: string): Promise<ModelConfig | null> {
     await this.ensure()
-    const result = await getDb().execute({ sql: 'SELECT m.*, g.gateway_key, g.base_url, g.api_format FROM model_gateway_models m JOIN model_gateways g ON g.id = m.gateway_id AND g.tenant_id = m.tenant_id WHERE m.id = ? AND m.tenant_id = ? AND m.deleted_at IS NULL', args: [id, tenantId] })
+    const result = await getDb().execute({ sql: 'SELECT m.*, g.gateway_key, g.base_url, g.api_format, g.revision AS gateway_revision FROM model_gateway_models m JOIN model_gateways g ON g.id = m.gateway_id AND g.tenant_id = m.tenant_id WHERE m.id = ? AND m.tenant_id = ? AND m.deleted_at IS NULL', args: [id, tenantId] })
     return result.rows.length ? mapGatewayModel(result.rows[0]) : null
   }
 
@@ -524,7 +529,7 @@ export class SqliteModelGatewaysStore implements ModelGatewaysStore {
         }
         summaries.push(summary)
       }
-      const models = await db.execute({ sql: `SELECT m.*, g.gateway_key, g.base_url, g.api_format FROM model_gateway_models m JOIN model_gateways g ON g.id = m.gateway_id WHERE m.tenant_id = ? AND m.deleted_at IS NULL ORDER BY m.created_at DESC`, args: [tenantId] })
+      const models = await db.execute({ sql: `SELECT m.*, g.gateway_key, g.base_url, g.api_format, g.revision AS gateway_revision FROM model_gateway_models m JOIN model_gateways g ON g.id = m.gateway_id WHERE m.tenant_id = ? AND m.deleted_at IS NULL ORDER BY m.created_at DESC`, args: [tenantId] })
       await db.commit()
       return { gateways: summaries, models: models.rows.map(mapGatewayModel) }
       } catch (error) {
@@ -540,7 +545,7 @@ function mapGatewayModel(row: Record<string, unknown>): ModelConfig {
   const provider = gatewayProvider(row.gateway_key as string)
   const modelId = row.model_id as string
   const mediaConfig = parseStoredMediaConfig({ modelId, modelKind, provider }, row.media_config)
-  return {
+  return bindCatalogScope({
     id: row.id as string, tenantId: row.tenant_id as string, provider,
     modelId, modelKind, imageHostModel: checkedImageHostModel({ modelId, modelKind: row.model_kind }, row.image_host_model),
     ...(mediaConfig ? { mediaConfig } : {}),
@@ -549,7 +554,7 @@ function mapGatewayModel(row: Record<string, unknown>): ModelConfig {
     isEnabled: Boolean(row.is_enabled), capabilities: row.capabilities ? JSON.parse(row.capabilities as string) : null,
     gatewayId: row.gateway_id as string, gatewayKey: row.gateway_key as string,
     createdAt: row.created_at as number, updatedAt: row.updated_at as number,
-  }
+  }, row.gateway_revision)
 }
 
 export function presentGatewayModel(model: ModelConfig) {

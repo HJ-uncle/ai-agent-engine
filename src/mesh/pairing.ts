@@ -163,7 +163,7 @@ export class PairingManager {
       throw new MeshError('INVALID_INPUT', '不能与本机自身进行配对。', 400)
     }
     if (Math.abs(now - Number(req.timestamp || 0)) > 120_000) {
-      throw new MeshError('PAIRING_INVALID', '配对时间戳偏移过大。', 401)
+      throw new MeshError('PAIRING_INVALID', '两台设备系统时间相差超过 2 分钟，请先校准系统时间后重试。', 401)
     }
 
     const proof = `${current.ticket.code}:${req.initiator.nodeId}:${req.timestamp}`
@@ -175,6 +175,7 @@ export class PairingManager {
       nodeId: req.initiator.nodeId,
       displayName: req.initiator.displayName || req.initiator.nodeId,
       deviceClass: req.initiator.deviceClass === 'server' || req.initiator.deviceClass === 'iot-edge' ? req.initiator.deviceClass : 'desktop',
+      relation: 'client',
       publicKey: req.initiator.publicKey,
       publicKeyFingerprint: computePublicKeyFingerprint(req.initiator.publicKey),
       trustLevel: current.trustLevel,
@@ -240,6 +241,9 @@ export function verifyHandshakeResponse(params: {
   const r = params.response
   if (!r?.responder?.nodeId || !r.responder.publicKey || !r.signature) {
     throw new MeshError('PAIRING_INVALID', '对端配对响应格式不完整。', 502)
+  }
+  if (Math.abs(Date.now() - Number(r.timestamp || 0)) > 120_000) {
+    throw new MeshError('PAIRING_INVALID', '两台设备系统时间相差超过 2 分钟，请先校准系统时间后重试。', 401)
   }
   const proof = `${params.code.trim()}:${r.responder.nodeId}:${params.localNodeId}:${r.timestamp}`
   if (!verifyNodeSignature(proof, r.signature, r.responder.publicKey)) {

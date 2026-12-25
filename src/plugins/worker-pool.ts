@@ -658,6 +658,7 @@ export class PluginWorkerPool {
 
   constructor() {
     this.unsubscribeChange = onPluginChanged(change => {
+      if (change.reason === 'settings' && change.hotReload !== false) return
       void this.disposePlugin(change.tenantId, change.pluginId)
     })
   }

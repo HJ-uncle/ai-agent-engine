@@ -280,6 +280,134 @@ export function executionRecoveryRuns(runs: RootRun[]): Array<Omit<RootRun, 'wor
     serverAdmissionReceipt: _serverAdmissionReceipt, ...run }) => run)
 }
 
+const RECOMMENDATION_PROMPT_CHARS = 4000
+const RECOMMENDATION_RESPONSE_CHARS = 12000
+const RECOMMENDATION_RESPONSE_HEAD_CHARS = 4000
+const RECOMMENDATION_OMITTED_MARKER = '\n\n[中间内容已省略]\n\n'
+
+function boundRecommendationText(text: string, maxChars: number, headChars?: number): string {
+  if (text.length <= maxChars) return text
+  const bodyBudget = maxChars - RECOMMENDATION_OMITTED_MARKER.length
+  const head = headChars ?? Math.floor(bodyBudget / 2)
+  const tail = bodyBudget - head
+  return `${text.slice(0, head)}${RECOMMENDATION_OMITTED_MARKER}${text.slice(-tail)}`
+}
+
+/**
+ * Drop the oldest turn(s) from an already-bounded display page while preserving
+ * a contiguous suffix of at least one turn. Used when `turns` + `rootRuns` +
+ * response envelope push a tailOnly payload past INITIAL_WINDOW_BYTES.
+ */
+export function dropOldestDisplayTurn<T extends {
+  grouping?: 'root'
+  messages: Array<{ id?: string; role?: string; conversationId?: string; metadata?: Record<string, any> }>
+  turns?: Array<{ userMessageId: string; conversationId?: string }>
+  loadedTurnIds: string[]
+  pageTruncated?: boolean
+}>(page: T): T {
+  if (page.loadedTurnIds.length < 2) return page
+  const keep = page.loadedTurnIds.slice(1)
+  const keepSet = new Set(keep)
+  const conversationOwners = new Map((page.turns ?? []).flatMap(turn =>
+    turn.conversationId ? [[turn.conversationId, turn.userMessageId] as const] : []))
+  const ownerForUser = (message: { id?: string; conversationId?: string; metadata?: Record<string, any> }): string | undefined => {
+    if (message.id && keepSet.has(message.id)) return message.id
+    if (page.grouping !== 'root') return undefined
+    const root = typeof message.metadata?.rootUserMessageId === 'string' ? message.metadata.rootUserMessageId : undefined
+    if (root && keepSet.has(root)) return root
+    const conversation = message.conversationId ?? (typeof message.metadata?.turnId === 'string' ? message.metadata.turnId : undefined)
+    const owner = conversation ? conversationOwners.get(conversation) : undefined
+    return owner && keepSet.has(owner) ? owner : undefined
+  }
+  let current: string | undefined
+  const messages = page.messages.filter(message => {
+    if (message.role === 'user') current = ownerForUser(message)
+    return Boolean(current && keepSet.has(current))
+  })
+  return { ...page, messages, loadedTurnIds: keep, pageTruncated: true }
+}
+
+/**
+ * Compact an oversized `tailOnly=1&recommendationTail=1` page down to the exact
+ * head+tail text needed by background next-step recommendations. Drops tool
+ * rows and intermediate tool-only assistant rows, and bounds `finalResult.text`
+ * using the same budget as the client's `boundedText` / `boundedResponse`.
+ */
+export function compactRecommendationTailPage<T extends {
+  grouping?: 'root'
+  messages: Array<{ id?: string; role?: string; content?: unknown; conversationId?: string; toolCall?: unknown; metadata?: Record<string, any> }>
+  turns?: Array<{ userMessageId: string; conversationId?: string }>
+  loadedTurnIds: string[]
+}>(page: T, runs: ReadonlyArray<{ assistantMessageId?: string }>): T {
+  const runAssistantIds = new Set(runs.flatMap(run => run.assistantMessageId ? [run.assistantMessageId] : []))
+  const loadedSet = new Set(page.loadedTurnIds)
+  const conversationOwners = new Map((page.turns ?? []).flatMap(turn =>
+    turn.conversationId ? [[turn.conversationId, turn.userMessageId] as const] : []))
+  const ownerForUser = (message: { id?: string; conversationId?: string; metadata?: Record<string, any> }): string | undefined => {
+    if (message.id && loadedSet.has(message.id)) return message.id
+    if (page.grouping !== 'root') return undefined
+    const root = typeof message.metadata?.rootUserMessageId === 'string' ? message.metadata.rootUserMessageId : undefined
+    if (root && loadedSet.has(root)) return root
+    const conversation = message.conversationId ?? (typeof message.metadata?.turnId === 'string' ? message.metadata.turnId : undefined)
+    const owner = conversation ? conversationOwners.get(conversation) : undefined
+    return owner && loadedSet.has(owner) ? owner : undefined
+  }
+  const lastAssistantByTurn = new Map<string, number>()
+  let currentTurn: string | undefined
+  page.messages.forEach((message, index) => {
+    if (message.role === 'user') {
+      currentTurn = ownerForUser(message) ?? currentTurn
+      return
+    }
+    if (message.role === 'assistant' && currentTurn) {
+      if (message.id && runAssistantIds.has(message.id)) {
+        lastAssistantByTurn.set(currentTurn, index)
+      } else if (!message.toolCall && !lastAssistantByTurn.has(currentTurn)) {
+        lastAssistantByTurn.set(currentTurn, index)
+      } else if (!message.toolCall) {
+        const prevIdx = lastAssistantByTurn.get(currentTurn)!
+        if (!(page.messages[prevIdx]?.id && runAssistantIds.has(page.messages[prevIdx].id!))) {
+          lastAssistantByTurn.set(currentTurn, index)
+        }
+      }
+    }
+  })
+  const keptAssistantIndices = new Set(lastAssistantByTurn.values())
+  const messages = page.messages.flatMap((message, index) => {
+    if (message.role === 'user') {
+      const content = typeof message.content === 'string'
+        ? boundRecommendationText(message.content, RECOMMENDATION_PROMPT_CHARS)
+        : message.content
+      return [content === message.content ? message : { ...message, content }]
+    }
+    if (message.role !== 'assistant' || !(keptAssistantIndices.has(index) || (message.id && runAssistantIds.has(message.id)))) {
+      return []
+    }
+    const content = typeof message.content === 'string'
+      ? boundRecommendationText(message.content, RECOMMENDATION_RESPONSE_CHARS, RECOMMENDATION_RESPONSE_HEAD_CHARS)
+      : message.content
+    const metadata = message.metadata
+    if (!metadata) return [content === message.content ? message : { ...message, content }]
+    const compactMetadata: Record<string, any> = {}
+    for (const key of ['runId', 'rootRunId', 'turnId', 'rootUserMessageId', 'assistantSegmentId', 'deliveryOrigin', 'collaborationOrigin']) {
+      if (metadata[key] !== undefined) compactMetadata[key] = metadata[key]
+    }
+    if (metadata.finalResult && typeof metadata.finalResult === 'object') {
+      const fr = metadata.finalResult as Record<string, any>
+      compactMetadata.finalResult = {
+        ...fr,
+        text: typeof fr.text === 'string'
+          ? boundRecommendationText(fr.text, RECOMMENDATION_RESPONSE_CHARS, RECOMMENDATION_RESPONSE_HEAD_CHARS)
+          : fr.text,
+        items: []
+      }
+    }
+    const { toolCall: _toolCall, reasoningContent: _reasoning, processWindow: _process, ...rest } = message as Record<string, any>
+    return [{ ...rest, content, metadata: compactMetadata }]
+  })
+  return { ...page, messages }
+}
+
 export function initialDisplayRuns<T extends { runId: string; userMessageId: string }>(runs: T[], materialized: Message[], limit = 12): T[] {
   const visibleUsers = new Set(materialized.filter(message => message.role === 'user').flatMap(message => message.id ? [message.id] : []))
   const selected = runs.filter(run => visibleUsers.has(run.userMessageId))

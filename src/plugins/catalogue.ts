@@ -110,6 +110,7 @@ function buildPluginToolsForSnapshot(
           const hostController = await inheritedController(ctx)
           const result = await runPlugin(sealed, spec.name, args, { signal: ctx.signal, tenantId, securityMode,
             hostContext: { sessionId: ctx.sessionId, workspacePath: ctx.projectRoot },
+            resolveSecret: key => service.resolveSettingSecret(tenantId, pluginId, key),
             capability: publishedCapabilityDispatcher(service, tenantId, pluginId, revision, ctx.sessionId,
               { childAgent: Boolean(ctx.parentSessionId), workspaceContext: ctx, workspaceBinding: workspaceManager.getBindingSnapshot(ctx),
                 browserAuthority: ctx.browserAuthority, browserPrincipal: ctx.browserPrincipal, controllerSubject: hostController }) })

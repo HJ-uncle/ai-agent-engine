@@ -1,9 +1,13 @@
+import { createHmac } from 'node:crypto'
+
 export type CronSchedule =
   | { kind: 'once'; runAt: number; timeZone: string }
   | { kind: 'interval'; everyMinutes: number; anchorAt: number }
   | { kind: 'calendar'; localTime: string; daysOfWeek?: number[]; timeZone: string }
   | { kind: 'legacy'; expression: string; timeZone: string }
 export type CronNotificationPolicy = 'all_runs' | 'on_alert' | 'silent'
+export type CronMissedRunPolicy = 'skip' | 'coalesce'
+export type CronWorkspaceIsolation = 'direct' | 'worktree'
 export const HEARTBEAT_OK_TOKEN = 'HEARTBEAT_OK'
 export const HEARTBEAT_SYSTEM_INSTRUCTION = [
   '## 定时巡检静默协议（Heartbeat）',
@@ -39,13 +43,45 @@ export function shouldNotifyCronRun(
   return false
 }
 
+export type CronWorkspaceTarget =
+  | { kind: 'workspace'; workspacePath: string; isolation?: CronWorkspaceIsolation; baseRef?: string }
+  | { kind: 'workspace'; sourceSessionId: string; isolation?: CronWorkspaceIsolation; baseRef?: string }
 export interface CronConfigurationV2 {
   version: 2
   schedule: CronSchedule
-  target: { kind: 'session'; sessionId: string } | { kind: 'standalone' } | { kind: 'workspace'; sourceSessionId: string }
+  target: { kind: 'session'; sessionId: string } | { kind: 'standalone' } | CronWorkspaceTarget
   notificationPolicy: CronNotificationPolicy
+  missedRunPolicy?: CronMissedRunPolicy
+  autoArchive?: boolean
   /** 'code' is read-only legacy data. Select Aether Code with agentId. */
   toolProfile: 'general' | 'code'
+}
+
+const DAY_MS = 24 * 3_600_000
+const HOUR_MS = 3_600_000
+
+/** Max elapsed window eligible for a single coalesced catch-up run; null means unbounded (once). */
+export function cronMissedWindowMs(schedule: CronSchedule): number | null {
+  if (schedule.kind === 'once') return null
+  if (schedule.kind === 'interval') {
+    return Math.min(DAY_MS, Math.max(HOUR_MS, schedule.everyMinutes * 60_000 * 2))
+  }
+  return DAY_MS
+}
+
+/** Deterministic per-job jitter offset in [0, maxJitterMs]; disabled for once & high-frequency <=2m jobs. */
+export function cronJitterOffsetMs(
+  jobId: string,
+  schedule: CronSchedule,
+  salt: string,
+  maxJitterMs = 45_000,
+): number {
+  if (!Number.isFinite(maxJitterMs) || maxJitterMs <= 0) return 0
+  if (schedule.kind === 'once') return 0
+  if (schedule.kind === 'interval' && schedule.everyMinutes <= 2) return 0
+  const digest = createHmac('sha256', salt).update(jobId).digest()
+  const value = digest.readUInt32BE(0)
+  return value % (Math.floor(maxJitterMs) + 1)
 }
 export interface CronPreviewResponse { schedule: CronSchedule; summary: string; nextRunAt: number | null; occurrences: number[] }
 export class CronValidationError extends Error {
@@ -173,19 +209,57 @@ export function normalizeCronSchedule(value: unknown, options: { allowInvalidLeg
 }
 export function normalizeCronConfiguration(value: unknown, options: { allowInvalidLegacy?: boolean; fromStorage?: boolean } = {}): CronConfigurationV2 {
   if (!object(value) || value.version !== 2 || !object(value.target)) throw new CronValidationError('configuration.version must be 2 and target is required')
-  supportedFields(value,['version','schedule','target','notificationPolicy','toolProfile'])
-  supportedFields(value.target,value.target.kind==='session'?['kind','sessionId']:value.target.kind==='workspace'?['kind','sourceSessionId']:['kind'])
+  supportedFields(value,['version','schedule','target','notificationPolicy','missedRunPolicy','autoArchive','toolProfile'])
+  const workspaceFields = value.target.kind === 'workspace'
+    ? (Object.hasOwn(value.target, 'workspacePath') && !Object.hasOwn(value.target, 'sourceSessionId')
+      ? ['kind', 'workspacePath', 'isolation', 'baseRef']
+      : Object.hasOwn(value.target, 'sourceSessionId') && !Object.hasOwn(value.target, 'workspacePath')
+        ? ['kind', 'sourceSessionId', 'isolation', 'baseRef']
+        : null)
+    : null
+  if (value.target.kind === 'workspace' && !workspaceFields) {
+    throw new CronValidationError('workspace target must specify either workspacePath or sourceSessionId')
+  }
+  supportedFields(value.target,value.target.kind==='session'?['kind','sessionId']:workspaceFields??['kind'])
   let target: CronConfigurationV2['target']
   if (value.target.kind === 'session') target = { kind: 'session', sessionId: text(value.target.sessionId,'target.sessionId') }
   else if (value.target.kind === 'standalone') target = { kind: 'standalone' }
-  else if (value.target.kind === 'workspace') target = { kind: 'workspace', sourceSessionId: text(value.target.sourceSessionId,'target.sourceSessionId') }
+  else if (value.target.kind === 'workspace') {
+    const rawIsolation = value.target.isolation
+    if (rawIsolation !== undefined && rawIsolation !== 'direct' && rawIsolation !== 'worktree') {
+      throw new CronValidationError('target.isolation must be direct or worktree')
+    }
+    const isolation: CronWorkspaceIsolation | undefined = rawIsolation
+    const baseRef = value.target.baseRef === undefined || value.target.baseRef === ''
+      ? undefined
+      : text(value.target.baseRef, 'target.baseRef')
+    if (baseRef && (baseRef.startsWith('-') || /[\u0000-\u001f\u007f\s]/.test(baseRef))) {
+      throw new CronValidationError('target.baseRef contains invalid characters')
+    }
+    const extra = {
+      ...(isolation !== undefined ? { isolation } : {}),
+      ...(baseRef !== undefined ? { baseRef } : {}),
+    }
+    target = Object.hasOwn(value.target, 'workspacePath')
+      ? { kind: 'workspace', workspacePath: text(value.target.workspacePath, 'target.workspacePath'), ...extra }
+      : { kind: 'workspace', sourceSessionId: text(value.target.sourceSessionId, 'target.sourceSessionId'), ...extra }
+  }
   else throw new CronValidationError('Unsupported target kind')
   if (value.notificationPolicy !== 'all_runs' && value.notificationPolicy !== 'on_alert' && value.notificationPolicy !== 'silent') throw new CronValidationError('Unsupported notificationPolicy')
+  if (value.missedRunPolicy !== undefined && value.missedRunPolicy !== 'skip' && value.missedRunPolicy !== 'coalesce') {
+    throw new CronValidationError('Unsupported missedRunPolicy')
+  }
+  if (value.autoArchive !== undefined && typeof value.autoArchive !== 'boolean') {
+    throw new CronValidationError('autoArchive must be boolean')
+  }
   const toolProfile = value.toolProfile === undefined && !options.fromStorage ? 'general' : value.toolProfile
   if (toolProfile === 'code' && !options.fromStorage) throw new CronValidationError('旧版代码工具范围已停用。开发任务请在 Agent 中选择 Aether Code。')
   if (toolProfile !== 'general' && toolProfile !== 'code') throw new CronValidationError('Unsupported toolProfile')
   return { version:2, schedule:normalizeCronSchedule(value.schedule,options), target,
-    notificationPolicy:value.notificationPolicy,toolProfile }
+    notificationPolicy:value.notificationPolicy,
+    ...(value.missedRunPolicy !== undefined ? { missedRunPolicy: value.missedRunPolicy } : {}),
+    ...(value.autoArchive !== undefined ? { autoArchive: value.autoArchive } : {}),
+    toolProfile }
 }
 
 export function nextOccurrence(schedule: CronSchedule, after: number): number | null {

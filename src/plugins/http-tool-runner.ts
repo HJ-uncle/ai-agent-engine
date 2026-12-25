@@ -1,7 +1,10 @@
 import dns from 'node:dns/promises'
+import http from 'node:http'
+import https from 'node:https'
 import net from 'node:net'
 import { PluginError, type PluginRunOptions, type PluginRunResult, type PluginSnapshot, type PluginToolManifest } from './types.js'
 import { validatePluginArguments } from './schema.js'
+import { resolveSettingSecretPlaceholders } from './settings-schema.js'
 
 const DEFAULT_HTTP_TOOL_TIMEOUT_MS = 15_000
 const MAX_HTTP_TOOL_RESPONSE_BYTES = 2 * 1024 * 1024
@@ -102,11 +105,16 @@ function matchesAllowHosts(hostname: string, allowHosts: readonly string[]): boo
   })
 }
 
-export async function assertSafePluginHttpUrl(
+export interface SafePluginHttpTarget {
+  url: URL
+  pinnedAddress?: { address: string; family: 4 | 6 }
+}
+
+export async function resolveSafePluginHttpTarget(
   rawUrl: string,
   allowHosts: readonly string[],
   options: { allowLoopbackForTests?: boolean } = {},
-): Promise<URL> {
+): Promise<SafePluginHttpTarget> {
   let parsed: URL
   try {
     parsed = new URL(rawUrl)
@@ -124,16 +132,19 @@ export async function assertSafePluginHttpUrl(
   if (!allowHosts.length || !matchesAllowHosts(hostname, allowHosts)) {
     throw new PluginError('PLUGIN_HTTP_HOST_DENIED', `目标主机 ${hostname} 未在 manifest.network.allowHosts 白名单中声明`, 403)
   }
+  let pinnedAddress: { address: string; family: 4 | 6 } | undefined
   if (!allowLoopback) {
     if (hostname === 'localhost' || hostname.endsWith('.localhost') || hostname.endsWith('.local')) {
       throw new PluginError('PLUGIN_HTTP_SSRF', `拒绝访问本机或局域网主机：${hostname}`, 403)
     }
-    if (net.isIP(hostname)) {
+    const ipVersion = net.isIP(hostname)
+    if (ipVersion) {
       if (isPrivateOrReservedIp(hostname)) {
         throw new PluginError('PLUGIN_HTTP_SSRF', `拒绝访问私网或保留 IP：${hostname}`, 403)
       }
+      pinnedAddress = { address: hostname, family: ipVersion as 4 | 6 }
     } else {
-      let records: Array<{ address: string }>
+      let records: Array<{ address: string; family: number }>
       try {
         records = await dns.lookup(hostname, { all: true, verbatim: true })
       } catch {
@@ -142,32 +153,115 @@ export async function assertSafePluginHttpUrl(
       if (!records.length || records.some(rec => isPrivateOrReservedIp(rec.address))) {
         throw new PluginError('PLUGIN_HTTP_SSRF', `目标主机 ${hostname} 解析为受限私网或保留地址，已拦截`, 403)
       }
+      const chosen = records[0]
+      pinnedAddress = { address: chosen.address, family: chosen.family === 6 ? 6 : 4 }
     }
   }
-  return parsed
+  return { url: parsed, pinnedAddress }
 }
 
-async function readBoundedText(response: Response, maxBytes: number): Promise<string> {
-  if (!response.body) return ''
-  const reader = response.body.getReader()
-  const chunks: Uint8Array[] = []
-  let total = 0
-  try {
-    while (true) {
-      const { done, value } = await reader.read()
-      if (done) break
-      if (!value) continue
-      total += value.byteLength
-      if (total > maxBytes) {
-        await reader.cancel()
-        throw new PluginError('PLUGIN_OUTPUT_LIMIT', `HTTP 工具响应超过大小上限（${maxBytes} 字节）`, 502)
-      }
-      chunks.push(value)
+export async function assertSafePluginHttpUrl(
+  rawUrl: string,
+  allowHosts: readonly string[],
+  options: { allowLoopbackForTests?: boolean } = {},
+): Promise<URL> {
+  return (await resolveSafePluginHttpTarget(rawUrl, allowHosts, options)).url
+}
+
+export interface SafeHttpResponse {
+  status: number
+  ok: boolean
+  headers: Record<string, string>
+  body: Buffer
+}
+
+/** Issues an HTTP(S) request pinned to the validated DNS IP to eliminate DNS rebinding (TOCTOU). */
+export async function safePluginHttpRequest(
+  target: SafePluginHttpTarget,
+  options: {
+    method?: string
+    headers?: Record<string, string>
+    body?: string | Buffer
+    maxResponseBytes: number
+    signal?: AbortSignal
+    limitErrorCode?: string
+    limitErrorMessage?: string
+  },
+): Promise<SafeHttpResponse> {
+  const { url, pinnedAddress } = target
+  const isHttps = url.protocol === 'https:'
+  const transport = isHttps ? https : http
+  return await new Promise<SafeHttpResponse>((resolve, reject) => {
+    if (options.signal?.aborted) {
+      reject(new Error('Request aborted'))
+      return
     }
-  } finally {
-    reader.releaseLock()
-  }
-  return Buffer.concat(chunks.map(c => Buffer.from(c.buffer, c.byteOffset, c.byteLength))).toString('utf8')
+    const reqOptions: https.RequestOptions = {
+      protocol: url.protocol,
+      hostname: url.hostname,
+      port: url.port || undefined,
+      path: `${url.pathname}${url.search}`,
+      method: options.method ?? 'GET',
+      headers: options.headers,
+      ...(isHttps ? { servername: net.isIP(url.hostname) ? undefined : url.hostname } : {}),
+      ...(pinnedAddress ? {
+        lookup: (_hostname: string, lookupOptions: unknown, cb?: unknown) => {
+          const callback = (typeof lookupOptions === 'function' ? lookupOptions : cb) as (
+            err: NodeJS.ErrnoException | null,
+            address: string | Array<{ address: string; family: number }>,
+            family?: number,
+          ) => void
+          const wantsAll = typeof lookupOptions === 'object' && lookupOptions !== null && (lookupOptions as { all?: boolean }).all === true
+          if (wantsAll) callback(null, [{ address: pinnedAddress.address, family: pinnedAddress.family }])
+          else callback(null, pinnedAddress.address, pinnedAddress.family)
+        },
+      } : {}),
+    }
+    let settled = false
+    const finish = (err?: unknown, value?: SafeHttpResponse) => {
+      if (settled) return
+      settled = true
+      options.signal?.removeEventListener('abort', onAbort)
+      if (err !== undefined) reject(err)
+      else resolve(value!)
+    }
+    const req = transport.request(reqOptions, res => {
+      const chunks: Buffer[] = []
+      let total = 0
+      res.on('data', (chunk: Buffer) => {
+        total += chunk.byteLength
+        if (total > options.maxResponseBytes) {
+          res.destroy()
+          req.destroy()
+          finish(new PluginError(
+            options.limitErrorCode ?? 'PLUGIN_OUTPUT_LIMIT',
+            options.limitErrorMessage ?? `HTTP 工具响应超过大小上限（${options.maxResponseBytes} 字节）`,
+            502,
+          ))
+          return
+        }
+        chunks.push(chunk)
+      })
+      res.on('end', () => {
+        const headers: Record<string, string> = {}
+        for (const [k, v] of Object.entries(res.headers)) {
+          if (Array.isArray(v)) headers[k.toLowerCase()] = v.join(', ')
+          else if (typeof v === 'string') headers[k.toLowerCase()] = v
+        }
+        const status = res.statusCode ?? 0
+        finish(undefined, { status, ok: status >= 200 && status < 300, headers, body: Buffer.concat(chunks) })
+      })
+      res.on('error', err => finish(err))
+    })
+    const onAbort = () => {
+      req.destroy(new Error('Request aborted'))
+      finish(new Error('Request aborted'))
+    }
+    options.signal?.addEventListener('abort', onAbort, { once: true })
+    req.on('error', err => finish(err))
+    if (options.body !== undefined) req.write(options.body)
+    req.end()
+  })
 }
 
 export async function runDeclarativeHttpTool(
@@ -188,10 +282,13 @@ export async function runDeclarativeHttpTool(
     ? Math.min(options.maxOutputBytes, MAX_HTTP_TOOL_RESPONSE_BYTES)
     : MAX_HTTP_TOOL_RESPONSE_BYTES
 
-  const initialUrl = renderUrlTemplate(tool.http.urlTemplate, parsedArgs)
+  const resolveSecrets = (text: string): string => options.resolveSecret
+    ? resolveSettingSecretPlaceholders(text, options.resolveSecret)
+    : text
+  const initialUrl = resolveSecrets(renderUrlTemplate(tool.http.urlTemplate, parsedArgs))
   const headers: Record<string, string> = {}
   for (const [k, v] of Object.entries(tool.http.headers ?? {})) {
-    const rendered = String(renderValueTemplate(v, parsedArgs) ?? '')
+    const rendered = resolveSecrets(String(renderValueTemplate(v, parsedArgs) ?? ''))
     if (/[\r\n]/.test(k) || /[\r\n]/.test(rendered)) {
       throw new PluginError('PLUGIN_HTTP_HEADER', 'HTTP 请求头包含非法换行符')
     }
@@ -214,30 +311,30 @@ export async function runDeclarativeHttpTool(
 
   try {
     let currentUrl = initialUrl
-    let response: Response | undefined
+    let response: SafeHttpResponse | undefined
     for (let redirectCount = 0; redirectCount <= MAX_HTTP_REDIRECTS; redirectCount++) {
-      const safeUrl = await assertSafePluginHttpUrl(currentUrl, allowHosts)
-      response = await fetch(safeUrl, {
+      const target = await resolveSafePluginHttpTarget(currentUrl, allowHosts)
+      response = await safePluginHttpRequest(target, {
         method: tool.http.method,
         headers,
         body,
-        redirect: 'manual',
+        maxResponseBytes,
         signal: controller.signal,
       })
       if ([301, 302, 303, 307, 308].includes(response.status)) {
-        const location = response.headers.get('location')
+        const location = response.headers['location']
         if (!location || redirectCount === MAX_HTTP_REDIRECTS) {
           throw new PluginError('PLUGIN_HTTP_REDIRECT', 'HTTP 工具重定向次数过多或缺少目标地址', 502)
         }
-        currentUrl = new URL(location, safeUrl).toString()
+        currentUrl = new URL(location, target.url).toString()
         continue
       }
       break
     }
 
     if (!response) throw new PluginError('PLUGIN_HTTP_FAILED', 'HTTP 工具未收到响应', 502)
-    const rawText = await readBoundedText(response, maxResponseBytes)
-    const contentType = response.headers.get('content-type') ?? ''
+    const rawText = response.body.toString('utf8')
+    const contentType = response.headers['content-type'] ?? ''
     let parsedBody: unknown = rawText
     if (contentType.includes('application/json') || rawText.trim().startsWith('{') || rawText.trim().startsWith('[')) {
       try { parsedBody = JSON.parse(rawText) } catch { parsedBody = rawText }

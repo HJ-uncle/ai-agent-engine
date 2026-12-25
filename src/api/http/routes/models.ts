@@ -15,19 +15,21 @@ import { capabilityPatchFromInput, GATEWAY_CHAT_CAPABILITY_OVERRIDE_KEYS, mergeC
 import { effectiveContextWindow, hasConfiguredContextWindow } from '../../../core/context-budget.js'
 import { normalizeApiFormat, usesNativeOllama, type ApiFormat } from '../../../core/llm-adapter/protocol.js'
 import { ModelGatewayStore, resolveModelGatewayCredential, type ModelGatewayModelPatch } from '../../../storage/models/model-gateways.js'
+import { catalogCapabilitiesFor, listCatalogCapabilities, refreshCatalogCapabilities } from '../../../storage/models/capability-discovery.js'
+import { catalogProtocol, type CatalogCapabilities } from '../../../core/model-capabilities/discovery.js'
 import { ModelGatewayError } from '../../../core/model-gateways/contract.js'
 
 type ApiFormatInput = ApiFormat | null | ''
 
-function presentModel({ apiKey, extraHeaders, ...metadata }: ModelForUse, verification?: ModelVerificationRecord) {
+function presentModel({ apiKey, extraHeaders, ...metadata }: ModelForUse, verification?: ModelVerificationRecord, discovered?: CatalogCapabilities) {
   return presentCatalogModel({ ...metadata, apiKeyHint: apiKey ? '...' + apiKey.slice(-4) : '',
-    ...(extraHeaders ? { extraHeaderNames: Object.keys(extraHeaders).sort() } : {}) }, verification)
+    ...(extraHeaders ? { extraHeaderNames: Object.keys(extraHeaders).sort() } : {}) }, verification, discovered)
 }
 
-function presentCatalogModel({ apiKeyHint, ...model }: ModelCatalogEntry, verification?: ModelVerificationRecord) {
+function presentCatalogModel({ apiKeyHint, ...model }: ModelCatalogEntry, verification?: ModelVerificationRecord, discovered?: CatalogCapabilities) {
   const resolvedCapabilities = resolveCapabilities({
     model: model.modelId, baseUrl: model.baseUrl, provider: model.provider, apiFormat: model.apiFormat,
-    dbOverrides: model.capabilities,
+    dbOverrides: model.capabilities, discovered,
   })
   const kind = modelKindOf(model)
   const declaredMediaCapabilities = getDeclaredMediaCapabilities(model)
@@ -35,6 +37,8 @@ function presentCatalogModel({ apiKeyHint, ...model }: ModelCatalogEntry, verifi
     ...model,
     modelKind: kind,
     capabilityOverrides: model.capabilities ?? null,
+    ...(catalogProtocol(model) ? { supportsCatalogDiscovery: true } : {}),
+    ...(discovered ? { discoveredCapabilities: discovered } : {}),
     resolvedCapabilities,
     // Runtime policy is independent of a provider's true capability and must
     // never be persisted as a manual capability override by model editors.
@@ -120,15 +124,16 @@ export async function modelsRoutes(fastify: FastifyInstance) {
         new ModelGatewayStore().getModels(tenantId),
         listModelVerifications(tenantId),
       ])
+      const declarations = await listCatalogCapabilities([...saved, ...gateways])
       return reply.send(success([
-        ...saved.map(m => presentCatalogModel(m, verifications.get(m.id))),
-        ...gateways.map(m => presentModel(m, verifications.get(m.id))),
+        ...saved.map(m => presentCatalogModel(m, verifications.get(m.id), declarations.get(m.id))),
+        ...gateways.map(m => presentModel(m, verifications.get(m.id), declarations.get(m.id))),
       ]))
     } catch (error) { return modelReadFailure(error, request, reply) }
   })
 
   // 3. POST /api/v1/models
-  fastify.post<{ Body: { provider: string; modelId: string; modelKind?: ModelKind; imageHostModel?: string | null; mediaConfig?: MediaModelConfig | null; apiKey?: string; extraHeaders?: unknown; baseUrl: string; apiFormat?: ApiFormatInput; displayName?: string; version?: string; capabilities?: CapabilityOverridePatch | null; capabilityOverrides?: CapabilityOverridePatch | null; copyFromId?: string } }>(
+  fastify.post<{ Body: { provider: string; modelId: string; modelKind?: ModelKind; imageHostModel?: string | null; mediaConfig?: MediaModelConfig | null; apiKey?: string; extraHeaders?: unknown; baseUrl: string; apiFormat?: ApiFormatInput; displayName?: string; version?: string; capabilities?: CapabilityOverridePatch | null; capabilityOverrides?: CapabilityOverridePatch | null; copyFromId?: string; discoverCapabilities?: boolean } }>(
     '/api/v1/models',
     async (request, reply) => {
       const authContext = (request as any).authContext
@@ -217,7 +222,8 @@ export async function modelsRoutes(fastify: FastifyInstance) {
           version,
           capabilities: capabilities ?? null,
         })
-        return reply.code(200).send(success(presentModel(newModel)))
+        const discovery = request.body.discoverCapabilities === true ? await refreshCatalogCapabilities(newModel) : undefined
+        return reply.code(200).send(success(presentModel(newModel, undefined, discovery?.discoveredCapabilities)))
       } catch (error) {
         return modelWriteFailure(error, request, reply)
       }
@@ -282,7 +288,7 @@ export async function modelsRoutes(fastify: FastifyInstance) {
             await resetModelVerification(tenantId, id)
           }
           const verifications = await listModelVerifications(tenantId)
-          return reply.code(200).send(success(presentModel(updated!, verifications.get(updated!.id))))
+          return reply.code(200).send(success(presentModel(updated!, verifications.get(updated!.id), await catalogCapabilitiesFor(updated))))
         } catch (error) { return modelWriteFailure(error, request, reply) }
       }
       let modelKind: ModelKind | undefined
@@ -319,7 +325,7 @@ export async function modelsRoutes(fastify: FastifyInstance) {
           await resetModelVerification(tenantId, id)
         }
         const verifications = await listModelVerifications(tenantId)
-        return reply.code(200).send(success(presentModel(updated, verifications.get(updated.id))))
+        return reply.code(200).send(success(presentModel(updated, verifications.get(updated.id), await catalogCapabilitiesFor(updated))))
       } catch (error) {
         return modelWriteFailure(error, request, reply)
       }
@@ -510,6 +516,23 @@ export async function modelsRoutes(fastify: FastifyInstance) {
           : err.message
       }))
     }
+  })
+
+  // Refresh is a privileged operation on one stored connection. No caller-supplied URL or credential.
+  fastify.post<{ Params: { id: string } }>('/api/v1/models/:id/discover-capabilities', async (request, reply) => {
+    if (!requireAdmin((request as any).authContext)) return reply.code(403).send(fail(40300, 'Forbidden: Admin role required'))
+    if (request.body != null && Object.keys(request.body).length) return reply.code(400).send(fail(40001, '请先保存连接配置再刷新模型能力。'))
+    const tenantId = getTenantId(request)
+    const { id } = request.params
+    try {
+      const gateways = new ModelGatewayStore()
+      const gateway = await gateways.getModelById(id, tenantId)
+      const model = gateway ?? await store.getModelById(id, tenantId)
+      if (!model) return reply.code(404).send(fail(40400, 'Model not found.'))
+      if (!catalogProtocol(model)) return reply.code(400).send(fail(40001, '当前连接不支持读取模型目录。'))
+      const credentials = gateway ? await resolveModelGatewayCredential(gateways.store, gateway) : model
+      return reply.send(success(await refreshCatalogCapabilities(model, credentials)))
+    } catch (error) { return modelReadFailure(error, request, reply) }
   })
 
   // 7. POST /api/v1/models/detect-capabilities

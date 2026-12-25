@@ -16,7 +16,7 @@ import { getToolOutputLimit } from '../../core/agent-loop/tool-output-limit.js'
 import { TextHandler } from './handlers/text-handler.js'
 import { JsonHandler } from './handlers/json-handler.js'
 import { ExcelHandler } from './handlers/excel-handler.js'
-import { readTextPage } from './text-page.js'
+import { normalizeLineRange, readTextPage } from './text-page.js'
 import { fullReadRangeFailure } from './read-mode.js'
 import { fileBatchSchema, hasFileBatch, isFileBatchReadContext, readFileBatch, preflightFileReadBatch, preflightFileWriteBatch, writeFileBatch } from './file-batch.js'
 
@@ -97,17 +97,17 @@ const singleReadFileTool: Tool = {
           utf8Bom: text?.startsWith('\uFEFF') ?? false }
         if (mode === 'exact') {
           if (text === null) return { success: false, output: 'Exact reading requires a valid UTF-8 text file; use its format-specific read mode for binary files.' }
-          if ([start_line, end_line].some(value => value !== undefined && (!Number.isInteger(value) || value < 1))) return { success: false, output: 'start_line and end_line must be positive integers.' }
+          if ((start_line !== undefined && (!Number.isInteger(start_line) || start_line < 0)) || (end_line !== undefined && (!Number.isInteger(end_line) || end_line < 1))) return { success: false, output: 'start_line must be a non-negative integer (0 clamps to 1) and end_line must be a positive integer.' }
           const lineStarts = [0, ...Array.from(text.matchAll(/\r\n|\r|\n/g), match => match.index! + match[0].length)]
           const totalLines = lineStarts.length
-          const startLine = Math.min(start_line ?? 1, totalLines)
-          const endLine = Math.min(end_line ?? totalLines, totalLines)
-          if (endLine < startLine) return { success: false, output: 'end_line must not be before start_line.' }
+          const range = normalizeLineRange(totalLines, start_line, end_line)
+          const { startLine, endLine } = range
           const content = text.slice(lineStarts[startLine - 1], lineStarts[endLine] ?? text.length)
           // These byte facts describe the entire UTF-8 file, even for a page.
           // A page must never be mistaken for a complete copy source.
           const exactVersion = { ...version, sha256: before.hash.slice('sha256:'.length), byteLength: before.content.byteLength,
-            trailingLineEnding: text.endsWith('\r\n') ? 'CRLF' : text.endsWith('\n') ? 'LF' : text.endsWith('\r') ? 'CR' : 'none' }
+            trailingLineEnding: text.endsWith('\r\n') ? 'CRLF' : text.endsWith('\n') ? 'LF' : text.endsWith('\r') ? 'CR' : 'none',
+            ...(range.rangeAdjusted ? { rangeAdjusted: true, rangeAdjustment: range.adjustment } : {}) }
           return { success: true, output: JSON.stringify({ ...exactVersion, startLine, endLine, totalLines, contentIsComplete: startLine === 1 && endLine === totalLines, content }), metadata: exactVersion }
         }
         // PPTX has no legacy text handler. Returning its ZIP bytes as numbered

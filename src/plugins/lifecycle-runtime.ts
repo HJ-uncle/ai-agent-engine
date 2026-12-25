@@ -55,6 +55,7 @@ export class PluginLifecycleRuntime {
     })
     this.unsubscribe = onPluginChanged(change => {
       if (change.root !== this.service.rootDir) return
+      if (change.reason === 'settings' && change.hotReload !== false) return
       this.metadata.delete(change.tenantId)
       const breakerPrefix = `${change.tenantId}\0${change.pluginId}\0`
       for (const key of this.hookBreakers.keys()) if (key.startsWith(breakerPrefix)) this.hookBreakers.delete(key)

@@ -195,11 +195,45 @@ export interface CommandOutputDeltaNotification {
   exitCode?: number | null
 }
 
+export interface CronRunUpdatedNotification {
+  runId: string
+  jobId: string
+  jobName: string
+  status: string
+  triggerKind: 'scheduled' | 'manual'
+  sessionId: string
+  rootRunId?: string
+  archivedAt?: number | null
+  updatedAt: number
+}
+
+export interface CronNotificationCreatedNotification {
+  notification: {
+    id: string
+    tenantId: string
+    runId: string
+    eventKey: string
+    payload: {
+      jobId: string
+      jobName: string
+      status: string
+      sessionId: string
+      rootRunId?: string
+      requestId?: string
+    }
+    createdAt: number
+    readAt?: number
+  }
+  unreadCount: number
+}
+
 export type RpcNotificationMethod =
   | 'subagent.lifecycle'
   | 'mcp.elicitation.request'
   | 'mcp.server.event'
   | 'command.output.delta'
+  | 'cron.run.updated'
+  | 'cron.notification.created'
 
 export function createSuccessResponse(id: JsonRpcId, result: unknown): JsonRpcSuccessResponse {
   return {

@@ -2,8 +2,9 @@ import { CronStore, updatedCronAgentId, validateCronFields, validateToolMigratio
 import { SQLiteAgentStore } from '../storage/agent/index.js'
 import { SessionStore } from '../storage/session/index.js'
 import { workspaceManager } from '../workspace/manager.js'
+import { probeGitRepoRoot, verifyGitBaseRef } from '../workspace/worktree-lifecycle.js'
 import { isRequestAuthenticationRequired } from '../api/http/middleware.js'
-import { CronValidationError, normalizeCronConfiguration, previewCronSchedule, type CronConfigurationV2, type CronNotificationPolicy } from './cron-schedule.js'
+import { CronValidationError, normalizeCronConfiguration, previewCronSchedule, type CronConfigurationV2, type CronMissedRunPolicy, type CronNotificationPolicy } from './cron-schedule.js'
 import { resolveMainAgent } from '../core/builtin-agents.js'
 import { recommendedAgentTools } from '../core/agent-management.js'
 
@@ -12,14 +13,16 @@ const fields=new Set(['name','description','cronExpr','message','sessionId','age
 export interface CronCapabilities {
   version:2;executionSupported:boolean;reason?:'authenticated_dispatch_not_supported'
   schedules:Array<'once'|'interval'|'calendar'|'legacy'>;targets:Array<'session'|'standalone'|'workspace'>
-  notificationPolicies:Array<CronNotificationPolicy>;overlapPolicy:'skip';missedRunPolicy:'skip';manualRun:false;authEnabledDispatch:false
-  runHistory:boolean;ownedCancellation:boolean;persistentNotifications:boolean
+  notificationPolicies:Array<CronNotificationPolicy>;overlapPolicy:'skip';missedRunPolicy:'skip';missedRunPolicies?:Array<CronMissedRunPolicy>
+  manualRun:boolean;authEnabledDispatch:false;runHistory:boolean;ownedCancellation:boolean;persistentNotifications:boolean;workspacePathTarget?:boolean
+  maxConcurrency?:number;jobMemory?:boolean;worktreeIsolation?:boolean;autoArchive?:boolean
 }
 export function cronCapabilities():CronCapabilities {
   const executionSupported=!isRequestAuthenticationRequired()
   return {version:2,executionSupported,...(!executionSupported?{reason:'authenticated_dispatch_not_supported' as const}:{}),
     schedules:['once','interval','calendar','legacy'],targets:['session','standalone','workspace'],notificationPolicies:['all_runs','on_alert','silent'],
-    overlapPolicy:'skip',missedRunPolicy:'skip',manualRun:false,authEnabledDispatch:false,runHistory:true,ownedCancellation:true,persistentNotifications:true}
+    overlapPolicy:'skip',missedRunPolicy:'skip',missedRunPolicies:['skip','coalesce'],manualRun:true,authEnabledDispatch:false,
+    runHistory:true,ownedCancellation:true,persistentNotifications:true,workspacePathTarget:true,maxConcurrency:Number(process.env.AETHER_CRON_MAX_CONCURRENCY)||3,jobMemory:true,worktreeIsolation:true,autoArchive:true}
 }
 function input(value:unknown,create:boolean):CreateCronJobInput|UpdateCronJobInput{
   if(!record(value))throw new CronValidationError('Cron configuration body must be an object')
@@ -36,10 +39,43 @@ export class CronService {
     if(isRequestAuthenticationRequired())throw new CronValidationError('Authenticated automation dispatch is not supported by this engine',409,'CRON_EXECUTION_UNSUPPORTED')
     if(tenantId!=='default')throw new CronValidationError('Local automation cannot dispatch another tenant',403,'CRON_TENANT_UNSUPPORTED')
   }
-  private async validateTarget(tenantId:string,configuration:CronConfigurationV2,agentId?:string|null):Promise<void>{
+  private async validateTarget(
+    tenantId:string,
+    configuration:CronConfigurationV2,
+    agentId?:string|null,
+    options:{source?:'http'|'tool';callerSessionId?:string}={},
+  ):Promise<void>{
     if(configuration.target.kind==='workspace'){
-      try{if(!workspaceManager.getBoundDirectory({tenantId,sessionId:configuration.target.sourceSessionId}))throw new Error('Source session has no selected workspace')}
-      catch(error){throw new CronValidationError(error instanceof Error?error.message:'Source workspace is unavailable',400,'CRON_WORKSPACE_UNAVAILABLE')}
+      let resolvedDir:string
+      if('workspacePath' in configuration.target){
+        try{
+          resolvedDir=workspaceManager.validateAutomationWorkspacePath(tenantId,configuration.target.workspacePath,{
+            requireExistingBinding:options.source==='tool',
+            callerSessionId:options.callerSessionId,
+          })
+          configuration.target.workspacePath=resolvedDir
+        }catch(error){
+          const status=error instanceof Error && 'statusCode' in error && typeof error.statusCode==='number'?error.statusCode:400
+          const code=error instanceof Error && 'code' in error && typeof error.code==='string'?error.code:'CRON_WORKSPACE_UNAVAILABLE'
+          throw new CronValidationError(error instanceof Error?error.message:'Workspace directory is unavailable',status,code)
+        }
+      }else{
+        try{
+          const bound=workspaceManager.getBoundDirectory({tenantId,sessionId:configuration.target.sourceSessionId})
+          if(!bound)throw new Error('Source session has no selected workspace')
+          resolvedDir=bound
+        }catch(error){throw new CronValidationError(error instanceof Error?error.message:'Source workspace is unavailable',400,'CRON_WORKSPACE_UNAVAILABLE')}
+      }
+      if(configuration.target.isolation==='worktree'){
+        try{
+          const repoRoot=await probeGitRepoRoot(resolvedDir)
+          if(configuration.target.baseRef) await verifyGitBaseRef(repoRoot,configuration.target.baseRef)
+        }catch(error){
+          const status=error instanceof Error && 'statusCode' in error && typeof error.statusCode==='number'?error.statusCode:400
+          const code=error instanceof Error && 'code' in error && typeof error.code==='string'?error.code:'CRON_WORKTREE_NOT_GIT_REPO'
+          throw new CronValidationError(error instanceof Error?error.message:'Git worktree isolation requires a valid Git repository',status,code)
+        }
+      }
     }
     const available=(id:string)=>resolveMainAgent(id,tenantId,recommendedAgentTools,new SQLiteAgentStore())
     if(configuration.target.kind==='session'){
@@ -49,7 +85,10 @@ export class CronService {
     }
     if(agentId && !await available(agentId))throw new CronValidationError('Agent is unavailable in this tenant',400,'CRON_AGENT_UNAVAILABLE')
   }
-  async prepareCreate(tenantId:string,raw:unknown,defaults:{sessionId?:string}={}):Promise<CreateCronJobInput>{
+  async validateRunTarget(tenantId:string,configuration:CronConfigurationV2,agentId?:string|null):Promise<void>{
+    await this.validateTarget(tenantId,configuration,agentId)
+  }
+  async prepareCreate(tenantId:string,raw:unknown,defaults:{sessionId?:string;source?:'http'|'tool'}={}):Promise<CreateCronJobInput>{
     const value=input(raw,true) as CreateCronJobInput
     // A paused configuration cannot dispatch. Keep its save path available when
     // execution is unsupported, matching the editor's explicit paused workflow.
@@ -58,13 +97,13 @@ export class CronService {
     if(value.configuration===undefined && value.sessionId===undefined && defaults.sessionId)value.sessionId=defaults.sessionId
     const configuration=value.configuration??normalizeCronConfiguration({version:2,schedule:{kind:'legacy',expression:value.cronExpr,timeZone:Intl.DateTimeFormat().resolvedOptions().timeZone},
       target:{kind:'session',sessionId:value.sessionId},notificationPolicy:'all_runs',toolProfile:'general'})
-    await this.validateTarget(tenantId,configuration,value.agentId)
+    await this.validateTarget(tenantId,configuration,value.agentId,{source:defaults.source,callerSessionId:defaults.sessionId})
     return {...value,configuration}
   }
-  async create(tenantId:string,raw:unknown,defaults:{sessionId?:string}={},preparedId?:string,signal?:AbortSignal):Promise<CronJob>{
+  async create(tenantId:string,raw:unknown,defaults:{sessionId?:string;source?:'http'|'tool'}={},preparedId?:string,signal?:AbortSignal):Promise<CronJob>{
     return this.store.create(tenantId,await this.prepareCreate(tenantId,raw,defaults),preparedId,signal)
   }
-  async prepareUpdate(tenantId:string,id:string,raw:unknown):Promise<UpdateCronJobInput|null>{
+  async prepareUpdate(tenantId:string,id:string,raw:unknown,options:{sessionId?:string;source?:'http'|'tool'}={}):Promise<UpdateCronJobInput|null>{
     const value=input(raw,false) as UpdateCronJobInput
     const existing=await this.store.getById(id,tenantId)
     if(!existing)return null
@@ -84,12 +123,12 @@ export class CronService {
         target:{kind:'session',sessionId:value.sessionId??configuration.target.sessionId}})
     }
     if(value.configuration!==undefined || value.enabled===true || value.agentId!==undefined || value.sessionId!==undefined)
-      await this.validateTarget(tenantId, configuration, updatedCronAgentId(existing, configuration.target, value))
+      await this.validateTarget(tenantId, configuration, updatedCronAgentId(existing, configuration.target, value),{source:options.source,callerSessionId:options.sessionId})
     // Bind the validated target to this revision; a concurrent edit must be reviewed again.
-    return {...value,expectedRevision:existing.revision}
+    return {...value,...(value.configuration!==undefined?{configuration}:{}),expectedRevision:existing.revision}
   }
-  async update(tenantId:string,id:string,raw:unknown,signal?:AbortSignal):Promise<CronJob|null>{
-    const prepared=await this.prepareUpdate(tenantId,id,raw)
+  async update(tenantId:string,id:string,raw:unknown,signal?:AbortSignal,options?:{sessionId?:string;source?:'http'|'tool'}):Promise<CronJob|null>{
+    const prepared=await this.prepareUpdate(tenantId,id,raw,options)
     return prepared ? this.store.update(id,tenantId,prepared,signal) : null
   }
   async list(tenantId:string):Promise<CronJob[]>{return this.store.list(tenantId)}

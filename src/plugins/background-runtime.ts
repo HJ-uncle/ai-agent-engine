@@ -60,6 +60,7 @@ export class PluginBackgroundScheduler {
     this.started = true
     this.stopping = false
     this.unsubscribe = onPluginChanged(change => {
+      if (change.reason === 'settings' && change.hotReload !== false) return
       if (change.root === this.service.rootDir) void this.syncTenant(change.tenantId).catch(() => undefined).finally(() => this.scheduleNext())
     })
     await this.checkAndRun()

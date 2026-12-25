@@ -542,6 +542,7 @@ export interface AgentContext {
   subagentEventVersion?: 2
   emitSubagentEvent?: (event: SubagentWireEvent) => void | Promise<void>
   emitCommandOutputDelta?: (event: import('../command-jobs/types.js').CommandOutputDeltaEvent) => void
+  emitCommandJob?: (job: import('../command-jobs/types.js').CommandJobSnapshot) => void
   emitMcpElicitation?: (event: import('../../tools/mcp/types.js').McpElicitationWireEvent) => void
   emitMcpEvent?: (event: import('../../tools/mcp/types.js').McpServerWireEvent) => void
   emitGuardianReview?: (event: import('../stream-pipeline/stream-projection.js').GuardianReviewEvent) => void
@@ -627,6 +628,7 @@ export interface CreateAgentContextOptions {
   subagentEventVersion?: 2
   emitSubagentEvent?: (event: SubagentWireEvent) => void | Promise<void>
   emitCommandOutputDelta?: (event: import('../command-jobs/types.js').CommandOutputDeltaEvent) => void
+  emitCommandJob?: (job: import('../command-jobs/types.js').CommandJobSnapshot) => void
   emitMcpElicitation?: (event: import('../../tools/mcp/types.js').McpElicitationWireEvent) => void
   emitMcpEvent?: (event: import('../../tools/mcp/types.js').McpServerWireEvent) => void
   emitGuardianReview?: (event: import('../stream-pipeline/stream-projection.js').GuardianReviewEvent) => void

@@ -3,7 +3,7 @@ import os from 'node:os'
 import path from 'node:path'
 import { randomUUID } from 'node:crypto'
 import { resolveGlobalDir } from '../portability/storage-paths.js'
-import type { DeviceClass, MeshConfig, PeerTrustLevel, PeerWakeupConfig, TrustedPeerRecord } from './types.js'
+import type { DeviceClass, MeshConfig, MeshNodeRole, PeerTrustLevel, PeerWakeupConfig, TrustedPeerRecord } from './types.js'
 
 function writeJsonAtomic(filePath: string, data: unknown): void {
   const dir = path.dirname(filePath)
@@ -39,13 +39,14 @@ export function defaultMeshConfig(): MeshConfig {
   return {
     version: 1,
     enabled: false,
+    role: 'host',
     displayName: os.hostname() || 'aether-node',
     deviceClass: inferDefaultDeviceClass(),
     listenHost: '0.0.0.0',
     listenPort: 0,
     mdnsEnabled: true,
     tags: [],
-    defaultTrustLevel: 'sync',
+    defaultTrustLevel: 'dispatch',
   }
 }
 
@@ -80,6 +81,7 @@ export class MeshPeerStore {
   private readonly dir: string
   private readonly configPath: string
   private readonly peersPath: string
+  private lastKnownPeers: TrustedPeerRecord[] | null = null
 
   constructor(globalDirOverride?: string) {
     this.dir = globalDirOverride ? path.resolve(globalDirOverride) : resolveGlobalDir()
@@ -96,6 +98,7 @@ export class MeshPeerStore {
       return {
         version: 1,
         enabled: typeof parsed.enabled === 'boolean' ? parsed.enabled : defaults.enabled,
+        role: parsed.role === 'client' || parsed.role === 'host' ? parsed.role : defaults.role,
         displayName: typeof parsed.displayName === 'string' && parsed.displayName.trim()
           ? parsed.displayName.trim().slice(0, 64)
           : defaults.displayName,
@@ -129,6 +132,7 @@ export class MeshPeerStore {
     const next: MeshConfig = {
       version: 1,
       enabled: typeof patch.enabled === 'boolean' ? patch.enabled : current.enabled,
+      role: (patch.role === 'host' || patch.role === 'client' ? patch.role : current.role) as MeshNodeRole,
       displayName: typeof patch.displayName === 'string' && patch.displayName.trim()
         ? patch.displayName.trim().slice(0, 64)
         : current.displayName,
@@ -159,17 +163,31 @@ export class MeshPeerStore {
   }
 
   listPeers(): TrustedPeerRecord[] {
-    try {
-      const stat = fs.lstatSync(this.peersPath)
-      if (!stat.isFile() || stat.isSymbolicLink()) return []
-      const parsed = JSON.parse(fs.readFileSync(this.peersPath, 'utf8')) as { version?: number; peers?: TrustedPeerRecord[] }
-      if (!Array.isArray(parsed.peers)) return []
-      return parsed.peers.filter(p =>
-        p && typeof p.nodeId === 'string' && typeof p.publicKey === 'string' && p.nodeId.length >= 8,
-      )
-    } catch {
-      return []
+    for (let attempt = 0; attempt < 3; attempt++) {
+      try {
+        const stat = fs.lstatSync(this.peersPath)
+        if (!stat.isFile() || stat.isSymbolicLink()) return []
+        const parsed = JSON.parse(fs.readFileSync(this.peersPath, 'utf8')) as { version?: number; peers?: TrustedPeerRecord[] }
+        if (!Array.isArray(parsed.peers)) return []
+        const valid = parsed.peers.filter(p =>
+          p && typeof p.nodeId === 'string' && typeof p.publicKey === 'string' && p.nodeId.length >= 8,
+        )
+        this.lastKnownPeers = valid
+        return valid
+      } catch (error) {
+        const code = (error as NodeJS.ErrnoException | undefined)?.code
+        if (code === 'ENOENT') {
+          this.lastKnownPeers = []
+          return []
+        }
+        // On Windows, concurrent atomic renameSync can briefly raise EPERM/EBUSY/EACCES.
+        if (code === 'EPERM' || code === 'EBUSY' || code === 'EACCES') {
+          continue
+        }
+        return this.lastKnownPeers ? [...this.lastKnownPeers] : []
+      }
     }
+    return this.lastKnownPeers ? [...this.lastKnownPeers] : []
   }
 
   getPeer(nodeId: string): TrustedPeerRecord | null {
@@ -195,6 +213,7 @@ export class MeshPeerStore {
       peers.push(clean)
     }
     writeJsonAtomic(this.peersPath, { version: 1, peers })
+    this.lastKnownPeers = peers
     return idx >= 0 ? peers[idx] : clean
   }
 
@@ -204,6 +223,7 @@ export class MeshPeerStore {
     if (idx < 0) return null
     peers[idx] = { ...peers[idx], trustLevel }
     writeJsonAtomic(this.peersPath, { version: 1, peers })
+    this.lastKnownPeers = peers
     return peers[idx]
   }
 
@@ -221,6 +241,7 @@ export class MeshPeerStore {
     if (typeof wakeup.webhookToken === 'string' && wakeup.webhookToken.trim()) clean.webhookToken = wakeup.webhookToken.trim()
     peers[idx] = { ...peers[idx], wakeup: Object.keys(clean).length > 0 ? clean : undefined }
     writeJsonAtomic(this.peersPath, { version: 1, peers })
+    this.lastKnownPeers = peers
     return peers[idx]
   }
 
@@ -229,6 +250,7 @@ export class MeshPeerStore {
     const filtered = peers.filter(p => p.nodeId !== nodeId)
     if (filtered.length === peers.length) return false
     writeJsonAtomic(this.peersPath, { version: 1, peers: filtered })
+    this.lastKnownPeers = filtered
     return true
   }
 }

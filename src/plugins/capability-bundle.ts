@@ -50,6 +50,7 @@ export class PluginCapabilityBundleCoordinator {
     this.secretsRoot = service.rootDir
     this.unsubscribe = onPluginChanged(event => {
       if (event.root !== this.service.rootDir) return
+      if (event.reason === 'settings' && event.hotReload !== false) return
       void this.syncTenant(event.tenantId).catch(() => undefined)
     })
   }

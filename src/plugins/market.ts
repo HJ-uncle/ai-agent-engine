@@ -2,7 +2,7 @@ import fs from 'node:fs'
 import path from 'node:path'
 import { createHash } from 'node:crypto'
 import { z } from 'zod'
-import { assertSafePluginHttpUrl } from './http-tool-runner.js'
+import { resolveSafePluginHttpTarget, safePluginHttpRequest } from './http-tool-runner.js'
 import { checkEngineCompatibility, isNewerVersion } from './semver.js'
 import { pluginCapabilityIdSchema, type PluginCapabilityId } from './capabilities.js'
 import type { PluginService } from './service.js'
@@ -33,8 +33,8 @@ const marketPluginDownloadSchema = z.discriminatedUnion('type', [
   z.object({
     type: z.literal('github'),
     repository: z.string().trim().min(1).max(300),
-    ref: z.string().trim().min(1).max(120).optional(),
-    subdirectory: z.string().trim().min(1).max(300).optional(),
+    ref: z.string().trim().max(120).optional(),
+    subdirectory: z.string().trim().max(300).optional(),
   }).strict(),
 ])
 
@@ -96,29 +96,6 @@ function digestTenant(tenantId: string): string {
   return createHash('sha256').update(tenantId).digest('hex')
 }
 
-async function readBoundedBytes(response: Response, maxBytes: number): Promise<Buffer> {
-  if (!response.body) return Buffer.alloc(0)
-  const reader = response.body.getReader()
-  const chunks: Buffer[] = []
-  let total = 0
-  try {
-    while (true) {
-      const { done, value } = await reader.read()
-      if (done) break
-      if (!value) continue
-      total += value.byteLength
-      if (total > maxBytes) {
-        await reader.cancel()
-        throw new PluginError('PLUGIN_MARKET_LIMIT', `市场数据超过大小上限（${Math.round(maxBytes / 1024 / 1024)} MiB）`, 502)
-      }
-      chunks.push(Buffer.from(value.buffer, value.byteOffset, value.byteLength))
-    }
-  } finally {
-    reader.releaseLock()
-  }
-  return Buffer.concat(chunks)
-}
-
 export class PluginMarketService {
   private readonly cache = new Map<string, CachedIndex>()
 
@@ -175,7 +152,7 @@ export class PluginMarketService {
     }
 
     const parsedUrl = new URL(source.url)
-    await assertSafePluginHttpUrl(source.url, [parsedUrl.hostname], {
+    const target = await resolveSafePluginHttpTarget(source.url, [parsedUrl.hostname], {
       allowLoopbackForTests: Boolean(source.allowInsecureLocal),
     })
 
@@ -184,7 +161,13 @@ export class PluginMarketService {
     try {
       const headers: Record<string, string> = { accept: 'application/json' }
       if (cached?.etag && !forceRefresh) headers['if-none-match'] = cached.etag
-      const response = await fetch(parsedUrl, { headers, redirect: 'manual', signal: controller.signal })
+      const response = await safePluginHttpRequest(target, {
+        headers,
+        maxResponseBytes: MAX_INDEX_BYTES,
+        signal: controller.signal,
+        limitErrorCode: 'PLUGIN_MARKET_LIMIT',
+        limitErrorMessage: `市场数据超过大小上限（${Math.round(MAX_INDEX_BYTES / 1024 / 1024)} MiB）`,
+      })
       if (response.status === 304 && cached) {
         cached.fetchedAt = Date.now()
         return cached.index
@@ -192,9 +175,8 @@ export class PluginMarketService {
       if (!response.ok) {
         throw new PluginError('PLUGIN_MARKET_HTTP', `拉取索引失败（HTTP ${response.status}）`, 502)
       }
-      const body = await readBoundedBytes(response, MAX_INDEX_BYTES)
-      const index = marketIndexSchema.parse(JSON.parse(body.toString('utf8')))
-      this.cache.set(cacheKey, { index, etag: response.headers.get('etag') ?? undefined, fetchedAt: Date.now() })
+      const index = marketIndexSchema.parse(JSON.parse(response.body.toString('utf8')))
+      this.cache.set(cacheKey, { index, etag: response.headers['etag'] ?? undefined, fetchedAt: Date.now() })
       return index
     } catch (error) {
       if (error instanceof PluginError) throw error
@@ -329,17 +311,22 @@ export class PluginMarketService {
     signal?: AbortSignal,
   ): Promise<Buffer> {
     const parsedUrl = new URL(rawUrl)
-    await assertSafePluginHttpUrl(rawUrl, [parsedUrl.hostname], { allowLoopbackForTests: allowInsecureLocal })
+    const target = await resolveSafePluginHttpTarget(rawUrl, [parsedUrl.hostname], { allowLoopbackForTests: allowInsecureLocal })
     const controller = new AbortController()
     const timer = setTimeout(() => controller.abort(), 30_000)
     const onAbort = () => controller.abort()
     signal?.addEventListener('abort', onAbort, { once: true })
     try {
-      const response = await fetch(parsedUrl, { redirect: 'manual', signal: controller.signal })
+      const response = await safePluginHttpRequest(target, {
+        maxResponseBytes: MAX_PACKAGE_ZIP_BYTES,
+        signal: controller.signal,
+        limitErrorCode: 'PLUGIN_MARKET_LIMIT',
+        limitErrorMessage: `市场数据超过大小上限（${Math.round(MAX_PACKAGE_ZIP_BYTES / 1024 / 1024)} MiB）`,
+      })
       if (!response.ok) {
         throw new PluginError('PLUGIN_MARKET_DOWNLOAD', `下载插件包失败（HTTP ${response.status}）`, 502)
       }
-      const bytes = await readBoundedBytes(response, MAX_PACKAGE_ZIP_BYTES)
+      const bytes = response.body
       if (expectedSha256) {
         const actual = createHash('sha256').update(bytes).digest('hex')
         if (actual.toLowerCase() !== expectedSha256.toLowerCase()) {

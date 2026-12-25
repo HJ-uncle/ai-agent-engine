@@ -76,7 +76,7 @@ import { projectCompletedWriteHistory, restoreCompletedWriteHistory } from '../u
 import { ChildResultReview, CHILD_RESULT_REVIEW_PROMPT } from './child-result-review.js'
 import { getSubagentRunner } from '../subagent/runner.js'
 import { SteerJournal } from './steer-journal.js'
-import { drainPendingSteers, pendingInterrupt, finishInput, type SteerItem, registerSteerSession, unregisterSteerSession } from './steer-queue.js'
+import { drainPendingSteers, hasPendingSteer, pendingCollaborationInterrupt, finishInput, type SteerItem, registerSteerSession, unregisterSteerSession } from './steer-queue.js'
 
 const OUTPUT_CONTINUATION_PROMPT = 'The previous model response reached its single-response output limit. Continue the same user task from the retained partial response and history, starting exactly where the response stopped. Do not repeat text already emitted, restart completed work, or repeat executed tools. Use tools only for remaining work; finish normally when the original task is complete.'
 
@@ -1196,7 +1196,9 @@ export class ReActStrategy implements LoopStrategy {
     let savedImage: 'only' | 'part' | undefined
     let hasOtherWork = Boolean(this.options.delegatedTools?.length || ctx.executionContinuation || ctx.resumeToolCall || ctx.resumeToolCalls?.length || ctx.resumeDeferredToolCalls?.length)
     const steerRunId = ctx.runId ?? ctx.rootRunId
-    const hasPendingInterrupt = async () => pendingInterrupt(ctx.sessionId, steerRunId)
+    // Let the current tool batch finish before injecting user steer messages on
+    // the next iteration; only blocking collaboration interrupts preempt unstarted tools.
+    const hasPendingInterrupt = async () => pendingCollaborationInterrupt(ctx.sessionId, steerRunId)
     async function* recordInputs(pendingSteers: SteerItem[]) {
       // A child's local input identifies its delegated task, not the root user message.
       const rootUserMessageId = !ctx.parentSessionId && ctx.rootRunId && ctx.turnId
@@ -1570,7 +1572,8 @@ export class ReActStrategy implements LoopStrategy {
         const deliveryPrompt = deliveryCloseout.prompt || staleDeliveryPrompt
         // Discover existing indexes for this execution's current workspace and
         // expose the authorized query definition before selecting request tools.
-        const codegraphContext = isCodeAgent ? await prepareCodegraphRequestContext(ctx) : ''
+        // Any Agent with the codegraph tool permission automatically benefits once an index exists.
+        const codegraphContext = await prepareCodegraphRequestContext(ctx)
         // Successful structured load/call history restores request-local tool
         // definitions after restart without promoting arbitrary message text.
         toolList = ctx.modelCaps?.toolCalling === false
@@ -3223,7 +3226,7 @@ export class ReActStrategy implements LoopStrategy {
           if (!result.success) hasOtherWork = true
           savedImage = scope
         }
-        if (deliveryCloseout.phase === 'answer' && !batch.yieldedForUserInput) {
+        if (deliveryCloseout.phase === 'answer' && !batch.yieldedForUserInput && !(ctx.sessionId && hasPendingSteer(ctx.sessionId, steerRunId))) {
           // The single reconciliation exchange already ran. A provider that
           // ignores the answer-only tool list must not restart a tool loop.
           await ctx.runObserver?.onOutcome?.({ status: 'failed', stopReason: 'runtime_error', partialOutput: emittedOutput || undefined,

@@ -4,6 +4,7 @@ import type { AgentContext } from '../../../core/agent-context/index.js'
 import type { FileHandler, ReadOptions, ReadResult } from './interface.js'
 import { extractCodeSummary } from '../utils.js'
 import { assertFullReadRange } from '../read-mode.js'
+import { normalizeLineRange } from '../text-page.js'
 
 export class TextHandler implements FileHandler {
   extensions = ['.txt', '.tsv', '.md', '.ts', '.js', '.tsx', '.jsx', '.py', '.go', '.java', '.c', '.cpp', '.h', '.hpp', '.rs', '.css', '.html', '.sh', '.yaml', '.yml', '.toml', '.lock']
@@ -26,17 +27,12 @@ export class TextHandler implements FileHandler {
     const totalLines = lines.length
 
     // 默认分页逻辑：如果没指定范围且文件超过 300 行，默认读前 300 行
-    let startLine = options?.startLine ?? 1
-    let endLine = options?.endLine ?? (options?.startLine ? startLine + 299 : 300)
-
-    if (mode === 'full') {
-      startLine = 1
-      endLine = totalLines
-    }
-
-    // 边界检查
-    startLine = Math.max(1, startLine)
-    endLine = Math.min(totalLines, endLine)
+    const range = mode === 'full'
+      ? { startLine: 1, endLine: totalLines, rangeAdjusted: false }
+      : normalizeLineRange(totalLines, options?.startLine, options?.endLine, {
+          defaultEndLine: start => options?.startLine !== undefined && options.startLine === start ? start + 299 : 300
+        })
+    const { startLine, endLine } = range
 
     const slice = lines.slice(startLine - 1, endLine)
     

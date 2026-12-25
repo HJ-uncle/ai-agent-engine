@@ -59,7 +59,7 @@ import { getSessionToolkits } from '../../../storage/session/toolkits.js'
 import { resolveOSMMode } from '../../../core/osm.js'
 import { success, fail } from '../response.js'
 import { mainAgentToolkitTools } from '../../../core/builtin-agents.js'
-import { withHistoryLock, isSessionHistoryMutating, isCompressionPreemptedError } from '../../../storage/conversation/serialization.js'
+import { withHistoryLock, withSessionHistoryLock, isSessionHistoryMutating, isCompressionPreemptedError } from '../../../storage/conversation/serialization.js'
 import { rootRunStore, type RootRun, type RootPending } from '../../../storage/root-runs/index.js'
 import { readPluginRootProvenance } from '../../../storage/root-admission/plugin-owner.js'
 import { persistedTurnProjection } from '../chat-snapshot.js'
@@ -101,6 +101,7 @@ import { tenantConfigStore } from '../../../storage/sqlite/tenant-config.js'
 import { estimateTokens } from '../../../core/utils/tokens.js'
 import { searchChunks } from '../../../storage/knowledge/kb-repo.js'
 import { ModelsStore } from '../../../storage/sqlite/models.js'
+import { catalogCapabilitiesFor } from '../../../storage/models/capability-discovery.js'
 import { findModelForUse } from '../../../storage/models/credential-view.js'
 import { ModelGatewayStore, resolveModelGatewayCredential } from '../../../storage/models/model-gateways.js'
 import { resolveCapabilities, loadDbCapabilityOverrides } from '../../../core/model-capabilities/index.js'
@@ -322,8 +323,9 @@ import { StreamBus, activeStreams, busToIterable } from '../../../core/stream-pi
 import { observePublication } from '../../../core/stream-pipeline/observe-publication.js'
 import { getRequestSubagentProtocol, publishedSubagentRuns, subagentProjectionForViewer } from '../chat-subagent-protocol.js'
 import { subagentProtocolStream } from '../../../core/subagent/stream-protocol.js'
-import { validateAutomationAdmission, ensureCronRunSchema, type CronAutomationRun } from '../../../storage/cron/runs.js'
+import { CronRunStore, validateAutomationAdmission, ensureCronRunSchema, type CronAutomationRun } from '../../../storage/cron/runs.js'
 import { HEARTBEAT_SYSTEM_INSTRUCTION, isHeartbeatOkOutput } from '../../../scheduler/cron-schedule.js'
+import { buildCronMemorySystemPrompt, createCronMemoryWriteTool } from '../../../scheduler/cron-memory.js'
 import { getDb } from '../../../storage/sqlite/db.js'
 
 // ── 全局会话级 AbortController 注册表 ──────────────────────────────────────────
@@ -843,6 +845,9 @@ export async function chatRoutes(fastify: FastifyInstance, options: ChatRouteOpt
       await ensureCronRunSchema(db)
       validatedAutomationRun = await validateAutomationAdmission(db, getTenantId(request), request.body.sessionId,
         automationDispatchRequest, { runId: request.body.automationRunId })
+    } else if (!request.body.toolResponse && request.body.sessionId) {
+      // Human intervention in an auto-archived automation session immediately restores it.
+      void new CronRunStore(getDb()).unarchiveAutoArchivedBySession(getTenantId(request), request.body.sessionId).catch(() => undefined)
     }
     let selectedCollaborators: Awaited<ReturnType<typeof prepareCollaborators>> = []
     if (!request.body.toolResponse && !continuation) {
@@ -1335,6 +1340,13 @@ export async function chatRoutes(fastify: FastifyInstance, options: ChatRouteOpt
         // Best-effort transient live output must never interrupt a turn.
       }
     }
+    ctx.emitCommandJob = job => {
+      try {
+        streamBus.publishTransient('\x00__command_job__' + JSON.stringify(job))
+      } catch {
+        // Best-effort live command snapshot must never interrupt a turn.
+      }
+    }
     ctx.emitMcpElicitation = event => {
       try {
         streamBus.publishTransient('\x00__mcp_elicitation__' + JSON.stringify(event))
@@ -1420,7 +1432,10 @@ export async function chatRoutes(fastify: FastifyInstance, options: ChatRouteOpt
     const heartbeatInstructionBlock = validatedAutomationRun?.snapshot.configuration.notificationPolicy === 'on_alert'
       ? HEARTBEAT_SYSTEM_INSTRUCTION
       : ''
-    const baseSystemPrompt = [effectiveSystemPrompt, skillsPrompt, projectContextBlock, heartbeatInstructionBlock].filter(Boolean).join('\n\n')
+    const cronMemoryBlock = validatedAutomationRun && validatedAutomationRun.snapshot.configuration.target.kind !== 'session'
+      ? buildCronMemorySystemPrompt(tenantId, validatedAutomationRun.jobId)
+      : ''
+    const baseSystemPrompt = [effectiveSystemPrompt, skillsPrompt, projectContextBlock, heartbeatInstructionBlock, cronMemoryBlock].filter(Boolean).join('\n\n')
       + inlineKbBlock
 
     // 从 message 中提取纯文本用于 RAG 搜索
@@ -1599,7 +1614,11 @@ export async function chatRoutes(fastify: FastifyInstance, options: ChatRouteOpt
     }
 
     // ── 统一能力检测（vision/thinking/toolCalling/...） ────────────────────
-    // 优先级：request.capabilities > db (models 表 capabilities 列 + system_config) > 内置规则
+    // Only an explicit window changes the budget policy; a directory value is a model limit.
+    const discovered = await catalogCapabilitiesFor(selectedRecord, {
+      model: resolvedModel, provider: modelProvider, apiKey: modelApiKey, baseUrl: modelBaseUrl,
+      apiFormat: modelApiFormat, extraHeaders: requestedExtraHeaders,
+    })
     const dbCapOverrides = gatewayModel?.capabilities ?? modelInfo?.capabilities ?? await loadDbCapabilityOverrides(currentModelName)
     const modelWindowConfigured = hasConfiguredContextWindow(requestedCapabilities) || hasConfiguredContextWindow(dbCapOverrides)
     const modelCaps = resolveCapabilities({
@@ -1608,7 +1627,7 @@ export async function chatRoutes(fastify: FastifyInstance, options: ChatRouteOpt
       provider: modelProvider,
       apiFormat: modelApiFormat,
       overrides: requestedCapabilities ?? null,
-      dbOverrides: dbCapOverrides,
+      dbOverrides: dbCapOverrides, discovered,
     })
     reqLogger.info({ model: currentModelName, caps: modelCaps }, '解析模型能力')
 
@@ -1617,6 +1636,11 @@ export async function chatRoutes(fastify: FastifyInstance, options: ChatRouteOpt
     ctx.modelName = currentModelName
     ctx.modelCaps = modelCaps
     ctx.modelContextWindowConfigured = modelWindowConfigured
+    if (validatedAutomationRun && validatedAutomationRun.snapshot.configuration.target.kind !== 'session' && modelCaps.toolCalling !== false) {
+      const memoryTool = createCronMemoryWriteTool(tenantId, validatedAutomationRun.jobId)
+      registry.register(trustBuiltinTool(memoryTool, 'serial'))
+      if (registry.has(memoryTool.name)) toolCategories.builtinTools.push(memoryTool.name)
+    }
     if (!imageModel && modelCaps.toolCalling !== false && request.body.imageGenerationModelRef) {
       const ref = request.body.imageGenerationModelRef
       const connection = await resolveDelegatedImageConnection(tenantId, ref)
@@ -1764,7 +1788,8 @@ export async function chatRoutes(fastify: FastifyInstance, options: ChatRouteOpt
 
     const resolveChatModel = () => resolveModelConfig({ tenantId, model: resolvedModel, overrides: {
       apiKey: modelApiKey, baseUrl: modelBaseUrl, provider: modelProvider, apiFormat: modelApiFormat,
-      capabilities: modelCaps, extraHeaders: gatewayModel ? undefined : requestedExtraHeaders,
+      // Do not turn an automatic catalog window into an explicit child-agent override.
+      capabilities: discovered ? requestedCapabilities : modelCaps, extraHeaders: gatewayModel ? undefined : requestedExtraHeaders,
       thinkingEnabled, reasoningEffort: effectiveReasoningEffort, thinkingConfig: finalThinkingConfig, responseThinkingField: finalResponseThinkingField,
     } })
     // Bind the verified connection before consuming a continuation key. Never re-resolve it after admission.
@@ -2601,6 +2626,10 @@ export async function chatRoutes(fastify: FastifyInstance, options: ChatRouteOpt
       ])
       return { ...origin, sourceExists: sourceHistory.length > 0 || sourceRuns.length > 0 }
     }
+    // Resolve parent fork existence outside the child's session history lock so
+    // reading sourceSessionId never attempts a cross-session lock switch.
+    let forkOriginPromise: Promise<(SessionForkOrigin & { sourceExists: boolean }) | undefined> | undefined
+    const readForkOrigin = () => (forkOriginPromise ??= loadForkOrigin())
     const key = makeAbortKey(tenantId, sessionId)
     const earlyBus = activeStreams.get(key)
     if (earlyBus?.disconnectTimeout) { clearTimeout(earlyBus.disconnectTimeout); earlyBus.disconnectTimeout = null }
@@ -2609,13 +2638,16 @@ export async function chatRoutes(fastify: FastifyInstance, options: ChatRouteOpt
         if (typeof sessionId !== 'string') requireChildRecovery('invalid_selector')
         if (request.query.childRecoveryProtocol !== '1') requireChildRecovery('invalid_selector')
         if (!modernChildren) requireChildRecovery('protocol_unavailable')
-        const capture = async (cached?: { runId: string; history: Message[]; totals: { sessionUsage: Record<string, number>; turnUsage: Record<string, number> } }) => {
+        const capture = async (
+          cached?: { runId: string; history: Message[]; totals: { sessionUsage: Record<string, number>; turnUsage: Record<string, number> } },
+          forkOrigin?: SessionForkOrigin & { sourceExists: boolean },
+        ) => {
           if (isSessionHistoryMutating(tenantId, sessionId)) requireChildRecovery('history_mutating')
           const bus = activeStreams.get(key), authority = bus && liveChildAuthorities.get(bus)
           if (durableChildren) {
-            const [storedHistory,runs,todos,changes,jobs,forkOrigin] = await Promise.all([
+            const [storedHistory,runs,todos,changes,jobs] = await Promise.all([
               cached ? Promise.resolve(cached.history) : snapshotHistory.getFullHistory({tenantId,sessionId}),
-              rootRunStore.list(tenantId,sessionId),new TodoStore().list(tenantId,sessionId),new ChangeStore().list(tenantId,sessionId),commandJobs.list({tenantId,sessionId}),loadForkOrigin(),
+              rootRunStore.list(tenantId,sessionId),new TodoStore().list(tenantId,sessionId),new ChangeStore().list(tenantId,sessionId),commandJobs.list({tenantId,sessionId}),
             ])
             const latest = runs.at(-1), owned = latest && await rootRunStore.get(tenantId,latest.runId)
             if (!owned) requireChildRecovery('bootstrap_unavailable')
@@ -2655,10 +2687,10 @@ export async function chatRoutes(fastify: FastifyInstance, options: ChatRouteOpt
           // Persisted/legacy buses and resumed attempts need their own durable
           // bootstrap. Never synthesize an old published prefix from child latest.
           if (!bus || !authority) requireChildRecovery('live_owner_unavailable')
-          const [storedHistory, runs, todos, changes, jobs, forkOrigin] = await Promise.all([
+          const [storedHistory, runs, todos, changes, jobs] = await Promise.all([
             cached ? Promise.resolve(cached.history) : snapshotHistory.getFullHistory({ tenantId, sessionId }),
             rootRunStore.list(tenantId, sessionId), new TodoStore().list(tenantId, sessionId),
-            new ChangeStore().list(tenantId, sessionId), commandJobs.list({ tenantId, sessionId }), loadForkOrigin(),
+            new ChangeStore().list(tenantId, sessionId), commandJobs.list({ tenantId, sessionId }),
           ])
           const { snapshot, recovery } = await authority.captureSnapshot(bus)
           const run = snapshot.projection.find(frame => frame.run)?.run as RootRun | undefined
@@ -2685,9 +2717,10 @@ export async function chatRoutes(fastify: FastifyInstance, options: ChatRouteOpt
               originalProjectionCount: snapshot.projection.length, endpoint: '/chat/snapshot/projection' } }))
         }
         const cached = compactionSnapshots.get(key)
-        if (cached && activeStreams.get(key) && !isSessionHistoryMutating(tenantId, sessionId)) return reply.send(await capture(cached))
+        if (cached && activeStreams.get(key) && !isSessionHistoryMutating(tenantId, sessionId)) return reply.send(await capture(cached, await readForkOrigin()))
         await Promise.all(pendingAdmissions.get(key) ?? [])
-        return reply.send(await withHistoryLock(tenantId, () => capture()))
+        const forkOrigin = await readForkOrigin()
+        return reply.send(await withSessionHistoryLock(tenantId, sessionId, () => capture(undefined, forkOrigin)))
       } catch (error) { return sendChildRecoveryFailure(reply, error) }
     }
     try {
@@ -2700,7 +2733,7 @@ export async function chatRoutes(fastify: FastifyInstance, options: ChatRouteOpt
       if (cache && currentBus && !isSessionHistoryMutating(tenantId, sessionId)) {
         const [runs, todos, changes, jobs, childRuns, forkOrigin] = await Promise.all([
           rootRunStore.list(tenantId, sessionId), new TodoStore().list(tenantId, sessionId),
-          new ChangeStore().list(tenantId, sessionId), commandJobs.list({ tenantId, sessionId }), (subagentProtocol === 2 ? snapshotSubagents.listRunViewsForParent(tenantId, sessionId) : snapshotSubagents.listRunsForParent(tenantId, sessionId)), loadForkOrigin(),
+          new ChangeStore().list(tenantId, sessionId), commandJobs.list({ tenantId, sessionId }), (subagentProtocol === 2 ? snapshotSubagents.listRunViewsForParent(tenantId, sessionId) : snapshotSubagents.listRunsForParent(tenantId, sessionId)), readForkOrigin(),
         ])
         const snapshot = currentBus.snapshot()
         const run = snapshot.projection.find(payload => payload.run)?.run as RootRun | undefined
@@ -2725,13 +2758,14 @@ export async function chatRoutes(fastify: FastifyInstance, options: ChatRouteOpt
         }
       }
       await Promise.all(pendingAdmissions.get(key) ?? [])
-      const result = await withHistoryLock(tenantId, async () => {
+      const forkOrigin = await readForkOrigin()
+      const result = await withSessionHistoryLock(tenantId, sessionId, async () => {
         // An admission can begin while this reader was queued for the history lock.
         if (pendingAdmissions.get(key)?.size) return null
         await projectTerminalAdmissionUsers(await rootRunStore.admissionDatabase(), snapshotHistory, { tenantId, sessionId })
-        const [runs, todos, jobs, forkOrigin] = await Promise.all([
+        const [runs, todos, jobs] = await Promise.all([
           rootRunStore.list(tenantId, sessionId), new TodoStore().list(tenantId, sessionId),
-          commandJobs.list({ tenantId, sessionId }), loadForkOrigin(),
+          commandJobs.list({ tenantId, sessionId }),
         ])
         const latest = runs.at(-1)
         const changesStore = new ChangeStore()
@@ -2958,7 +2992,7 @@ export async function chatRoutes(fastify: FastifyInstance, options: ChatRouteOpt
     const cached = compactionSnapshots.get(key)
     const busRun = activeStreams.get(key)?.snapshot().projection.find(payload => payload.run)?.run as RootRun | undefined
     const subscription = cached?.runId === busRun?.runId && busRun?.compaction?.phase === 'running' && !isSessionHistoryMutating(tenantId, sessionId)
-      ? await subscribe() : await withHistoryLock(tenantId, subscribe)
+      ? await subscribe() : await withSessionHistoryLock(tenantId, sessionId, subscribe)
     if (!subscription) return reply.code(409).send(fail(40902, 'snapshot_required'))
     const { bus: streamBus, source } = subscription
 

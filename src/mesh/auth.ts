@@ -19,8 +19,9 @@ export interface MeshAuthClaims {
 }
 
 const TOKEN_PREFIX = 'Aether-Node '
-const MAX_CLOCK_SKEW_MS = 60_000
-const REPLAY_TTL_MS = 120_000
+const MAX_CLOCK_SKEW_MS = 120_000
+const MAX_TOKEN_TTL_MS = 120_000
+const REPLAY_TTL_MS = 180_000
 
 export function hasRequiredTrust(actual: PeerTrustLevel, required: PeerTrustLevel): boolean {
   return TRUST_RANK[actual] >= TRUST_RANK[required]
@@ -92,8 +93,14 @@ export class MeshAuthVerifier {
     }
 
     const now = Date.now()
-    if (claims.exp < now - MAX_CLOCK_SKEW_MS || claims.iat > now + MAX_CLOCK_SKEW_MS) {
-      throw new MeshError('UNAUTHORIZED', '节点签名已过期或时钟偏移过大。', 401)
+    const tokenTtl = claims.exp - claims.iat
+    if (
+      tokenTtl <= 0
+      || tokenTtl > MAX_TOKEN_TTL_MS
+      || Math.abs(claims.iat - now) > MAX_CLOCK_SKEW_MS
+      || claims.exp < now - MAX_CLOCK_SKEW_MS
+    ) {
+      throw new MeshError('UNAUTHORIZED', '节点签名已过期或两台设备时钟偏移超过 2 分钟，请校准系统时间后重试。', 401)
     }
     if (claims.aud !== params.localNodeId && claims.aud !== '*') {
       throw new MeshError('UNAUTHORIZED', '节点签名目标与当前节点不匹配。', 401)

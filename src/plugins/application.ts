@@ -51,6 +51,25 @@ export function pluginApplicationExamples(snapshot: Pick<PluginSnapshot, 'files'
   return result
 }
 
+export const PLUGIN_FENCE_DOCUMENT_PREFIX = 'fence--'
+export const PLUGIN_TOOL_RENDERER_DOCUMENT_PREFIX = 'tool-renderer--'
+
+function collectUiDocumentEntries(manifest: PluginManifest): Array<{ id: string; kind: 'webview' | 'native'; entry: string }> {
+  const result: Array<{ id: string; kind: 'webview' | 'native'; entry: string }> = []
+  for (const page of manifest.contributes?.pages ?? []) {
+    if (page.kind !== 'tool') result.push({ id: page.id, kind: page.kind, entry: page.entry })
+  }
+  for (const fence of manifest.contributes?.markdownFences ?? []) {
+    if (fence.renderer === 'native-template' && fence.entry) {
+      result.push({ id: `${PLUGIN_FENCE_DOCUMENT_PREFIX}${fence.id}`, kind: 'native', entry: fence.entry })
+    }
+  }
+  for (const renderer of manifest.contributes?.toolRenderers ?? []) {
+    result.push({ id: `${PLUGIN_TOOL_RENDERER_DOCUMENT_PREFIX}${renderer.id}`, kind: 'native', entry: renderer.entry })
+  }
+  return result
+}
+
 /** Only sealed published metadata and explicitly declared HTML documents reach the UI, without host paths or executable Node source. */
 export async function getPluginApplication(
   service: PluginService,
@@ -65,14 +84,14 @@ export async function getPluginApplication(
   const snapshot = await service.snapshot(tenantId, id, pinned)
   const includeDocuments = options.includeDocuments !== false
   const documents = includeDocuments
-    ? Object.fromEntries((snapshot.manifest.contributes?.pages ?? []).flatMap(page => page.kind !== 'tool' ? [[page.id, snapshot.files[page.entry]]] : []))
+    ? Object.fromEntries(collectUiDocumentEntries(snapshot.manifest).map(item => [item.id, snapshot.files[item.entry]]))
     : {}
   return { id, name: snapshot.manifest.name, description: snapshot.manifest.description, revision: snapshot.revision,
     hash: snapshot.hash, manifest: snapshot.manifest, examples: pluginApplicationExamples(snapshot), execution: pluginApplicationExecutionPolicy(),
     ...(Object.keys(documents).length ? { uiDocuments: documents } : {}) }
 }
 
-/** On-demand single-page UI document read for a pinned published revision. */
+/** On-demand single-page or compact slot UI document read for a pinned published revision. */
 export async function getPluginUiDocument(
   service: PluginService,
   tenantId: string,
@@ -81,11 +100,11 @@ export async function getPluginUiDocument(
   pageId: string,
 ): Promise<{ pluginId: string; revision: number; hash: string; pageId: string; kind: 'webview' | 'native'; document: string }> {
   const snapshot = await service.snapshot(tenantId, id, revision)
-  const page = (snapshot.manifest.contributes?.pages ?? []).find(item => item.id === pageId)
-  if (!page || page.kind === 'tool') throw new PluginError('PLUGIN_PAGE_NOT_FOUND', `插件页面不存在或不含界面文档：${pageId}`, 404)
-  const document = snapshot.files[page.entry]
+  const target = collectUiDocumentEntries(snapshot.manifest).find(item => item.id === pageId)
+  if (!target) throw new PluginError('PLUGIN_PAGE_NOT_FOUND', `插件页面不存在或不含界面文档：${pageId}`, 404)
+  const document = snapshot.files[target.entry]
   if (typeof document !== 'string') throw new PluginError('PLUGIN_PAGE_NOT_FOUND', `插件页面文件缺失：${pageId}`, 404)
-  return { pluginId: id, revision: snapshot.revision, hash: snapshot.hash, pageId: page.id, kind: page.kind, document }
+  return { pluginId: id, revision: snapshot.revision, hash: snapshot.hash, pageId: target.id, kind: target.kind, document }
 }
 
 /** User-operated execution stays pinned; it does not register tools in any agent session or write returned artifacts. */
@@ -97,6 +116,7 @@ export async function invokePluginApplication(service: PluginService, tenantId: 
   const snapshot = await service.snapshot(tenantId, id, revision)
   const execution = sessionId ? { ...parentExecution, workspaceContext: { tenantId, sessionId }, workspaceBinding: workspaceManager.getBindingSnapshot({ tenantId, sessionId }) } : parentExecution
   const output = await runPlugin(snapshot, tool, args, { ...runLimits, signal, tenantId, hostContext: { ...hostContext, sessionId, workspacePath: execution?.workspaceBinding?.root },
+    resolveSecret: key => service.resolveSettingSecret(tenantId, id, key),
     capability: publishedCapabilityDispatcher(service, tenantId, id, revision, sessionId, execution) })
   return { ...output, plugin: { id, revision: snapshot.revision, hash: snapshot.hash } }
 }

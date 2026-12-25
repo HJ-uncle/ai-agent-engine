@@ -161,6 +161,45 @@ it('declines an oversized background turn without truncating the foreground answ
   expect(response.statusCode).toBe(413)
   expect(response.body).not.toContain(content)
   expect((await app.inject(snapshot + optIn + '&displayMode=window')).json().data.history.at(-1).metadata.finalResult.text).toBe(content)
+
+  const compact = await app.inject(tail + '&recommendationTail=1')
+  expect(compact.statusCode).toBe(200)
+  const compactPage = compact.json().data
+  const compactText = compactPage.messages.at(-1).metadata.finalResult.text
+  expect(compactText).toHaveLength(12000)
+  expect(compactText).toContain('\n\n[中间内容已省略]\n\n')
+  expect((await app.inject(display + '&recommendationTail=1')).statusCode).toBe(400)
+  expect((await app.inject(snapshot + optIn + '&displayMode=window')).json().data.history.at(-1).metadata.finalResult.text).toBe(content)
+})
+
+it('trims oldest loaded turns instead of returning 413 when tailOnly envelope/runs push past the budget', async () => {
+  const history = createConversationHistory()
+  const runs = []
+  for (let i = 0; i < 3; i++) {
+    const run = await rootRunStore.create(ctx.tenantId, ctx.sessionId, 'fixture-model', [], {})
+    // Two turns of finalResult text stay just below 384 KiB on their own so
+    // boundDisplayPageBytes keeps both, while turns/rootRuns/envelope push the
+    // serialized tailOnly response over INITIAL_WINDOW_BYTES.
+    const text = `turn-${i}-` + 'x'.repeat(191 * 1024)
+    const finalResult = { schemaVersion: 1, sessionId: ctx.sessionId, runId: run.runId, turnId: run.turnId,
+      assistantMessageId: run.assistantMessageId, text, items: [], publishedAt: Date.now() + i }
+    const turn = { conversationId: run.turnId }
+    await history.append({ ...turn, id: run.userMessageId, role: 'user', content: `q-${i}` }, ctx)
+    await history.append({ ...turn, id: run.assistantMessageId, role: 'assistant', content: text,
+      metadata: { runId: run.runId, finalResult } }, ctx)
+    await rootRunStore.update(ctx.tenantId, run.runId, { status: 'succeeded' })
+    runs.push(run)
+  }
+  const response = await app.inject(tail)
+  expect(response.statusCode).toBe(200)
+  expect(Buffer.byteLength(response.rawPayload)).toBeLessThanOrEqual(384 * 1024)
+  const page = response.json().data
+  expect(page.pageTruncated).toBe(true)
+  expect(page.loadedTurnIds).toEqual([runs[2].userMessageId])
+  expect(page.rootRuns).toHaveLength(1)
+  expect(page.rootRuns[0]).not.toHaveProperty('workspacePaths')
+  expect(page.rootRuns[0]).not.toHaveProperty('admissionReceipt')
+  expect(page.rootRuns[0]).not.toHaveProperty('serverAdmissionReceipt')
 })
 
 it('opens a large completed turn once and pages paired parallel tools without dropping its answer or usage', async () => {

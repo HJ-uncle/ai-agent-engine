@@ -5,6 +5,7 @@ import type {
 } from '../portability/types.js'
 
 export type DeviceClass = 'desktop' | 'server' | 'iot-edge'
+export type MeshNodeRole = 'host' | 'client'
 export type PeerTrustLevel = 'view' | 'sync' | 'dispatch'
 export type MeshWorkspaceSyncMode = 'none' | 'delta' | 'full'
 export type MeshSyncDirection = 'pull' | 'push'
@@ -38,6 +39,8 @@ export interface NodeCapabilityProfile {
 export interface MeshConfig {
   version: 1
   enabled: boolean
+  /** 'host' shares this device to be connected; 'client' connects to remote hosts. */
+  role: MeshNodeRole
   displayName: string
   deviceClass: DeviceClass
   listenHost: string
@@ -70,6 +73,8 @@ export interface TrustedPeerRecord {
   nodeId: string
   displayName: string
   deviceClass: DeviceClass
+  /** Role of the remote peer relative to this device ('host' = target we connect to, 'client' = device connected to us). */
+  relation?: MeshNodeRole
   publicKey: string
   publicKeyFingerprint: string
   trustLevel: PeerTrustLevel
@@ -87,6 +92,7 @@ export interface DiscoveredPeerRecord {
   nodeId: string
   displayName: string
   deviceClass: DeviceClass
+  role?: MeshNodeRole
   publicKeyFingerprint: string
   host: string
   port: number
@@ -104,12 +110,15 @@ export interface PairingTicket {
   publicKeyFingerprint: string
   endpoint: string
   pairUrl: string
+  trustLevel?: PeerTrustLevel
   createdAt: number
   expiresAt: number
 }
 
 export interface MeshSessionCatalogItem {
   sessionId: string
+  /** Optional tenant namespace on the source node (used for cross-account sync resolution). */
+  tenantId?: string
   title: string
   mode: WorkspaceBundleMode
   agentId: string | null
@@ -161,6 +170,8 @@ export interface CatalogDiffSummary {
   peerNodeId: string
   peerDisplayName: string
   peerOnline: boolean
+  peerError?: string
+  peerErrorCode?: string
   generatedAt: number
   entries: CatalogDiffEntry[]
   counts: {
@@ -238,6 +249,8 @@ export interface MeshSyncBatchResult {
 export interface MeshStatusSnapshot {
   enabled: boolean
   running: boolean
+  role: MeshNodeRole
+  engineProxyAvailable: boolean
   nodeId: string
   displayName: string
   deviceClass: DeviceClass
@@ -526,7 +539,33 @@ export interface DiscoveryAnnouncement {
   nodeId: string
   displayName: string
   deviceClass: DeviceClass
+  role?: MeshNodeRole
   publicKeyFingerprint: string
   port: number
   pairingOpen: boolean
+}
+
+export type MeshLocalEventKind =
+  | 'snapshot'
+  | 'status_changed'
+  | 'pairing_changed'
+  | 'peer_paired'
+  | 'peer_updated'
+  | 'peer_removed'
+  | 'discovery_changed'
+  | 'session_synced'
+
+export interface MeshLocalEvent {
+  kind: MeshLocalEventKind
+  timestamp: number
+  status?: MeshStatusSnapshot
+  trusted?: TrustedPeerRecord[]
+  discovered?: DiscoveredPeerRecord[]
+  peer?: TrustedPeerRecord
+  peerNodeId?: string
+  peerDisplayName?: string
+  role?: 'initiator' | 'responder'
+  direction?: MeshSyncDirection
+  sessionIds?: string[]
+  reason?: string
 }

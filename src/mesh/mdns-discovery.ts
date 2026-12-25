@@ -5,6 +5,7 @@ import type {
   DiscoveredPeerRecord,
   DiscoveryAnnouncement,
   DiscoveryTransport,
+  MeshNodeRole,
 } from './types.js'
 
 const MULTICAST_ADDR = '239.255.77.77'
@@ -19,23 +20,45 @@ interface BeaconPacket {
   nodeId: string
   displayName: string
   deviceClass: DeviceClass
+  role?: MeshNodeRole
   fp: string
   port: number
   pairingOpen: boolean
 }
 
+const VIRTUAL_IFACE_RE = /(?:wsl|hyper-v|vethernet|docker|vmware|virtualbox|vbox|tailscale|zerotier|clash|mihomo|sing-box|wireguard|openvpn|utun|tun\d*|tap\d*|loopback|pseudo|bridge|virbr|br-)/i
+
+function interfacePriority(ifaceName: string, address: string): number {
+  if (address.startsWith('169.254.')) return 90
+  if (address.startsWith('198.18.') || address.startsWith('198.19.')) return 85
+  if (VIRTUAL_IFACE_RE.test(ifaceName)) return 70
+  if (address.startsWith('100.')) {
+    const second = Number(address.split('.')[1] ?? 0)
+    if (second >= 64 && second <= 127) return 60
+  }
+  if (address.startsWith('192.168.') || address.startsWith('10.')) return 10
+  if (address.startsWith('172.')) {
+    const second = Number(address.split('.')[1] ?? 0)
+    if (second >= 16 && second <= 31) return 25
+  }
+  return 40
+}
+
 export function listLocalLanIPv4Addresses(): string[] {
   const interfaces = os.networkInterfaces()
-  const results: string[] = []
-  for (const entries of Object.values(interfaces)) {
+  const ranked: Array<{ address: string; priority: number }> = []
+  const seen = new Set<string>()
+  for (const [ifaceName, entries] of Object.entries(interfaces)) {
     if (!entries) continue
     for (const entry of entries) {
-      if (entry.family === 'IPv4' && !entry.internal && entry.address) {
-        results.push(entry.address)
+      if (entry.family === 'IPv4' && !entry.internal && entry.address && !seen.has(entry.address)) {
+        seen.add(entry.address)
+        ranked.push({ address: entry.address, priority: interfacePriority(ifaceName, entry.address) })
       }
     }
   }
-  return results
+  ranked.sort((a, b) => a.priority - b.priority)
+  return ranked.map(item => item.address)
 }
 
 /**
@@ -50,10 +73,12 @@ export class LanMulticastDiscovery implements DiscoveryTransport {
   private active = false
   private readonly peers = new Map<string, DiscoveredPeerRecord>()
   private readonly isPairedFn: (nodeId: string) => boolean
+  private readonly onChangeFn?: () => void
   private readonly multicastPort: number
 
-  constructor(opts: { isPaired: (nodeId: string) => boolean; multicastPort?: number }) {
+  constructor(opts: { isPaired: (nodeId: string) => boolean; onChange?: () => void; multicastPort?: number }) {
     this.isPairedFn = opts.isPaired
+    this.onChangeFn = opts.onChange
     this.multicastPort = opts.multicastPort ?? MULTICAST_PORT
   }
 
@@ -155,12 +180,15 @@ export class LanMulticastDiscovery implements DiscoveryTransport {
 
   private broadcast(kind: 'beacon' | 'probe'): void {
     if (!this.socket || !this.announcement || !this.active) return
+    // Client-role nodes only send discovery probes to find hosts; they never advertise themselves as shareable hosts.
+    if (kind === 'beacon' && this.announcement.role === 'client') return
     const packet: BeaconPacket = {
       magic: PACKET_MAGIC,
       kind,
       nodeId: this.announcement.nodeId,
       displayName: this.announcement.displayName,
       deviceClass: this.announcement.deviceClass,
+      role: this.announcement.role ?? 'host',
       fp: this.announcement.publicKeyFingerprint,
       port: this.announcement.port,
       pairingOpen: this.announcement.pairingOpen,
@@ -193,12 +221,22 @@ export class LanMulticastDiscovery implements DiscoveryTransport {
       return
     }
 
+    if (packet.kind === 'probe') {
+      if (this.announcement.role !== 'client') {
+        this.broadcast('beacon')
+      }
+      return
+    }
+    if (packet.role === 'client') return
+
     const host = senderAddress.replace(/^::ffff:/, '')
     const now = Date.now()
-    this.peers.set(packet.nodeId, {
+    const prev = this.peers.get(packet.nodeId)
+    const next: DiscoveredPeerRecord = {
       nodeId: packet.nodeId,
       displayName: typeof packet.displayName === 'string' && packet.displayName.trim() ? packet.displayName.slice(0, 64) : host,
       deviceClass: packet.deviceClass === 'server' || packet.deviceClass === 'iot-edge' ? packet.deviceClass : 'desktop',
+      role: packet.role === 'client' ? 'client' : 'host',
       publicKeyFingerprint: packet.fp.slice(0, 16),
       host,
       port: packet.port,
@@ -206,19 +244,31 @@ export class LanMulticastDiscovery implements DiscoveryTransport {
       pairingOpen: Boolean(packet.pairingOpen),
       paired: this.isPairedFn(packet.nodeId),
       lastSeenAt: now,
-    })
+    }
+    this.peers.set(packet.nodeId, next)
 
-    if (packet.kind === 'probe') {
-      this.broadcast('beacon')
+    if (
+      !prev
+      || prev.endpoint !== next.endpoint
+      || prev.displayName !== next.displayName
+      || prev.pairingOpen !== next.pairingOpen
+      || prev.paired !== next.paired
+    ) {
+      this.onChangeFn?.()
     }
   }
 
   private pruneStale(): void {
     const cutoff = Date.now() - PEER_STALE_MS
+    let removed = false
     for (const [id, peer] of this.peers) {
       if (peer.lastSeenAt < cutoff) {
         this.peers.delete(id)
+        removed = true
       }
+    }
+    if (removed) {
+      this.onChangeFn?.()
     }
   }
 }

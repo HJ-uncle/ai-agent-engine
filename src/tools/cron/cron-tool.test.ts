@@ -83,7 +83,7 @@ describe('automation toolkit durable mutations', () => {
 
   it('reports unsupported tenant dispatch and refuses activation while allowing a paused draft', async () => {
     const capabilities = await tool('cron_capabilities').execute({}, ctx('other'))
-    expect(JSON.parse(capabilities.output)).toMatchObject({ executionSupported: false, manualRun: false })
+    expect(JSON.parse(capabilities.output)).toMatchObject({ executionSupported: false, manualRun: true })
     expect((await tool('cron_create').execute(args(), ctx('other'))).status).toBe('failed')
     const raw = { ...args(), enabled: false }
     const waiting = await tool('cron_create').execute(raw, ctx('other'))

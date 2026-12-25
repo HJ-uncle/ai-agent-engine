@@ -36,6 +36,7 @@ export interface GuardianReviewEvent {
 const jsonFrames: Record<string, string> = {
   __run__: 'run', __user_message__: 'userMessage', __subagent_event__: 'subagentEvent',
   __capacity_retry__: 'capacityRetry',
+  __command_job__: 'commandJob',
   __command_output_delta__: 'commandOutputDelta',
   __mcp_elicitation__: 'mcpElicitation',
   __mcp_event__: 'mcpEvent',
@@ -92,6 +93,7 @@ interface ToolProjection {
   pending?: StreamEnvelope
   mcpElicitation?: Record<string, unknown>
   guardianReview?: GuardianReviewEvent
+  commandJob?: Record<string, unknown>
   liveOutput?: string
   liveOutputMeta?: ToolLiveOutputMeta
   browserPreviews?: Record<string, { imageChars: number; model: string }>
@@ -296,6 +298,21 @@ export class CurrentTurnProjection {
       this.trimSlots()
       return
     }
+    if (field === 'commandJob') {
+      const job = record(value)
+      const toolCallId = identity(job, 'toolCallId')
+      if (!job || !toolCallId) return
+      const key = `tool:${toolCallId}`
+      let slot = this.slots.get(key) as ToolProjection | undefined
+      if (slot?.result || slot?.end) return
+      if (!slot) { slot = { kind: 'tool', id: toolCallId }; this.slots.set(key, slot) }
+      const prevVersion = typeof slot.commandJob?.version === 'number' ? slot.commandJob.version : -1
+      const nextVersion = typeof job.version === 'number' ? job.version : 0
+      if (slot.commandJob && slot.commandJob.jobId === job.jobId && nextVersion < prevVersion) return
+      slot.commandJob = this.boundRecord(job)
+      this.trimSlots()
+      return
+    }
     if (field === 'commandOutputDelta') {
       const deltaEvent = record(value)
       const toolCallId = identity(deltaEvent, 'toolCallId')
@@ -352,6 +369,7 @@ export class CurrentTurnProjection {
           slot.result = { ...slot.end, ...slot.result, ...bounded }
           slot.end = undefined
         }
+        slot.commandJob = undefined
         slot.liveOutput = undefined
         slot.liveOutputMeta = undefined
         slot.mcpElicitation = undefined
@@ -384,7 +402,10 @@ export class CurrentTurnProjection {
       const answered = new Set(pending.map(record).filter(item => item?.status === 'answered').map(item => identity(item, 'toolCallId', 'requestId')))
       for (const slot of this.slots.values()) if (slot.kind === 'tool' && (terminal || answered.has(slot.id))) {
         slot.pending = undefined
-        if (terminal) slot.mcpElicitation = undefined
+        if (terminal) {
+          slot.mcpElicitation = undefined
+          slot.commandJob = undefined
+        }
       }
     }
     const discriminator = field === 'fileChange' ? identity(data, 'id', 'changeId')
@@ -651,6 +672,7 @@ export class CurrentTurnProjection {
       if (slot.call) payloads.push({ toolCall: slot.call })
       else if (slot.start) payloads.push({ toolStart: slot.start })
       if (slot.args) payloads.push({ toolArgs: slot.args })
+      if (slot.commandJob) payloads.push({ commandJob: slot.commandJob })
       if (slot.liveOutput !== undefined && slot.liveOutput.length > 0) {
         const meta = slot.liveOutputMeta
         payloads.push({

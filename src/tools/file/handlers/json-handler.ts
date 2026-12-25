@@ -2,6 +2,7 @@ import fs from 'node:fs'
 import type { AgentContext } from '../../../core/agent-context/index.js'
 import type { FileHandler, ReadOptions, ReadResult } from './interface.js'
 import { assertFullReadRange } from '../read-mode.js'
+import { normalizeLineRange } from '../text-page.js'
 
 export class JsonHandler implements FileHandler {
   extensions = ['.json']
@@ -12,21 +13,22 @@ export class JsonHandler implements FileHandler {
     const mode = options?.mode || 'auto'
     // Ranges describe the source; full without a range retains formatted JSON.
     if (mode !== 'full' && (options?.startLine !== undefined || options?.endLine !== undefined)) {
-      if ([options.startLine, options.endLine].some(value => value !== undefined && (!Number.isSafeInteger(value) || value < 1)))
-        throw new Error('start_line and end_line must be positive safe integers.')
+      if ((options.startLine !== undefined && (!Number.isSafeInteger(options.startLine) || options.startLine < 0))
+        || (options.endLine !== undefined && (!Number.isSafeInteger(options.endLine) || options.endLine < 1)))
+        throw new Error('start_line must be a non-negative safe integer (0 clamps to 1) and end_line must be a positive safe integer.')
       // Formatting/minifying JSON changes line identities. Explicit pages must
       // refer to the source even when a page is not independently valid JSON.
       const lines = raw.split(/\r\n|\r|\n/), totalLines = lines.length
-      const startLine = options.startLine ?? 1
-      if (options.endLine !== undefined && options.endLine < startLine)
-        throw new Error('end_line must not be before start_line.')
-      if (startLine > totalLines) throw new Error(`start_line ${startLine} is beyond the file's ${totalLines} lines.`)
-      const endLine = Math.min(options.endLine ?? startLine + 299, totalLines)
+      const range = normalizeLineRange(totalLines, options.startLine, options.endLine, {
+        defaultEndLine: start => start + 299
+      })
+      const { startLine, endLine } = range
+      const adjustedNote = range.rangeAdjusted ? '；已自动调整为有效范围' : ''
       const selected = lines.slice(startLine - 1, endLine)
       return {
         type: 'text',
         data: selected.join('\n'),
-        content: `[源文件第 ${startLine}-${endLine} 行，共 ${totalLines} 行；以下为原文行号展示，分页片段不一定是完整 JSON]\n`
+        content: `[源文件第 ${startLine}-${endLine} 行，共 ${totalLines} 行${adjustedNote}；以下为原文行号展示，分页片段不一定是完整 JSON]\n`
           + selected.map((line, index) => `${startLine + index} | ${line}`).join('\n'),
       }
     }

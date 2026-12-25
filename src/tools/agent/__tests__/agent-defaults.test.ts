@@ -19,7 +19,7 @@ afterEach(() => { vi.restoreAllMocks(); vi.unstubAllEnvs() })
 describe('recommended Agent permissions from the real registry', () => {
   it('matches selectable defaults and reconstructs an executable Agent without widening its permissions', async () => {
     const defaults = await recommendedAgentTools()
-    expect(defaults).toEqual(expect.arrayContaining(['read_file', 'write_file', 'edit_file', 'execute_cmd', 'grep', 'office_document']))
+    expect(defaults).toEqual(expect.arrayContaining(['read_file', 'write_file', 'edit_file', 'execute_cmd', 'grep', 'office_document', 'codegraph']))
     expect(defaults).not.toEqual(expect.arrayContaining(['agent_create']))
     expect(defaults.every(name => isDefaultTool(name) && name !== 'plan_update' && name !== 'load_tools')).toBe(true)
     const catalogue = await createToolRegistry({ toolProfile: 'general', toolExposure: 'catalogue',

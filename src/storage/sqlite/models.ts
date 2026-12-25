@@ -1,5 +1,6 @@
 import { checkedImageHostModel, checkedModelKind, modelKindOf, type ModelKind } from '../../core/model-kind.js'
 import { checkedMediaConfig, type MediaModelConfig } from '../../core/media-models.js'
+import { bindCatalogScope } from '../models/capability-discovery.js'
 import { getDb } from './db.js'
 import { v4 as uuidv4 } from 'uuid'
 import { encrypt } from '../../utils/encryption.js'
@@ -107,7 +108,7 @@ function mapModelRow(row: Row, forUse = false, includeHeaders = forUse, replacem
   const model = modelMetadata(row)
   const extraHeaders = includeHeaders ? storedImageHeaders(model, row.image_headers) : undefined
   const apiKey = replacementKey ?? (forUse ? keyForModelUse(model, row.api_key, extraHeaders) : storedModelKey(row.api_key))
-  return { ...model, apiKey, ...(extraHeaders ? { extraHeaders } : {}) }
+  return bindCatalogScope({ ...model, apiKey, ...(extraHeaders ? { extraHeaders } : {}) }, row.api_key, row.image_headers)
 }
 
 export class SqliteModelsStore {

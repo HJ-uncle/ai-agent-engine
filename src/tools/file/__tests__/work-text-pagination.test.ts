@@ -76,9 +76,56 @@ describe('Work text pages keep every source line inside the runtime output cap',
     const file = seed('\uFEFFalpha\r\nbeta\rgamma\nlast\n')
     expect(await readPage(file, { start_line: 2, end_line: 3 })).toMatchObject({ numberedContent: '2 | beta\n3 | gamma',
       totalLines: 5, requestedEndLine: 3, hasMore: false, rangeIsComplete: true, contentIsComplete: false, utf8Bom: true, lineEnding: 'mixed' })
-    for (const range of [{ start_line: 0 }, { start_line: 6 }, { end_line: 1.5 }, { start_line: 3, end_line: 2 }, { start_column: 100 }]) {
+    for (const range of [{ start_line: -1 }, { end_line: 0 }, { start_column: -1 }, { end_line: 1.5 }]) {
       expect(await readFileTool.execute({ path: file, ...range }, ctx)).toMatchObject({ success: false, error: 'INVALID_READ_RANGE' })
     }
+    const columnOutOfRange = await readFileTool.execute({ path: file, start_line: 2, start_column: 100 }, ctx)
+    expect(columnOutOfRange).toMatchObject({ success: false, error: 'INVALID_READ_RANGE' })
+    expect(JSON.parse(columnOutOfRange.output).message).toContain('line 2 length (4 UTF-16 code units; valid range is 1..5)')
+    expect(JSON.parse(columnOutOfRange.output).message).toContain('start_line=3, start_column=1')
+    expect(await readPage(file, { start_line: 0, end_line: 2 })).toMatchObject({
+      startLine: 1, endLine: 2, totalLines: 5,
+      rangeAdjusted: true, rangeAdjustment: 'start_zero_clamped', requestedStartLine: 0, originalEndLine: 2
+    })
+    expect(await readPage(file, { start_line: 2, start_column: 0 })).toMatchObject({
+      numberedContent: '2 | beta\n3 | gamma\n4 | last\n5 | ', startLine: 2, startColumn: 1,
+      rangeAdjusted: true, rangeAdjustment: 'column_zero_clamped', requestedStartColumn: 0
+    })
+    expect(await readPage(file, { start_line: 6 })).toMatchObject({
+      startLine: 1, endLine: 5, totalLines: 5, requestedEndLine: 5, startColumn: 1,
+      rangeAdjusted: true, rangeAdjustment: 'start_beyond_file', requestedStartLine: 6,
+      hasMore: false, rangeIsComplete: true, contentIsComplete: true
+    })
+    expect(await readPage(file, { start_line: 6, start_column: 100 })).toMatchObject({
+      startLine: 1, endLine: 5, startColumn: 1, rangeAdjusted: true, rangeAdjustment: 'start_beyond_file'
+    })
+    expect(await readPage(file, { start_line: 3, end_line: 2 })).toMatchObject({
+      numberedContent: '2 | beta\n3 | gamma', startLine: 2, endLine: 3, totalLines: 5,
+      rangeAdjusted: true, rangeAdjustment: 'swapped', requestedStartLine: 3, originalEndLine: 2,
+      hasMore: false, rangeIsComplete: true, contentIsComplete: false
+    })
+    expect(await readPage(file, { start_line: 10, end_line: 2 })).toMatchObject({
+      startLine: 2, endLine: 5, totalLines: 5, requestedEndLine: 5,
+      rangeAdjusted: true, rangeAdjustment: 'swapped', requestedStartLine: 10, originalEndLine: 2,
+      hasMore: false, rangeIsComplete: true, contentIsComplete: false
+    })
+    expect(await readPage(file, { start_line: 10, end_line: 8 })).toMatchObject({
+      startLine: 1, endLine: 5, totalLines: 5, requestedEndLine: 5,
+      rangeAdjusted: true, rangeAdjustment: 'swapped_and_start_beyond_file', requestedStartLine: 10, originalEndLine: 8,
+      hasMore: false, rangeIsComplete: true, contentIsComplete: true
+    })
+    const exactReversed = await readFileTool.execute({ path: file, mode: 'exact', start_line: 3, end_line: 2 }, ctx)
+    expect(exactReversed.success, exactReversed.output).toBe(true)
+    expect(JSON.parse(exactReversed.output)).toMatchObject({
+      startLine: 2, endLine: 3, totalLines: 5, content: 'beta\rgamma\n',
+      rangeAdjusted: true, rangeAdjustment: 'swapped'
+    })
+    const exactBeyond = await readFileTool.execute({ path: file, mode: 'exact', start_line: 99 }, ctx)
+    expect(exactBeyond.success, exactBeyond.output).toBe(true)
+    expect(JSON.parse(exactBeyond.output)).toMatchObject({
+      startLine: 1, endLine: 5, totalLines: 5, contentIsComplete: true,
+      rangeAdjusted: true, rangeAdjustment: 'start_beyond_file'
+    })
   })
 
   it('resumes a long line containing Chinese, emoji and JSON escapes without splitting surrogate pairs', async () => {
@@ -99,7 +146,12 @@ describe('Work text pages keep every source line inside the runtime output cap',
     } while (true)
     expect(content).toBe(raw)
     expect(count).toBeGreaterThan(1)
-    expect(await readFileTool.execute({ path: file, start_column: 4 }, ctx)).toMatchObject({ success: false, error: 'INVALID_READ_RANGE' })
+    const aligned = await readPage(file, { start_column: 4 })
+    expect(aligned).toMatchObject({
+      startLine: 1, startColumn: 3, columnUnit: 'utf16', partialLine: true,
+      rangeAdjusted: true, rangeAdjustment: 'column_surrogate_aligned', requestedStartColumn: 4
+    })
+    expect(aligned.numberedContent.replace(/^1 \| /, '')).toMatch(/^🙂/)
   })
 
   it('returns the preceding complete line before beginning a long line, then reads its suffix and following lines', async () => {

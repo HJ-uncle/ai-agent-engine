@@ -7,7 +7,7 @@ vi.mock('../../../storage/results/index.js', () => ({ finalResults: { prepare: a
 import {
   drainPendingSteers,
   enqueueSteer,
-  hasPendingSteer, pendingInterrupt, subscribeInterrupt, finishInput, admitInput, peekPendingSteers,
+  hasPendingSteer, pendingCollaborationInterrupt, pendingInterrupt, subscribeInterrupt, finishInput, admitInput, peekPendingSteers,
   registerSteerSession,
   unregisterSteerSession,
 } from '../steer-queue.js'
@@ -101,14 +101,17 @@ describe('steer-queue', () => {
     expect(await finishInput(sessionId, 'run-1')).toBeUndefined()
     enqueueSteer(sessionId, { ...progress, clientMessageId: 'ask', collaborationKind: 'question' })
     expect(pendingInterrupt(sessionId)).toBe('collaboration_pending')
+    expect(pendingCollaborationInterrupt(sessionId)).toBe('collaboration_pending')
     expect(hasPendingSteer(sessionId)).toBe(false)
     expect(wake).toHaveBeenCalledOnce()
     off()
     enqueueSteer(sessionId, { clientMessageId: 'same', enqueuedAt: 2, message: 'stop' })
     expect(pendingInterrupt(sessionId)).toBe(true)
+    expect(pendingCollaborationInterrupt(sessionId)).toBe('collaboration_pending')
     expect(peekPendingSteers(sessionId)).toHaveLength(3)
     expect(drainPendingSteers(sessionId).map(item => item.collaborationKind ?? 'user')).toEqual(['user', 'question', 'final', 'progress'])
     expect(pendingInterrupt(sessionId)).toBe(false)
+    expect(pendingCollaborationInterrupt(sessionId)).toBe(false)
     expect(await finishInput(sessionId, 'run-1')).toEqual([])
     expect(enqueueSteer(sessionId, progress).ok).toBe(false)
   })
@@ -205,6 +208,78 @@ describe('steer-queue', () => {
     expect(events.join('')).not.toContain('[Error:')
     expect(history.filter(m => m.metadata?.clientMessageId === 'late')).toHaveLength(1)
     expect(requests).toBe(kind === 'progress' ? 1 : 2)
+  })
+
+  it('finishes the entire current tool batch before injecting user steer into the next model request', async () => {
+    const history: Message[] = []
+    const executed: string[] = []
+    const requestSnapshots: Message[][] = []
+    const ctx = {
+      tenantId: 'tenant', sessionId, rootRunId: 'run-1', turnId: 'turn-1', userMessageId: 'input', executionAttemptId: 'attempt',
+      workspaceDir: '.', tokenBudget: 100000, logger: { debug: vi.fn(), info: vi.fn(), warn: vi.fn(), error: vi.fn() },
+      history: {
+        append: async (m: Message) => { history.push(m); return m.id },
+        getHistory: async () => [...history],
+        getRawTokenCount: async () => 0,
+      },
+      tools: {
+        list: () => [],
+        has: () => true,
+        preflight: async () => undefined,
+        executionMode: (name: string) => name === 'read_file' ? 'readonly' : 'serial',
+        execute: async (name: string, args: Record<string, unknown>) => {
+          const label = `${name}:${String(args.path ?? '')}`
+          executed.push(label)
+          if (name === 'execute_cmd') {
+            enqueueSteer(sessionId, {
+              clientMessageId: 'user-steer-mid-batch',
+              message: '顺便把边界兼容也一起做了',
+              enqueuedAt: Date.now(),
+            }, 'run-1')
+          }
+          return { success: true, output: `done:${label}` }
+        },
+      },
+    } as unknown as AgentContext
+
+    let requests = 0
+    const strategy = new ReActStrategy({
+      model: 'test', provider: 'test', complete: vi.fn(), countTokens: () => 0,
+      stream: async function* (messages: Message[]) {
+        requestSnapshots.push([...messages])
+        if (++requests === 1) {
+          yield {
+            done: true,
+            toolCalls: [
+              { id: 'c1', name: 'execute_cmd', args: JSON.stringify({ path: 'git-status' }), index: 0 },
+              { id: 'c2', name: 'read_file', args: JSON.stringify({ path: 'a.ts' }), index: 1 },
+              { id: 'c3', name: 'read_file', args: JSON.stringify({ path: 'b.ts' }), index: 2 },
+            ],
+          }
+          return
+        }
+        yield { done: true, content: '已全部处理完成' }
+      },
+    })
+
+    const frames: string[] = []
+    for await (const frame of strategy.run('initial', ctx)) frames.push(frame)
+
+    expect(requests).toBe(2)
+    expect(executed).toEqual(['execute_cmd:git-status', 'read_file:a.ts', 'read_file:b.ts'])
+    const toolMessages = history.filter(m => m.role === 'tool')
+    expect(toolMessages).toHaveLength(3)
+    for (const msg of toolMessages) {
+      expect(msg.metadata?.notExecuted).toBeUndefined()
+      expect(msg.metadata?.notExecutedReason).toBeUndefined()
+    }
+    const secondRequest = requestSnapshots[1]
+    expect(secondRequest.filter(m => m.role === 'tool').map(m => m.content)).toEqual([
+      'done:execute_cmd:git-status',
+      'done:read_file:a.ts',
+      'done:read_file:b.ts',
+    ])
+    expect(secondRequest.some(m => m.role === 'user' && m.content === '顺便把边界兼容也一起做了')).toBe(true)
   })
 
   it('publicHistoryMessage projects metadata.clientMessageId to top-level clientMessageId', () => {

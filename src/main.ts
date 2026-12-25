@@ -44,6 +44,7 @@ import { commandJobs } from './core/command-jobs/index.js'
 import { readEngineListenAddress } from './server-listen.js'
 import { startAuditMaintenance } from './security/audit-maintenance.js'
 import { startHistoryMaintenance } from './core/collaboration/history-maintenance-lifecycle.js'
+import { meshService } from './mesh/index.js'
 
 const { port: PORT, host: HOST } = readEngineListenAddress()
 // Only the process launcher can opt into desktop ownership; project/DB settings
@@ -123,6 +124,10 @@ async function main() {
     const historyMaintenance = runtime.historyMaintenance ? startHistoryMaintenance(getDb()) : { stop: async () => undefined }
     
     const localUrl = endpoint.origin
+    meshService.setLocalEngineTarget({
+      baseUrl: localUrl,
+      instanceToken: process.env.AETHER_INSTANCE_TOKEN,
+    })
     const lanUrls = wildcard ? Object.values(networkInterfaces()).flatMap(interfaces =>
       (interfaces ?? []).filter(net => net.family === 'IPv4' && !net.internal)
         .map(net => `http://${net.address}:${endpoint.port || '80'}`)).join(', ') : ''

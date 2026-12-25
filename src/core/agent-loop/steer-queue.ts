@@ -115,10 +115,14 @@ export function hasPendingSteer(sessionId: string, runId?: string): boolean {
   return session.items.length > 0
 }
 
-export function pendingInterrupt(sessionId: string, runId?: string): boolean | 'collaboration_pending' {
-  if (hasPendingSteer(sessionId, runId)) return true
+export function pendingCollaborationInterrupt(sessionId: string, runId?: string): 'collaboration_pending' | false {
   const session = activeSessions.get(sessionId)
   return session?.blocked && (runId === undefined || session.runId === runId) ? 'collaboration_pending' : false
+}
+
+export function pendingInterrupt(sessionId: string, runId?: string): boolean | 'collaboration_pending' {
+  if (hasPendingSteer(sessionId, runId)) return true
+  return pendingCollaborationInterrupt(sessionId, runId)
 }
 
 export function subscribeInterrupt(sessionId: string, runId: string, wake: () => void): () => void {

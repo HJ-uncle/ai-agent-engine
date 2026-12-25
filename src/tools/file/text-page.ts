@@ -18,6 +18,50 @@ function splitsSurrogatePair(text: string, offset: number): boolean {
     && text.charCodeAt(offset) >= 0xdc00 && text.charCodeAt(offset) <= 0xdfff
 }
 
+export interface NormalizedLineRange {
+  startLine: number
+  endLine: number
+  rangeAdjusted: boolean
+  resetStart: boolean
+  swapped: boolean
+  clampedStartZero: boolean
+  adjustment?: string
+}
+
+/** Normalize reversed or out-of-range line bounds so callers receive valid content instead of failing. */
+export function normalizeLineRange(
+  totalLines: number,
+  requestedStartLine?: number,
+  requestedEndLine?: number,
+  options?: { defaultEndLine?: (startLine: number) => number }
+): NormalizedLineRange {
+  const maxLine = Math.max(1, totalLines)
+  const clampedStartZero = requestedStartLine === 0
+  const rawStart = Math.max(1, requestedStartLine ?? 1)
+  const hasExplicitEnd = requestedEndLine !== undefined
+  let startLine = rawStart
+  let endLine = hasExplicitEnd ? Math.max(1, requestedEndLine) : (options?.defaultEndLine?.(rawStart) ?? maxLine)
+  let swapped = false
+  let resetStart = false
+  if (hasExplicitEnd && endLine < startLine) {
+    ;[startLine, endLine] = [endLine, startLine]
+    swapped = true
+  }
+  if (totalLines > 0 && startLine > totalLines) {
+    startLine = 1
+    endLine = options?.defaultEndLine ? options.defaultEndLine(1) : maxLine
+    resetStart = true
+  }
+  endLine = Math.min(endLine, totalLines)
+  const reasons: string[] = []
+  if (clampedStartZero) reasons.push('start_zero_clamped')
+  if (swapped && resetStart) reasons.push('swapped_and_start_beyond_file')
+  else if (swapped) reasons.push('swapped')
+  else if (resetStart) reasons.push('start_beyond_file')
+  const adjustment = reasons.length ? reasons.join('+') : undefined
+  return { startLine, endLine, rangeAdjusted: reasons.length > 0, resetStart, swapped, clampedStartZero, ...(adjustment ? { adjustment } : {}) }
+}
+
 /** Keep a whole receipt inside the runtime cap: head/tail trimming loses source lines. */
 export function readTextPage(options: TextPageOptions): ToolResult {
   const { text, version, maxChars, mode } = options
@@ -29,21 +73,45 @@ export function readTextPage(options: TextPageOptions): ToolResult {
   }
   if (hasFullReadRangeConflict(mode, options.startLine, options.endLine, options.startColumn))
     return fail(FULL_READ_RANGE_CONFLICT, FULL_READ_RANGE_MESSAGE)
-  if ([options.startLine, options.endLine, options.startColumn].some(value => value !== undefined && (!Number.isSafeInteger(value) || value < 1))) {
-    return fail('INVALID_READ_RANGE', 'start_line, end_line and start_column must be positive safe integers.')
+  if (
+    (options.startLine !== undefined && (!Number.isSafeInteger(options.startLine) || options.startLine < 0))
+    || (options.endLine !== undefined && (!Number.isSafeInteger(options.endLine) || options.endLine < 1))
+    || (options.startColumn !== undefined && (!Number.isSafeInteger(options.startColumn) || options.startColumn < 0))
+  ) {
+    return fail('INVALID_READ_RANGE', 'start_line and start_column must be non-negative safe integers (0 clamps to 1); end_line must be a positive safe integer.')
   }
   const lines = text.split(/\r\n|\r|\n/)
   const totalLines = lines.length
-  const startLine = mode === 'full' ? 1 : options.startLine ?? 1
-  const startColumn = options.startColumn ?? 1
-  const requestedEndLine = mode === 'full' ? totalLines : Math.min(options.endLine ?? totalLines, totalLines)
-  if (startLine > totalLines || requestedEndLine < startLine) {
-    return fail('INVALID_READ_RANGE', 'start_line is beyond the file or end_line is before start_line.')
+  const range = mode === 'full'
+    ? { startLine: 1, endLine: totalLines, rangeAdjusted: false, resetStart: false, swapped: false, clampedStartZero: false }
+    : normalizeLineRange(totalLines, options.startLine, options.endLine)
+  const startLine = range.startLine
+  const requestedEndLine = range.endLine
+  // A column cursor belongs to the original start line; discard it if line normalization moved to another line.
+  const lineMoved = mode !== 'full' && startLine !== (options.startLine ?? 1)
+  let startColumn = mode === 'full' || lineMoved ? 1 : (options.startColumn ?? 1)
+  const adjustmentReasons: string[] = range.adjustment ? [range.adjustment] : []
+  let columnAdjusted = false
+  if (!lineMoved && options.startColumn === 0) {
+    startColumn = 1
+    adjustmentReasons.push('column_zero_clamped')
+    columnAdjusted = true
   }
   const firstLine = lines[startLine - 1]
-  if (startColumn > firstLine.length + 1 || splitsSurrogatePair(firstLine, startColumn - 1)) {
-    return fail('INVALID_READ_RANGE', 'start_column is a one-based UTF-16 offset; it must be inside the selected line and cannot split a surrogate pair.')
+  if (startColumn > firstLine.length + 1) {
+    const nextHint = startLine < totalLines ? ` Use start_line=${startLine + 1}, start_column=1 for the next line.` : ''
+    return fail(
+      'INVALID_READ_RANGE',
+      `start_column ${startColumn} exceeds line ${startLine} length (${firstLine.length} UTF-16 code units; valid range is 1..${firstLine.length + 1}).${nextHint}`
+    )
   }
+  if (splitsSurrogatePair(firstLine, startColumn - 1)) {
+    startColumn -= 1
+    adjustmentReasons.push('column_surrogate_aligned')
+    columnAdjusted = true
+  }
+  const rangeAdjusted = adjustmentReasons.length > 0
+  const rangeAdjustment = rangeAdjusted ? adjustmentReasons.join('+') : undefined
 
   const receipt = (endLine: number, endColumn: number, endIsPartial: boolean) => {
     const hasMore = endIsPartial || endLine < requestedEndLine
@@ -51,7 +119,14 @@ export function readTextPage(options: TextPageOptions): ToolResult {
       columnUnit: 'utf16', partialLine: startColumn > 1 || endIsPartial,
       hasMore, nextStartLine: hasMore ? endIsPartial ? endLine : endLine + 1 : null,
       nextStartColumn: hasMore ? endIsPartial ? endColumn + 1 : 1 : null,
-      rangeIsComplete: !hasMore, contentIsComplete: startLine === 1 && startColumn === 1 && endLine === totalLines && !endIsPartial }
+      rangeIsComplete: !hasMore, contentIsComplete: startLine === 1 && startColumn === 1 && endLine === totalLines && !endIsPartial,
+      ...(rangeAdjusted ? {
+        rangeAdjusted: true,
+        rangeAdjustment,
+        requestedStartLine: options.startLine ?? 1,
+        ...(options.endLine !== undefined ? { originalEndLine: options.endLine } : {}),
+        ...(columnAdjusted && options.startColumn !== undefined ? { requestedStartColumn: options.startColumn } : {})
+      } : {}) }
   }
   let selected: ReturnType<typeof receipt> | undefined
   const displayLines: string[] = []

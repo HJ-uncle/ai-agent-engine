@@ -13,12 +13,12 @@ import { getSubagentRunner } from '../../../core/subagent/runner.js'
 import { projectPendingSubagents } from '../../../core/subagent/projection.js'
 import { subagentRoutes } from './subagent.js'
 import { rootRunStore, type CompactionState } from '../../../storage/root-runs/index.js'
-import { withHistoryLock, invalidateSessionHistory, withSessionHistoryMutation, bindHistoryGeneration, withSessionHistoryCompression, isCompressionPreemptedError } from '../../../storage/conversation/serialization.js'
+import { withHistoryLock, withSessionHistoryLock, invalidateSessionHistory, withSessionHistoryMutation, bindHistoryGeneration, withSessionHistoryCompression, isCompressionPreemptedError } from '../../../storage/conversation/serialization.js'
 import type { Message } from '../../../core/agent-context/types.js'
 import { commandJobs } from '../../../core/command-jobs/index.js'
 import { mediaJobs } from '../../../core/media-jobs/index.js'
 import { mcpSessionPool } from '../../../tools/mcp/session-pool.js'
-import { boundDisplayPageBytes, displayRunSelectors, publicDisplayPage, DISPLAY_PAGE_BYTE_BUDGET, INITIAL_WINDOW_BYTES, INITIAL_WINDOW_TURNS } from '../initial-display.js'
+import { boundDisplayPageBytes, compactRecommendationTailPage, displayRunSelectors, dropOldestDisplayTurn, executionRecoveryRuns, publicDisplayPage, DISPLAY_PAGE_BYTE_BUDGET, INITIAL_WINDOW_BYTES, INITIAL_WINDOW_TURNS } from '../initial-display.js'
 import { activeStreams } from '../../../core/stream-pipeline/stream-bus.js'
 import { publicSessionHistoryMessages } from '../history-projection.js'
 import { createAdapterFromResolved, resolveModelConfig, type ResolvedModelConfig } from '../../../core/llm-adapter/resolve-model.js'
@@ -67,7 +67,7 @@ export async function autoCompactSession(tenantId: string, sessionId: string, lo
   // Post-turn maintenance keeps recent complete exchanges through the storage's common commit path.
   return withSessionHistoryCompression({ tenantId, sessionId, signal: options.signal }, async signal => {
   options = { ...options, signal }
-  const eligible = await withHistoryLock(tenantId, async () => {
+  const eligible = await withSessionHistoryLock(tenantId, sessionId, async () => {
     // A new turn may already be running when maintenance gets its lock.
     // Leave that turn's context alone; its loop owns compaction.
     if ((await rootRunStore.list(tenantId, sessionId)).some(run => run.status === 'running' || run.status === 'waiting')) return false
@@ -286,13 +286,16 @@ export async function conversationRoutes(fastify: FastifyInstance) {
   })
 
   // Display history is independent of the compact model projection, including during a live run.
-  fastify.get<{ Querystring: { sessionId?: string; anchorMessageId?: string; limit?: string; groupRootFollowups?: string; groupSteers?: string; initialDisplay?: string; displayMode?: string; processPage?: string; tailOnly?: string; includeTurns?: string; indexRevision?: string; indexMutationRevision?: string } }>('/conversation/display', async (request, reply) => {
+  fastify.get<{ Querystring: { sessionId?: string; anchorMessageId?: string; limit?: string; groupRootFollowups?: string; groupSteers?: string; initialDisplay?: string; displayMode?: string; processPage?: string; tailOnly?: string; recommendationTail?: string; includeTurns?: string; indexRevision?: string; indexMutationRevision?: string } }>('/conversation/display', async (request, reply) => {
     const { sessionId, anchorMessageId } = request.query
     const limit = request.query.limit === undefined ? 2 : Number(request.query.limit)
     if (!sessionId || !Number.isSafeInteger(limit) || limit < 1 || limit > 20 || anchorMessageId === '')
       return reply.code(400).send(fail(40001, 'sessionId 不能为空，limit 必须是 1 到 20 的整数'))
     const windowed = request.query.displayMode === 'window' && request.query.initialDisplay === '1'
     const tailOnly = request.query.tailOnly === '1'
+    const recommendationTail = request.query.recommendationTail === '1'
+    if (recommendationTail && !tailOnly)
+      return reply.code(400).send(fail(40001, '推荐尾部摘要仅支持配合后台预读使用'))
     if (tailOnly && (!windowed || anchorMessageId || limit > INITIAL_WINDOW_TURNS || request.query.processPage !== undefined))
       return reply.code(400).send(fail(40001, '后台预读仅支持最近的首屏窗口'))
     const processPage = request.query.processPage === undefined ? undefined : Number(request.query.processPage)
@@ -326,11 +329,32 @@ export async function conversationRoutes(fastify: FastifyInstance) {
       const rootRuns = await rootRunStore.listForDisplay(tenantId, sessionId, displayRunSelectors(page))
       if (tailOnly) {
         if (activeStreams.get(key) !== bus) return reply.code(409).send(fail(40901, '会话已更新，跳过后台预读'))
-        // This page is never a navigation index. Unlike a user-initiated open, a
-        // speculative read can skip even one oversized indivisible final turn.
-        const tail = success({ ...page, tailOnly: true, rootRuns })
+        // Strip heavy run-ledger fields and drop older loaded turns when turns +
+        // rootRuns + JSON envelope push the window over INITIAL_WINDOW_BYTES.
+        let tailPage = page
+        let tailRuns = executionRecoveryRuns(rootRuns)
+        let tail = success({ ...tailPage, tailOnly: true, rootRuns: tailRuns })
+        while (Buffer.byteLength(JSON.stringify(tail)) > INITIAL_WINDOW_BYTES && tailPage.loadedTurnIds.length > 1) {
+          tailPage = dropOldestDisplayTurn(tailPage)
+          tailRuns = executionRecoveryRuns(await rootRunStore.listForDisplay(tenantId, sessionId, displayRunSelectors(tailPage)))
+          tail = success({ ...tailPage, tailOnly: true, rootRuns: tailRuns })
+        }
+        // Opt-in recommendation readers only consume bounded head+tail text of
+        // the latest completed reply, so compact oversized single turns instead
+        // of forcing the foreground to regenerate suggestions on open.
+        if (recommendationTail && Buffer.byteLength(JSON.stringify(tail)) > INITIAL_WINDOW_BYTES) {
+          tailPage = compactRecommendationTailPage(tailPage, tailRuns)
+          tailRuns = executionRecoveryRuns(await rootRunStore.listForDisplay(tenantId, sessionId, displayRunSelectors(tailPage)))
+          tail = success({ ...tailPage, tailOnly: true, rootRuns: tailRuns })
+          while (Buffer.byteLength(JSON.stringify(tail)) > INITIAL_WINDOW_BYTES && tailPage.loadedTurnIds.length > 1) {
+            tailPage = dropOldestDisplayTurn(tailPage)
+            tailRuns = executionRecoveryRuns(await rootRunStore.listForDisplay(tenantId, sessionId, displayRunSelectors(tailPage)))
+            tail = success({ ...tailPage, tailOnly: true, rootRuns: tailRuns })
+          }
+        }
         if (Buffer.byteLength(JSON.stringify(tail)) > INITIAL_WINDOW_BYTES)
           return reply.code(413).send(fail(41301, '最近的回答过大，跳过后台预读'))
+        if (activeStreams.get(key) !== bus) return reply.code(409).send(fail(40901, '会话已更新，跳过后台预读'))
         return reply.send(tail)
       }
       const includeTurns = request.query.includeTurns !== '0' || request.query.indexRevision !== display.revision

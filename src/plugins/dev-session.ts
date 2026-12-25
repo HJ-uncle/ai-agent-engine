@@ -12,6 +12,15 @@ import type { PluginStreamListener } from './capability-stream-types.js'
 import { workspaceManager } from '../workspace/index.js'
 import type { PluginHostContext } from './host-context.js'
 import { extensionPolicy } from '../security/tool-policy.js'
+import {
+  applyPluginSettingsDefaults,
+  computeSettingsDiff,
+  secretSettingKeys,
+  validatePluginSettingsValues,
+  type PluginSettingsSnapshot,
+  type UpdatePluginSettingsInput,
+  type UpdatePluginSettingsResult,
+} from './settings-schema.js'
 
 export interface DevPluginSessionView {
   devSessionId: string; path: string; manifest: PluginManifest; hash: string; revision: number
@@ -28,12 +37,15 @@ export interface DevPluginCapabilityTraceEntry {
 }
 export type DevPluginChangeEvent =
   | ({ type: 'reloaded' } & DevPluginSessionResponse)
+  | { type: 'settings-changed'; devSessionId: string; settingsVersion: number; changedKeys: string[]; hotReload: boolean }
   | { type: 'error'; message: string; updatedAt: number }
   | { type: 'closed'; devSessionId: string }
 interface DevPluginSession extends DevPluginSessionView {
   tenantId: string; watcher?: fs.FSWatcher; timer?: ReturnType<typeof setTimeout>
   abort: AbortController; invocations: Set<Promise<unknown>>
   settings: Record<string, unknown>
+  settingsVersion: number
+  secrets: Map<string, string>
   listeners: Set<(event: DevPluginChangeEvent) => void>
 }
 export interface DevPluginRevision { revision: number; hash: string }
@@ -73,7 +85,7 @@ function ownedSession(tenantId: string, id: string): DevPluginSession {
   return session
 }
 function view(session: DevPluginSession): DevPluginSessionView {
-  const { tenantId: _tenantId, watcher: _watcher, timer: _timer, abort: _abort, invocations: _invocations, settings: _settings, listeners: _listeners, ...safe } = session
+  const { tenantId: _tenantId, watcher: _watcher, timer: _timer, abort: _abort, invocations: _invocations, settings: _settings, settingsVersion: _settingsVersion, secrets: _secrets, listeners: _listeners, ...safe } = session
   return structuredClone(safe)
 }
 function emitDevEvent(session: DevPluginSession, event: DevPluginChangeEvent): void {
@@ -95,7 +107,7 @@ function response(session: DevPluginSession, project: { manifest: PluginManifest
 export function openDevPlugin(tenantId: string, directory: string, watch = false): DevPluginSessionResponse {
   const root = path.resolve(directory), project = readProject(root), devSessionId = randomUUID()
   const session: DevPluginSession = { tenantId, devSessionId, path: root, manifest: project.manifest, hash: project.hash, revision: 1,
-    watch: Boolean(watch), updatedAt: Date.now(), permissionGrants: [], agentDisabledTools: [], abort: new AbortController(), invocations: new Set(), settings: {}, listeners: new Set() }
+    watch: Boolean(watch), updatedAt: Date.now(), permissionGrants: [], agentDisabledTools: [], abort: new AbortController(), invocations: new Set(), settings: {}, settingsVersion: 0, secrets: new Map(), listeners: new Set() }
   if (watch) {
     session.watcher = fs.watch(root, { recursive: true }, () => {
       clearTimeout(session.timer)
@@ -160,17 +172,93 @@ export function setDevPluginAgentDisabledTools(tenantId: string, devSessionId: s
   session.agentDisabledTools = [...new Set(tools)]; session.updatedAt = Date.now()
   return view(session)
 }
+export function getDevPluginSettings(tenantId: string, devSessionId: string): PluginSettingsSnapshot {
+  const session = ownedSession(tenantId, devSessionId)
+  const schema = session.manifest.settingsSchema ?? null
+  const allowedSecrets = secretSettingKeys(schema)
+  return {
+    pluginId: session.manifest.id,
+    revision: session.revision,
+    settingsVersion: session.settingsVersion,
+    schema,
+    values: applyPluginSettingsDefaults(schema, session.settings),
+    secretKeysConfigured: [...session.secrets.keys()].filter(k => allowedSecrets.has(k)).sort(),
+  }
+}
+export function updateDevPluginSettings(tenantId: string, devSessionId: string, input: UpdatePluginSettingsInput): UpdatePluginSettingsResult {
+  const session = ownedSession(tenantId, devSessionId)
+  const schema = session.manifest.settingsSchema ?? null
+  if (input.expectedSettingsVersion !== undefined && input.expectedSettingsVersion !== session.settingsVersion) {
+    throw new PluginError('PLUGIN_SETTINGS_CONFLICT', '开发插件设置已变化，请刷新后重试', 409)
+  }
+  const prevPublic = applyPluginSettingsDefaults(schema, session.settings)
+  const mode = input.mode ?? 'patch'
+  let nextToStore = prevPublic
+  if (input.values !== undefined) {
+    if (mode === 'replace') {
+      nextToStore = validatePluginSettingsValues(schema, input.values, { partial: false })
+    } else {
+      const patchChecked = validatePluginSettingsValues(schema, input.values, { partial: true })
+      nextToStore = validatePluginSettingsValues(schema, { ...prevPublic, ...patchChecked }, { partial: false })
+    }
+  }
+  const allowedSecrets = secretSettingKeys(schema)
+  const touchedSecrets: string[] = []
+  if (input.secrets) {
+    for (const [key, plaintext] of Object.entries(input.secrets)) {
+      if (!allowedSecrets.has(key)) throw new PluginError('PLUGIN_SECRET_KEY', `敏感配置字段 ${key} 未在 manifest.settingsSchema 中声明为 x-secret`, 400)
+      if (typeof plaintext !== 'string' || !plaintext.trim() || plaintext.length > 16_384) {
+        throw new PluginError('PLUGIN_SECRET_VALUE', `敏感配置字段 ${key} 必须为非空字符串（≤16 KiB）`, 400)
+      }
+      session.secrets.set(key, plaintext)
+      touchedSecrets.push(key)
+    }
+  }
+  if (input.clearSecrets) {
+    for (const key of input.clearSecrets) {
+      if (!allowedSecrets.has(key)) throw new PluginError('PLUGIN_SECRET_KEY', `敏感配置字段 ${key} 未声明`, 400)
+      if (session.secrets.delete(key)) touchedSecrets.push(key)
+    }
+  }
+  const nextPublic = applyPluginSettingsDefaults(schema, nextToStore)
+  const diff = computeSettingsDiff(schema, prevPublic, nextPublic, touchedSecrets)
+  if (input.values !== undefined) session.settings = structuredClone(nextToStore)
+  if (diff.changedKeys.length > 0 || touchedSecrets.length > 0) {
+    session.settingsVersion++
+    session.updatedAt = Date.now()
+    emitDevEvent(session, {
+      type: 'settings-changed',
+      devSessionId,
+      settingsVersion: session.settingsVersion,
+      changedKeys: diff.changedKeys,
+      hotReload: diff.hotReloaded,
+    })
+  }
+  return {
+    pluginId: session.manifest.id,
+    revision: session.revision,
+    settingsVersion: session.settingsVersion,
+    schema,
+    values: nextPublic,
+    secretKeysConfigured: [...session.secrets.keys()].filter(k => allowedSecrets.has(k)).sort(),
+    changedKeys: diff.changedKeys,
+    hotReloaded: diff.hotReloaded,
+    restartedKeys: diff.restartedKeys,
+  }
+}
 export function devCapabilityAccess(tenantId: string, devSessionId: string, expected: DevPluginRevision): CapabilityAccess {
   const current = resolveDevPluginAccess(tenantId, devSessionId, expected)
   return { id: 'dev:' + devSessionId, revision: current.revision, manifest: current.manifest, grants: current.permissionGrants, agentDisabledTools: current.agentDisabledTools,
     refresh: async () => devCapabilityAccess(tenantId, devSessionId, expected),
-    getSettings: async () => { resolveDevPluginAccess(tenantId, devSessionId, expected); return structuredClone(ownedSession(tenantId, devSessionId).settings) },
+    getSettings: async () => {
+      resolveDevPluginAccess(tenantId, devSessionId, expected)
+      const s = ownedSession(tenantId, devSessionId)
+      return structuredClone(applyPluginSettingsDefaults(s.manifest.settingsSchema, s.settings))
+    },
     setSettings: async value => {
       resolveDevPluginAccess(tenantId, devSessionId, expected)
-      if (!value || typeof value !== 'object' || Array.isArray(value))
-        throw new PluginError('PLUGIN_SETTINGS', '插件设置必须为 JSON 对象')
-      ownedSession(tenantId, devSessionId).settings = structuredClone(value)
-      return structuredClone(value)
+      const updated = updateDevPluginSettings(tenantId, devSessionId, { mode: 'replace', values: value })
+      return structuredClone(updated.values)
     },
     invokeTool: async (tool, args, signal, execution) => {
       const live = devCapabilityAccess(tenantId, devSessionId, expected)
@@ -207,6 +295,7 @@ export async function invokeDevPlugin(tenantId: string, devSessionId: string, to
   const capabilityTrace: DevPluginCapabilityTraceEntry[] = []
   const execution = withTemporaryPluginSnapshot(snapshot, sealed => runPlugin(sealed, tool, args, {
     signal: signal ? AbortSignal.any([signal, session.abort.signal]) : session.abort.signal, tenantId,
+    resolveSecret: key => session.secrets.get(key),
     hostContext: { ...hostContext, sessionId, workspacePath: executionContext?.workspaceBinding.root }, capability: async (raw, abort, onEvent) => {
       const call = capabilityCallSchema.parse({ ...raw, sessionId, expectedRevision: expected.revision })
       const started = Date.now()

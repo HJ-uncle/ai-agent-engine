@@ -1,3 +1,4 @@
+import { bindCatalogScope } from './capability-discovery.js'
 import { usesNativeOllama } from '../../core/llm-adapter/protocol.js'
 import { modelKindOf } from '../../core/model-kind.js'
 import { normalizeImageHeaderEndpoint, readImageHeaderPatch, resolveImageHeaders } from '../../core/image-generation/request-headers.js'
@@ -61,7 +62,7 @@ export function modelCatalogEntry(metadata: ModelMetadata, encrypted: unknown, e
     const extraHeaders = storedImageHeaders(metadata, encryptedHeaders)
     names = extraHeaders ? Object.keys(extraHeaders).sort() : undefined
     const key = keyForModelUse(metadata, encrypted, extraHeaders)
-    return { ...metadata, apiKeyHint: key ? '...' + key.slice(-4) : '', extraHeaderNames: names }
+    return bindCatalogScope({ ...metadata, apiKeyHint: key ? '...' + key.slice(-4) : '', extraHeaderNames: names }, encrypted, encryptedHeaders)
   } catch (error) {
     // Only isolate a known credential problem. A broken catalog/database must remain a visible error.
     if (!(error instanceof ModelCredentialError)) throw error

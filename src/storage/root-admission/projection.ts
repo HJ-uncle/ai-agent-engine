@@ -1,7 +1,7 @@
 import type { Client } from '@libsql/client'
 import { createHash } from 'node:crypto'
 import type { ConversationHistory, Message } from '../../core/agent-context/types.js'
-import { withHistoryLock, isSessionHistoryMutating } from '../conversation/serialization.js'
+import { withSessionHistoryLock, isSessionHistoryMutating } from '../conversation/serialization.js'
 import { admissionError, canonicalAdmissionBody, ensureUserAdmissionSchema } from './index.js'
 import { forwardConversationOrigin } from '../conversation/jsonl-origin.js'
 import { readServerAdmissionSeed, acknowledgeServerAdmissionUser, ensureServerAdmissionSchema } from './server-seed.js'
@@ -54,7 +54,7 @@ export function admissionProjectingHistory(history: ConversationHistory, anchor:
 export async function projectTerminalAdmissionUsers(db: Client, history: ConversationHistory, scope: Scope, exactRootRunId?: string): Promise<number> {
   await ensureUserAdmissionSchema(db)
   await ensureServerAdmissionSchema(db)
-  return withHistoryLock(scope.tenantId, async () => {
+  return withSessionHistoryLock(scope.tenantId, scope.sessionId, async () => {
     if (isSessionHistoryMutating(scope.tenantId, scope.sessionId)) admissionError('ADMISSION_HISTORY_MUTATING')
     let projected = 0, bytes = 0
     // An observation must release tenant ownership after finite recovery work.

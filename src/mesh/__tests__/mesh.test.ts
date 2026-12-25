@@ -14,7 +14,7 @@ import {
   parsePairUrl,
   type MeshSessionCatalogItem,
 } from '../index.js'
-import { getOrCreateNodeIdentity } from '../../portability/node-identity.js'
+import { getOrCreateNodeIdentity, signWithNodeIdentity } from '../../portability/node-identity.js'
 import { parseCliArgs } from '../../cli/args.js'
 
 describe('Aether Peer Mesh (Phase 3A)', () => {
@@ -286,5 +286,90 @@ describe('Aether Peer Mesh (Phase 3A)', () => {
     expect(sync.peerDirection).toBe('push')
     expect(sync.peerWorkspaceMode).toBe('delta')
     expect(sync.json).toBe(true)
+  })
+
+  it('tolerates symmetric ±75s clock skew in both directions and rejects >120s skew', () => {
+    const idL = getOrCreateNodeIdentity(nodeADir)
+    const idR = getOrCreateNodeIdentity(nodeBDir)
+    const verifierL = new MeshAuthVerifier()
+    const verifierR = new MeshAuthVerifier()
+
+    const peerR = {
+      nodeId: idR.nodeId, displayName: 'Right', deviceClass: 'desktop' as const,
+      publicKey: idR.publicKey, publicKeyFingerprint: idR.publicKeyFingerprint,
+      trustLevel: 'sync' as const, endpoints: [], tags: [], pairedAt: 0, lastSeenAt: 0,
+    }
+    const peerL = {
+      nodeId: idL.nodeId, displayName: 'Left', deviceClass: 'desktop' as const,
+      publicKey: idL.publicKey, publicKeyFingerprint: idL.publicKeyFingerprint,
+      trustLevel: 'sync' as const, endpoints: [], tags: [], pairedAt: 0, lastSeenAt: 0,
+    }
+
+    const makeToken = (iss: typeof idL, aud: string, iat: number) => {
+      const claims = { iss: iss.nodeId, aud, iat, exp: iat + 60_000, jti: `j-${Math.random()}`, m: 'GET', p: '/api/v1/mesh/profile' }
+      const enc = Buffer.from(JSON.stringify(claims), 'utf8').toString('base64url')
+      return `Aether-Node ${enc}.${signWithNodeIdentity(enc, iss)}`
+    }
+
+    const now = Date.now()
+    // +75s skew (sender ahead) and -75s skew (sender behind) must BOTH pass symmetrically
+    expect(verifierL.verifyHeader({
+      header: makeToken(idR, idL.nodeId, now + 75_000),
+      localNodeId: idL.nodeId, method: 'GET', urlPath: '/api/v1/mesh/profile',
+      requiredTrust: 'view', resolvePeer: () => peerR,
+    }).nodeId).toBe(idR.nodeId)
+
+    expect(verifierR.verifyHeader({
+      header: makeToken(idL, idR.nodeId, now - 75_000),
+      localNodeId: idR.nodeId, method: 'GET', urlPath: '/api/v1/mesh/profile',
+      requiredTrust: 'view', resolvePeer: () => peerL,
+    }).nodeId).toBe(idL.nodeId)
+
+    // +130s skew must be rejected
+    expect(() => verifierL.verifyHeader({
+      header: makeToken(idR, idL.nodeId, now + 130_000),
+      localNodeId: idL.nodeId, method: 'GET', urlPath: '/api/v1/mesh/profile',
+      requiredTrust: 'view', resolvePeer: () => peerR,
+    })).toThrow('时钟偏移')
+  })
+
+  it('emits real-time events on passive pairing and bilateral unpair, and surfaces peerError on offline diff', async () => {
+    nodeA = new MeshService({ globalDir: nodeADir, disableMulticast: true })
+    nodeB = new MeshService({ globalDir: nodeBDir, disableMulticast: true })
+    await nodeA.configure({ enabled: true, displayName: 'Left', listenHost: '127.0.0.1', listenPort: 0, mdnsEnabled: false })
+    await nodeB.configure({ enabled: true, displayName: 'Right', listenHost: '127.0.0.1', listenPort: 0, mdnsEnabled: false })
+
+    const eventsA: string[] = []
+    const eventsB: string[] = []
+    const unsubA = nodeA.subscribeEvents(ev => eventsA.push(`${ev.kind}:${ev.role ?? ev.reason ?? ''}`))
+    const unsubB = nodeB.subscribeEvents(ev => eventsB.push(`${ev.kind}:${ev.role ?? ev.reason ?? ''}`))
+
+    const ticket = nodeA.openPairing('sync')
+    await nodeB.pairWithPeer({ pairUrl: ticket.pairUrl })
+    expect(eventsA).toContain('pairing_changed:')
+    expect(eventsA).toContain('peer_paired:responder')
+    expect(eventsB).toContain('peer_paired:initiator')
+    expect(nodeA.getStatus().activePairingTicket).toBeNull()
+
+    const nodeAId = nodeA.getIdentity().nodeId
+    const nodeBId = nodeB.getIdentity().nodeId
+
+    // Bilateral unpair while both nodes are online notifies nodeB in real time
+    nodeA.removePeer(nodeBId)
+    await new Promise(r => setTimeout(r, 200))
+    expect(nodeB.listPeers().some(p => p.nodeId === nodeAId)).toBe(false)
+    expect(eventsB).toContain('peer_removed:removed_by_peer')
+
+    // Re-pair, stop nodeB, and verify diffPeerCatalog exposes peerError instead of silently pretending empty
+    const ticket2 = nodeA.openPairing('sync')
+    await nodeB.pairWithPeer({ pairUrl: ticket2.pairUrl })
+    await nodeB.stop()
+    const offlineDiff = await nodeA.diffPeerCatalog(nodeBId, 'default')
+    expect(offlineDiff.peerOnline).toBe(false)
+    expect(offlineDiff.peerErrorCode).toBe('PEER_UNREACHABLE')
+    expect(offlineDiff.peerError).toBeTruthy()
+
+    unsubA()
+    unsubB()
   })
 })

@@ -100,6 +100,7 @@ interface AetherPluginPageSDK extends AetherPluginSDK {
  onVisibilityChange(listener:(state:{visible:boolean})=>void):()=>void;
  download(input:{fileName:string;content:string;encoding?:'utf8'|'base64'}):Promise<{saved:boolean;bytes?:number}>;
  services:{get():Promise<unknown>;start(id:string,args?:Args):Promise<unknown>;stop(id:string):Promise<unknown>;refresh(id:string):Promise<unknown>;subscribe(listener:(value:unknown)=>void):()=>void};
+ settings:{get():Promise<Args>;set(args:{value:Args}):Promise<Args>;onChange(listener:(event:{values:Args;changedKeys:string[];settingsVersion:number})=>void):()=>void};
 }
 interface Window { readonly $AE: AetherPluginPageSDK; }
 declare const $AE: AetherPluginSDK;

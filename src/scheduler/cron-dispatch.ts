@@ -3,6 +3,7 @@ import { getDb } from '../storage/sqlite/db.js'
 import { rootRunStore } from '../storage/root-runs/index.js'
 import { SessionStore } from '../storage/session/index.js'
 import { workspaceManager } from '../workspace/manager.js'
+import { createRunWorktree, removeRunWorktree, settleRunWorktree } from '../workspace/worktree-lifecycle.js'
 import { INSTANCE_TOKEN_HEADER } from '../auth/instance-token.js'
 import { readEngineListenAddress } from '../server-listen.js'
 import { consumeCronStream } from './cron-stream.js'
@@ -55,12 +56,40 @@ export async function cronDispatchBody(run:CronAutomationRun):Promise<Record<str
   return body
 }
 
+export async function settleCronRunWorktree(run: CronAutomationRun): Promise<CronAutomationRun | null> {
+  if (!run.worktreePath) return run
+  if (run.worktreeState === 'cleanup_failed') {
+    const removed = await removeRunWorktree(run.worktreePath)
+    if (removed.removed) return runs.updateWorktree(run.tenantId, run.id, { worktreeState: 'cleaned' })
+    return run
+  }
+  if (run.worktreeState !== 'active' || ['claimed', 'running', 'waiting'].includes(run.status)) return run
+  const settled = await settleRunWorktree({
+    worktreePath: run.worktreePath,
+    jobId: run.jobId,
+    runId: run.id,
+    baseCommit: run.snapshot.worktreeBaseCommit,
+    existingBranch: run.worktreeBranch,
+  })
+  const settledRun = await runs.updateWorktree(run.tenantId, run.id, {
+    worktreeState: settled.state,
+    ...(settled.branch ? { worktreeBranch: settled.branch } : {}),
+    ...(settled.diffSummary ? { worktreeDiffSummary: settled.diffSummary } : {}),
+  })
+  return settledRun ? runs.applyAutoArchiveIfEligible(settledRun.tenantId, settledRun.id) : null
+}
+
 export async function reconcileCronRun(run:CronAutomationRun):Promise<CronAutomationRun|null> {
   const current=await runs.get(run.tenantId,run.id)
   if (!current || !current.rootRunId) return current
   const root=await rootRunStore.get(current.tenantId,current.rootRunId)
-  if (!root || root.sessionId !== current.sessionId) return runs.interruptMissingRoot(current.tenantId,current.id)
-  return runs.project(current.tenantId,rootRunStore.public(root))
+  if (!root || root.sessionId !== current.sessionId) {
+    const interrupted = await runs.interruptMissingRoot(current.tenantId,current.id)
+    return interrupted ? settleCronRunWorktree(interrupted) : null
+  }
+  const projected = await runs.project(current.tenantId,rootRunStore.public(root))
+  const afterWorktree = projected ? await settleCronRunWorktree(projected) : null
+  return afterWorktree ? runs.applyAutoArchiveIfEligible(afterWorktree.tenantId, afterWorktree.id) : null
 }
 
 /** Stopping an old automation must never stop a later manual turn in its session. */
@@ -109,12 +138,18 @@ export async function reconcileCronRuns(options:{baseUrl?:string;interruptClaims
     const current=await reconcileCronRun(run)
     if (current && generation===deadlineGeneration) armDeadline(current,options.baseUrl ?? cronBaseUrl())
   }
+  // Retry deferred/failed worktree settlement or Windows lock cleanup in the background.
+  const pendingCleanup = await runs.listPendingWorktreeCleanup(10)
+  for (const item of pendingCleanup) {
+    try { await settleCronRunWorktree(item) } catch { /* will retry on next reconcile */ }
+  }
 }
 
 /** Detaching the HTTP reader does not cancel a durable root. The database owns the outcome. */
 export async function dispatchCronRun(run:CronAutomationRun,options:{baseUrl?:string;signal?:AbortSignal}={}):Promise<CronAutomationRun|null> {
   const baseUrl=options.baseUrl ?? cronBaseUrl()
   const generation=deadlineGeneration
+  let createdWorktreePath: string | null = null
   try {
     const headers=cronDispatchHeaders(baseUrl,run)
     const body=await cronDispatchBody(run)
@@ -122,9 +157,29 @@ export async function dispatchCronRun(run:CronAutomationRun,options:{baseUrl?:st
     await validateAutomationAdmission(getDb(),run.tenantId,run.sessionId,{...body,toolProfile:run.snapshot.configuration.toolProfile},{runId:run.id})
     if (options.signal?.aborted) throw options.signal.reason
     if (run.snapshot.configuration.target.kind === 'workspace') {
-      const source=workspaceManager.getBoundDirectory({tenantId:run.tenantId,sessionId:run.snapshot.configuration.target.sourceSessionId})
-      if (!source) throw new Error('Automation source session has no selected workspace')
-      workspaceManager.bind({tenantId:run.tenantId,sessionId:run.sessionId},source)
+      const target = run.snapshot.configuration.target
+      const directory = 'workspacePath' in target
+        ? workspaceManager.validateAutomationWorkspacePath(run.tenantId, target.workspacePath)
+        : workspaceManager.getBoundDirectory({tenantId:run.tenantId,sessionId:target.sourceSessionId})
+      if (!directory) throw new Error('Automation source session has no selected workspace')
+      if (target.isolation === 'worktree') {
+        const created = await createRunWorktree({
+          tenantId: run.tenantId,
+          jobId: run.jobId,
+          runId: run.id,
+          repoDir: directory,
+          baseRef: target.baseRef,
+        })
+        createdWorktreePath = created.worktreePath
+        await runs.updateWorktree(run.tenantId, run.id, {
+          worktreePath: created.worktreePath,
+          worktreeState: 'active',
+          worktreeBaseCommit: created.baseCommit,
+        })
+        workspaceManager.bind({tenantId:run.tenantId,sessionId:run.sessionId}, created.worktreePath)
+      } else {
+        workspaceManager.bind({tenantId:run.tenantId,sessionId:run.sessionId}, directory)
+      }
     }
     const response=await fetch(baseUrl+'/api/v1/chat',{method:'POST',headers,redirect:'error',body:JSON.stringify(body),signal:options.signal})
     if (!response.ok) throw new Error('Automation chat request failed: '+response.status)
@@ -133,12 +188,24 @@ export async function dispatchCronRun(run:CronAutomationRun,options:{baseUrl?:st
     await consumeCronStream(response,run.sessionId,()=>{})
   } catch (error) {
     const current=await runs.get(run.tenantId,run.id)
-    if (current && !current.rootRunId) return runs.finishUnadmitted(run.tenantId,run.id,options.signal?.aborted ? 'interrupted' : 'failed',error instanceof Error ? error.message : String(error))
+    if (current && !current.rootRunId) {
+      if (createdWorktreePath) {
+        const removed = await removeRunWorktree(createdWorktreePath)
+        await runs.updateWorktree(run.tenantId, run.id, { worktreeState: removed.removed ? 'cleaned' : 'cleanup_failed' })
+      }
+      return runs.finishUnadmitted(run.tenantId,run.id,options.signal?.aborted ? 'interrupted' : 'failed',error instanceof Error ? error.message : String(error))
+    }
     // The first frame can be lost after root admission; never POST the task again.
     if (!current) throw error
   }
   const current=await reconcileCronRun(run)
-  if(current && current.status==='claimed' && !current.rootRunId)return runs.finishUnadmitted(current.tenantId,current.id,'failed','Automation chat ended without a persisted root identity')
+  if(current && current.status==='claimed' && !current.rootRunId) {
+    if (createdWorktreePath) {
+      const removed = await removeRunWorktree(createdWorktreePath)
+      await runs.updateWorktree(current.tenantId, current.id, { worktreeState: removed.removed ? 'cleaned' : 'cleanup_failed' })
+    }
+    return runs.finishUnadmitted(current.tenantId,current.id,'failed','Automation chat ended without a persisted root identity')
+  }
   if(current && generation===deadlineGeneration && !options.signal?.aborted)armDeadline(current,baseUrl)
   if (current && ['running','waiting'].includes(current.status) && current.deadlineAt != null && current.deadlineAt <= Date.now()) return cancelCronRun(current.tenantId,current.id,baseUrl)
   return current

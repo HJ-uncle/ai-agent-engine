@@ -424,6 +424,15 @@ export const cmdTool: Tool = {
         metadata: { commandJob: launched, ...(launched.sandbox ? { sandbox: launched.sandbox } : {}) },
         durationMs: Date.now() - startedAt }
     }
+    if (ctx.emitCommandJob) {
+      try {
+        ctx.emitCommandJob(ctx.currentToolCallId && !launched.toolCallId
+          ? { ...launched, toolCallId: ctx.currentToolCallId }
+          : launched)
+      } catch {
+        // Best-effort live command snapshot must never fail command execution.
+      }
+    }
     let unsubscribeOutput: (() => void) | undefined
     if (ctx.emitCommandOutputDelta) {
       const emit = ctx.emitCommandOutputDelta

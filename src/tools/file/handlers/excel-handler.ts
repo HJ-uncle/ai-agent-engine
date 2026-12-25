@@ -7,6 +7,7 @@ import type { FileHandler, ReadOptions, ReadResult } from './interface.js'
 import { cellValueToString } from '../utils.js'
 import { TextHandler } from './text-handler.js'
 import { assertFullReadRange } from '../read-mode.js'
+import { normalizeLineRange } from '../text-page.js'
 
 function serializeRecordRowsCsv(rows: Array<Record<string, unknown>>): string {
   const headers: string[] = []
@@ -57,16 +58,11 @@ export class ExcelHandler implements FileHandler {
         // 如果是 .xls 或者 ExcelJS 可能解析失败的情况，直接使用 xlsx 的结果
         if (ext === '.xls' || rawData.length > 0) {
           const totalRows = rawData.length
-          let startRow = options?.startLine ?? 1
-          let endRow = options?.endLine ?? (options?.startLine ? startRow + 299 : 50)
-          
-          if (mode === 'full') {
-            startRow = 1
-            endRow = totalRows
-          }
-          
-          startRow = Math.max(1, startRow)
-          endRow = Math.min(totalRows, endRow)
+          const { startLine: startRow, endLine: endRow } = mode === 'full'
+            ? { startLine: 1, endLine: totalRows }
+            : normalizeLineRange(totalRows, options?.startLine, options?.endLine, {
+                defaultEndLine: start => options?.startLine !== undefined && options.startLine === start ? start + 299 : 50
+              })
           
           const slice = rawData.slice(startRow - 1, endRow)
           const displayRows = slice.map((row: any, i: number) => {
@@ -99,10 +95,11 @@ export class ExcelHandler implements FileHandler {
         if (worksheet) {
           const firstSheet = worksheet.name
           const totalRows = worksheet.rowCount
-          let startRow = options?.startLine ?? 1
-          let endRow = options?.endLine ?? (options?.startLine ? startRow + 299 : 50)
-          if (mode === 'full') { startRow = 1; endRow = totalRows }
-          startRow = Math.max(1, startRow); endRow = Math.min(totalRows, endRow)
+          const { startLine: startRow, endLine: endRow } = mode === 'full'
+            ? { startLine: 1, endLine: totalRows }
+            : normalizeLineRange(totalRows, options?.startLine, options?.endLine, {
+                defaultEndLine: start => options?.startLine !== undefined && options.startLine === start ? start + 299 : 50
+              })
 
           const rows: any[][] = []
           const displayRows: string[] = []

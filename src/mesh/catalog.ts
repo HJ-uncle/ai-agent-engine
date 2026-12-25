@@ -1,5 +1,6 @@
 import fs from 'node:fs'
 import path from 'node:path'
+import readline from 'node:readline'
 import { getDb } from '../storage/sqlite/db.js'
 import { workspaceManager } from '../workspace/index.js'
 import { safeQueryRows } from '../portability/db-helpers.js'
@@ -17,7 +18,7 @@ function isChildSubagentSessionId(sessionId: string): boolean {
   return sessionId.startsWith('subagent-')
 }
 
-function summarizeHistoryFile(filePath: string): {
+interface HistoryFileSummary {
   maxDbSeq: number
   messageCount: number
   turnCount: number
@@ -26,19 +27,48 @@ function summarizeHistoryFile(filePath: string): {
   firstUserText?: string
   lastModelId?: string
   contentHash: string
-} {
-  if (!fs.existsSync(filePath)) {
-    return {
-      maxDbSeq: 0,
-      messageCount: 0,
-      turnCount: 0,
-      createdAt: 0,
-      updatedAt: 0,
-      contentHash: sha256Hex(''),
+}
+
+const HISTORY_SUMMARY_CACHE_MAX = 4096
+const historySummaryCache = new Map<string, { mtimeMs: number; size: number; summary: HistoryFileSummary }>()
+
+function extractPayloadText(payload: Record<string, unknown> | undefined): string {
+  if (!payload) return ''
+  if (typeof payload.content === 'string') return payload.content
+  if (typeof payload.text === 'string') return payload.text
+  if (Array.isArray(payload.content)) {
+    for (const part of payload.content) {
+      if (typeof part === 'string' && part.trim()) return part
+      if (part && typeof part === 'object') {
+        const rec = part as Record<string, unknown>
+        if (typeof rec.text === 'string' && rec.text.trim()) return rec.text
+        if (typeof rec.content === 'string' && rec.content.trim()) return rec.content
+      }
     }
   }
-  const raw = fs.readFileSync(filePath, 'utf8')
-  const lines = raw.split(/\r?\n/).filter(Boolean)
+  return ''
+}
+
+async function summarizeHistoryFileAsync(filePath: string): Promise<HistoryFileSummary> {
+  let stat: fs.Stats
+  try {
+    stat = await fs.promises.stat(filePath)
+    if (!stat.isFile()) {
+      return { maxDbSeq: 0, messageCount: 0, turnCount: 0, createdAt: 0, updatedAt: 0, contentHash: sha256Hex('') }
+    }
+  } catch {
+    historySummaryCache.delete(filePath)
+    return { maxDbSeq: 0, messageCount: 0, turnCount: 0, createdAt: 0, updatedAt: 0, contentHash: sha256Hex('') }
+  }
+
+  const cached = historySummaryCache.get(filePath)
+  if (cached && cached.mtimeMs === stat.mtimeMs && cached.size === stat.size) {
+    // Refresh LRU recency
+    historySummaryCache.delete(filePath)
+    historySummaryCache.set(filePath, cached)
+    return cached.summary
+  }
+
   let maxDbSeq = 0
   let messageCount = 0
   let createdAt = Number.POSITIVE_INFINITY
@@ -48,46 +78,49 @@ function summarizeHistoryFile(filePath: string): {
   const turns = new Set<string>()
   const hashParts: string[] = []
 
-  for (const line of lines) {
-    try {
-      const row = JSON.parse(line) as Record<string, unknown>
-      const seq = Number(row.dbSeq ?? 0)
-      if (seq > maxDbSeq) maxDbSeq = seq
-      const ts = typeof row.timestamp === 'string' ? Date.parse(row.timestamp) : NaN
-      if (Number.isFinite(ts)) {
-        if (ts < createdAt) createdAt = ts
-        if (ts > updatedAt) updatedAt = ts
-      }
-      if (typeof row.conversationId === 'string' && row.conversationId) {
-        turns.add(row.conversationId)
-      }
-      const type = String(row.type ?? '')
-      if (type === 'user' || type === 'assistant' || type === 'tool' || type === 'system') {
-        messageCount += 1
-        const payload = row.payload as Record<string, unknown> | undefined
-        if (typeof payload?.modelId === 'string' && payload.modelId) {
-          lastModelId = payload.modelId
+  const stream = fs.createReadStream(filePath, { encoding: 'utf8', highWaterMark: 64 * 1024 })
+  const rl = readline.createInterface({ input: stream, crlfDelay: Infinity })
+  try {
+    for await (const line of rl) {
+      if (!line) continue
+      try {
+        const row = JSON.parse(line) as Record<string, unknown>
+        const seq = Number(row.dbSeq ?? 0)
+        if (seq > maxDbSeq) maxDbSeq = seq
+        const ts = typeof row.timestamp === 'string' ? Date.parse(row.timestamp) : NaN
+        if (Number.isFinite(ts)) {
+          if (ts < createdAt) createdAt = ts
+          if (ts > updatedAt) updatedAt = ts
         }
-        if (type === 'user' && !firstUserText) {
-          const text = typeof payload?.content === 'string'
-            ? payload.content
-            : typeof payload?.text === 'string'
-              ? payload.text
-              : ''
-          if (text.trim()) {
-            firstUserText = text.trim().replace(/\s+/g, ' ').slice(0, 64)
+        if (typeof row.conversationId === 'string' && row.conversationId) {
+          turns.add(row.conversationId)
+        }
+        const type = String(row.type ?? '')
+        if (type === 'user' || type === 'assistant' || type === 'tool' || type === 'system') {
+          messageCount += 1
+          const payload = row.payload as Record<string, unknown> | undefined
+          if (typeof payload?.modelId === 'string' && payload.modelId) {
+            lastModelId = payload.modelId
+          }
+          if (type === 'user' && !firstUserText) {
+            const text = extractPayloadText(payload)
+            if (text.trim()) {
+              firstUserText = text.trim().replace(/\s+/g, ' ').slice(0, 64)
+            }
           }
         }
+        hashParts.push(`${row.id ?? ''}:${seq}:${type}:${row.timestamp ?? ''}`)
+      } catch {
+        /* tolerate malformed trailing line */
       }
-      hashParts.push(`${row.id ?? ''}:${seq}:${type}:${row.timestamp ?? ''}`)
-    } catch {
-      /* tolerate malformed trailing line */
     }
+  } finally {
+    rl.close()
+    stream.destroy()
   }
 
-  const stat = fs.statSync(filePath)
   const fallbackTs = Math.floor(stat.mtimeMs)
-  return {
+  const summary: HistoryFileSummary = {
     maxDbSeq,
     messageCount,
     turnCount: turns.size,
@@ -97,35 +130,60 @@ function summarizeHistoryFile(filePath: string): {
     lastModelId,
     contentHash: sha256Hex(hashParts.join('\n')),
   }
+
+  if (historySummaryCache.size >= HISTORY_SUMMARY_CACHE_MAX) {
+    const oldestKey = historySummaryCache.keys().next().value
+    if (oldestKey !== undefined) historySummaryCache.delete(oldestKey)
+  }
+  historySummaryCache.set(filePath, { mtimeMs: stat.mtimeMs, size: stat.size, summary })
+  return summary
 }
 
 export async function buildLocalSessionCatalog(tenantId = 'default'): Promise<MeshSessionCatalogItem[]> {
   const paths = resolveEngineStoragePaths()
   const db = getDb()
 
-  const sessionRows = await safeQueryRows(
-    db,
-    'sessions',
-    'SELECT session_id, agent_id, metadata, created_at FROM sessions WHERE tenant_id = ?',
-    [tenantId],
-  )
-  const runningRows = await safeQueryRows(
-    db,
-    'root_runs',
-    "SELECT DISTINCT session_id FROM root_runs WHERE tenant_id = ? AND state LIKE '%\"status\":\"running\"%'",
-    [tenantId],
-  )
-  const subagentRows = await safeQueryRows(
-    db,
-    'subagent_runs',
-    'SELECT parent_session_id, COUNT(*) AS cnt FROM subagent_runs WHERE tenant_id = ? GROUP BY parent_session_id',
-    [tenantId],
-  )
+  const [sessionRows, runningRows, subagentRows, sqliteConvRows] = await Promise.all([
+    safeQueryRows(
+      db,
+      'sessions',
+      'SELECT session_id, agent_id, metadata, created_at FROM sessions WHERE tenant_id = ?',
+      [tenantId],
+    ),
+    safeQueryRows(
+      db,
+      'root_runs',
+      "SELECT DISTINCT session_id FROM root_runs WHERE tenant_id = ? AND state LIKE '%\"status\":\"running\"%'",
+      [tenantId],
+    ),
+    safeQueryRows(
+      db,
+      'subagent_runs',
+      'SELECT parent_session_id, COUNT(*) AS cnt FROM subagent_runs WHERE tenant_id = ? GROUP BY parent_session_id',
+      [tenantId],
+    ),
+    safeQueryRows(
+      db,
+      'conversations',
+      'SELECT session_id, COUNT(*) AS cnt, MIN(created_at) AS min_ts, MAX(created_at) AS max_ts FROM conversations WHERE tenant_id = ? GROUP BY session_id',
+      [tenantId],
+    ),
+  ])
 
   const runningSet = new Set(runningRows.map(r => String(r.session_id)))
   const subagentCounts = new Map<string, number>()
   for (const r of subagentRows) {
     subagentCounts.set(String(r.parent_session_id), Number(r.cnt ?? 0))
+  }
+  const sqliteConvMap = new Map<string, { count: number; minTs: number; maxTs: number }>()
+  for (const r of sqliteConvRows) {
+    const id = String(r.session_id ?? '')
+    if (!id || !isSafeSessionSegment(id) || isChildSubagentSessionId(id)) continue
+    sqliteConvMap.set(id, {
+      count: Number(r.cnt ?? 0),
+      minTs: Number(r.min_ts ?? 0),
+      maxTs: Number(r.max_ts ?? 0),
+    })
   }
 
   const sessionRowMap = new Map<string, Record<string, unknown>>()
@@ -136,96 +194,224 @@ export async function buildLocalSessionCatalog(tenantId = 'default'): Promise<Me
     sessionRowMap.set(id, row)
     candidateIds.add(id)
   }
-
-  const tenantHistoryDir = path.join(paths.sessionsDir, tenantId)
-  if (fs.existsSync(tenantHistoryDir)) {
-    try {
-      for (const entry of fs.readdirSync(tenantHistoryDir, { withFileTypes: true })) {
-        if (!entry.isFile() || !entry.name.endsWith('.jsonl')) continue
-        const id = entry.name.slice(0, -'.jsonl'.length)
-        if (!id || !isSafeSessionSegment(id) || isChildSubagentSessionId(id)) continue
-        candidateIds.add(id)
-      }
-    } catch {
-      /* ignore */
-    }
+  for (const id of sqliteConvMap.keys()) {
+    candidateIds.add(id)
   }
 
+  const tenantHistoryDir = path.join(paths.sessionsDir, tenantId)
+  try {
+    const dirEntries = await fs.promises.readdir(tenantHistoryDir, { withFileTypes: true })
+    for (const entry of dirEntries) {
+      if (!entry.isFile() || !entry.name.endsWith('.jsonl')) continue
+      const id = entry.name.slice(0, -'.jsonl'.length)
+      if (!id || !isSafeSessionSegment(id) || isChildSubagentSessionId(id)) continue
+      candidateIds.add(id)
+    }
+  } catch {
+    /* tenant history dir may not exist yet */
+  }
+
+  const gitMetaCache = new Map<string, { gitRemote?: string; gitHeadCommit?: string }>()
+  const readGitCached = (dir: string) => {
+    const hit = gitMetaCache.get(dir)
+    if (hit) return hit
+    const meta = readGitMetadataFast(dir)
+    gitMetaCache.set(dir, meta)
+    return meta
+  }
+
+  const ids = Array.from(candidateIds)
   const items: MeshSessionCatalogItem[] = []
-  for (const sessionId of candidateIds) {
-    const row = sessionRowMap.get(sessionId)
-    const historyFile = path.join(tenantHistoryDir, `${sessionId}.jsonl`)
-    const summary = summarizeHistoryFile(historyFile)
-    if (!row && summary.messageCount === 0) continue
+  const BATCH_SIZE = 12
 
-    let metaTitle: string | undefined
-    if (typeof row?.metadata === 'string' && row.metadata) {
-      try {
-        const parsed = JSON.parse(row.metadata) as Record<string, unknown>
-        if (typeof parsed.title === 'string' && parsed.title.trim()) {
-          metaTitle = parsed.title.trim().slice(0, 80)
+  for (let offset = 0; offset < ids.length; offset += BATCH_SIZE) {
+    const batch = ids.slice(offset, offset + BATCH_SIZE)
+    const summaries = await Promise.all(
+      batch.map(sessionId => summarizeHistoryFileAsync(path.join(tenantHistoryDir, `${sessionId}.jsonl`))),
+    )
+    for (let i = 0; i < batch.length; i++) {
+      const sessionId = batch[i]
+      const row = sessionRowMap.get(sessionId)
+      const sqliteConv = sqliteConvMap.get(sessionId)
+      const summary = summaries[i]
+      const effectiveMessageCount = summary.messageCount > 0 ? summary.messageCount : (sqliteConv?.count ?? 0)
+      if (!row && effectiveMessageCount === 0) continue
+
+      let metaTitle: string | undefined
+      if (typeof row?.metadata === 'string' && row.metadata) {
+        try {
+          const parsed = JSON.parse(row.metadata) as Record<string, unknown>
+          if (typeof parsed.title === 'string' && parsed.title.trim()) {
+            metaTitle = parsed.title.trim().slice(0, 80)
+          }
+        } catch {
+          /* ignore */
         }
-      } catch {
-        /* ignore */
       }
+
+      const boundPath = workspaceManager.getBoundDirectory({ tenantId, sessionId })
+      const mode = boundPath ? 'bound-project' : 'managed-scratch'
+      let workspaceInfo: MeshSessionCatalogItem['workspace']
+      if (boundPath && fs.existsSync(boundPath)) {
+        const git = readGitCached(boundPath)
+        workspaceInfo = {
+          mode: 'bound-project',
+          originalPath: boundPath,
+          normalizedName: path.basename(boundPath) || 'workspace',
+          ...(git.gitRemote ? { gitRemote: git.gitRemote } : {}),
+          ...(git.gitHeadCommit ? { gitHeadCommit: git.gitHeadCommit } : {}),
+          fileCount: 0,
+          totalBytes: 0,
+        }
+      } else if (boundPath) {
+        workspaceInfo = {
+          mode: 'bound-project',
+          originalPath: boundPath,
+          normalizedName: path.basename(boundPath) || 'workspace',
+          fileCount: 0,
+          totalBytes: 0,
+        }
+      } else {
+        workspaceInfo = {
+          mode: 'managed-scratch',
+          fileCount: 0,
+          totalBytes: 0,
+        }
+      }
+
+      const sqliteCreated = sqliteConv?.minTs ? (sqliteConv.minTs > 1e12 ? sqliteConv.minTs : sqliteConv.minTs * 1000) : 0
+      const sqliteUpdated = sqliteConv?.maxTs ? (sqliteConv.maxTs > 1e12 ? sqliteConv.maxTs : sqliteConv.maxTs * 1000) : 0
+      const createdAt = summary.createdAt || sqliteCreated || (Number(row?.created_at ?? 0) * 1000) || Date.now()
+      const updatedAt = Math.max(summary.updatedAt, sqliteUpdated, createdAt)
+      const contentHash = summary.messageCount > 0
+        ? summary.contentHash
+        : sha256Hex(`sqlite:${sessionId}:${effectiveMessageCount}:${sqliteUpdated}`)
+      const seq = summary.maxDbSeq || effectiveMessageCount
+
+      items.push({
+        sessionId,
+        tenantId,
+        title: metaTitle || summary.firstUserText || sessionId,
+        mode,
+        agentId: typeof row?.agent_id === 'string' ? row.agent_id : null,
+        ...(summary.lastModelId ? { modelId: summary.lastModelId } : {}),
+        createdAt,
+        updatedAt,
+        turnCount: summary.turnCount || (effectiveMessageCount > 0 ? 1 : 0),
+        messageCount: effectiveMessageCount,
+        subagentCount: subagentCounts.get(sessionId) ?? 0,
+        isRunning: runningSet.has(sessionId),
+        revision: {
+          historyDbSeq: seq,
+          contentHash,
+          lamportSeq: seq,
+        },
+        workspace: workspaceInfo,
+      })
     }
-
-    const boundPath = workspaceManager.getBoundDirectory({ tenantId, sessionId })
-    const mode = boundPath ? 'bound-project' : 'managed-scratch'
-    let workspaceInfo: MeshSessionCatalogItem['workspace']
-    if (boundPath && fs.existsSync(boundPath)) {
-      const git = readGitMetadataFast(boundPath)
-      workspaceInfo = {
-        mode: 'bound-project',
-        originalPath: boundPath,
-        normalizedName: path.basename(boundPath) || 'workspace',
-        ...(git.gitRemote ? { gitRemote: git.gitRemote } : {}),
-        ...(git.gitHeadCommit ? { gitHeadCommit: git.gitHeadCommit } : {}),
-        fileCount: 0,
-        totalBytes: 0,
-      }
-    } else if (boundPath) {
-      workspaceInfo = {
-        mode: 'bound-project',
-        originalPath: boundPath,
-        normalizedName: path.basename(boundPath) || 'workspace',
-        fileCount: 0,
-        totalBytes: 0,
-      }
-    } else {
-      workspaceInfo = {
-        mode: 'managed-scratch',
-        fileCount: 0,
-        totalBytes: 0,
-      }
-    }
-
-    const createdAt = summary.createdAt || (Number(row?.created_at ?? 0) * 1000) || Date.now()
-    const updatedAt = Math.max(summary.updatedAt, createdAt)
-
-    items.push({
-      sessionId,
-      title: metaTitle || summary.firstUserText || sessionId,
-      mode,
-      agentId: typeof row?.agent_id === 'string' ? row.agent_id : null,
-      ...(summary.lastModelId ? { modelId: summary.lastModelId } : {}),
-      createdAt,
-      updatedAt,
-      turnCount: summary.turnCount,
-      messageCount: summary.messageCount,
-      subagentCount: subagentCounts.get(sessionId) ?? 0,
-      isRunning: runningSet.has(sessionId),
-      revision: {
-        historyDbSeq: summary.maxDbSeq,
-        contentHash: summary.contentHash,
-        lamportSeq: summary.maxDbSeq,
-      },
-      workspace: workspaceInfo,
-    })
   }
 
   items.sort((a, b) => b.updatedAt - a.updatedAt)
   return items
+}
+
+async function discoverLocalSessionTenants(): Promise<string[]> {
+  const paths = resolveEngineStoragePaths()
+  const db = getDb()
+  const found = new Set<string>()
+  const [sessionTenants, convTenants] = await Promise.all([
+    safeQueryRows(db, 'sessions', 'SELECT DISTINCT tenant_id FROM sessions', []),
+    safeQueryRows(db, 'conversations', 'SELECT DISTINCT tenant_id FROM conversations', []),
+  ])
+  for (const r of [...sessionTenants, ...convTenants]) {
+    const t = typeof r.tenant_id === 'string' ? r.tenant_id.trim() : ''
+    if (t && isSafeSessionSegment(t)) found.add(t)
+  }
+  try {
+    const entries = await fs.promises.readdir(paths.sessionsDir, { withFileTypes: true })
+    for (const entry of entries) {
+      if (entry.isDirectory() && isSafeSessionSegment(entry.name)) {
+        found.add(entry.name)
+      }
+    }
+  } catch {
+    /* ignore */
+  }
+  const ordered = Array.from(found)
+  ordered.sort((a, b) => (a === 'default' ? -1 : b === 'default' ? 1 : a.localeCompare(b)))
+  return ordered
+}
+
+/**
+ * Cross-device peer catalog lookup:
+ * 1) Try the caller's requested tenantId first (preserves strict tenant match when both devices share an account or local default).
+ * 2) If empty (e.g. one device is logged in as `acct_xxx` while the other is local `default` or a different account),
+ *    fall back to this device's own populated local tenant(s) so sessions remain visible across paired personal devices.
+ */
+export async function buildLocalSessionCatalogForPeer(requestedTenantId?: string): Promise<MeshSessionCatalogItem[]> {
+  const preferred = requestedTenantId?.trim() || 'default'
+  const direct = await buildLocalSessionCatalog(preferred)
+  if (direct.length > 0) return direct
+
+  const tenants = await discoverLocalSessionTenants()
+  const fallbackTenants = tenants.filter(t => t !== preferred)
+  if (fallbackTenants.length === 0) return direct
+
+  // Prefer 'default' first when present and populated; otherwise merge populated local tenants.
+  const merged: MeshSessionCatalogItem[] = []
+  const seenSessionIds = new Set<string>()
+  for (const tenant of fallbackTenants) {
+    const items = await buildLocalSessionCatalog(tenant)
+    for (const item of items) {
+      if (seenSessionIds.has(item.sessionId)) continue
+      seenSessionIds.add(item.sessionId)
+      merged.push(item)
+    }
+    if (tenant === 'default' && merged.length > 0) break
+  }
+  merged.sort((a, b) => b.updatedAt - a.updatedAt)
+  return merged
+}
+
+/**
+ * Resolve which local tenant actually owns `sessionId` when a paired peer requests
+ * bundle export or workspace delta under its own tenantId.
+ */
+export async function resolveLocalSessionTenantId(sessionId: string, preferredTenantId = 'default'): Promise<string> {
+  const paths = resolveEngineStoragePaths()
+  const db = getDb()
+  const preferred = preferredTenantId.trim() || 'default'
+
+  const hasInTenant = async (tenant: string): Promise<boolean> => {
+    const jsonl = path.join(paths.sessionsDir, tenant, `${sessionId}.jsonl`)
+    if (fs.existsSync(jsonl)) return true
+    const [sRows, cRows] = await Promise.all([
+      safeQueryRows(db, 'sessions', 'SELECT 1 FROM sessions WHERE tenant_id = ? AND session_id = ? LIMIT 1', [tenant, sessionId]),
+      safeQueryRows(db, 'conversations', 'SELECT 1 FROM conversations WHERE tenant_id = ? AND session_id = ? LIMIT 1', [tenant, sessionId]),
+    ])
+    return sRows.length > 0 || cRows.length > 0
+  }
+
+  if (await hasInTenant(preferred)) return preferred
+  const tenants = await discoverLocalSessionTenants()
+  for (const tenant of tenants) {
+    if (tenant === preferred) continue
+    if (await hasInTenant(tenant)) return tenant
+  }
+  return preferred
+}
+
+/**
+ * Resolve target tenant on the receiving device when a peer pushes a session.
+ * When single-user desktop mode (AUTH_ENABLED !== 'true') receives a push from a logged-in peer,
+ * map into local 'default' unless the peer's tenant already exists locally.
+ */
+export async function resolvePeerImportTenantId(preferredTenantId = 'default'): Promise<string> {
+  const preferred = preferredTenantId.trim() || 'default'
+  if (preferred === 'default' || process.env.AUTH_ENABLED === 'true') return preferred
+  const tenants = await discoverLocalSessionTenants()
+  if (tenants.includes(preferred)) return preferred
+  return 'default'
 }
 
 export function collectLocalGitRemotes(knownProjectPaths: readonly string[] = []): {
@@ -257,6 +443,8 @@ export function diffSessionCatalogs(params: {
   peerNodeId: string
   peerDisplayName: string
   peerOnline: boolean
+  peerError?: string
+  peerErrorCode?: string
   localItems: readonly MeshSessionCatalogItem[]
   remoteItems: readonly MeshSessionCatalogItem[]
   knownProjectPaths?: readonly string[]
@@ -369,6 +557,8 @@ export function diffSessionCatalogs(params: {
     peerNodeId: params.peerNodeId,
     peerDisplayName: params.peerDisplayName,
     peerOnline: params.peerOnline,
+    ...(params.peerError ? { peerError: params.peerError } : {}),
+    ...(params.peerErrorCode ? { peerErrorCode: params.peerErrorCode } : {}),
     generatedAt: Date.now(),
     entries,
     counts,

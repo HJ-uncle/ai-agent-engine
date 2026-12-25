@@ -10,6 +10,7 @@ vi.hoisted(() => {
 
 import * as database from '../../../../storage/sqlite/db.js'
 import { ModelsStore } from '../../../../storage/sqlite/models.js'
+import { refreshCatalogCapabilities } from '../../../../storage/models/capability-discovery.js'
 import { activeStreams } from '../../../../core/stream-pipeline/stream-bus.js'
 import { chatRoutes } from '../chat.js'
 
@@ -206,6 +207,37 @@ describe('chat route resolves model record UUID to real modelId for capabilities
     expect(secondWire).not.toContain('视觉读取不可用')
     expect(secondWire).not.toContain(record.id)
     expect(secondWire).toMatch(/image_url|data:image\/png;base64/)
+  })
+
+  it('uses discovered limits, image support and tool availability in the actual chat request without fetching the catalog per turn', async () => {
+    // Exercise the desktop workspace binding; authenticated hosts use a tenant scratch directory instead.
+    vi.stubEnv('AUTH_ENABLED', 'false')
+    vi.stubEnv('AETHER_ALLOWED_WORKSPACE_ROOTS', directory)
+    vi.stubEnv('AETHER_WORKSPACE_BINDINGS_FILE', path.join(directory, 'bindings.json'))
+    const record = await new ModelsStore().createModel({ tenantId: 'default', modelId: 'deepseek-flash',
+      provider: 'custom', baseUrl: 'https://catalog.example.test/company/v1', apiKey: 'sk-catalog-test',
+      apiFormat: 'openai', isEnabled: true })
+    const fetch = vi.fn<typeof globalThis.fetch>(async (input, init) => {
+      if (String(input).endsWith('/models')) return Response.json({ data: [{ id: record.modelId,
+        input_modalities: ['text', 'image'], context_window: 128_000, max_output_tokens: 8192, tool_calling: false }] })
+      capturedRequests.push({ url: String(input), headers: new Headers(init?.headers), body: JSON.parse(String(init?.body)) })
+      return sseResponse([
+        { id: 'chatcmpl-catalog', choices: [{ index: 0, delta: { content: 'ok' }, finish_reason: null }] },
+        { id: 'chatcmpl-catalog', choices: [{ index: 0, delta: {}, finish_reason: 'stop' }] },
+      ])
+    })
+    vi.stubGlobal('fetch', fetch)
+    expect((await refreshCatalogCapabilities(record)).status).toBe('updated')
+    const response = await app.inject({ method: 'POST', url: '/chat', payload: {
+      model: record.id, sessionId: 'catalog-session', workspacePaths: [workspaceDir], stream: true,
+      message: '请读图', attachments: [{ name: 'sample.png', type: 'image/png', displayName: 'sample.png' }],
+    } })
+    expect(response.statusCode).toBe(200)
+    expect(fetch).toHaveBeenCalledTimes(2)
+    expect(capturedRequests).toHaveLength(1)
+    expect(capturedRequests[0].body).toMatchObject({ model: record.modelId, max_tokens: 8192 })
+    expect(capturedRequests[0].body.tools).toBeUndefined()
+    expect(JSON.stringify(capturedRequests[0].body.messages)).toContain(`data:image/png;base64,${tinyPng.toString('base64')}`)
   })
 
   it('preserves exact connection binding by UUID while resolving thinking family from real modelId', async () => {

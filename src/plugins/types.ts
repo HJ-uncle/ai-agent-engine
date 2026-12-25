@@ -1,6 +1,7 @@
 import type { PluginContributions } from './contributions.js'
 import type { PluginCapabilityId } from './capabilities.js'
 import type { PluginHostContext } from './host-context.js'
+import type { PluginSettingsSchema } from './settings-schema.js'
 import type { ExtensionSandboxConfig } from '../core/sandbox/types.js'
 import type { SecurityMode } from '../security/policy-engine.js'
 export interface PluginHttpToolConfig {
@@ -42,6 +43,8 @@ export interface PluginManifest {
   network?: { allowHosts?: string[] }
   tools: PluginToolManifest[]
   contributes?: PluginContributions
+  /** Optional bounded schema for structured host settings UI, secret separation and hot reload. */
+  settingsSchema?: PluginSettingsSchema
   /** Requested capabilities are declarations only; grants are stored separately and default to deny. */
   permissions?: { requested: PluginCapabilityId[] }
 }
@@ -131,6 +134,8 @@ export interface PluginRunOptions {
   securityMode?: SecurityMode
   /** Override capability transport ('socket' uses one-time-token UDS/Named Pipe to cross OS sandboxes). */
   capabilityTransport?: 'ipc' | 'socket'
+  /** Host-side lookup for ${secret:<key>} placeholders in declarative HTTP tools; never exposed to plugin JS. */
+  resolveSecret?: (key: string) => string | undefined
 }
 
 export class PluginError extends Error {

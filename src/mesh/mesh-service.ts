@@ -1,4 +1,6 @@
 import fs from 'node:fs'
+import http from 'node:http'
+import net from 'node:net'
 import os from 'node:os'
 import path from 'node:path'
 import Fastify, { type FastifyInstance, type FastifyReply, type FastifyRequest } from 'fastify'
@@ -6,7 +8,14 @@ import { getOrCreateNodeIdentity, type NodeIdentity } from '../portability/node-
 import { exportSessionBundle, importSessionBundle } from '../portability/index.js'
 import { workspaceManager } from '../workspace/index.js'
 import { createMeshAuthHeader, MeshAuthVerifier } from './auth.js'
-import { buildLocalSessionCatalog, collectLocalGitRemotes, diffSessionCatalogs } from './catalog.js'
+import {
+  buildLocalSessionCatalog,
+  buildLocalSessionCatalogForPeer,
+  collectLocalGitRemotes,
+  diffSessionCatalogs,
+  resolveLocalSessionTenantId,
+  resolvePeerImportTenantId,
+} from './catalog.js'
 import { LanMulticastDiscovery, listLocalLanIPv4Addresses } from './mdns-discovery.js'
 import {
   buildHandshakeRequest,
@@ -45,6 +54,8 @@ import {
   type MeshDispatchRunRecord,
   type MeshHandoffOptions,
   type MeshHandoffResult,
+  type MeshLocalEvent,
+  type MeshNodeRole,
   type MeshRemoteDispatchOptions,
   type MeshScheduleResult,
   type MeshSessionCatalogItem,
@@ -66,6 +77,7 @@ import {
 
 const ENGINE_VERSION = process.env.npm_package_version ?? '2.2.5'
 const PEER_REQUEST_TIMEOUT_MS = 30_000
+const PEER_FAST_TIMEOUT_MS = 5_000
 
 export interface MeshServiceOptions {
   globalDir?: string
@@ -112,6 +124,9 @@ export class MeshService {
   private readonly queue: OfflineQueueStore
   private readonly relay: MeshRelayClient
   private readonly mirrorPollers = new Map<string, NodeJS.Timeout>()
+  private readonly eventListeners = new Set<(event: MeshLocalEvent) => void>()
+  private readonly remoteTenantByPeerSession = new Map<string, string>()
+  private localEngineTarget: { host: string; port: number; instanceToken?: string } | null = null
 
   private server: FastifyInstance | null = null
   private boundPort = 0
@@ -125,6 +140,13 @@ export class MeshService {
     this.disableMulticast = Boolean(options.disableMulticast)
     this.discovery = options.discovery ?? new LanMulticastDiscovery({
       isPaired: (nodeId) => this.store.getPeer(nodeId) !== null,
+      onChange: () => {
+        this.emitEvent({
+          kind: 'discovery_changed',
+          timestamp: Date.now(),
+          discovered: this.listDiscoveredPeers(),
+        })
+      },
     })
     this.relay = new MeshRelayClient({
       getIdentity: () => this.getIdentity(),
@@ -140,6 +162,51 @@ export class MeshService {
 
   setTaskExecutor(executor: MeshTaskExecutor): void {
     this.dispatcher.setExecutor(executor)
+  }
+
+  /**
+   * Inject the local main engine loopback endpoint and in-memory instance token so
+   * authorized paired clients can transparently bridge HTTP/SSE/WS requests through
+   * this host's Ed25519-authenticated Mesh port without exposing the main engine to LAN.
+   */
+  setLocalEngineTarget(target: { baseUrl: string; instanceToken?: string } | null): void {
+    if (!target?.baseUrl) {
+      this.localEngineTarget = null
+      return
+    }
+    try {
+      const parsed = new URL(target.baseUrl)
+      const port = parsed.port ? Number(parsed.port) : (parsed.protocol === 'https:' ? 443 : 80)
+      if (!Number.isInteger(port) || port <= 0 || port > 65535) return
+      const host = parsed.hostname === '0.0.0.0' || parsed.hostname === '::' || parsed.hostname === '[::]'
+        ? '127.0.0.1'
+        : parsed.hostname.replace(/^\[|\]$/g, '')
+      this.localEngineTarget = {
+        host,
+        port,
+        ...(target.instanceToken ? { instanceToken: target.instanceToken } : {}),
+      }
+    } catch {
+      this.localEngineTarget = null
+    }
+  }
+
+  subscribeEvents(listener: (event: MeshLocalEvent) => void): () => void {
+    this.eventListeners.add(listener)
+    return () => {
+      this.eventListeners.delete(listener)
+    }
+  }
+
+  private emitEvent(event: MeshLocalEvent): void {
+    if (this.eventListeners.size === 0) return
+    for (const listener of this.eventListeners) {
+      try {
+        listener(event)
+      } catch {
+        /* isolate listener failures */
+      }
+    }
   }
 
   getIdentity(): NodeIdentity {
@@ -169,6 +236,8 @@ export class MeshService {
     return {
       enabled: cfg.enabled,
       running: this.running,
+      role: cfg.role,
+      engineProxyAvailable: Boolean(this.localEngineTarget && cfg.role === 'host'),
       nodeId: id.nodeId,
       displayName: cfg.displayName,
       deviceClass: cfg.deviceClass,
@@ -206,7 +275,13 @@ export class MeshService {
 
     if (!next.enabled) {
       await this.stop()
-      return this.getStatus()
+      const status = this.getStatus()
+      this.emitEvent({ kind: 'status_changed', timestamp: Date.now(), status })
+      return status
+    }
+
+    if (next.role === 'client' && this.pairing.isOpen()) {
+      this.pairing.closePairing()
     }
 
     if (!this.running || listenChanged) {
@@ -216,7 +291,9 @@ export class MeshService {
       await this.syncDiscoveryState()
       await this.syncRelayState()
     }
-    return this.getStatus()
+    const status = this.getStatus()
+    this.emitEvent({ kind: 'status_changed', timestamp: Date.now(), status })
+    return status
   }
 
   async start(): Promise<MeshStatusSnapshot> {
@@ -234,6 +311,7 @@ export class MeshService {
     })
 
     this.registerPeerServerRoutes(app)
+    this.attachEngineProxyWebSocketUpgrade(app)
 
     await app.listen({ host: cfg.listenHost, port: cfg.listenPort })
     const address = app.server.address()
@@ -266,6 +344,9 @@ export class MeshService {
       throw new MeshError('MESH_DISABLED', '请先开启「设备协同」后再生成配对码。', 400)
     }
     const cfg = this.store.readConfig()
+    if (cfg.role === 'client') {
+      throw new MeshError('INVALID_INPUT', '当前为连接端模式，如需被其他设备连接，请先切换为「共享本机（主机）」模式。', 400)
+    }
     const id = this.getIdentity()
     const endpoints = this.getEndpoints()
     const primaryEndpoint = endpoints[0] ?? `http://127.0.0.1:${this.boundPort}`
@@ -278,12 +359,14 @@ export class MeshService {
       trustLevel: trustLevel ?? cfg.defaultTrustLevel,
     })
     this.updateDiscoveryAnnouncement()
+    this.emitEvent({ kind: 'pairing_changed', timestamp: Date.now(), status: this.getStatus() })
     return ticket
   }
 
   closePairing(): void {
     this.pairing.closePairing()
     this.updateDiscoveryAnnouncement()
+    this.emitEvent({ kind: 'pairing_changed', timestamp: Date.now(), status: this.getStatus() })
   }
 
   listPeers(): TrustedPeerRecord[] {
@@ -291,7 +374,25 @@ export class MeshService {
     return this.store.listPeers().map(peer => {
       const live = discoveredById.get(peer.nodeId)
       if (!live) return peer
-      const mergedEndpoints = Array.from(new Set([live.endpoint, ...peer.endpoints]))
+      // Keep verified endpoints[0] intact unless the same host changed ephemeral port;
+      // append newly discovered addresses as fallback instead of overwriting primary endpoint.
+      let mergedEndpoints: string[]
+      if (peer.endpoints.length === 0) {
+        mergedEndpoints = [live.endpoint]
+      } else {
+        const replaced = peer.endpoints.map(ep => {
+          try {
+            const parsed = new URL(ep)
+            if (parsed.hostname.toLowerCase() === live.host.toLowerCase() && ep !== live.endpoint) {
+              return live.endpoint
+            }
+          } catch {
+            /* ignore */
+          }
+          return ep
+        })
+        mergedEndpoints = Array.from(new Set([...replaced, live.endpoint]))
+      }
       return {
         ...peer,
         endpoints: mergedEndpoints,
@@ -309,6 +410,14 @@ export class MeshService {
     if (!updated) {
       throw new MeshError('PEER_NOT_FOUND', `未找到已配对设备：${nodeId}`, 404)
     }
+    this.emitEvent({
+      kind: 'peer_updated',
+      timestamp: Date.now(),
+      peer: updated,
+      peerNodeId: updated.nodeId,
+      peerDisplayName: updated.displayName,
+      trusted: this.listPeers(),
+    })
     return updated
   }
 
@@ -343,7 +452,30 @@ export class MeshService {
   }
 
   removePeer(nodeId: string): boolean {
-    return this.store.removePeer(nodeId)
+    const existing = this.listPeers().find(p => p.nodeId === nodeId) ?? null
+    const removed = this.store.removePeer(nodeId)
+    if (removed) {
+      for (const key of this.remoteTenantByPeerSession.keys()) {
+        if (key.startsWith(`${nodeId}:`)) this.remoteTenantByPeerSession.delete(key)
+      }
+      this.emitEvent({
+        kind: 'peer_removed',
+        timestamp: Date.now(),
+        peerNodeId: nodeId,
+        peerDisplayName: existing?.displayName,
+        status: this.getStatus(),
+        trusted: this.listPeers(),
+        discovered: this.listDiscoveredPeers(),
+      })
+      // Best-effort bilateral unpair notification so the remote device updates in real time.
+      if (existing && this.running) {
+        void this.signedPeerFetch(existing, 'POST', '/api/v1/mesh/unpair', {
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({ reason: 'removed_by_peer' }),
+        }, PEER_FAST_TIMEOUT_MS).catch(() => { /* ignore offline or legacy peer */ })
+      }
+    }
+    return removed
   }
 
   /**
@@ -405,10 +537,11 @@ export class MeshService {
     const responder = handshakeResp.responder
     const endpoints = Array.from(new Set([baseUrl, ...(responder.endpoints ?? [])]))
 
-    return this.store.upsertPeer({
+    const saved = this.store.upsertPeer({
       nodeId: responder.nodeId,
       displayName: responder.displayName,
       deviceClass: responder.deviceClass,
+      relation: 'host',
       publicKey: responder.publicKey,
       publicKeyFingerprint: responder.publicKeyFingerprint,
       trustLevel: params.trustLevel ?? cfg.defaultTrustLevel,
@@ -417,16 +550,28 @@ export class MeshService {
       pairedAt: now,
       lastSeenAt: now,
     })
+    this.emitEvent({
+      kind: 'peer_paired',
+      timestamp: Date.now(),
+      role: 'initiator',
+      peer: saved,
+      peerNodeId: saved.nodeId,
+      peerDisplayName: saved.displayName,
+      status: this.getStatus(),
+      trusted: this.listPeers(),
+      discovered: this.listDiscoveredPeers(),
+    })
+    return saved
   }
 
   async probePeer(peerNodeId: string): Promise<{ online: boolean; endpoint?: string; latencyMs?: number; profile?: NodeCapabilityProfile; error?: string }> {
     const peer = this.requirePeer(peerNodeId)
     const startedAt = Date.now()
     try {
-      const { endpoint, response } = await this.signedPeerFetch(peer, 'GET', '/api/v1/mesh/profile')
-      const body = await response.json() as { data?: NodeCapabilityProfile }
+      const { endpoint, response } = await this.signedPeerFetch(peer, 'GET', '/api/v1/mesh/profile', {}, PEER_FAST_TIMEOUT_MS)
+      const body = await response.json().catch(() => ({})) as { data?: NodeCapabilityProfile; message?: string }
       if (!response.ok || !body.data) {
-        return { online: false, error: `HTTP ${response.status}` }
+        return { online: false, error: body.message || `HTTP ${response.status}` }
       }
       const latencyMs = Date.now() - startedAt
       this.store.upsertPeer({
@@ -960,11 +1105,15 @@ export class MeshService {
 
     let remoteItems: MeshSessionCatalogItem[] = []
     let online = false
+    let peerError: string | undefined
+    let peerErrorCode: string | undefined
     try {
       const { endpoint, response } = await this.signedPeerFetch(
         peer,
         'GET',
         `/api/v1/mesh/catalog?tenantId=${encodeURIComponent(tenantId)}`,
+        {},
+        PEER_FAST_TIMEOUT_MS,
       )
       if (!response.ok) {
         const errJson = await response.json().catch(() => ({})) as Record<string, unknown>
@@ -976,19 +1125,30 @@ export class MeshService {
       }
       const body = await response.json() as { data?: { items?: MeshSessionCatalogItem[] } }
       remoteItems = Array.isArray(body.data?.items) ? body.data.items : []
+      for (const item of remoteItems) {
+        if (item.tenantId) {
+          this.remoteTenantByPeerSession.set(`${peer.nodeId}:${item.sessionId}`, item.tenantId)
+        }
+      }
       online = true
       this.store.upsertPeer({ ...peer, endpoints: [endpoint, ...peer.endpoints], lastSeenAt: Date.now() })
     } catch (error) {
-      if (error instanceof MeshError && (error.code === 'UNAUTHORIZED' || error.code === 'FORBIDDEN_TRUST_LEVEL')) {
-        throw error
-      }
       online = false
+      if (error instanceof MeshError) {
+        peerError = error.message
+        peerErrorCode = error.code
+      } else {
+        peerError = error instanceof Error ? error.message : String(error)
+        peerErrorCode = 'PEER_UNREACHABLE'
+      }
     }
 
     return diffSessionCatalogs({
       peerNodeId: peer.nodeId,
       peerDisplayName: peer.displayName,
       peerOnline: online,
+      peerError,
+      peerErrorCode,
       localItems,
       remoteItems,
       knownProjectPaths,
@@ -1055,11 +1215,12 @@ export class MeshService {
     const warnings: string[] = []
 
     // 1. Fetch context bundle (include full workspace only when mode === 'full')
+    const remoteTenantId = this.remoteTenantByPeerSession.get(`${peer.nodeId}:${sessionId}`) ?? tenantId
     const includeWorkspace = options.workspaceMode === 'full'
     const bundlePath = `/api/v1/mesh/sessions/${encodeURIComponent(sessionId)}/bundle`
     const { response: bundleResp } = await this.signedPeerFetch(peer, 'POST', bundlePath, {
       headers: { 'content-type': 'application/json' },
-      body: JSON.stringify({ tenantId, includeWorkspace }),
+      body: JSON.stringify({ tenantId: remoteTenantId, includeWorkspace }),
     })
     if (!bundleResp.ok) {
       const err = await bundleResp.json().catch(() => ({})) as Record<string, unknown>
@@ -1101,7 +1262,7 @@ export class MeshService {
       const manifestPath = `/api/v1/mesh/sessions/${encodeURIComponent(sessionId)}/workspace/manifest`
       const { response: manifestResp } = await this.signedPeerFetch(peer, 'POST', manifestPath, {
         headers: { 'content-type': 'application/json' },
-        body: JSON.stringify({ tenantId }),
+        body: JSON.stringify({ tenantId: remoteTenantId }),
       })
 
       if (manifestResp.ok) {
@@ -1128,7 +1289,7 @@ export class MeshService {
               const { response: fetchResp } = await this.signedPeerFetch(peer, 'POST', fetchPath, {
                 headers: { 'content-type': 'application/json' },
                 body: JSON.stringify({
-                  tenantId,
+                  tenantId: remoteTenantId,
                   files: deltaPlan.changedFiles.map(f => f.relativePosixPath),
                 }),
               })
@@ -1349,12 +1510,186 @@ export class MeshService {
           endpoints: this.getEndpoints(),
           tags: cfg.tags,
         })
-        this.store.upsertPeer(peerRecord)
+        const savedPeer = this.store.upsertPeer(peerRecord)
         this.updateDiscoveryAnnouncement()
+        this.emitEvent({
+          kind: 'peer_paired',
+          timestamp: Date.now(),
+          role: 'responder',
+          peer: savedPeer,
+          peerNodeId: savedPeer.nodeId,
+          peerDisplayName: savedPeer.displayName,
+          status: this.getStatus(),
+          trusted: this.listPeers(),
+          discovered: this.listDiscoveredPeers(),
+        })
         return reply.send({ code: 200, data: response })
       } catch (error) {
         return mapMeshError(reply, error)
       }
+    })
+
+    // 1b. Bilateral unpair notification (signed by the removing peer)
+    app.post('/api/v1/mesh/unpair', async (req, reply) => {
+      try {
+        const caller = requireAuth(req, 'view')
+        const removed = this.store.removePeer(caller.nodeId)
+        for (const key of this.remoteTenantByPeerSession.keys()) {
+          if (key.startsWith(`${caller.nodeId}:`)) this.remoteTenantByPeerSession.delete(key)
+        }
+        if (removed) {
+          this.emitEvent({
+            kind: 'peer_removed',
+            timestamp: Date.now(),
+            peerNodeId: caller.nodeId,
+            peerDisplayName: caller.displayName,
+            reason: 'removed_by_peer',
+            status: this.getStatus(),
+            trusted: this.listPeers(),
+            discovered: this.listDiscoveredPeers(),
+          })
+        }
+        return reply.send({ code: 200, data: { removed, nodeId: caller.nodeId } })
+      } catch (error) {
+        return mapMeshError(reply, error)
+      }
+    })
+
+    // 1c. Authenticated HTTP + SSE proxy to this host's local main engine (Scheme 3)
+    const PROXY_PREFIX = '/api/v1/mesh/engine-proxy'
+    void app.register(async (proxyScope) => {
+      proxyScope.removeAllContentTypeParsers()
+      proxyScope.addContentTypeParser('*', { parseAs: 'buffer' }, (_req, body, done) => {
+        done(null, body)
+      })
+      proxyScope.route({
+        method: ['GET', 'POST', 'PUT', 'PATCH', 'DELETE', 'HEAD'],
+        url: `${PROXY_PREFIX}/*`,
+        handler: async (req, reply) => {
+          try {
+            requireAuth(req, 'dispatch')
+            const cfg = this.store.readConfig()
+            if (cfg.role !== 'host') {
+              throw new MeshError('FORBIDDEN_TRUST_LEVEL', '该设备未开启主机共享模式，无法接管引擎。', 403)
+            }
+            const target = this.localEngineTarget
+            if (!target) {
+              throw new MeshError('PEER_UNREACHABLE', '主机引擎内部桥接尚未就绪，请重启主机引擎后重试。', 503)
+            }
+            const rawUrl = req.url || ''
+            const stripped = rawUrl.startsWith(PROXY_PREFIX) ? rawUrl.slice(PROXY_PREFIX.length) : '/'
+            const targetPath = stripped.startsWith('/') ? stripped : `/${stripped}`
+            const pathnameOnly = targetPath.split('?', 1)[0]
+            if (
+              pathnameOnly === '/api/v1/mesh/local'
+              || pathnameOnly.startsWith('/api/v1/mesh/local/')
+              || pathnameOnly === '/admin'
+              || pathnameOnly.startsWith('/admin/')
+              || pathnameOnly.includes('..')
+            ) {
+              throw new MeshError('FORBIDDEN_TRUST_LEVEL', '禁止通过远程桥接修改主机协同配置或管理后台。', 403)
+            }
+
+            const forwardHeaders: Record<string, string | string[]> = {}
+            for (const [k, v] of Object.entries(req.headers)) {
+              if (v === undefined) continue
+              const lower = k.toLowerCase()
+              if (
+                lower === 'host'
+                || lower === 'connection'
+                || lower === 'keep-alive'
+                || lower === 'transfer-encoding'
+                || lower === 'te'
+                || lower === 'trailer'
+                || lower === 'upgrade'
+                || lower === 'x-aether-mesh-auth'
+                || lower === 'x-aether-instance-token'
+                || lower === 'content-length'
+              ) continue
+              forwardHeaders[k] = v
+            }
+            if (target.instanceToken) {
+              forwardHeaders['x-aether-instance-token'] = target.instanceToken
+            }
+            const bodyBuf = Buffer.isBuffer(req.body)
+              ? req.body
+              : typeof req.body === 'string'
+                ? Buffer.from(req.body, 'utf8')
+                : req.body && typeof req.body === 'object'
+                  ? Buffer.from(JSON.stringify(req.body), 'utf8')
+                  : undefined
+            if (bodyBuf && bodyBuf.byteLength > 0 && req.method !== 'GET' && req.method !== 'HEAD') {
+              forwardHeaders['content-length'] = String(bodyBuf.byteLength)
+            }
+
+            reply.hijack()
+            const res = reply.raw
+
+            await new Promise<void>((resolve) => {
+              let settled = false
+              const finish = () => {
+                if (!settled) {
+                  settled = true
+                  resolve()
+                }
+              }
+
+              const upstreamReq = http.request({
+                host: target.host,
+                port: target.port,
+                method: req.method,
+                path: targetPath,
+                headers: forwardHeaders,
+              }, (upstreamRes) => {
+                const outHeaders: Record<string, string | string[]> = {}
+                for (const [hk, hv] of Object.entries(upstreamRes.headers)) {
+                  if (hv === undefined) continue
+                  if (hk.toLowerCase() === 'connection') continue
+                  outHeaders[hk] = hv
+                }
+                const ct = String(upstreamRes.headers['content-type'] ?? '')
+                if (ct.includes('text/event-stream')) {
+                  outHeaders['x-accel-buffering'] = 'no'
+                  outHeaders['cache-control'] = 'no-cache, no-transform'
+                }
+                if (!res.headersSent) {
+                  res.writeHead(upstreamRes.statusCode ?? 502, outHeaders)
+                }
+                upstreamRes.pipe(res)
+                upstreamRes.on('end', finish)
+                upstreamRes.on('error', () => {
+                  try { if (!res.writableEnded) res.end() } catch { /* ignore */ }
+                  finish()
+                })
+              })
+
+              upstreamReq.on('error', (err) => {
+                if (!res.headersSent) {
+                  res.writeHead(502, { 'content-type': 'application/json; charset=utf-8' })
+                  res.end(JSON.stringify({ code: 502, errorCode: 'PEER_UNREACHABLE', message: `主机内部引擎转发失败：${err.message}` }))
+                } else {
+                  try { if (!res.writableEnded) res.end() } catch { /* ignore */ }
+                }
+                finish()
+              })
+
+              res.on('close', () => {
+                if (!res.writableEnded) upstreamReq.destroy()
+                finish()
+              })
+
+              if (bodyBuf && bodyBuf.byteLength > 0 && req.method !== 'GET' && req.method !== 'HEAD') {
+                upstreamReq.write(bodyBuf)
+              }
+              upstreamReq.end()
+            })
+          } catch (error) {
+            if (!reply.sent && !reply.raw.headersSent) {
+              return mapMeshError(reply, error)
+            }
+          }
+        },
+      })
     })
 
     // 2. Peer capability profile
@@ -1367,13 +1702,13 @@ export class MeshService {
       }
     })
 
-    // 3. Lightweight session catalog
+    // 3. Lightweight session catalog (supports cross-device tenant fallback)
     app.get('/api/v1/mesh/catalog', async (req, reply) => {
       try {
         requireAuth(req, 'view')
         const query = (req.query ?? {}) as { tenantId?: string }
-        const tenantId = typeof query.tenantId === 'string' && query.tenantId.trim() ? query.tenantId.trim() : 'default'
-        const items = await buildLocalSessionCatalog(tenantId)
+        const requestedTenantId = typeof query.tenantId === 'string' && query.tenantId.trim() ? query.tenantId.trim() : undefined
+        const items = await buildLocalSessionCatalogForPeer(requestedTenantId)
         return reply.send({ code: 200, data: { items } })
       } catch (error) {
         return mapMeshError(reply, error)
@@ -1385,7 +1720,8 @@ export class MeshService {
       try {
         requireAuth(req, 'sync')
         const body = (req.body ?? {}) as { tenantId?: string; includeWorkspace?: boolean }
-        const tenantId = typeof body.tenantId === 'string' && body.tenantId.trim() ? body.tenantId.trim() : 'default'
+        const preferredTenant = typeof body.tenantId === 'string' && body.tenantId.trim() ? body.tenantId.trim() : 'default'
+        const tenantId = await resolveLocalSessionTenantId(req.params.sessionId, preferredTenant)
         const exported = await exportSessionBundle(tenantId, req.params.sessionId, {
           includeWorkspace: Boolean(body.includeWorkspace),
           includeScratch: true,
@@ -1405,9 +1741,9 @@ export class MeshService {
     // 5. Import pushed session bundle
     app.post<{ Params: { sessionId: string } }>('/api/v1/mesh/sessions/:sessionId/import', async (req, reply) => {
       try {
-        requireAuth(req, 'sync')
+        const caller = requireAuth(req, 'sync')
         const query = (req.query ?? {}) as Record<string, string | undefined>
-        const tenantId = query.tenantId?.trim() || 'default'
+        const tenantId = await resolvePeerImportTenantId(query.tenantId?.trim() || 'default')
         const buf = Buffer.isBuffer(req.body) ? req.body : Buffer.alloc(0)
         if (buf.byteLength === 0) {
           throw new MeshError('INVALID_INPUT', '空的会话包负载。', 400)
@@ -1418,6 +1754,14 @@ export class MeshService {
           overwriteWorkspaceFiles: query.overwriteWorkspace === 'true',
           overwrite: query.asCopy !== 'true',
           asCopy: query.asCopy === 'true',
+        })
+        this.emitEvent({
+          kind: 'session_synced',
+          timestamp: Date.now(),
+          direction: 'push',
+          peerNodeId: caller.nodeId,
+          peerDisplayName: caller.displayName,
+          sessionIds: [imported.sessionId],
         })
         return reply.send({ code: 200, data: imported })
       } catch (error) {
@@ -1430,7 +1774,8 @@ export class MeshService {
       try {
         requireAuth(req, 'sync')
         const body = (req.body ?? {}) as { tenantId?: string; targetWorkspaceDir?: string }
-        const tenantId = typeof body.tenantId === 'string' && body.tenantId.trim() ? body.tenantId.trim() : 'default'
+        const preferredTenant = typeof body.tenantId === 'string' && body.tenantId.trim() ? body.tenantId.trim() : 'default'
+        const tenantId = await resolveLocalSessionTenantId(req.params.sessionId, preferredTenant)
         const wsPath = body.targetWorkspaceDir?.trim()
           || workspaceManager.getBoundDirectory({ tenantId, sessionId: req.params.sessionId })
         if (!wsPath || !fs.existsSync(wsPath)) {
@@ -1455,7 +1800,8 @@ export class MeshService {
       try {
         requireAuth(req, 'sync')
         const body = (req.body ?? {}) as { tenantId?: string; files?: string[] }
-        const tenantId = typeof body.tenantId === 'string' && body.tenantId.trim() ? body.tenantId.trim() : 'default'
+        const preferredTenant = typeof body.tenantId === 'string' && body.tenantId.trim() ? body.tenantId.trim() : 'default'
+        const tenantId = await resolveLocalSessionTenantId(req.params.sessionId, preferredTenant)
         const wsPath = workspaceManager.getBoundDirectory({ tenantId, sessionId: req.params.sessionId })
         if (!wsPath || !fs.existsSync(wsPath)) {
           throw new MeshError('SYNC_FAILED', '源会话未绑定可用工作区目录。', 404)
@@ -1750,6 +2096,7 @@ export class MeshService {
     method: string,
     urlPath: string,
     init: RequestInit = {},
+    timeoutMs = PEER_REQUEST_TIMEOUT_MS,
   ): Promise<{ endpoint: string; response: Response }> {
     const endpoints = peer.endpoints
     if (endpoints.length === 0) {
@@ -1772,7 +2119,7 @@ export class MeshService {
           ...init,
           method,
           headers,
-        })
+        }, timeoutMs)
         return { endpoint, response }
       } catch (error) {
         lastError = error
@@ -1815,14 +2162,78 @@ export class MeshService {
     )
   }
 
-  private async rawFetch(url: string, init: RequestInit): Promise<Response> {
+  private async rawFetch(url: string, init: RequestInit, timeoutMs = PEER_REQUEST_TIMEOUT_MS): Promise<Response> {
     const controller = new AbortController()
-    const timer = setTimeout(() => controller.abort(), PEER_REQUEST_TIMEOUT_MS)
+    const timer = setTimeout(() => controller.abort(), timeoutMs)
     try {
       return await fetch(url, { ...init, signal: controller.signal })
     } finally {
       clearTimeout(timer)
     }
+  }
+
+  private attachEngineProxyWebSocketUpgrade(app: FastifyInstance): void {
+    const WS_PROXY_PREFIX = '/api/v1/mesh/engine-proxy'
+    app.server.on('upgrade', (req, clientSocket, head) => {
+      const rawUrl = req.url ?? ''
+      if (!rawUrl.startsWith(`${WS_PROXY_PREFIX}/api/v1/terminal/ws/`)) {
+        clientSocket.write('HTTP/1.1 404 Not Found\r\nConnection: close\r\n\r\n')
+        clientSocket.destroy()
+        return
+      }
+      try {
+        const id = this.getIdentity()
+        this.verifier.verifyHeader({
+          header: req.headers['x-aether-mesh-auth'] as string | undefined,
+          localNodeId: id.nodeId,
+          method: 'GET',
+          urlPath: rawUrl,
+          requiredTrust: 'dispatch',
+          resolvePeer: (nodeId) => this.store.getPeer(nodeId),
+        })
+      } catch {
+        clientSocket.write('HTTP/1.1 401 Unauthorized\r\nConnection: close\r\n\r\n')
+        clientSocket.destroy()
+        return
+      }
+      const cfg = this.store.readConfig()
+      const target = this.localEngineTarget
+      if (cfg.role !== 'host' || !target) {
+        clientSocket.write('HTTP/1.1 503 Service Unavailable\r\nConnection: close\r\n\r\n')
+        clientSocket.destroy()
+        return
+      }
+
+      const targetPath = rawUrl.slice(WS_PROXY_PREFIX.length)
+      const upstreamSocket = net.connect(target.port, target.host, () => {
+        const headerLines: string[] = [
+          `GET ${targetPath} HTTP/1.1`,
+          `Host: ${target.host}:${target.port}`,
+        ]
+        for (const [k, v] of Object.entries(req.headers)) {
+          if (v === undefined) continue
+          const lower = k.toLowerCase()
+          if (lower === 'host' || lower === 'x-aether-mesh-auth' || lower === 'x-aether-instance-token') continue
+          const vals = Array.isArray(v) ? v : [v]
+          for (const val of vals) headerLines.push(`${k}: ${val}`)
+        }
+        if (target.instanceToken) {
+          headerLines.push(`x-aether-instance-token: ${target.instanceToken}`)
+        }
+        upstreamSocket.write(`${headerLines.join('\r\n')}\r\n\r\n`)
+        if (head && head.length > 0) upstreamSocket.write(head)
+        upstreamSocket.pipe(clientSocket)
+        clientSocket.pipe(upstreamSocket)
+      })
+      const teardown = () => {
+        if (!clientSocket.destroyed) clientSocket.destroy()
+        if (!upstreamSocket.destroyed) upstreamSocket.destroy()
+      }
+      upstreamSocket.on('error', teardown)
+      clientSocket.on('error', teardown)
+      upstreamSocket.on('close', teardown)
+      clientSocket.on('close', teardown)
+    })
   }
 
   private async syncDiscoveryState(): Promise<void> {
@@ -1836,9 +2247,10 @@ export class MeshService {
       nodeId: id.nodeId,
       displayName: cfg.displayName,
       deviceClass: cfg.deviceClass,
+      role: cfg.role,
       publicKeyFingerprint: id.publicKeyFingerprint,
       port: this.boundPort,
-      pairingOpen: this.pairing.isOpen(),
+      pairingOpen: cfg.role === 'host' && this.pairing.isOpen(),
     })
   }
 
@@ -1850,9 +2262,10 @@ export class MeshService {
       nodeId: id.nodeId,
       displayName: cfg.displayName,
       deviceClass: cfg.deviceClass,
+      role: cfg.role,
       publicKeyFingerprint: id.publicKeyFingerprint,
       port: this.boundPort,
-      pairingOpen: this.pairing.isOpen(),
+      pairingOpen: cfg.role === 'host' && this.pairing.isOpen(),
     })
   }
 }

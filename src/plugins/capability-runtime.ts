@@ -7,6 +7,7 @@ import { PluginService } from './service.js'
 import { modelKindOf } from '../core/model-kind.js'
 import { ModelsStore } from '../storage/sqlite/models.js'
 import { resolveModelConfig, createAdapterFromResolved } from '../core/llm-adapter/resolve-model.js'
+import { listCatalogCapabilities } from '../storage/models/capability-discovery.js'
 import { loadDbCapabilityOverrides, resolveCapabilities } from '../core/model-capabilities/index.js'
 import type { LLMResponse, LLMStreamChunk } from '../core/llm-adapter/types.js'
 import { createConversationHistory } from '../storage/conversation/factory.js'
@@ -244,9 +245,10 @@ async function dispatch(access: CapabilityAccess, tenantId: string, call: Capabi
     case 'models.read:list': {
       capabilityMethods['models.read'].list.parse(args)
       const models = (await new ModelsStore().getModels(tenantId)).filter(model => model.isEnabled && modelKindOf(model) === 'chat')
+      const declarations = await listCatalogCapabilities(models)
       return { models: await Promise.all(models.map(async model => {
         const capabilities = resolveCapabilities({ model: model.modelId, provider: model.provider, baseUrl: model.baseUrl,
-          apiFormat: model.apiFormat, dbOverrides: model.capabilities ?? await loadDbCapabilityOverrides(model.modelId) })
+          apiFormat: model.apiFormat, discovered: declarations.get(model.id), dbOverrides: model.capabilities ?? await loadDbCapabilityOverrides(model.modelId) })
         return { id: model.id, modelId: model.modelId, name: model.displayName || model.modelId, provider: model.provider,
           capabilities: Object.fromEntries((['vision', 'thinking', 'toolCalling', 'jsonMode', 'streamUsage', 'contextWindow'] as const)
             .filter(key => capabilities[key] !== undefined).map(key => [key, capabilities[key]])) }

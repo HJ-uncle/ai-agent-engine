@@ -1,6 +1,7 @@
 import { commandJobs as defaultCommandJobs, type CommandJobManager } from '../../core/command-jobs/index.js'
 import type { CommandJobScope, CommandOutputDeltaEvent } from '../../core/command-jobs/types.js'
 import { onAgentLifecycleEvent, type AgentLifecycleEvent } from '../../core/runtime-events.js'
+import { onCronNotificationCreated, onCronRunUpdated } from '../../scheduler/cron-events.js'
 import {
   mcpElicitationBroker as defaultElicitationBroker,
   type McpElicitationBroker,
@@ -170,6 +171,33 @@ export class RpcNotificationHub {
           timestamp: event.timestamp,
         }
         this.broadcast('mcp.server.event', payload)
+      }),
+    )
+
+    this.globalUnsubscribers.push(
+      onCronRunUpdated(event => {
+        if (this.disposed || event.tenantId !== 'default') return
+        this.broadcast('cron.run.updated', {
+          runId: event.runId,
+          jobId: event.jobId,
+          jobName: event.jobName,
+          status: event.status,
+          triggerKind: event.triggerKind,
+          sessionId: event.sessionId,
+          ...(event.rootRunId ? { rootRunId: event.rootRunId } : {}),
+          ...(event.archivedAt !== undefined ? { archivedAt: event.archivedAt } : {}),
+          updatedAt: event.updatedAt,
+        })
+      }),
+    )
+
+    this.globalUnsubscribers.push(
+      onCronNotificationCreated(event => {
+        if (this.disposed || event.tenantId !== 'default') return
+        this.broadcast('cron.notification.created', {
+          notification: event.notification,
+          unreadCount: event.unreadCount,
+        })
       }),
     )
   }
