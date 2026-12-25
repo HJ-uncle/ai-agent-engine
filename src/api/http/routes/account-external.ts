@@ -93,11 +93,11 @@ function callbackUri(): string {
   if (url.search) throw new AccountAuthError(503, 'AETHER_ACCOUNT_PUBLIC_URL 不允许查询参数')
   return `${url.href.replace(/\/$/, '')}${BASE}/external/callback`
 }
-function handleError(error: unknown, reply: FastifyReply): void {
-  if (error instanceof AccountAuthError) { reply.code(error.statusCode).send(fail(error.statusCode * 100, error.message)); return }
-  if (error instanceof z.ZodError) { reply.code(400).send(fail(40000, '登录请求参数不合法')); return }
+function handleError(error: unknown, reply: FastifyReply): FastifyReply {
+  if (error instanceof AccountAuthError) return reply.code(error.statusCode).send(fail(error.statusCode * 100, error.message))
+  if (error instanceof z.ZodError) return reply.code(400).send(fail(40000, '登录请求参数不合法'))
   // Provider responses may contain tokens/PII; never echo upstream errors or payloads.
-  reply.code(400).send(fail(40000, '第三方认证未完成，请检查凭证或联系管理员确认登录配置'))
+  return reply.code(400).send(fail(40000, '第三方认证未完成，请检查凭证或联系管理员确认登录配置'))
 }
 export async function externalAccountRoutes(app: FastifyInstance): Promise<void> {
   const registry = AccountProviderRegistry.fromEnvironment()
@@ -141,7 +141,7 @@ export async function externalAccountRoutes(app: FastifyInstance): Promise<void>
         await tx.commit()
       } finally { tx.close() }
       return reply.header('Cache-Control', 'no-store').send(success({ authorizationUrl: browser.authorizationUrl, flowId, pollToken }))
-    } catch (error) { handleError(error, reply) }
+    } catch (error) { return handleError(error, reply) }
   })
   app.get(`${BASE}/external/callback`, { logLevel: 'silent' }, async (request, reply) => {
     let flowId: string | undefined
@@ -194,7 +194,7 @@ export async function externalAccountRoutes(app: FastifyInstance): Promise<void>
       const account = payload.reauthAuth ? await reauthenticateExternalIdentity(identity, payload.reauthAuth)
         : await completeExternalIdentity(identity, payload.linkAuth, payload.activation)
       return reply.header('Cache-Control', 'no-store').send(success({ status: 'complete', result: account }))
-    } catch (error) { handleError(error, reply) }
+    } catch (error) { return handleError(error, reply) }
   })
   app.post(`${BASE}/external/credential`, { bodyLimit: 20 * 1024, logLevel: 'silent' }, async (request, reply) => {
     try {
@@ -208,6 +208,6 @@ export async function externalAccountRoutes(app: FastifyInstance): Promise<void>
       const result = body.mode === 'reauth' && auth ? await reauthenticateExternalIdentity(identity, auth)
         : await completeExternalIdentity(identity, auth, activation)
       return reply.header('Cache-Control', 'no-store').send(success(result))
-    } catch (error) { handleError(error, reply) }
+    } catch (error) { return handleError(error, reply) }
   })
 }

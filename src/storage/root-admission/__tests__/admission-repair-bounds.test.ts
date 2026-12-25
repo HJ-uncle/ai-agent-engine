@@ -51,7 +51,7 @@ describe('Admission repair owns a finite observation budget', () => {
     const accepted = await terminal('observed-context')
     const next = (await app.inject({ url: '/chat/admission/context?sessionId=' + scope.sessionId, headers })).json().data
     expect(next.tenantId).toBe('default'); expect(next.sessionId).toBe(scope.sessionId)
-    expect(next.root).toEqual({ runId: accepted.run.runId, attemptId: next.predecessor.attemptId, version: next.predecessor.version, status: 'interrupted', workspacePaths: [], modelId: 'synthetic-unused' })
+    expect(next.root).toEqual({ runId: accepted.run.runId, turnId: accepted.run.turnId, attemptId: next.predecessor.attemptId, version: next.predecessor.version, status: 'interrupted', workspacePaths: [], modelId: 'synthetic-unused' })
     expect(next.root).not.toHaveProperty('request')
     // Fastify's existing AJV policy removes extra query fields; they grant no authority.
     const extra = await app.inject('/chat/admission/context?sessionId=' + scope.sessionId + '&tenantId=spoofed')

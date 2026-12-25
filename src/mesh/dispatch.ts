@@ -53,11 +53,15 @@ const DEFAULT_APPROVAL_TIMEOUT_MS = 180_000
 export class MeshDispatchManager {
   private readonly runs = new Map<string, ActiveRunState>()
   private readonly emitter = new EventEmitter()
-  private executor: MeshTaskExecutor
+  private executor?: MeshTaskExecutor
 
   constructor(executor?: MeshTaskExecutor) {
     this.emitter.setMaxListeners(100)
-    this.executor = executor ?? defaultLightweightExecutor
+    this.executor = executor
+  }
+
+  get hasExecutor(): boolean {
+    return typeof this.executor === 'function'
   }
 
   setExecutor(executor: MeshTaskExecutor): void {
@@ -117,6 +121,9 @@ export class MeshDispatchManager {
     workspaceMode: MeshWorkspaceSyncMode
     onFinished?: (record: MeshDispatchRunRecord) => void
   }): MeshDispatchRunRecord {
+    // Reject before allocating a run, even for clients that skipped the profile probe.
+    const execute = this.executor
+    if (!execute) throw new MeshError('DISPATCH_UNAVAILABLE', '当前设备未配置任务执行器，未启动远程任务。', 409)
     const runId = input.runId ?? `mrun_${randomUUID().replace(/-/g, '').slice(0, 16)}`
     const now = Date.now()
     const record: MeshDispatchRunRecord = {
@@ -156,17 +163,20 @@ export class MeshDispatchManager {
       kind: input.kind,
       signal: state.abortController.signal,
       emitDelta: (text: string) => {
-        if (!text) return
+        if (!text || record.finishedAt !== undefined) return
         record.outputText += text
         this.pushEvent(state, { type: 'delta', text })
       },
       emitToolStart: (toolName, metadata) => {
+        if (record.finishedAt !== undefined) return
         this.pushEvent(state, { type: 'tool_start', toolName, metadata })
       },
       emitToolEnd: (toolName, metadata) => {
+        if (record.finishedAt !== undefined) return
         this.pushEvent(state, { type: 'tool_end', toolName, metadata })
       },
       requestApproval: async (req) => {
+        if (record.finishedAt !== undefined) return { approved: false, reason: '任务已结束' }
         const approvalId = `appr_${randomUUID().replace(/-/g, '').slice(0, 14)}`
         const approval: MeshApprovalRequest = {
           approvalId,
@@ -222,15 +232,9 @@ export class MeshDispatchManager {
     }
 
     void Promise.resolve()
-      .then(() => this.executor(ctx))
+      .then(() => state.abortController.signal.aborted ? '' : execute(ctx))
       .then((finalText) => {
-        if (state.abortController.signal.aborted) {
-          record.status = 'cancelled'
-          record.finishedAt = Date.now()
-          record.durationMs = record.finishedAt - record.startedAt
-          this.pushEvent(state, { type: 'cancelled', status: 'cancelled' })
-          return
-        }
+        if (state.abortController.signal.aborted) return
         if (finalText && !record.outputText) {
           record.outputText = finalText
           this.pushEvent(state, { type: 'delta', text: finalText })
@@ -241,13 +245,7 @@ export class MeshDispatchManager {
         this.pushEvent(state, { type: 'completed', status: 'completed', text: record.outputText })
       })
       .catch((error) => {
-        if (state.abortController.signal.aborted) {
-          record.status = 'cancelled'
-          record.finishedAt = Date.now()
-          record.durationMs = record.finishedAt - record.startedAt
-          this.pushEvent(state, { type: 'cancelled', status: 'cancelled' })
-          return
-        }
+        if (state.abortController.signal.aborted) return
         const message = error instanceof Error ? error.message : String(error)
         record.status = 'failed'
         record.error = message
@@ -284,7 +282,7 @@ export class MeshDispatchManager {
   /** Apply an event streamed from the remote peer into the local mirror state. */
   ingestRemoteEvent(runId: string, event: MeshDispatchEvent): void {
     const state = this.runs.get(runId)
-    if (!state) return
+    if (!state || state.record.finishedAt !== undefined || event.runId !== runId) return
     if (event.type === 'delta' && event.text) {
       state.record.outputText += event.text
     }
@@ -305,6 +303,7 @@ export class MeshDispatchManager {
       }
     }
     if (event.type === 'completed' || event.type === 'failed' || event.type === 'cancelled') {
+      state.record.pendingApprovals = []
       state.record.status = event.type
       if (event.error) state.record.error = event.error
       if (event.text && !state.record.outputText) state.record.outputText = event.text
@@ -368,6 +367,7 @@ export class MeshDispatchManager {
     }
     if (!state.record.finishedAt) {
       state.abortController.abort()
+      state.record.pendingApprovals = []
       state.record.status = 'cancelled'
       state.record.finishedAt = Date.now()
       state.record.durationMs = state.record.finishedAt - state.record.startedAt
@@ -407,20 +407,4 @@ export class MeshDispatchManager {
       pendingApprovals: r.pendingApprovals.map(a => ({ ...a })),
     }
   }
-}
-
-/**
- * Default lightweight local executor for remote dispatched turns when no custom runner is attached.
- * Executes safely without blocking on external model credentials, while honoring cancellation and
- * emitting structured progress events.
- */
-async function defaultLightweightExecutor(ctx: RemoteExecutionContext): Promise<string> {
-  ctx.emitToolStart('mesh.context_ready', { sessionId: ctx.sessionId, kind: ctx.kind, agentRole: ctx.agentRole })
-  if (ctx.signal.aborted) return ''
-  const roleTag = ctx.agentRole ? `[${ctx.agentRole}] ` : ''
-  const header = `${roleTag}已在远端节点接管会话 ${ctx.sessionId} 并完成任务受理：\n`
-  ctx.emitDelta(header)
-  ctx.emitDelta(ctx.prompt.trim())
-  ctx.emitToolEnd('mesh.context_ready', { ok: true })
-  return `${header}${ctx.prompt.trim()}`
 }

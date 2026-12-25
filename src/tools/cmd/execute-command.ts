@@ -4,9 +4,10 @@ import { throwIfAborted } from '../../core/utils/abort.js'
 import type { Tool, AgentContext, ToolResult } from '../../core/agent-context/index.js'
 import { COMMAND_PTY_MAX_COLS, COMMAND_PTY_MAX_ROWS, COMMAND_PTY_MIN_COLS, COMMAND_PTY_MIN_ROWS, commandJobs, type CommandJobScope } from '../../core/command-jobs/index.js'
 import { getWorkspaceRuntimeMode } from '../../runtime/workspace-runtime.js'
-import { policyEngine, getSecurityMode, type PolicyDecision } from '../../security/policy-engine.js'
+import { policyEngine, getSecurityMode, resolveCommandSandbox, type PolicyDecision } from '../../security/policy-engine.js'
 import { resolveWindowsSandboxRunner } from '../../core/command-jobs/windows-sandbox-runner.js'
 import { resolveActiveSandboxAdapter } from '../../core/sandbox/registry.js'
+import { classifySandboxDenial, type SandboxDenialCategory } from '../../core/sandbox/denial-classifier.js'
 import { workspaceManager } from '../../workspace/index.js'
 import { commandLooksLikeShellLine, createCommandLaunchPlan } from '../../core/command-jobs/launch-plan.js'
 import { createCommandChangeObserver } from './command-change-observer.js'
@@ -18,7 +19,7 @@ import { isSourceChangeProtectionEnabled } from '../../security/source-change-po
 import { getSourceChangeWaitStatus, SOURCE_CHANGE_WAIT_DEFAULTS } from '../../runtime/source-change-wait.js'
 
 export interface CMDToolOptions { timeoutMs?: number; allowedCommands?: string[] }
-interface CommandArgs { command: string; args?: string[]; cwd?: string; timeoutMs?: number; background?: boolean; interactive?: boolean; pty?: boolean; cols?: number; rows?: number }
+interface CommandArgs { command: string; args?: string[]; cwd?: string; timeoutMs?: number; background?: boolean; interactive?: boolean; pty?: boolean; cols?: number; rows?: number; unsandboxed?: boolean; escalationReason?: string }
 
 function isBuildInvocation(command: string, args: readonly string[]): boolean {
   const name = path.basename(command).toLowerCase().replace(/\.cmd$|\.exe$/i, '')
@@ -56,13 +57,27 @@ export function commandJobScope(ctx: AgentContext): CommandJobScope {
     ...(ctx.rootSessionId && ctx.rootSessionId !== ctx.sessionId ? { ownerSessionId: ctx.sessionId, ownerRunId: ctx.runId } : {}) }
 }
 
+function sandboxIntegrityHardBlock(detail?: string): ToolResult {
+  return {
+    success: false,
+    error: 'SANDBOX_INTEGRITY_MISMATCH',
+    output: `OS 沙箱运行器完整性校验失败（SANDBOX_INTEGRITY_MISMATCH），已强制阻断执行${detail ? `：${detail}` : ''}`,
+    metadata: {
+      blocked: true,
+      sandboxUnavailable: true,
+      sandboxErrorCode: 'SANDBOX_INTEGRITY_MISMATCH',
+    },
+  }
+}
+
 function sandboxUnavailableConfirmation(
   args: CommandArgs,
   decision: PolicyDecision,
   sandboxErrorCode: string,
   detail?: string,
 ): ToolResult {
-  const reason = `OS 只读沙箱不可用（${sandboxErrorCode}），安全模式已 Fail-Closed 退回人工确认${detail ? `：${detail}` : ''}`
+  const scope = decision.sandbox?.mode === 'workspace-write' ? '工作区可写' : '只读'
+  const reason = `OS ${scope}沙箱不可用（${sandboxErrorCode}）。本次未执行，普通确认不会解除沙箱限制。${detail ? `详情：${detail}` : ''}`
   return {
     success: false,
     needsConfirmation: true,
@@ -99,8 +114,20 @@ async function evaluateCommandPreflight(
     (args.pty !== undefined && typeof args.pty !== 'boolean') ||
     (args.cols !== undefined && (typeof args.cols !== 'number' || !Number.isFinite(args.cols))) ||
     (args.rows !== undefined && (typeof args.rows !== 'number' || !Number.isFinite(args.rows))) ||
-    (args.timeoutMs !== undefined && (typeof args.timeoutMs !== 'number' || !Number.isFinite(args.timeoutMs) || args.timeoutMs <= 0))) {
-    return { blocked: { success: false, output: '命令参数无效：command/cwd 必须为字符串，args 为字符串数组，background/interactive/pty 为布尔值，cols/rows/timeoutMs 为有效数字', error: 'COMMAND_INVALID_ARGUMENTS' } }
+    (args.timeoutMs !== undefined && (typeof args.timeoutMs !== 'number' || !Number.isFinite(args.timeoutMs) || args.timeoutMs <= 0)) ||
+    (args.unsandboxed !== undefined && typeof args.unsandboxed !== 'boolean') ||
+    (args.escalationReason !== undefined && (typeof args.escalationReason !== 'string' || args.escalationReason.includes('\0')))) {
+    return { blocked: { success: false, output: '命令参数无效：command/cwd 必须为字符串，args 为字符串数组，background/interactive/pty/unsandboxed 为布尔值，escalationReason 为字符串，cols/rows/timeoutMs 为有效数字', error: 'COMMAND_INVALID_ARGUMENTS' } }
+  }
+  const escalationReason = typeof args.escalationReason === 'string' ? args.escalationReason.trim() : ''
+  if (args.unsandboxed === true && (!escalationReason || Array.from(escalationReason).length > 240)) {
+    return {
+      blocked: {
+        success: false,
+        error: 'COMMAND_INVALID_ARGUMENTS',
+        output: '命令参数无效：当 unsandboxed=true 时必须提供非空 escalationReason（不超过 240 字），说明为何必须脱离 OS 沙箱在宿主执行。',
+      },
+    }
   }
   if (args.pty === true) {
     let runtimeMode: string | undefined
@@ -138,61 +165,86 @@ async function evaluateCommandPreflight(
   const decision = await policyEngine.evaluate({ command: args.command, args: args.args ?? [], tenantId: ctx.tenantId,
     // Security mode belongs to the visible root conversation; child agents keep
     // separate sessions for history and job ownership.
-    sessionId: ctx.rootSessionId ?? ctx.sessionId, ignoreSessionApproval: false,
+    sessionId: ctx.rootSessionId ?? ctx.sessionId,
+    // A single-call approval must not fall back to a session grant when its call ID is stale.
+    ignoreSessionApproval: ctx.ignoreSessionCommandApproval === true || ctx.approvedToolCallId !== undefined,
     approved: Boolean(ctx.currentToolCallId && ctx.currentToolCallId === ctx.approvedToolCallId) || guardianApproved,
-    background: args.background === true, workspaceRoot: workspaceManager.getWorkingDirectory(ctx) })
+    background: args.background === true, workspaceRoot: workspaceManager.getWorkingDirectory(ctx),
+    unsandboxed: args.unsandboxed === true,
+    ...(escalationReason ? { escalationReason } : {}) })
   if (guardianApproved && options?.consumeGuardianApproval && ctx.currentToolCallId) {
     ctx.guardianApprovedCallIds?.delete(ctx.currentToolCallId)
   }
   if (decision.action === 'allow') {
-    if (decision.sandbox && decision.sandbox.mode !== 'none' && decision.sandbox.allowFallback !== true) {
+    if (decision.sandbox && decision.sandbox.mode !== 'none') {
       try {
         const resolved = await resolveActiveSandboxAdapter()
         if (!resolved.adapter) {
           if (process.platform === 'win32') {
             resolveWindowsSandboxRunner()
           }
-          throw Object.assign(
-            new Error(`OS sandbox adapter is unavailable on ${process.platform}`),
-            { code: 'SANDBOX_UNAVAILABLE' },
-          )
-        }
-        if (args.pty === true && !resolved.capabilities.ptySupported && !resolved.adapter.preparePtyCommand) {
-          return {
-            blocked: {
-              success: false,
-              error: 'COMMAND_SANDBOX_PTY_UNSUPPORTED',
-              output: `当前平台的 OS 沙箱（${resolved.capabilities.mechanism}）暂不支持 PTY（pty=true）；请将 pty 设为 false 后重试，或由用户确认后在非沙箱下运行。`,
-            },
-            decision,
+          if (decision.sandbox.allowFallback !== true) {
+            throw Object.assign(
+              new Error(`OS sandbox adapter is unavailable on ${process.platform}`),
+              { code: 'SANDBOX_UNAVAILABLE' },
+            )
           }
-        }
-        if (decision.sandbox.mode === 'workspace-write' && !resolved.capabilities.workspaceWriteFsEnforced) {
-          throw Object.assign(
-            new Error(`OS sandbox (${resolved.capabilities.mechanism}) does not enforce workspace-write mode`),
-            { code: 'SANDBOX_MODE_UNSUPPORTED' },
-          )
+        } else if (decision.sandbox.allowFallback !== true) {
+          if (args.pty === true && !resolved.capabilities.ptySupported && !resolved.adapter.preparePtyCommand) {
+            return {
+              blocked: {
+                success: false,
+                error: 'COMMAND_SANDBOX_PTY_UNSUPPORTED',
+                output: `当前平台的 OS 沙箱（${resolved.capabilities.mechanism}）暂不支持 PTY（pty=true）；请将 pty 设为 false 后重试，或由用户确认后在非沙箱下运行。`,
+              },
+              decision,
+            }
+          }
+          if (decision.sandbox.mode === 'workspace-write' && !resolved.capabilities.workspaceWriteFsEnforced) {
+            throw Object.assign(
+              new Error(`OS sandbox (${resolved.capabilities.mechanism}) does not enforce workspace-write mode`),
+              { code: 'SANDBOX_MODE_UNSUPPORTED' },
+            )
+          }
         }
       } catch (error) {
         const sandboxErrorCode = error instanceof Error && 'code' in error && typeof (error as { code?: unknown }).code === 'string'
           ? (error as { code: string }).code
           : 'SANDBOX_UNAVAILABLE'
-        return {
-          blocked: sandboxUnavailableConfirmation(args, decision, sandboxErrorCode, error instanceof Error ? error.message : undefined),
-          decision,
+        // Tampered sandbox runner MUST hard-fail unconditionally (never downgrade to confirmation or fallback).
+        if (sandboxErrorCode === 'SANDBOX_INTEGRITY_MISMATCH') {
+          return {
+            blocked: sandboxIntegrityHardBlock(error instanceof Error ? error.message : undefined),
+            decision,
+          }
+        }
+        if (decision.sandbox.allowFallback !== true) {
+          return {
+            blocked: sandboxUnavailableConfirmation(args, decision, sandboxErrorCode, error instanceof Error ? error.message : undefined),
+            decision,
+          }
         }
       }
     }
     return { decision }
   }
   if (decision.action === 'deny') return { blocked: { success: false, output: `命令被策略拒绝: ${decision.reason}`, metadata: { blocked: true } }, decision }
+  // Preview the same post-approval policy used by evaluate(); actual enforcement
+  // is only known after the command job reports its sandbox status.
+  const mode = getSecurityMode(ctx.tenantId, ctx.rootSessionId ?? ctx.sessionId)
+  const planned = args.unsandboxed ? undefined : resolveCommandSandbox(args.command, args.args ?? [], mode, 'allow')
+  const isolation = !planned || planned.mode === 'none' ? '批准后将在 OS 沙箱外运行。'
+    : '批准后请求' + (planned.mode === 'workspace-write' ? '工作区可写' : '只读') + '沙箱，' +
+      (planned.allowFallback ? '沙箱不可用时可能在沙箱外运行。' : '沙箱不可用时不会自动放行。')
+  const reason = isolation + ' ' + decision.reason
   return {
     blocked: {
       success: false, needsConfirmation: true,
       pendingAction: { type: 'confirm_command', command: args.command, args: args.args ?? [], cwd: args.cwd,
-        background: args.background ?? false, timeoutMs: args.timeoutMs, reason: decision.reason, ruleId: decision.ruleId, ruleName: decision.ruleName,
-        guardianEligible: decision.guardianEligible, policyCategory: decision.policyCategory },
-      output: `该命令需要用户确认: ${decision.reason}`,
+        background: args.background ?? false, timeoutMs: args.timeoutMs, reason, ruleId: decision.ruleId, ruleName: decision.ruleName,
+        guardianEligible: decision.guardianEligible, policyCategory: decision.policyCategory,
+        ...(decision.policyCategory === 'sandbox_escalation' ? { sandboxEscalation: { justification: escalationReason } } : {}) },
+      output: `该命令需要用户确认: ${reason}`,
     },
     decision,
   }
@@ -218,6 +270,8 @@ export const cmdTool: Tool = {
       pty: { type: 'boolean', description: '默认false；设为true时通过伪终端（Windows ConPTY / POSIX PTY）运行并隐式开启interactive=true' },
       cols: { type: 'integer', minimum: COMMAND_PTY_MIN_COLS, maximum: COMMAND_PTY_MAX_COLS, description: '可选：PTY 初始列宽（默认120，范围20..500），仅在pty=true时生效' },
       rows: { type: 'integer', minimum: COMMAND_PTY_MIN_ROWS, maximum: COMMAND_PTY_MAX_ROWS, description: '可选：PTY 初始行高（默认30，范围5..200），仅在pty=true时生效' },
+      unsandboxed: { type: 'boolean', description: '默认false；仅在命令因 OS 沙箱内核限制（如确需访问外网或工作区外路径）失败后，设为true向用户申请单次脱离沙箱在宿主执行（必须同时提供 escalationReason）' },
+      escalationReason: { type: 'string', maxLength: 240, description: '当 unsandboxed=true 时必填（≤240字），具体说明为何必须脱离 OS 沙箱在宿主执行以及将访问什么目标' },
     }, required: ['command'],
   },
   async execute(rawArgs: unknown, ctx: AgentContext): Promise<ToolResult> {
@@ -265,11 +319,14 @@ export const cmdTool: Tool = {
       const code = error instanceof Error && 'code' in error && typeof (error as { code?: unknown }).code === 'string'
         ? (error as { code: string }).code
         : undefined
+      const sandboxErrorCode = error instanceof Error && 'sandboxErrorCode' in error && typeof (error as { sandboxErrorCode?: unknown }).sandboxErrorCode === 'string'
+        ? (error as { sandboxErrorCode: string }).sandboxErrorCode
+        : code
+      if (code === 'SANDBOX_INTEGRITY_MISMATCH' || sandboxErrorCode === 'SANDBOX_INTEGRITY_MISMATCH') {
+        return sandboxIntegrityHardBlock(error instanceof Error ? error.message : undefined)
+      }
       if (code === 'COMMAND_SANDBOX_UNAVAILABLE' && decision && sandboxConfig && sandboxConfig.allowFallback !== true) {
-        const sandboxErrorCode = error instanceof Error && 'sandboxErrorCode' in error && typeof (error as { sandboxErrorCode?: unknown }).sandboxErrorCode === 'string'
-          ? (error as { sandboxErrorCode: string }).sandboxErrorCode
-          : code
-        return sandboxUnavailableConfirmation(rawArgs as CommandArgs, decision, sandboxErrorCode, error instanceof Error ? error.message : undefined)
+        return sandboxUnavailableConfirmation(rawArgs as CommandArgs, decision, sandboxErrorCode ?? code, error instanceof Error ? error.message : undefined)
       }
       if (code === 'COMMAND_SANDBOX_PTY_UNSUPPORTED') {
         return {
@@ -315,8 +372,9 @@ export const cmdTool: Tool = {
     // Read one budgeted page in reception order. Full output remains durable;
     // the receipt cursor only advances past text actually returned to the model.
     let outputError: string | undefined
-    const readResult = async (notice?: string): Promise<CommandReceiptResult> => {
-      const noticeCost = notice ? JSON.stringify({ notice }).length - 1 : 0
+    const readResult = async (notice?: string, blockedCategory?: SandboxDenialCategory): Promise<CommandReceiptResult> => {
+      const blockedOverhead = blockedCategory ? JSON.stringify({ blockedCategory }).length : 0
+      const noticeCost = (notice ? JSON.stringify({ notice }).length - 1 : 0) + blockedOverhead
       let receipt: CommandReceiptResult | null = null
       try { receipt = await readCommandReceipt(scope, launched.jobId, { maxChars: Math.max(1, maxChars - noticeCost) }) }
       catch { outputError = 'COMMAND_OUTPUT_FAILED' }
@@ -326,14 +384,22 @@ export const cmdTool: Tool = {
         // new jobId/exit status, changes metadata and any source-change approval;
         // never tell the model to repeat an already executed command.
         const fallbackNotice = [notice, `${outputError}: 命令已执行，请勿重复运行。使用 command_output 和本回执 jobId 从 cursor=0 读取日志；完整文件变化与覆盖限制请在界面审阅。`].filter(Boolean).join('\n')
-        const overhead = JSON.stringify({ notice: fallbackNotice }).length - 1
+        const overhead = JSON.stringify({ notice: fallbackNotice }).length - 1 + blockedOverhead
         const fallback = formatCommandReceipt({ ...finished, changes: undefined, changeTracking: undefined }, { maxChars: maxChars - overhead })
         if (!fallback.receipt) throw new Error('Minimum command execution receipt budget violated')
-        const annotated = { ...fallback.receipt, notice: fallbackNotice }
+        const annotated = {
+          ...fallback.receipt,
+          ...(blockedCategory && fallback.receipt.sandbox ? { sandbox: { ...fallback.receipt.sandbox, blockedCategory } } : {}),
+          notice: fallbackNotice,
+        }
         return { job: finished, receipt: annotated, output: JSON.stringify(annotated) }
       }
-      if (!notice) return receipt
-      const annotated = { ...receipt.receipt, notice }
+      if (!notice && !blockedCategory) return receipt
+      const annotated = {
+        ...receipt.receipt,
+        ...(blockedCategory && receipt.receipt.sandbox ? { sandbox: { ...receipt.receipt.sandbox, blockedCategory } } : {}),
+        ...(notice ? { notice } : {}),
+      }
       return { ...receipt, receipt: annotated, output: JSON.stringify(annotated) }
     }
     let sourceChange: { choice: SourceChangeChoice; risk: boolean } | undefined
@@ -357,12 +423,28 @@ export const cmdTool: Tool = {
           error: 'SOURCE_RECHECK_FAILED', metadata: { commandJob: finished, sourceChange: { choice: sourceChoice, risk: sourceChoice === 'skip', finalVerification: 'failed' } }, durationMs: Date.now() - startedAt }
       }
     }
-    const receipt = await readResult(sourceChange ? `[source-change] choice=${sourceChange.choice}; risk=${sourceChange.risk}` : undefined)
+    let sandboxDenial: ReturnType<typeof classifySandboxDenial>
+    if (finished.status === 'failed' && finished.sandbox?.enforced) {
+      try {
+        const tailPage = await commandJobs.output(scope, launched.jobId, { tail: true, maxChars: 8192 })
+        const entries = tailPage?.entries ?? []
+        const stderrText = entries.filter(e => e.stream === 'stderr').map(e => e.text).join('')
+        const fallbackAllText = stderrText || entries.map(e => e.text).join('')
+        sandboxDenial = classifySandboxDenial(finished.sandbox, finished.exitCode, fallbackAllText)
+      } catch {
+        // Best-effort denial classification must never break receipt delivery.
+      }
+    }
+    const combinedNotice = [
+      sourceChange ? `[source-change] choice=${sourceChange.choice}; risk=${sourceChange.risk}` : '',
+      sandboxDenial?.notice ?? '',
+    ].filter(Boolean).join('\n') || undefined
+    const receipt = await readResult(combinedNotice, sandboxDenial?.category)
     return { success: !receipt.error && finished.status === 'succeeded', output: receipt.output,
       error: receipt.error ?? (finished.status === 'succeeded' ? undefined : finished.error?.code),
       changes: finished.changes,
       metadata: { commandJob: finished, exitCode: finished.exitCode, signal: finished.signal,
-        ...(finished.sandbox ? { sandbox: finished.sandbox } : {}),
+        ...(finished.sandbox ? { sandbox: { ...finished.sandbox, ...(sandboxDenial ? { blockedCategory: sandboxDenial.category } : {}) } } : {}),
         outputTruncated: receipt.receipt?.truncated ?? true, ...(outputError ? { commandOutputError: outputError } : {}), ...(sourceChange ? { sourceChange } : {}) },
       durationMs: Date.now() - startedAt }
   },

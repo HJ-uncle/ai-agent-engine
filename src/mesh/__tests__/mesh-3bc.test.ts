@@ -5,6 +5,7 @@ import os from 'node:os'
 import path from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
 import { parseCliArgs } from '../../cli/args.js'
+import { MeshDispatchManager } from '../dispatch.js'
 import { ExecutionLeaseManager } from '../lease.js'
 import { MeshService } from '../mesh-service.js'
 import { MeshRelayHub } from '../relay.js'
@@ -118,7 +119,7 @@ describe('Phase 3B & 3C: Execution Lease, Scheduling, Remote Approval, E2EE Rela
           nodeId: 'p-iot', displayName: 'Pi-Edge', deviceClass: 'iot-edge', platform: 'linux', arch: 'arm64',
           engineVersion: '2.2.5', publicKeyFingerprint: 'fp',
           resources: { cpuCores: 4, freeMemMB: 1024, totalMemMB: 4096 },
-          capabilities: { repoRemotes: [], tags: ['arm64'] },
+          capabilities: { taskExecution: true, repoRemotes: [], tags: ['arm64'] },
           runtime: { status: 'idle', activeRuns: 0, maxConcurrency: 2 },
         },
       },
@@ -130,7 +131,7 @@ describe('Phase 3B & 3C: Execution Lease, Scheduling, Remote Approval, E2EE Rela
           nodeId: 'p-gpu', displayName: 'GPU-Build-Box', deviceClass: 'server', platform: 'linux', arch: 'x64',
           engineVersion: '2.2.5', publicKeyFingerprint: 'fp',
           resources: { cpuCores: 16, freeMemMB: 24576, totalMemMB: 32768 },
-          capabilities: { repoRemotes: ['https://github.com/aether/demo.git'], tags: ['gpu', 'docker'] },
+          capabilities: { taskExecution: true, repoRemotes: ['https://github.com/aether/demo.git'], tags: ['gpu', 'docker'] },
           runtime: { status: 'idle', activeRuns: 0, maxConcurrency: 4 },
         },
       },
@@ -143,6 +144,79 @@ describe('Phase 3B & 3C: Execution Lease, Scheduling, Remote Approval, E2EE Rela
     expect(result.candidates.find(c => c.nodeId === 'p-sync')?.eligible).toBe(false)
     expect(result.candidates.find(c => c.nodeId === 'p-iot')?.eligible).toBe(false)
     expect(result.recommended?.reasons.some(r => r.includes('同 Git 仓库'))).toBe(true)
+  })
+
+  it('rejects direct calls without an executor and publishes only one terminal event on early cancel', async () => {
+    const manager = new MeshDispatchManager()
+    const input = { kind: 'remote-turn', sessionId: 'direct', sourceNodeId: 'a', targetNodeId: 'b', targetDisplayName: 'B',
+      leaseEpoch: 1, prompt: 'do not echo', workspaceMode: 'none' } as const
+    expect(() => manager.startLocalExecution(input)).toThrow('未配置任务执行器')
+    expect(manager.getActiveRunCount()).toBe(0)
+    let started = false
+    manager.setExecutor(async () => { started = true; return 'unexpected' })
+    const run = manager.startLocalExecution(input)
+    manager.cancel(run.runId)
+    await new Promise(done => setImmediate(done))
+    expect(started).toBe(false)
+    expect(manager.getEvents(run.runId).map(event => event.type)).toEqual(['status', 'cancelled'])
+  })
+
+  it('rejects both dispatch kinds and continuation before syncing or leasing without an executor', async () => {
+    const source = new MeshService({ globalDir: makeTempDir('mesh-source-'), disableMulticast: true })
+    const target = new MeshService({ globalDir: makeTempDir('mesh-target-'), disableMulticast: true })
+    runningServices.push(source, target)
+    for (const node of [source, target]) {
+      await node.configure({ enabled: true, listenHost: '127.0.0.1', listenPort: 0, mdnsEnabled: false })
+    }
+    const peer = await source.pairWithPeer({ pairUrl: target.openPairing('dispatch').pairUrl, trustLevel: 'dispatch' })
+    const task = { peerNodeId: peer.nodeId, sessionId: 'mesh-test', prompt: '17*23', workspaceMode: 'none' as const }
+    for (const kind of ['remote-turn', 'subagent-offload'] as const) {
+      await expect(source.dispatchRemoteTask('default', { ...task, kind })).rejects.toMatchObject({ code: 'DISPATCH_UNAVAILABLE' })
+    }
+    await expect(source.handoffSession('default', { ...task, continuePrompt: task.prompt })).rejects.toMatchObject({ code: 'DISPATCH_UNAVAILABLE' })
+    expect((await source.schedulePeer()).recommended).toBeFalsy()
+    expect(target.listLeases()).toEqual([])
+    expect(target.listDispatchRuns()).toEqual([])
+    expect(source.listDispatchRuns()).toEqual([])
+
+    // The same paired node becomes eligible once the host installs an executor.
+    target.setTaskExecutor(async ctx => {
+      if (ctx.prompt === 'approval') {
+        const decision = await ctx.requestApproval({ toolName: 'execute_cmd', summary: 'Run build?' })
+        if (!decision.approved) throw new Error('approval denied')
+      }
+      if (ctx.prompt === 'fail') throw new Error('target failed')
+      if (ctx.prompt === 'wait') await new Promise<void>(done => ctx.signal.addEventListener('abort', () => done(), { once: true }))
+      return String(ctx.prompt.split('*').map(Number).reduce((a, b) => a * b))
+    })
+    for (const kind of ['remote-turn', 'subagent-offload'] as const) {
+      const result = await source.dispatchRemoteTask('default', { ...task, kind, sessionId: kind })
+      const id = result.run!.runId
+      await waitFor(() => source.getDispatchRun(id)?.finishedAt)
+      expect(source.getDispatchRun(id)).toMatchObject({ kind, runId: id, status: 'completed', outputText: '391' })
+      expect(target.getDispatchRun(id)).toMatchObject({ kind, runId: id, status: 'completed', outputText: '391' })
+    }
+    for (const kind of ['remote-turn', 'subagent-offload'] as const) {
+      const dispatch = async (prompt: string) => (await source.dispatchRemoteTask('default', { ...task, kind, prompt })).run!.runId
+      const denied = await dispatch('approval')
+      const approval = await waitFor(() => source.getDispatchRun(denied)?.pendingApprovals[0])
+      await source.respondRemoteApproval({ runId: denied, approvalId: approval.approvalId, approved: false })
+      await waitFor(() => source.getDispatchRun(denied)?.finishedAt)
+      expect(source.getDispatchRun(denied)).toMatchObject({ kind, status: 'failed', error: 'approval denied', outputText: '' })
+      const failed = await dispatch('fail')
+      await waitFor(() => source.getDispatchRun(failed)?.finishedAt)
+      expect(source.getDispatchRun(failed)).toMatchObject({ kind, status: 'failed', error: 'target failed' })
+      const pending = await dispatch('wait')
+      await source.cancelRemoteRun(pending)
+      await waitFor(() => target.listLeases().length === 0)
+      expect(target.getDispatchRun(pending)?.status).toBe('cancelled')
+      expect(source.getDispatchRun(pending)?.status).toBe('cancelled')
+    }
+    const before = target.listDispatchRuns().length
+    await expect(source.dispatchRemoteTask('default', { ...task, workspaceMode: 'full', sessionId: 'missing-context' }))
+      .rejects.toMatchObject({ code: 'SYNC_FAILED' })
+    expect(target.listLeases()).toEqual([])
+    expect(target.listDispatchRuns()).toHaveLength(before)
   })
 
   it('dispatches remote task via scheduler, streams live events and passes approval bidirectionally across 2 nodes', async () => {
@@ -369,10 +443,12 @@ describe('Phase 3B & 3C: Execution Lease, Scheduling, Remote Approval, E2EE Rela
     expect(queued.queuedTask).toBeDefined()
     expect(nodeA.listOfflineQueue(peerB.nodeId)).toHaveLength(1)
 
+    nodeB.setTaskExecutor(async () => 'sensor=42')
     // Bring Edge-B back online on its saved port and drain queue
     await nodeB.start()
     const drainStats = await nodeA.drainOfflineQueue('default', peerB.nodeId, true)
     expect(drainStats.delivered).toBe(1)
+    await waitFor(() => nodeA.listDispatchRuns().some(run => run.status === 'completed' && run.outputText === 'sensor=42'))
     expect(drainStats.failed).toBe(0)
   })
 

@@ -112,7 +112,7 @@ export async function requireAdminPermission(req: FastifyRequest, reply: Fastify
     const store = await storeFor(req.server)
     const actor = await store.authorize(proof, { permission, action: permission ?? 'admin.authentication', targetId: null, requestId: req.id })
     requestActors.set(req, actor); return actor
-  } catch (error) { adminErrorReply(reply, error); return null }
+  } catch (error) { await adminErrorReply(reply, error); return null }
 }
 export async function adminIdentity(req: FastifyRequest, reply: FastifyReply): Promise<FastifyReply> {
   try { const proof = await verifiedProof(req, 'admin.login'), store = await storeFor(req.server); return reply.send(success(await store.identify(proof, req.id))) }

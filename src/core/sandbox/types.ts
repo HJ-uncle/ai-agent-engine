@@ -20,6 +20,8 @@ export type SandboxProxyEndpoint =
 export interface ProcessSandboxSpec {
   fsMode: SandboxFsMode
   networkMode: SandboxNetworkMode
+  /** Optional canonical workspace root anchoring deterministic sandbox profiles/caches. */
+  workspaceRoot?: string
   /** Normalized absolute roots allowed for write access (only honored under workspace-write). */
   writableRoots: string[]
   /** Additional normalized absolute roots readable inside the sandbox (e.g. toolchains, SKILLS_ROOT, plugin dir). */
@@ -147,6 +149,7 @@ export function normalizeCommandSandboxSpec(
   return {
     fsMode,
     networkMode,
+    ...(defaults.workspaceRoot ? { workspaceRoot: defaults.workspaceRoot } : {}),
     writableRoots,
     readableRoots,
     denyReadPaths: dedupeStrings([

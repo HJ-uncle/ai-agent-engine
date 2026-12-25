@@ -1,0 +1,4 @@
+{"step":1,"actor":"main","chunks":[{"done":false,"toolCalls":[{"id":"call_rm_blocked","name":"execute_cmd","args":"{\"command\":\"rm\",\"args\":[\"-f\",\"obsolete.txt\"]}"}]},{"done":true,"finishReason":"tool_calls","promptTokens":160,"completionTokens":20}]}
+{"step":2,"actor":"main","chunks":[{"done":false,"toolCalls":[{"id":"call_load_delete","name":"load_tools","args":"{\"names\":[\"delete_file\"]}"}]},{"done":true,"finishReason":"tool_calls","promptTokens":210,"completionTokens":18}]}
+{"step":3,"actor":"main","chunks":[{"done":false,"toolCalls":[{"id":"call_delete_safe","name":"delete_file","args":"{\"path\":\"obsolete.txt\"}"}]},{"done":true,"finishReason":"tool_calls","promptTokens":260,"completionTokens":16}]}
+{"step":4,"actor":"main","chunks":[{"done":false,"content":"硬删除已被拦截，已通过可撤回 delete_file 移入回收站。"},{"done":true,"finishReason":"stop","promptTokens":320,"completionTokens":18}]}

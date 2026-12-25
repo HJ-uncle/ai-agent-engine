@@ -1,8 +1,7 @@
 import Fastify, { type FastifyRequest } from 'fastify'
-import fs from 'node:fs'
-import os from 'node:os'
+import { createFixtureDirectory, removeFixtureDirectory } from '../../../../__tests__/fixture-directory.js'
 import path from 'node:path'
-import { afterEach, beforeEach, describe, expect, it } from 'vitest'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { memoryRoutes } from '../memory.js'
 import { closeMemoryDb, initMemoryDb } from '../../../../storage/memory/db.js'
 import { MEMORY_SCHEMA } from '../../../../storage/memory/schema.js'
@@ -10,14 +9,13 @@ import { MEMORY_SCHEMA } from '../../../../storage/memory/schema.js'
 describe('memory HTTP scope isolation', () => {
   let fixture: string
   let app: ReturnType<typeof Fastify>
-  const previousDataDir = process.env.DATA_DIR
-  const previousMemoryFlag = process.env.ENABLE_LONG_TERM_MEMORY
 
   beforeEach(async () => {
     await closeMemoryDb()
-    fixture = fs.mkdtempSync(path.join(os.tmpdir(), 'aether-memory-http-'))
-    process.env.DATA_DIR = path.join(fixture, 'agent.db')
-    delete process.env.ENABLE_LONG_TERM_MEMORY
+    fixture = createFixtureDirectory('memory-http')
+    vi.stubEnv('DATA_DIR', path.join(fixture, 'agent.db'))
+    vi.stubEnv('MEMORY_DB_PATH', path.join(fixture, 'memory.db'))
+    vi.stubEnv('ENABLE_LONG_TERM_MEMORY', undefined)
     await initMemoryDb(MEMORY_SCHEMA)
     app = Fastify()
     app.addHook('onRequest', async (request: FastifyRequest) => {
@@ -30,11 +28,8 @@ describe('memory HTTP scope isolation', () => {
   afterEach(async () => {
     await app.close()
     await closeMemoryDb()
-    if (previousDataDir === undefined) delete process.env.DATA_DIR
-    else process.env.DATA_DIR = previousDataDir
-    if (previousMemoryFlag === undefined) delete process.env.ENABLE_LONG_TERM_MEMORY
-    else process.env.ENABLE_LONG_TERM_MEMORY = previousMemoryFlag
-    try { fs.rmSync(fixture, { recursive: true, force: true }) } catch { /* SQLite may release the file shortly after close. */ }
+    vi.unstubAllEnvs()
+    removeFixtureDirectory(fixture)
   })
 
   async function remember(body: Record<string, unknown>) {
@@ -94,10 +89,10 @@ describe('memory HTTP scope isolation', () => {
     expect(JSON.parse(after.body).data.effectiveScope).toBe('session')
   })
 
-  it('defaults both code and general conversations to memory off', async () => {
-    const code = await app.inject({ method: 'GET', url: '/memory/settings?sessionId=new-code', headers: { 'x-aether-tool-profile': 'code' } })
-    expect(code.statusCode).toBe(200)
-    expect(code.json().data).toMatchObject({ memoryScope: 'off', effectiveScope: 'off', enabled: true })
+  it('defaults memory to off even when a legacy code header is supplied', async () => {
+    const legacy = await app.inject({ method: 'GET', url: '/memory/settings?sessionId=new-code', headers: { 'x-aether-tool-profile': 'code' } })
+    expect(legacy.statusCode).toBe(200)
+    expect(legacy.json().data).toMatchObject({ memoryScope: 'off', effectiveScope: 'off', enabled: true })
     const general = await app.inject({ method: 'GET', url: '/memory/settings?sessionId=new-general' })
     expect(general.json().data).toMatchObject({ memoryScope: 'off', effectiveScope: 'off', globalEnabled: false, sessionOverride: null })
   })
@@ -109,20 +104,20 @@ describe('memory HTTP scope isolation', () => {
     await closeMemoryDb()
     const saved = await app.inject({ method: 'GET', url: `/memory/settings?sessionId=${sessionId}`, headers: { 'x-aether-tool-profile': 'code' } })
     expect(saved.json().data).toMatchObject({ memoryScope, effectiveScope: memoryScope === 'global' ? 'off' : memoryScope, globalEnabled: false })
-    const newSession = await app.inject({ method: 'GET', url: '/memory/settings?sessionId=another-code', headers: { 'x-aether-tool-profile': 'code' } })
+    const newSession = await app.inject({ method: 'GET', url: '/memory/settings?sessionId=another-session' })
     expect(newSession.json().data.memoryScope).toBe('off')
   })
 
   it('honors server-disabled memory without overwriting the selected scope', async () => {
-    const selected = await app.inject({ method: 'PUT', url: '/memory/settings', payload: { sessionId: 'disabled-code', memoryScope: 'session' } })
+    const selected = await app.inject({ method: 'PUT', url: '/memory/settings', payload: { sessionId: 'disabled-session', memoryScope: 'session' } })
     expect(selected.statusCode).toBe(200)
     process.env.ENABLE_LONG_TERM_MEMORY = 'false'
-    const disabled = await app.inject({ method: 'GET', url: '/memory/settings?sessionId=disabled-code', headers: { 'x-aether-tool-profile': 'code' } })
+    const disabled = await app.inject({ method: 'GET', url: '/memory/settings?sessionId=disabled-session' })
     expect(disabled.json().data).toMatchObject({ memoryScope: 'session', effectiveScope: 'off', enabled: false })
-    const rejected = await app.inject({ method: 'PUT', url: '/memory/settings', payload: { sessionId: 'disabled-code', memoryScope: 'session' } })
+    const rejected = await app.inject({ method: 'PUT', url: '/memory/settings', payload: { sessionId: 'disabled-session', memoryScope: 'session' } })
     expect(rejected.statusCode).toBe(409)
     delete process.env.ENABLE_LONG_TERM_MEMORY
-    const enabled = await app.inject({ method: 'GET', url: '/memory/settings?sessionId=disabled-code', headers: { 'x-aether-tool-profile': 'code' } })
+    const enabled = await app.inject({ method: 'GET', url: '/memory/settings?sessionId=disabled-session' })
     expect(enabled.json().data).toMatchObject({ memoryScope: 'session', effectiveScope: 'session', enabled: true })
   })
 })

@@ -26,7 +26,7 @@ export interface CreateCronJobInput {
 }
 export interface UpdateCronJobInput {
   name?: string; description?: string; cronExpr?: string; message?: string; sessionId?: string; agentId?: string | null
-  thinkingMode?: CronThinkingMode; timeoutSeconds?: number | null; enabled?: boolean; configuration?: CronConfigurationV2; expectedRevision?: number
+  thinkingMode?: CronThinkingMode; timeoutSeconds?: number | null; enabled?: boolean; configuration?: CronConfigurationV2; expectedRevision?: number; confirmToolMigration?: true
 }
 function requiredText(value: unknown, field: string): string {
   if (typeof value !== 'string' || !value.trim()) throw new CronValidationError(field+' must be a non-empty string')
@@ -40,6 +40,25 @@ export function validateCronFields(input: CreateCronJobInput | UpdateCronJobInpu
   if(input.agentId!=null)requiredText(input.agentId,'agentId')
   if (input.description!==undefined && typeof input.description!=='string') throw new CronValidationError('description must be a string')
   if('expectedRevision' in input && input.expectedRevision!==undefined && (!Number.isSafeInteger(input.expectedRevision)||input.expectedRevision<1))throw new CronValidationError('expectedRevision must be a positive integer')
+}
+/** A new reuse target supplies its own binding. Explicit null still requires validation. */
+export function updatedCronAgentId(job: CronJob, target: CronConfigurationV2['target'], input: UpdateCronJobInput): string | null | undefined {
+  if (input.agentId !== undefined) return input.agentId
+  const previous = job.configuration.target
+  if (target.kind === 'session' && (previous.kind !== 'session' || target.sessionId !== previous.sessionId)) return undefined
+  return job.agentId
+}
+/** Never broaden a saved tool scope as a side effect of editing or enabling a job. */
+export function validateToolMigration(job: CronJob, input: UpdateCronJobInput): void {
+  if (job.configuration.toolProfile !== 'code') {
+    if (input.confirmToolMigration !== undefined) throw new CronValidationError('此计划无需确认旧版工具范围，请刷新后再保存。')
+    return
+  }
+  if (input.enabled === false && Object.keys(input).every(key => key === 'enabled' || key === 'expectedRevision')) return
+  if (input.confirmToolMigration !== true || input.configuration?.toolProfile !== 'general' ||
+      input.enabled !== false || input.expectedRevision !== job.revision) {
+    throw new CronValidationError('请在自动化编辑器确认旧版工具范围变更，保存为暂停后再恢复计划。', 409, 'CRON_TOOL_MIGRATION_REQUIRED')
+  }
 }
 function legacyConfiguration(cronExpr: unknown, sessionId: unknown): CronConfigurationV2 {
   return normalizeCronConfiguration({version:2,schedule:{kind:'legacy',expression:requiredText(cronExpr,'cronExpr'),timeZone:localCronTimeZone()},
@@ -59,13 +78,15 @@ function configurationForCreate(input:CreateCronJobInput):CronConfigurationV2 {
 export function cronJobFromRow(row:Record<string,unknown>):CronJob {
   const configuration=row.configuration_json==null ? normalizeCronConfiguration({version:2,
     schedule:{kind:'legacy',expression:row.cron_expr,timeZone:localCronTimeZone()},target:{kind:'session',sessionId:row.session_id},
-    notificationPolicy:'all_runs',toolProfile:'general'},{allowInvalidLegacy:true}) : normalizeCronConfiguration(JSON.parse(String(row.configuration_json)),{allowInvalidLegacy:true})
+    notificationPolicy:'all_runs',toolProfile:'general'},{allowInvalidLegacy:true}) : normalizeCronConfiguration(JSON.parse(String(row.configuration_json)),{allowInvalidLegacy:true,fromStorage:true})
+  // Keep the original record readable without scheduling it under a different tool scope.
+  const legacyTools = configuration.toolProfile === 'code'
   return {id:String(row.id),tenantId:String(row.tenant_id),name:String(row.name),description:row.description==null?undefined:String(row.description),
     cronExpr:row.cron_expr==null?null:String(row.cron_expr),message:String(row.message),sessionId:row.session_id==null?null:String(row.session_id),
     agentId:row.agent_id==null?undefined:String(row.agent_id),thinkingMode:row.thinking_mode==null?undefined:JSON.parse(String(row.thinking_mode)) as CronThinkingMode,
-    timeoutSeconds:row.timeout_seconds==null?null:Number(row.timeout_seconds),enabled:Boolean(row.enabled),configuration,
+    timeoutSeconds:row.timeout_seconds==null?null:Number(row.timeout_seconds),enabled:!legacyTools && Boolean(row.enabled),configuration,
     revision:Number(row.revision??1),scheduleRevision:Number(row.schedule_revision??1),lastRunAt:row.last_run_at==null?undefined:Number(row.last_run_at),
-    nextRunAt:row.next_run_at==null?undefined:Number(row.next_run_at),createdAt:Number(row.created_at),updatedAt:Number(row.updated_at)}
+    nextRunAt:legacyTools || row.next_run_at==null?undefined:Number(row.next_run_at),createdAt:Number(row.created_at),updatedAt:Number(row.updated_at)}
 }
 export class CronStore {
   private get db(){return getDb()}
@@ -87,7 +108,7 @@ export class CronStore {
     return result.rows[0]?cronJobFromRow(result.rows[0]):null
   }
   async list(tenantId:string):Promise<CronJob[]>{return (await this.db.execute({sql:'SELECT * FROM cron_jobs WHERE tenant_id=? ORDER BY created_at DESC',args:[tenantId]})).rows.map(cronJobFromRow)}
-  async listEnabled():Promise<CronJob[]>{return (await this.db.execute('SELECT * FROM cron_jobs WHERE enabled=1')).rows.map(cronJobFromRow)}
+  async listEnabled():Promise<CronJob[]>{return (await this.db.execute('SELECT * FROM cron_jobs WHERE enabled=1')).rows.map(cronJobFromRow).filter(job=>job.enabled)}
   async update(id:string,tenantId:string,input:UpdateCronJobInput,signal?:AbortSignal):Promise<CronJob|null>{
     throwIfAborted(signal)
     validateCronFields(input)
@@ -97,6 +118,7 @@ export class CronStore {
       if(!result.rows[0])return null
       const job=cronJobFromRow(result.rows[0])
       if(input.expectedRevision!==undefined && input.expectedRevision!==job.revision)throw new CronValidationError('Cron job was modified; reload before saving',409,'CRON_REVISION_CONFLICT')
+      validateToolMigration(job,input)
       let configuration=job.configuration
       if(input.configuration!==undefined)configuration=configurationForCreate({...input,name:job.name,message:job.message,configuration:input.configuration})
       else if(input.cronExpr!==undefined || input.sessionId!==undefined){
@@ -104,13 +126,14 @@ export class CronStore {
         configuration=normalizeCronConfiguration({...configuration,schedule:{...configuration.schedule,expression:input.cronExpr??configuration.schedule.expression},
           target:{kind:'session',sessionId:input.sessionId??configuration.target.sessionId}})
       }
+      const agentId = updatedCronAgentId(job, configuration.target, input) ?? null
       const enabled=input.enabled??job.enabled,scheduleChanged=JSON.stringify(configuration.schedule)!==JSON.stringify(job.configuration.schedule),enableChanged=enabled!==job.enabled
       const next=(scheduleChanged||enableChanged)?(enabled?nextOccurrence(configuration.schedule,Date.now()):null):(job.nextRunAt??null)
       const legacy=legacyColumns(configuration),thinking=input.thinkingMode!==undefined?input.thinkingMode:job.thinkingMode
       throwIfAborted(signal)
       await tx.execute({sql:`UPDATE cron_jobs SET name=?,description=?,cron_expr=?,message=?,session_id=?,agent_id=?,thinking_mode=?,timeout_seconds=?,enabled=?,updated_at=?,configuration_json=?,revision=?,schedule_revision=?,next_run_at=? WHERE id=? AND tenant_id=?`,args:[
         input.name?.trim()??job.name,input.description!==undefined?input.description:job.description??null,legacy.cronExpr,input.message?.trim()??job.message,legacy.sessionId,
-        input.agentId!==undefined?input.agentId:job.agentId??null,thinking==null?null:JSON.stringify(thinking),input.timeoutSeconds!==undefined?input.timeoutSeconds:job.timeoutSeconds??null,
+        agentId,thinking==null?null:JSON.stringify(thinking),input.timeoutSeconds!==undefined?input.timeoutSeconds:job.timeoutSeconds??null,
         enabled?1:0,Date.now(),JSON.stringify(configuration),job.revision+1,job.scheduleRevision+(scheduleChanged||enableChanged?1:0),next,id,tenantId]})
       const updated=await tx.execute({sql:'SELECT * FROM cron_jobs WHERE id=? AND tenant_id=?',args:[id,tenantId]})
       return cronJobFromRow(updated.rows[0])

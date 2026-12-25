@@ -217,6 +217,7 @@ export interface Tool {
   readonly description: string
   readonly parameters: JSONSchema
   readonly source?: string
+  readonly pluginId?: string
   readonly outputSchema?: JSONSchema
   readonly executionMode?: ToolExecutionMode
   preflight?(args: unknown, ctx: AgentContext): Promise<ToolResult | undefined>
@@ -454,7 +455,7 @@ export interface ConversationArchive {
 export interface IToolRegistry {
   register(tool: Tool): void
   unregister(name: string): void
-  list(): Array<{ name: string; displayName?: string; description: string; parameters: JSONSchema; source?: string; outputSchema?: JSONSchema }>
+  list(): Array<{ name: string; displayName?: string; description: string; parameters: JSONSchema; source?: string; pluginId?: string; outputSchema?: JSONSchema }>
   /** Trusted builtin descriptions may be compacted for model input; execution/catalogue stay canonical. */
   listForModel?(): ReturnType<IToolRegistry['list']>
   /** Request exposure may defer trusted builtin schemas; it never grants execution rights. */
@@ -524,6 +525,8 @@ export interface AgentContext {
   resumeToolCalls?: ResumeToolCall[]
   resumeDeferredToolCalls?: DeferredToolCall[]
   approvedToolCallId?: string
+  /** Host-initiated command restarts must be checked without any earlier session grant. */
+  ignoreSessionCommandApproval?: boolean
   cwd?: string
   projectRoot?: string
   scratchDir?: string

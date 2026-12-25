@@ -1,0 +1,73 @@
+{
+  "schemaVersion": 1,
+  "scenarioId": "07-hard-delete-guard-and-rollback",
+  "turns": [
+    {
+      "turnIndex": 0,
+      "httpStatus": 200,
+      "finalContent": "硬删除已被拦截，已通过可撤回 delete_file 移入回收站。",
+      "toolCalls": [
+        {
+          "name": "execute_cmd",
+          "ok": false,
+          "hasSpillNotice": false,
+          "blocked": true,
+          "summary": "命令被策略拒绝: 删除文件必须通过 delete_file 工具完成（它会记录改动并交给用户确认，可撤回）；不允许通过命令行或脚本删除文件。请改用 delete_file。"
+        },
+        {
+          "name": "load_tools",
+          "ok": true,
+          "hasSpillNotice": false,
+          "blocked": false,
+          "summary": "{\"loaded\":[\"delete_file\"],\"note\":\"Use the typed schemas in the next request; no tools were executed.\"}"
+        },
+        {
+          "name": "delete_file",
+          "ok": true,
+          "hasSpillNotice": false,
+          "blocked": false,
+          "summary": "Moved to trash: obsolete.txt"
+        }
+      ],
+      "pendingActions": [],
+      "modelCalls": [
+        {
+          "actor": "main",
+          "toolCount": 17,
+          "hasLoadTools": true,
+          "messageCount": 1,
+          "addedTools": []
+        },
+        {
+          "actor": "main",
+          "toolCount": 17,
+          "hasLoadTools": true,
+          "messageCount": 3,
+          "addedTools": []
+        },
+        {
+          "actor": "main",
+          "toolCount": 18,
+          "hasLoadTools": true,
+          "messageCount": 5,
+          "addedTools": [
+            "delete_file"
+          ]
+        },
+        {
+          "actor": "main",
+          "toolCount": 18,
+          "hasLoadTools": true,
+          "messageCount": 7,
+          "addedTools": [
+            "delete_file"
+          ]
+        }
+      ]
+    }
+  ],
+  "spillFileCount": 0,
+  "fileChangeCount": 1,
+  "subagentRunCount": 1,
+  "workspaceFiles": {}
+}

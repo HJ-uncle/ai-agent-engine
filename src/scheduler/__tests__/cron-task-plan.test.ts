@@ -1,4 +1,5 @@
 /** Real cron selection -> HTTP /chat -> shared ReAct -> SQLite plan/history. Only the LLM is controlled. */
+import { TASK_PLAN_EXECUTION_PROMPT } from '../../core/task-plan-prompt.js'
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
@@ -173,7 +174,7 @@ describe('automation uses the shared silent task plan service', () => {
       const calls = requests.filter(call => call.session === sessionOf(job))
       expect(calls).toHaveLength(3)
       expect(calls[0].options?.systemPrompt).toContain('AUTOMATION_PLAN_PROFILE')
-      expect(calls[0].options?.systemPrompt).toContain('内建任务计划')
+      expect(calls[0].options?.systemPrompt).toContain(TASK_PLAN_EXECUTION_PROMPT)
       expect(calls[0].options?.tools?.map(tool => tool.name)).toEqual(['plan_update'])
       const history = new (await import('../../storage/conversation/history.js')).SQLiteConversationHistory()
       const receipts = (await history.getFullHistory({ tenantId, sessionId: sessionOf(job) })).filter(message => message.role === 'tool' && message.toolName === 'plan_update')
@@ -198,8 +199,11 @@ describe('automation uses the shared silent task plan service', () => {
       expect(plan.plan.map(item => item.id)).toEqual(before.get(sessionOf(job))!.plan.map(item => item.id))
       expect(await todoStore.list(tenantId, sessionOf(job))).toHaveLength(2)
       const resumed = requests.slice(requestCount).find(call => call.session === sessionOf(job))!
-      expect(resumed.options?.systemPrompt).toContain(before.get(sessionOf(job))!.plan[0].id)
-      expect(resumed.messages.some(message => message.role === 'tool' && message.toolName === 'plan_update')).toBe(true)
+      // Completed plans are carried by the persisted tool receipt, not re-injected as active instructions.
+      const receipt = resumed.messages.filter(message => message.role === 'tool' && message.toolName === 'plan_update').at(-1)
+      expect(receipt).toBeDefined()
+      const restored = JSON.parse(String(receipt!.content)) as TaskPlan
+      expect(restored.plan).toEqual(before.get(sessionOf(job))!.plan)
     }
     expect(await todoStore.list('another-tenant', sessionOf(jobs[0]))).toEqual([])
   }, 20_000)

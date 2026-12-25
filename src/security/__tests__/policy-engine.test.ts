@@ -1,6 +1,16 @@
-import { describe, it, expect, beforeEach, beforeAll, afterAll } from 'vitest'
+import { describe, it, expect, beforeEach, beforeAll, afterAll, afterEach, vi } from 'vitest'
 import { initDb, closeDb } from '../../storage/sqlite/db.js'
-import { detectInjection, detectPathTraversal, policyEngine, approveCommand, setSecurityMode } from '../policy-engine.js'
+import {
+  detectInjection,
+  detectPathTraversal,
+  policyEngine,
+  approveCommand,
+  clearSecurityMode,
+  isCommandApproved,
+  isReadOnlyCommand,
+  resolveCommandSandbox,
+  setSecurityMode,
+} from '../policy-engine.js'
 import { isPrivateIP, parseCidr } from '../network-policy.js'
 import { createPool } from '../../core/utils/concurrency-pool.js'
 
@@ -155,3 +165,169 @@ describe('concurrency pool', () => {
     expect(pool.size).toBe(5)
   })
 })
+
+describe('OS sandbox default command policy & sandbox_escalation', () => {
+  const tenantId = 'sandbox-policy-tenant'
+  let sessionSeq = 0
+  let sessionId = 'sandbox-policy-session-0'
+
+  beforeEach(() => {
+    sessionId = `sandbox-policy-session-${++sessionSeq}`
+  })
+
+  afterEach(() => {
+    clearSecurityMode(tenantId, sessionId)
+    vi.unstubAllEnvs()
+  })
+
+  it('classifies read-only commands and excludes mutating flags/subcommands', () => {
+    expect(isReadOnlyCommand('ls', ['-la'])).toBe(true)
+    expect(isReadOnlyCommand('rg', ['foo', 'src'])).toBe(true)
+    expect(isReadOnlyCommand('head', ['-n', '20', 'README.md'])).toBe(true)
+    expect(isReadOnlyCommand('git', ['status', '-s'])).toBe(true)
+    expect(isReadOnlyCommand('git', ['diff', 'HEAD~1'])).toBe(true)
+    expect(isReadOnlyCommand('git', ['log', '-n', '5'])).toBe(true)
+    expect(isReadOnlyCommand('git', ['show', 'HEAD'])).toBe(true)
+    expect(isReadOnlyCommand('git', ['rev-parse', '--short', 'HEAD'])).toBe(true)
+    expect(isReadOnlyCommand('git', ['ls-files'])).toBe(true)
+    expect(isReadOnlyCommand('git', ['branch', '--list'])).toBe(true)
+    expect(isReadOnlyCommand('git', ['branch', '-a'])).toBe(true)
+    expect(isReadOnlyCommand('find', ['.', '-name', '*.ts'])).toBe(true)
+    expect(isReadOnlyCommand('fd', ['test'])).toBe(true)
+
+    // Mutating / exec flags must NOT be read-only
+    expect(isReadOnlyCommand('git', ['branch', '-d', 'feat'])).toBe(false)
+    expect(isReadOnlyCommand('git', ['branch', '-D', 'feat'])).toBe(false)
+    expect(isReadOnlyCommand('git', ['branch', '-m', 'old', 'new'])).toBe(false)
+    expect(isReadOnlyCommand('git', ['branch', 'new-branch'])).toBe(false)
+    expect(isReadOnlyCommand('git', ['-c', 'core.fsmonitor=evil', 'status'])).toBe(false)
+    expect(isReadOnlyCommand('git', ['commit', '-m', 'msg'])).toBe(false)
+    expect(isReadOnlyCommand('find', ['.', '-delete'])).toBe(false)
+    expect(isReadOnlyCommand('find', ['.', '-exec', 'rm', '{}', ';'])).toBe(false)
+    expect(isReadOnlyCommand('fd', ['-x', 'rm'])).toBe(false)
+    expect(isReadOnlyCommand('npm', ['test'])).toBe(false)
+  })
+
+  it('assigns read-only and workspace-write sandboxes across safe, standard, full-access, strict, and legacy modes', async () => {
+    // Pure resolver matrix
+    expect(resolveCommandSandbox('rg', ['foo'], 'safe', 'allow')).toEqual({ mode: 'read-only', allowFallback: false })
+    expect(resolveCommandSandbox('npm', ['test'], 'safe', 'allow')).toEqual({ mode: 'workspace-write', allowFallback: false })
+    expect(resolveCommandSandbox('git', ['status'], 'standard', 'allow')).toEqual({ mode: 'read-only', allowFallback: true })
+    expect(resolveCommandSandbox('npm', ['test'], 'standard', 'allow')).toEqual({ mode: 'workspace-write', allowFallback: true })
+    expect(resolveCommandSandbox('npm', ['test'], 'standard', 'allow', { strict: true })).toEqual({ mode: 'workspace-write', allowFallback: false })
+    expect(resolveCommandSandbox('npm', ['test'], 'full-access', 'allow')).toBeUndefined()
+    expect(resolveCommandSandbox('rg', ['foo'], 'full-access', 'allow')).toBeUndefined()
+
+    // Emergency legacy fallback switch
+    vi.stubEnv('AETHER_COMMAND_SANDBOX_DEFAULT', 'legacy')
+    expect(resolveCommandSandbox('ls', [], 'safe', 'allow')).toEqual({ mode: 'read-only', allowFallback: false })
+    expect(resolveCommandSandbox('rg', ['foo'], 'safe', 'allow')).toBeUndefined()
+    expect(resolveCommandSandbox('npm', ['test'], 'standard', 'allow')).toBeUndefined()
+    vi.unstubAllEnvs()
+
+    // PolicyEngine.evaluate() in safe mode (approved & session-approved paths must still carry workspace-write sandbox)
+    setSecurityMode(tenantId, sessionId, 'safe')
+    const safeApproved = await policyEngine.evaluate({
+      tenantId, sessionId, command: 'npm', args: ['test'], approved: true,
+    })
+    expect(safeApproved.action).toBe('allow')
+    expect(safeApproved.sandbox).toEqual({ mode: 'workspace-write', allowFallback: false })
+
+    approveCommand(tenantId, sessionId, 'npm', ['run', 'build'])
+    const safeSessionApproved = await policyEngine.evaluate({
+      tenantId, sessionId, command: 'npm', args: ['run', 'build'],
+    })
+    expect(safeSessionApproved.action).toBe('allow')
+    expect(safeSessionApproved.sandbox).toEqual({ mode: 'workspace-write', allowFallback: false })
+
+    // PolicyEngine.evaluate() in standard mode (default fallback & read-only)
+    setSecurityMode(tenantId, sessionId, 'standard')
+    const stdRo = await policyEngine.evaluate({
+      tenantId, sessionId, command: 'git', args: ['status'],
+    })
+    expect(stdRo.action).toBe('allow')
+    expect(stdRo.sandbox).toEqual({ mode: 'read-only', allowFallback: true })
+
+    const stdRw = await policyEngine.evaluate({
+      tenantId, sessionId, command: 'npm', args: ['test'],
+    })
+    expect(stdRw.action).toBe('allow')
+    expect(stdRw.sandbox).toEqual({ mode: 'workspace-write', allowFallback: true })
+
+    // full-access never attaches sandbox
+    setSecurityMode(tenantId, sessionId, 'full-access')
+    const fullRes = await policyEngine.evaluate({
+      tenantId, sessionId, command: 'npm', args: ['test'],
+    })
+    expect(fullRes.action).toBe('allow')
+    expect(fullRes.sandbox).toBeUndefined()
+  })
+
+  it('enforces sandbox_escalation: no Guardian, no session whitelist pollution, cannot bypass rm hard-block or injection deny', async () => {
+    setSecurityMode(tenantId, sessionId, 'safe')
+
+    // Pre-approve command in session whitelist — unsandboxed MUST still skip it and ask!
+    approveCommand(tenantId, sessionId, 'npm', ['install'])
+    expect(isCommandApproved(tenantId, sessionId, 'npm', ['install'])).toBe(true)
+
+    const askRes = await policyEngine.evaluate({
+      tenantId,
+      sessionId,
+      command: 'npm',
+      args: ['install'],
+      unsandboxed: true,
+      escalationReason: '需要访问 npmjs.org 拉取依赖',
+    })
+    expect(askRes.action).toBe('ask')
+    expect(askRes.policyCategory).toBe('sandbox_escalation')
+    expect(askRes.guardianEligible).toBe(false)
+    expect(askRes.reason).toContain('[脱离 OS 沙箱在宿主执行]')
+    expect(askRes.reason).toContain('需要访问 npmjs.org 拉取依赖')
+
+    // One-shot approval yields sandbox: { mode: 'none' }
+    const allowedOnce = await policyEngine.evaluate({
+      tenantId,
+      sessionId,
+      command: 'npm',
+      args: ['install'],
+      unsandboxed: true,
+      escalationReason: '需要访问 npmjs.org 拉取依赖',
+      approved: true,
+    })
+    expect(allowedOnce.action).toBe('allow')
+    expect(allowedOnce.sandbox).toEqual({ mode: 'none' })
+    expect(allowedOnce.policyCategory).toBe('sandbox_escalation')
+    expect(allowedOnce.guardianEligible).toBe(false)
+
+    // approveCommand MUST refuse persisting sandbox_escalation into session whitelist
+    approveCommand(tenantId, sessionId, 'curl', ['https://example.com'], { policyCategory: 'sandbox_escalation' })
+    expect(isCommandApproved(tenantId, sessionId, 'curl', ['https://example.com'])).toBe(false)
+
+    // Hard delete (`rm`) MUST NEVER be bypassed by unsandboxed=true (even with approved=true)
+    const rmBlocked = await policyEngine.evaluate({
+      tenantId,
+      sessionId,
+      command: 'rm',
+      args: ['-rf', 'foo.txt'],
+      unsandboxed: true,
+      escalationReason: 'trying to delete',
+      approved: true,
+    })
+    expect(rmBlocked.action).toBe('deny')
+    expect(rmBlocked.policyCategory).toBe('hard_delete')
+
+    // Shell injection in safe mode MUST NEVER be bypassed by unsandboxed=true
+    const injBlocked = await policyEngine.evaluate({
+      tenantId,
+      sessionId,
+      command: 'echo',
+      args: ['a; whoami'],
+      unsandboxed: true,
+      escalationReason: 'trying injection',
+      approved: true,
+    })
+    expect(injBlocked.action).toBe('deny')
+    expect(injBlocked.policyCategory).toBe('injection')
+  })
+})
+

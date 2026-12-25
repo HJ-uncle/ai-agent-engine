@@ -1,0 +1,11 @@
+{
+  "id": "05-load-tools-and-mcp-ondemand",
+  "description": "验证首轮仅暴露精简核心工具集 -> 调用 load_tools 动态载入 create_dir -> 成功建目录并落盘文件",
+  "securityMode": "full-access",
+  "toolProfile": "general",
+  "turns": [
+    {
+      "message": "按需加载建目录工具并创建 generated/subdir/ok.txt。"
+    }
+  ]
+}

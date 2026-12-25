@@ -65,10 +65,22 @@ export interface AgentEngineSdkConfig {
   /** 远端模式专用配置（mode === 'remote' 时生效，baseUrl 必填） */
   remote?: RemoteOptions
 
-  /** API 鉴权密钥（可选，对应 agent-engine Authorization: Bearer <apiKey>） */
+  /**
+   * API Key（0.2.0 起通过 X-API-Key 发送，对齐引擎鉴权中间件；
+   * 若需发送 Authorization: Bearer <token>，请使用 bearerToken）。
+   */
   apiKey?: string
 
-  /** HTTP 请求超时（ms），默认 60000 */
+  /** JWT 或账户会话 Token（通过 Authorization: Bearer <token> 发送） */
+  bearerToken?: string
+
+  /** 实例级访问令牌（对应引擎 AETHER_INSTANCE_TOKEN，通过 X-Aether-Instance-Token 发送） */
+  instanceToken?: string
+
+  /** 附加自定义请求头（透传给 sdk.client 与 healthCheck） */
+  headers?: Record<string, string>
+
+  /** 非流式 HTTP 请求默认超时（ms），默认 60000 */
   timeoutMs?: number
 }
 

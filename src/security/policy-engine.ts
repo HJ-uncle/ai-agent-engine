@@ -37,7 +37,15 @@ function commandPrefixKey(tenantId: string, sessionId: string, prefix: string): 
   return JSON.stringify([tenantId, sessionId, 'canonical-prefix', prefix])
 }
 
-export function approveCommand(tenantId: string, sessionId: string, command: string, args: string[] = []): void {
+export function approveCommand(
+  tenantId: string,
+  sessionId: string,
+  command: string,
+  args: string[] = [],
+  options?: { policyCategory?: PolicyCategory },
+): void {
+  // One-shot OS sandbox escalations MUST NEVER be persisted into session-level approvedCommands.
+  if (options?.policyCategory === 'sandbox_escalation') return
   approvedCommands.add(commandKey(tenantId, sessionId, command, args))
   const prefix = canonicalizeCommandPrefix(command, args)
   if (prefix) approvedCommands.add(commandPrefixKey(tenantId, sessionId, prefix))
@@ -129,23 +137,216 @@ export interface PolicyDecisionInput {
   securityMode?: SecurityMode
   projectConfigMode?: ProjectConfigMode
   dryRun?: boolean
+  /** Request one-shot execution outside OS sandbox (requires explicit user confirmation). */
+  unsandboxed?: boolean
+  /** Model/caller justification explaining why host unsandboxed execution is required. */
+  escalationReason?: string
 }
 
 import type { CommandSandboxConfig } from '../core/command-jobs/types.js'
 
-/** Built-in read-only whitelist commands eligible for automatic sandboxed allow. */
+/** Legacy 6-command read-only whitelist (used when AETHER_COMMAND_SANDBOX_DEFAULT=legacy). */
 export const SAFE_COMMANDS: ReadonlySet<string> = new Set(['ls', 'dir', 'cat', 'echo', 'grep', 'find'])
+
+/** Expanded read-only command whitelist classified as `read-only` OS sandbox. */
+export const READ_ONLY_COMMANDS: ReadonlySet<string> = new Set([
+  'ls', 'dir', 'cat', 'head', 'tail', 'wc', 'echo', 'pwd', 'which', 'where',
+  'grep', 'rg', 'find', 'fd', 'stat', 'file', 'uname', 'env', 'printenv',
+])
+
+const FIND_WRITE_OR_EXEC_FLAGS = new Set([
+  '-exec', '-execdir', '-ok', '-okdir', '-delete',
+  '-fprint', '-fprint0', '-fprintf', '-fls',
+])
+
+const FD_WRITE_OR_EXEC_FLAGS = new Set(['-x', '--exec', '-X', '--exec-batch'])
+
+const GIT_READ_ONLY_SUBCOMMANDS = new Set([
+  'status', 'diff', 'log', 'show', 'rev-parse', 'ls-files',
+])
+
+const GIT_GLOBAL_OPTS_WITH_VALUE = new Set([
+  '-C', '--git-dir', '--work-tree', '--namespace', '--super-prefix', '--config-env',
+])
+
+const GIT_GLOBAL_BOOL_OPTS = new Set([
+  '-P', '--no-pager', '--paginate', '-p', '--bare',
+  '--literal-pathspecs', '--glob-pathspecs', '--noglob-pathspecs', '--icase-pathspecs',
+  '--no-optional-locks', '--no-replace-objects',
+])
+
+const GIT_BRANCH_WRITE_FLAGS = new Set([
+  '-d', '-D', '--delete',
+  '-m', '-M', '--move',
+  '-c', '-C', '--copy',
+  '-f', '--force',
+  '-u', '--set-upstream-to', '--unset-upstream',
+  '--edit-description', '--track', '--no-track', '--create-reflog',
+])
+
+const GIT_BRANCH_READ_VALUE_OPTS = new Set([
+  '--contains', '--no-contains', '--merged', '--no-merged', '--points-at',
+  '--format', '--sort', '--color', '--column', '--abbrev',
+])
 
 function normalizeSafeCommandName(command: string): string {
   const leaf = command.trim().split(/[/\\]/).pop() ?? command.trim()
   return leaf.toLowerCase().replace(/\.(?:exe|cmd|bat)$/i, '')
 }
 
-function resolveAutoAllowSandbox(command: string, mode: SecurityMode, action: PolicyAction): CommandSandboxConfig | undefined {
+function isReadOnlyGitCommand(args: readonly string[]): boolean {
+  let i = 0
+  while (i < args.length) {
+    const token = args[i]
+    if (!token) { i++; continue }
+    if (token === '--') return false
+    if (!token.startsWith('-')) break
+    // `-c key=val` can inject arbitrary git hooks/fsmonitor helpers; treat as non-read-only.
+    if (token === '-c' || token.startsWith('-c')) return false
+    if (GIT_GLOBAL_OPTS_WITH_VALUE.has(token)) { i += 2; continue }
+    if (
+      token.startsWith('--git-dir=') ||
+      token.startsWith('--work-tree=') ||
+      token.startsWith('--namespace=') ||
+      token.startsWith('--super-prefix=')
+    ) {
+      i++
+      continue
+    }
+    if (GIT_GLOBAL_BOOL_OPTS.has(token)) { i++; continue }
+    // Unknown global option -> conservatively treat as non-read-only.
+    return false
+  }
+  if (i >= args.length) return false
+  const sub = args[i].toLowerCase()
+  const rest = args.slice(i + 1)
+
+  if (GIT_READ_ONLY_SUBCOMMANDS.has(sub)) {
+    for (const arg of rest) {
+      if (arg === '--output' || arg.startsWith('--output=') || arg === '--ext-diff') return false
+    }
+    return true
+  }
+
+  if (sub === 'branch') {
+    let hasListFlag = false
+    let hasReadQueryFlag = false
+    let hasPositional = false
+    for (let j = 0; j < rest.length; j++) {
+      const arg = rest[j]
+      if (!arg) continue
+      if (arg === '--') {
+        if (j + 1 < rest.length) hasPositional = true
+        break
+      }
+      if (GIT_BRANCH_WRITE_FLAGS.has(arg)) return false
+      if (arg.startsWith('--set-upstream-to=') || arg.startsWith('--delete=') || arg.startsWith('--move=') || arg.startsWith('--copy=')) {
+        return false
+      }
+      if (arg.startsWith('-') && !arg.startsWith('--') && arg.length > 2) {
+        // Reject combined short flags containing any write/mutate letter (d, D, m, M, c, C, f, u)
+        const letters = arg.slice(1)
+        if (/[dDmMcCfu]/.test(letters)) return false
+        if (letters.includes('l')) hasListFlag = true
+        if (/[arv]/.test(letters)) hasReadQueryFlag = true
+        continue
+      }
+      if (arg === '--list' || arg === '-l') {
+        hasListFlag = true
+        continue
+      }
+      if (
+        arg === '-a' || arg === '--all' ||
+        arg === '-r' || arg === '--remotes' ||
+        arg === '-v' || arg === '-vv' || arg === '--verbose' ||
+        arg === '--show-current' || arg === '--no-color' || arg === '--no-column' ||
+        arg === '-i' || arg === '--ignore-case'
+      ) {
+        hasReadQueryFlag = true
+        continue
+      }
+      if (GIT_BRANCH_READ_VALUE_OPTS.has(arg)) {
+        hasReadQueryFlag = true
+        j++
+        continue
+      }
+      if (
+        arg.startsWith('--contains=') || arg.startsWith('--no-contains=') ||
+        arg.startsWith('--merged=') || arg.startsWith('--no-merged=') ||
+        arg.startsWith('--points-at=') || arg.startsWith('--format=') ||
+        arg.startsWith('--sort=') || arg.startsWith('--color=') ||
+        arg.startsWith('--column=') || arg.startsWith('--abbrev=')
+      ) {
+        hasReadQueryFlag = true
+        continue
+      }
+      if (arg.startsWith('-')) return false
+      hasPositional = true
+    }
+    // `git branch new-branch` creates a branch! Only allow positional args when `--list`/`-l` is set.
+    if (hasPositional && !hasListFlag) return false
+    return !hasPositional || hasListFlag || hasReadQueryFlag
+  }
+
+  return false
+}
+
+/**
+ * Pure classifier determining whether a command invocation is strictly read-only
+ * and therefore eligible for a `read-only` OS sandbox (vs. `workspace-write`).
+ */
+export function isReadOnlyCommand(command: string, args: readonly string[] = []): boolean {
+  const name = normalizeSafeCommandName(command)
+  if (!name) return false
+  if (name === 'find') {
+    for (const arg of args) {
+      const lower = arg.toLowerCase()
+      if (FIND_WRITE_OR_EXEC_FLAGS.has(lower)) return false
+    }
+    return true
+  }
+  if (name === 'fd') {
+    for (const arg of args) {
+      if (FD_WRITE_OR_EXEC_FLAGS.has(arg) || arg.startsWith('--exec=') || arg.startsWith('--exec-batch=')) {
+        return false
+      }
+    }
+    return true
+  }
+  if (READ_ONLY_COMMANDS.has(name)) return true
+  if (name === 'git') return isReadOnlyGitCommand(args)
+  return false
+}
+
+export interface ResolveCommandSandboxOptions {
+  legacyDefault?: boolean
+  strict?: boolean
+}
+
+export function resolveCommandSandbox(
+  command: string,
+  args: readonly string[],
+  mode: SecurityMode,
+  action: PolicyAction,
+  options?: ResolveCommandSandboxOptions,
+): CommandSandboxConfig | undefined {
   if (action !== 'allow') return undefined
-  if (!SAFE_COMMANDS.has(normalizeSafeCommandName(command))) return undefined
-  if (mode === 'safe') return { mode: 'read-only', allowFallback: false }
-  if (mode === 'standard') return { mode: 'read-only', allowFallback: true }
+  if (mode === 'full-access') return undefined
+
+  const legacy = options?.legacyDefault ?? (process.env.AETHER_COMMAND_SANDBOX_DEFAULT === 'legacy')
+  if (legacy) {
+    if (!SAFE_COMMANDS.has(normalizeSafeCommandName(command))) return undefined
+    if (mode === 'safe') return { mode: 'read-only', allowFallback: false }
+    if (mode === 'standard') return { mode: 'read-only', allowFallback: true }
+    return undefined
+  }
+
+  const strict = options?.strict ?? (process.env.AETHER_SANDBOX_STRICT === '1')
+  const sandboxMode: 'read-only' | 'workspace-write' = isReadOnlyCommand(command, args)
+    ? 'read-only'
+    : 'workspace-write'
+  if (mode === 'safe') return { mode: sandboxMode, allowFallback: false }
+  if (mode === 'standard') return { mode: sandboxMode, allowFallback: !strict }
   return undefined
 }
 
@@ -157,6 +358,7 @@ export type PolicyCategory =
   | 'path_traversal'
   | 'fallback_ask'
   | 'explicit_ask'
+  | 'sandbox_escalation'
 
 export interface PolicyDecision {
   action: PolicyAction
@@ -451,11 +653,13 @@ export class PolicyEngine {
       return decision
     }
 
-    // 0) 如果用户已经审批过该命令，直接放行
-    if (input.approved || (!input.ignoreSessionApproval && isCommandApproved(input.tenantId ?? 'default', input.sessionId ?? '', input.command, input.args))) {
+    // 0) 如果用户已经审批过该命令，直接放行（注意：unsandboxed 提权请求跳过会话级白名单，须逐次单次审批且先过硬拦截）
+    if (!input.unsandboxed && (input.approved || (!input.ignoreSessionApproval && isCommandApproved(input.tenantId ?? 'default', input.sessionId ?? '', input.command, input.args)))) {
+      const sandbox = resolveCommandSandbox(cmd, args, mode, 'allow')
       const decision: PolicyDecision = {
         action: 'allow',
         reason: input.approved ? '用户已审批通过当前工具调用' : '用户已在当前会话中审批通过该命令',
+        ...(sandbox ? { sandbox } : {}),
         rawRuleAction: 'allow',
         guardianEligible: false,
       }
@@ -493,9 +697,9 @@ export class PolicyEngine {
 
     // 1) 注入检测
     //    safe 模式：直接 deny（硬拒绝）
-    //    standard 模式：降级为 ask，让用户自行判断是否继续
+    //    standard 模式：降级为 ask，让用户自行判断是否继续（unsandboxed 获批前同样不能绕过）
     const injections = detectInjection(args)
-    if (injections.length > 0) {
+    if (injections.length > 0 && !(input.unsandboxed && input.approved === true && mode === 'standard')) {
       const action: PolicyAction = mode === 'standard' || (input.background === true && isHostInterpreter(cmd)) ? 'ask' : 'deny'
       const decision: PolicyDecision = {
         action,
@@ -530,7 +734,7 @@ export class PolicyEngine {
       const finalAction = effectivePolicyAction(rule.action, mode)
       const reasonSuffix = mode === 'standard' && rule.action !== finalAction ? ' (standard: ' + rule.action + '→' + finalAction + ')' : ''
       const ruleName = projectRule ? 'project:' + rule.name : rule.name
-      const sandbox = resolveAutoAllowSandbox(cmd, mode, finalAction)
+      const sandbox = resolveCommandSandbox(cmd, args, mode, finalAction)
       let policyCategory: PolicyCategory | undefined
       let guardianEligible = false
       if (rule.action === 'deny') {
@@ -577,6 +781,57 @@ export class PolicyEngine {
       ...databaseRules.filter(matchesRule).map(rule => ({ rule, projectRule: false })),
     ].sort(comparePolicyMatches)
     const selected = matchedRules[0]
+
+    // 1.5) 显式请求脱离 OS 沙箱执行（unsandboxed: true）：
+    //      已通过顶部硬删除与注入拦截；此处再确保绝不绕过 explicit deny 规则。
+    //      未审批时强制 ask（跳过 isCommandApproved 会话白名单，禁止 Guardian 自动放行）；
+    //      仅当当前工具调用获用户单次确认（input.approved === true）才返回 sandbox: { mode: 'none' }。
+    if (input.unsandboxed === true) {
+      if (selected && selected.rule.action === 'deny' && !(mode === 'standard' && input.approved === true)) {
+        return decideRule(selected.rule, selected.projectRule)
+      }
+      const justification = input.escalationReason?.trim() || ''
+      if (input.approved === true) {
+        const decision: PolicyDecision = {
+          action: 'allow',
+          reason: justification
+            ? `用户已单次授权脱离 OS 沙箱在宿主执行：${justification}`
+            : '用户已单次授权脱离 OS 沙箱在宿主执行',
+          sandbox: { mode: 'none' },
+          rawRuleAction: 'allow',
+          policyCategory: 'sandbox_escalation',
+          guardianEligible: false,
+        }
+        await appendPolicyAudit(input, {
+          tenantId: input.tenantId,
+          sessionId: input.sessionId,
+          category: 'cmd',
+          target: [cmd, ...args].join(' '),
+          decision: 'allow',
+          reason: decision.reason,
+          details: { securityMode: mode, unsandboxed: true, escalationReason: justification, approvedByAsk: true },
+        })
+        return decision
+      }
+      const decision: PolicyDecision = {
+        action: 'ask',
+        reason: `[脱离 OS 沙箱在宿主执行] ${justification || '未提供具体原因'}`,
+        rawRuleAction: 'ask',
+        policyCategory: 'sandbox_escalation',
+        guardianEligible: false,
+      }
+      await appendPolicyAudit(input, {
+        tenantId: input.tenantId,
+        sessionId: input.sessionId,
+        category: 'cmd',
+        target: [cmd, ...args].join(' '),
+        decision: 'ask',
+        reason: decision.reason,
+        details: { securityMode: mode, unsandboxed: true, escalationReason: justification },
+      })
+      return decision
+    }
+
     if (selected) {
       // Safe mode cannot make an arbitrary interpreter safe through an allow
       // rule; keep the generic interpreter confirmation below in that case.
@@ -615,9 +870,11 @@ export class PolicyEngine {
     const traversal = detectPathTraversal(args)
     if (traversal.length > 0) {
       const action: PolicyAction = mode === 'standard' ? 'allow' : 'ask'
+      const sandbox = resolveCommandSandbox(cmd, args, mode, action)
       const decision: PolicyDecision = {
         action,
         reason: `参数疑似路径穿越: ${traversal.join(' | ')}`,
+        ...(sandbox ? { sandbox } : {}),
         rawRuleAction: action,
         policyCategory: 'path_traversal',
         guardianEligible: false,
@@ -641,9 +898,11 @@ export class PolicyEngine {
     // 4) 无规则兜底（DEFAULT_RULES 已注入 default-ask，正常不会到达）
     //    standard 下直接放行，safe 下 ask
     const fallbackAction: PolicyAction = mode === 'standard' ? 'allow' : 'ask'
+    const fallbackSandbox = resolveCommandSandbox(cmd, args, mode, fallbackAction)
     const decision: PolicyDecision = {
       action: fallbackAction,
       reason: `未命中任何策略，${mode === 'standard' ? '自动放行' : '默认询问'}`,
+      ...(fallbackSandbox ? { sandbox: fallbackSandbox } : {}),
       rawRuleAction: fallbackAction,
       ...(fallbackAction === 'ask' ? { policyCategory: 'fallback_ask' as const } : {}),
       guardianEligible: fallbackAction === 'ask',

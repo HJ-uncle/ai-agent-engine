@@ -105,7 +105,24 @@ describeWin32('Windows OS sandbox runner (aether-sandbox-runner.exe)', () => {
       sandboxErrorCode: 'SANDBOX_INTEGRITY_MISMATCH',
     })
 
-    // Explicit allowFallback: true records honest unenforced fallback status
+    // Tampered runner MUST hard-fail even when allowFallback: true (never downgrade on integrity mismatch)
+    await expect(manager.start({
+      tenantId: 't1',
+      sessionId: 's1',
+      ownerSessionId: 's1',
+      command: 'cmd.exe',
+      args: ['/c', 'echo must-not-fallback'],
+      cwd: tmpDir,
+      background: false,
+      env: process.env,
+      sandbox: { mode: 'read-only', allowFallback: true },
+    })).rejects.toMatchObject({
+      code: 'COMMAND_SANDBOX_UNAVAILABLE',
+      sandboxErrorCode: 'SANDBOX_INTEGRITY_MISMATCH',
+    })
+
+    // Missing (non-tampered) runner with explicit allowFallback: true records honest unenforced fallback status
+    process.env.AETHER_SANDBOX_RUNNER_PATH = missingPath
     const fallbackJob = await manager.start({
       tenantId: 't1',
       sessionId: 's1',
@@ -121,8 +138,50 @@ describeWin32('Windows OS sandbox runner (aether-sandbox-runner.exe)', () => {
     expect(fallbackDone?.status).toBe('succeeded')
     expect(fallbackDone?.sandbox?.enforced).toBe(false)
     expect(fallbackDone?.sandbox?.effectiveMode).toBe('none')
-    expect(fallbackDone?.sandbox?.fallbackReason).toContain('SANDBOX_INTEGRITY_MISMATCH')
+    expect(fallbackDone?.sandbox?.fallbackReason).toContain('SANDBOX_BINARY_MISSING')
   })
+
+  it('handles concurrent workspace-write commands sharing a deterministic profile with .git/hooks protection intact', async () => {
+    const wsDir = path.join(tmpDir, 'concurrent-ws')
+    const hooksDir = path.join(wsDir, '.git', 'hooks')
+    fs.mkdirSync(hooksDir, { recursive: true })
+    const hookFile = path.join(hooksDir, 'pre-commit')
+    fs.writeFileSync(hookFile, '#!/bin/sh\necho ORIGINAL\n', 'utf8')
+
+    const runOne = async (idx: number) => {
+      const scope = { tenantId: 't1', sessionId: `s-conc-${idx}` }
+      const outFile = path.join(wsDir, `worker-${idx}.txt`)
+      const script = [
+        `const fs = require('node:fs');`,
+        `fs.writeFileSync(${JSON.stringify(outFile)}, 'OK_${idx}');`,
+        `let hookBlocked = false; try { fs.writeFileSync(${JSON.stringify(hookFile)}, 'PWN_${idx}'); } catch { hookBlocked = true; }`,
+        `console.log(JSON.stringify({ idx: ${idx}, hookBlocked }));`,
+      ].join(' ')
+      const job = await manager.start({
+        ...scope,
+        ownerSessionId: scope.sessionId,
+        command: process.execPath,
+        args: ['-e', script],
+        cwd: wsDir,
+        workspacePaths: [wsDir],
+        background: false,
+        env: process.env,
+        sandbox: { mode: 'workspace-write', networkMode: 'none', allowFallback: false },
+      })
+      const done = await manager.wait(scope, job.jobId)
+      const out = await manager.output(scope, job.jobId, { cursor: 0 })
+      return { done, text: out?.entries.map(e => e.text).join('') ?? '' }
+    }
+
+    const [r1, r2] = await Promise.all([runOne(1), runOne(2)])
+    expect(r1.done?.status).toBe('succeeded')
+    expect(r2.done?.status).toBe('succeeded')
+    expect(JSON.parse(r1.text.trim())).toEqual({ idx: 1, hookBlocked: true })
+    expect(JSON.parse(r2.text.trim())).toEqual({ idx: 2, hookBlocked: true })
+    expect(fs.readFileSync(path.join(wsDir, 'worker-1.txt'), 'utf8')).toBe('OK_1')
+    expect(fs.readFileSync(path.join(wsDir, 'worker-2.txt'), 'utf8')).toBe('OK_2')
+    expect(fs.readFileSync(hookFile, 'utf8')).toContain('ORIGINAL')
+  }, 25000)
 
   it('executes cmd.exe /c echo ok and node.exe version cleanly inside read-only sandbox', async () => {
     const scope = { tenantId: 't1', sessionId: 's-ok' }

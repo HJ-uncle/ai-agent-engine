@@ -1,6 +1,6 @@
 {
   "name": "aether-engine",
-  "version": "2.2.5",
+  "version": "2.2.6",
   "type": "module",
   "author": "HJ-uncle",
   "files": [
@@ -30,6 +30,12 @@
     "test": "vitest",
     "test:coverage": "vitest --coverage",
     "lint": "eslint src",
+    "lint:gate": "node scripts/check-static-gate.mjs",
+    "lint:gate:changed": "node scripts/check-static-gate.mjs --changed",
+    "lint:gate:update": "node scripts/check-static-gate.mjs --update-baseline",
+    "test:replay": "vitest run --config vitest.replay.config.ts",
+    "test:replay:refresh": "node -e \"process.env.AETHER_REPLAY='refresh'; import('node:child_process').then(m => m.execFileSync(process.execPath, ['node_modules/vitest/vitest.mjs', 'run', '--config', 'vitest.replay.config.ts'], { stdio: 'inherit' }))\"",
+    "test:replay:record": "node -e \"process.env.AETHER_REPLAY='record'; import('node:child_process').then(m => m.execFileSync(process.execPath, ['node_modules/vitest/vitest.mjs', 'run', '--config', 'vitest.replay.config.ts'], { stdio: 'inherit' }))\"",
     "typecheck": "tsc --noEmit",
     "test:conv": "tsx sdk/test-conversation-id.ts",
     "test:skills": "tsx sdk/test-skills.ts",

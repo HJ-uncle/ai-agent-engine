@@ -3,6 +3,7 @@ import type { Message } from '../agent-context/index.js'
 
 import { abortableDelay, isAbortError, throwIfAborted } from '../utils/abort.js'
 import { estimateRequestInput } from '../agent-loop/finalization.js'
+import { calibrateInputTokens } from '../agent-loop/token-calibration.js'
 import { enrichEmptyBodyHttpError } from './empty-http-error.js'
 import { APIConnectionError as AnthropicConnectionError } from '@anthropic-ai/sdk'
 import { APIConnectionError as OpenAIConnectionError } from 'openai'
@@ -330,16 +331,22 @@ export class FallbackAdapter implements LLMAdapter {
     const contextWindow = Math.min(Number.isFinite(knownWindow) && knownWindow > 0 ? knownWindow : Infinity,
       typeof requestedWindow === 'number' && Number.isFinite(requestedWindow) && requestedWindow > 0 ? requestedWindow : Infinity)
     let maxTokens = options?.maxTokens
+    const switchedCalibratedModel = Boolean(options?.inputCalibration && options.inputCalibration.model !== adapter.model)
+    let requestInputTokenEstimate = switchedCalibratedModel ? undefined : options?.requestInputTokenEstimate
     if (Number.isFinite(contextWindow)) {
-      const input = Math.max(options?.requestInputTokenEstimate ?? 0,
-        estimateRequestInput(messages, options?.systemPrompt, options?.tools ?? [], options?.requestContext))
+      const rawEstimate = estimateRequestInput(messages, options?.systemPrompt, options?.tools ?? [], options?.requestContext)
+      const wireEstimate = calibrateInputTokens(rawEstimate, switchedCalibratedModel ? undefined : options?.inputCalibration, adapter.model)
+      const input = Math.max(requestInputTokenEstimate ?? 0, wireEstimate)
+      if (switchedCalibratedModel) requestInputTokenEstimate = input
       if (options?.unboundedOutput) maxTokens = Math.min(maxTokens ?? Infinity, Math.max(1, Math.floor(contextWindow - input)))
       const requested = input + (maxTokens ?? 4096)
       if (requested > contextWindow) throw Object.assign(new Error(
         `Model ${adapter.model} context window ${contextWindow} cannot fit estimated input and output reserve ${requested}`,
       ), { code: 'CONTEXT_WINDOW_EXCEEDED', retryable: false, model: adapter.model, contextWindow, requested })
     }
-    return { ...options, model: adapter.model, ...(Number.isFinite(contextWindow) ? { contextWindow } : {}),
+    return { ...options, model: adapter.model,
+      ...(switchedCalibratedModel ? { inputCalibration: undefined, requestInputTokenEstimate } : {}),
+      ...(Number.isFinite(contextWindow) ? { contextWindow } : {}),
       ...(maxTokens !== undefined ? { maxTokens } : {}) }
   }
 

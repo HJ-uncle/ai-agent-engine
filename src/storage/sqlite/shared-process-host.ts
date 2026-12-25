@@ -618,7 +618,9 @@ export class SharedSqliteProcessHost {
   detachClient(client: MultiplexedSqliteClient): void {
     this.attached.delete(client)
     if (this.attached.size === 0 && this.active && !this.active.closing && !this.active.stdioClosed) {
-      this.retireHostInstance(this.active)
+      void this.retireHostInstance(this.active).catch((err) => {
+        console.warn('[sqlite-host] Failed to retire idle host instance:', err)
+      })
     }
   }
 

@@ -1,19 +1,20 @@
 import type { FastifyInstance, FastifyRequest } from 'fastify'
 import { z } from 'zod'
 import { PluginService } from '../../../plugins/service.js'
-import { PluginImporter, type PluginImportInput } from '../../../plugins/importer.js'
+import { PluginImporter, type PluginImportInput, type PluginInstallOptions } from '../../../plugins/importer.js'
 import { previewPluginImportBatch, type PluginBatchImportInput } from '../../../plugins/batch-import.js'
 import { assertPluginManagementAccess } from '../../../plugins/access.js'
 import { pluginSummary } from '../../../plugins/catalogue.js'
 import { runPlugin } from '../../../plugins/runtime.js'
 import { getPluginTemplate, listPluginTemplates, PLUGIN_TEMPLATE_PROTOCOL } from '../../../plugins/templates.js'
 import { exportPluginArchive } from '../../../plugins/project.js'
-import { getPluginApplication, invokePluginApplication } from '../../../plugins/application.js'
+import { getPluginApplication, getPluginUiDocument, invokePluginApplication } from '../../../plugins/application.js'
 import { PLUGIN_CONTRIBUTION_CATALOGUE } from '../../../plugins/contributions.js'
 import { PluginError } from '../../../plugins/types.js'
 import { PLUGIN_CAPABILITY_CATALOGUE, pluginCapabilityIdSchema } from '../../../plugins/capabilities.js'
 import { assertCapability, capabilityCallSchema, invokePluginCapability, publishedCapabilityAccess, streamPluginCapability, type CapabilityAccess, type PluginExecutionContext } from '../../../plugins/capability-runtime.js'
-import { closeDevPlugin, closeAllDevPlugins, devCapabilityAccess, getDevPlugin, invokeDevPlugin, invokeDevPluginCapability, streamDevPluginCapability, openDevPlugin, refreshDevPlugin, setDevPluginPermissionGrants } from '../../../plugins/dev-session.js'
+import { grantPluginSessionPermission } from '../../../plugins/session-grants.js'
+import { closeDevPlugin, closeAllDevPlugins, devCapabilityAccess, getDevPlugin, invokeDevPlugin, invokeDevPluginCapability, streamDevPluginCapability, openDevPlugin, refreshDevPlugin, setDevPluginPermissionGrants, subscribeDevPluginChanges } from '../../../plugins/dev-session.js'
 import type { CreatePluginInput, UpdatePluginInput } from '../../../plugins/types.js'
 import type { AuthContext } from '../../../auth/types.js'
 import { fail, success } from '../response.js'
@@ -26,6 +27,9 @@ import { PluginLifecycleRuntime, pluginHostEventSchema } from '../../../plugins/
 import { PluginBackgroundScheduler } from '../../../plugins/background-runtime.js'
 import { PluginCatalogueStream } from '../../../plugins/catalogue-stream.js'
 import { PluginCapabilityHttpStreams } from '../plugin-capability-stream.js'
+import { PluginMarketService } from '../../../plugins/market.js'
+import { pluginWorkerPool } from '../../../plugins/worker-pool.js'
+import { PluginCapabilityBundleCoordinator } from '../../../plugins/capability-bundle.js'
 
 function tenant(request: FastifyRequest): string {
   const principal = (request as FastifyRequest & { authContext?: AuthContext }).authContext
@@ -54,8 +58,13 @@ function assertPluginAgentHost(request: FastifyRequest): { tenantId: string; exe
 const agentResponseBody = z.object({ requestId: z.string().min(1), toolCallId: z.string().min(1), output: z.string(), sessionId: z.string().min(1).max(256) })
 export async function pluginRoutes(app: FastifyInstance) {
   const service = new PluginService(), importer = new PluginImporter(service)
+  const market = new PluginMarketService(service, importer)
+  const bundles = new PluginCapabilityBundleCoordinator(service)
+  void bundles.syncTenant('default').catch(() => undefined)
   const capabilityStreams = new PluginCapabilityHttpStreams()
   app.addHook('preClose', async () => { await capabilityStreams.close() })
+  app.addHook('preClose', async () => { bundles.close() })
+  app.addHook('preClose', async () => { await pluginWorkerPool.stopAll() })
   const catalogueStream = new PluginCatalogueStream(service.rootDir)
   app.addHook('preClose', async () => { catalogueStream.close() })
   const lifecycle = new PluginLifecycleRuntime(service), background = new PluginBackgroundScheduler(service)
@@ -67,26 +76,74 @@ export async function pluginRoutes(app: FastifyInstance) {
   const pluginId = (request: FastifyRequest) => idParams.parse(request.params).id
   const jobId = (request: FastifyRequest) => z.object({ jobId: z.string().min(1).max(100) }).parse(request.params).jobId
   app.get('/plugins', async request => success({ plugins: (await service.list(tenant(request))).map(pluginSummary) }))
-  app.get('/plugins/runtime/changes', async (request, reply) => { catalogueStream.open(request, reply, tenant(request)) })
+  app.get('/plugins/runtime/changes', async (request, reply) => {
+    const query = z.object({ initial: z.enum(['0', '1']).optional() }).safeParse(request.query)
+    catalogueStream.open(request, reply, tenant(request), { skipInitialRefresh: query.success && query.data.initial === '0' })
+  })
   // Three segments preserve every valid plugin ID (including "templates" and
   // "project") at /plugins/:id without reserving or migrating existing IDs.
   app.get('/plugins/project/templates', async request => { tenant(request); return success({ templates: listPluginTemplates(), protocol: PLUGIN_TEMPLATE_PROTOCOL, contributions: PLUGIN_CONTRIBUTION_CATALOGUE }) })
   app.get('/plugins/project/capabilities', async request => { tenant(request); return success({ catalogue: PLUGIN_CAPABILITY_CATALOGUE }) })
   app.get('/plugins/runtime/background', async request => success(await background.status(tenant(request))))
   app.post('/plugins/runtime/events', async request => {
-    const tid = assertDevPluginApi(request)
+    const tid = tenant(request)
     return success(await lifecycle.dispatch(tid, pluginHostEventSchema.parse(request.body)))
+  })
+  app.get('/plugins/runtime/host-events', async (request, reply) => {
+    const tid = tenant(request)
+    const query = z.object({
+      sessionId: z.string().min(1).max(256).optional(),
+      cursor: z.coerce.number().int().min(0).optional(),
+    }).safeParse(request.query)
+    if (!query.success) throw new PluginError('PLUGIN_ARGUMENTS', '事件流查询参数无效')
+    const sessionFilter = query.data.sessionId
+    const initialCursor = query.data.cursor ?? 0
+    reply.hijack()
+    const response = reply.raw
+    response.writeHead(200, { 'Content-Type': 'text/event-stream; charset=utf-8', 'Cache-Control': 'no-cache, no-transform', Connection: 'keep-alive', 'X-Accel-Buffering': 'no' })
+    response.flushHeaders()
+    let closed = false
+    let heartbeat: ReturnType<typeof setInterval> | undefined
+    const cleanup = (): void => {
+      if (closed) return
+      closed = true
+      unsubscribe()
+      if (heartbeat) clearInterval(heartbeat)
+      request.raw.off('aborted', cleanup)
+      response.off('close', cleanup)
+      response.off('error', cleanup)
+    }
+    const write = (text: string): void => {
+      if (closed || response.destroyed) return
+      try { response.write(text) } catch { cleanup() }
+    }
+    let lastDelivered = initialCursor
+    const emitEvent = (event: { sequence: number; sessionId: string | null }): void => {
+      if (event.sequence <= lastDelivered) return
+      if (event.sessionId !== null && sessionFilter && event.sessionId !== sessionFilter) return
+      lastDelivered = event.sequence
+      write(`data: ${JSON.stringify({ hostEvent: event })}\n\n`)
+    }
+    const unsubscribe = lifecycle.subscribe(tid, event => emitEvent(event))
+    request.raw.once('aborted', cleanup)
+    response.once('close', cleanup)
+    response.once('error', cleanup)
+    heartbeat = setInterval(() => write(': heartbeat\n\n'), 15_000)
+    heartbeat.unref()
+    write(': connected\n\n')
+    const backlog = lifecycle.poll(tid, sessionFilter, initialCursor, 50)
+    for (const event of backlog.events) emitEvent(event)
   })
   app.post('/plugins/:id/capabilities/invoke', async (request, reply) => {
     const tid = tenant(request), id = pluginId(request), input = capabilityCallSchema.parse(request.body)
     const abort = new AbortController(), onAbort = () => abort.abort(), onClose = () => { if (!reply.raw.writableEnded) abort.abort() }
     request.raw.once('aborted', onAbort); reply.raw.once('close', onClose)
-    try { return success({ result: await invokePluginCapability(await publishedCapabilityAccess(service, tid, id, input.expectedRevision), tid, input, abort.signal, trustedPluginExecution(request)) }) }
+    try { return success({ result: await invokePluginCapability(await publishedCapabilityAccess(service, tid, id, input.expectedRevision, input.sessionId), tid, input, abort.signal, trustedPluginExecution(request)) }) }
     finally { request.raw.off('aborted', onAbort); reply.raw.off('close', onClose) }
   })
   app.post('/plugins/:id/capabilities/stream', async (request, reply) => {
     const tid = tenant(request), id = pluginId(request), input = capabilityCallSchema.parse(request.body)
-    const access = await publishedCapabilityAccess(service, tid, id, input.expectedRevision)
+    const access = await publishedCapabilityAccess(service, tid, id, input.expectedRevision, input.sessionId)
     assertCapability(access, input.capability, input.expectedRevision)
     return capabilityStreams.open(request, reply, (onEvent, signal) => streamPluginCapability(access, tid, input, onEvent, signal, trustedPluginExecution(request)))
   })
@@ -100,6 +157,41 @@ export async function pluginRoutes(app: FastifyInstance) {
     const tid = assertDevPluginApi(request)
     const id = z.object({ id: z.string().uuid() }).parse(request.params).id
     return success(getDevPlugin(tid, id))
+  })
+  app.get('/plugins/dev/:id/events', async (request, reply) => {
+    const tid = assertDevPluginApi(request)
+    const id = z.object({ id: z.string().uuid() }).parse(request.params).id
+    // Validate ownership before hijacking the response stream.
+    getDevPlugin(tid, id)
+    reply.hijack()
+    const response = reply.raw
+    response.writeHead(200, { 'Content-Type': 'text/event-stream; charset=utf-8', 'Cache-Control': 'no-cache, no-transform', Connection: 'keep-alive', 'X-Accel-Buffering': 'no' })
+    response.flushHeaders()
+    let closed = false
+    let heartbeat: ReturnType<typeof setInterval> | undefined
+    const cleanup = (): void => {
+      if (closed) return
+      closed = true
+      unsubscribe()
+      if (heartbeat) clearInterval(heartbeat)
+      request.raw.off('aborted', cleanup)
+      response.off('close', cleanup)
+      response.off('error', cleanup)
+    }
+    const write = (text: string): void => {
+      if (closed || response.destroyed) return
+      try { response.write(text) } catch { cleanup() }
+    }
+    const unsubscribe = subscribeDevPluginChanges(tid, id, event => {
+      write(`data: ${JSON.stringify({ devPluginEvent: event })}\n\n`)
+      if (event.type === 'closed') { cleanup(); if (!response.destroyed) response.end() }
+    })
+    request.raw.once('aborted', cleanup)
+    response.once('close', cleanup)
+    response.once('error', cleanup)
+    heartbeat = setInterval(() => write(': heartbeat\n\n'), 15_000)
+    heartbeat.unref()
+    write(': connected\n\n')
   })
   app.post('/plugins/dev/:id/refresh', async request => {
     const tid = assertDevPluginApi(request)
@@ -173,9 +265,17 @@ export async function pluginRoutes(app: FastifyInstance) {
   })
   app.get('/plugins/runtime/apps/:id', async request => {
     const tid = tenant(request), id = pluginId(request)
-    const query = z.object({ revision: z.coerce.number().int().positive().optional() }).strict().safeParse(request.query)
+    const query = z.object({ revision: z.coerce.number().int().positive().optional(), includeDocuments: z.enum(['0', '1', 'false', 'true']).optional() }).strict().safeParse(request.query)
     if (!query.success) throw new PluginError('PLUGIN_ARGUMENTS', 'revision 必须为正整数，且不能包含其他查询参数')
-    return success({ application: await getPluginApplication(service, tid, id, query.data.revision) })
+    const includeDocuments = query.data.includeDocuments !== '0' && query.data.includeDocuments !== 'false'
+    return success({ application: await getPluginApplication(service, tid, id, query.data.revision, { includeDocuments }) })
+  })
+  app.get('/plugins/runtime/apps/:id/documents/:pageId', async request => {
+    const tid = tenant(request), id = pluginId(request)
+    const { pageId } = z.object({ pageId: z.string().regex(/^[a-z][a-z0-9-]{0,47}$/) }).parse(request.params)
+    const query = z.object({ revision: z.coerce.number().int().positive() }).strict().safeParse(request.query)
+    if (!query.success) throw new PluginError('PLUGIN_ARGUMENTS', 'revision 必须为正整数')
+    return success(await getPluginUiDocument(service, tid, id, query.data.revision, pageId))
   })
   app.post('/plugins/runtime/apps/:id/invoke', async (request, reply) => {
     const tid = tenant(request), id = pluginId(request)
@@ -187,6 +287,99 @@ export async function pluginRoutes(app: FastifyInstance) {
     request.raw.once('aborted', onAbort); reply.raw.once('close', onClose)
     try { return success(await invokePluginApplication(service, tid, id, input.data.revision, input.data.tool, input.data.args, abort.signal, input.data.sessionId, input.data.hostContext, trustedPluginExecution(request))) }
     finally { request.raw.off('aborted', onAbort); reply.raw.off('close', onClose) }
+  })
+  app.get('/plugins/market/sources', async request => {
+    const tid = tenant(request)
+    return success({ sources: market.listSources(tid) })
+  })
+  app.put('/plugins/market/sources', async request => {
+    const tid = tenant(request)
+    const body = z.object({ sources: z.array(z.unknown()).max(20) }).strict().parse(request.body)
+    return success({ sources: market.saveSources(tid, body.sources) })
+  })
+  app.get('/plugins/market/catalogue', async request => {
+    const tid = tenant(request)
+    const query = z.object({
+      hostVersion: z.string().max(64).optional(),
+      refresh: z.enum(['0', '1', 'false', 'true']).optional(),
+    }).strict().parse(request.query)
+    const headerVersion = typeof request.headers['x-aether-version'] === 'string' ? request.headers['x-aether-version'] : undefined
+    return success(await market.fetchCatalogue(tid, {
+      hostVersion: query.hostVersion ?? headerVersion,
+      forceRefresh: query.refresh === '1' || query.refresh === 'true',
+    }))
+  })
+  app.post('/plugins/market/preview', async (request, reply) => {
+    const tid = tenant(request)
+    const input = z.object({
+      sourceId: z.string().min(1).max(64),
+      pluginId: z.string().min(1).max(64),
+      hostVersion: z.string().max(64).optional(),
+      ignoreCompatibility: z.boolean().optional(),
+    }).strict().parse(request.body)
+    const headerVersion = typeof request.headers['x-aether-version'] === 'string' ? request.headers['x-aether-version'] : undefined
+    const abort = new AbortController()
+    const onAbort = () => abort.abort()
+    const onClose = () => { if (!reply.raw.writableEnded) abort.abort() }
+    request.raw.once('aborted', onAbort); reply.raw.once('close', onClose)
+    try {
+      const { files: _files, ...job } = await market.previewFromMarket(tid, {
+        ...input,
+        hostVersion: input.hostVersion ?? headerVersion,
+      }, abort.signal)
+      return success({ import: job })
+    } finally {
+      request.raw.off('aborted', onAbort); reply.raw.off('close', onClose)
+    }
+  })
+  app.get('/plugins/runtime/diagnostics', async request => {
+    const tid = tenant(request)
+    const workerPool = pluginWorkerPool.stats()
+    const scopedWorkers = workerPool.workers.filter(w => w.tenantId === tid)
+    const bg = await background.status(tid)
+    return success({
+      workerPool: { ...workerPool, workers: scopedWorkers },
+      background: bg.tasks ?? [],
+    })
+  })
+  app.post('/plugins/:id/diagnostics/reset', async request => {
+    const tid = tenant(request), id = pluginId(request)
+    await pluginWorkerPool.disposePlugin(tid, id)
+    return success({ reset: true, pluginId: id })
+  })
+  app.post('/plugins/:id/rollback', async request => {
+    const tid = tenant(request), id = pluginId(request)
+    const body = z.object({
+      targetRevision: z.number().int().positive(),
+      expectedRevision: z.number().int().positive().optional(),
+    }).strict().parse(request.body)
+    return success({ plugin: await service.rollbackToRevision(tid, id, body.targetRevision, body.expectedRevision) })
+  })
+  app.get('/plugins/:id/connectors/:connectorId/secret', async request => {
+    const tid = tenant(request), id = pluginId(request)
+    const { connectorId } = z.object({ connectorId: z.string().regex(/^[a-z][a-z0-9-]{0,47}$/) }).parse(request.params)
+    const configuredKeys = bundles.listConnectorSecretKeys(tid, id, connectorId)
+    return success({ pluginId: id, connectorId, configuredKeys, authStatus: configuredKeys.length ? 'ready' : 'needs_auth' })
+  })
+  app.put('/plugins/:id/connectors/:connectorId/secret', async request => {
+    const tid = tenant(request), id = pluginId(request)
+    const { connectorId } = z.object({ connectorId: z.string().regex(/^[a-z][a-z0-9-]{0,47}$/) }).parse(request.params)
+    const body = z.object({ secretKey: z.string().min(1).max(64), value: z.string().min(1).max(16_384) }).strict().parse(request.body)
+    await service.get(tid, id)
+    return success({ status: bundles.setConnectorSecret(tid, id, connectorId, body.secretKey, body.value) })
+  })
+  app.delete('/plugins/:id/connectors/:connectorId/secret', async request => {
+    const tid = tenant(request), id = pluginId(request)
+    const { connectorId } = z.object({ connectorId: z.string().regex(/^[a-z][a-z0-9-]{0,47}$/) }).parse(request.params)
+    const query = z.object({ secretKey: z.string().min(1).max(64).optional() }).strict().parse(request.query)
+    bundles.deleteConnectorSecret(tid, id, connectorId, query.secretKey)
+    return success({ deleted: true, pluginId: id, connectorId })
+  })
+  app.get('/plugins/:id/export', async request => {
+    const tid = tenant(request), id = pluginId(request)
+    const query = z.object({ revision: z.coerce.number().int().positive().optional() }).strict().parse(request.query)
+    const record = await service.get(tid, id)
+    return success({ archive: exportPluginArchive(await service.snapshot(tid, id, query.revision ?? record.publishedRevision ?? record.revision, { allowDraft: true })) })
   })
   app.get('/plugins/:id', async request => success({ plugin: await service.get(tenant(request), pluginId(request)) }))
   app.get('/plugins/project/exports/:id', async request => {
@@ -202,13 +395,47 @@ export async function pluginRoutes(app: FastifyInstance) {
     return success({ plugin: await service.publish(tid, pluginId(request), input.expectedRevision) })
   })
   app.patch('/plugins/:id', async request => {
-    const tid = tenant(request), input = z.object({ enabled: z.boolean() }).strict().parse(request.body)
-    return success({ plugin: await service.setEnabled(tid, pluginId(request), input.enabled) })
+    const tid = tenant(request), id = pluginId(request)
+    const input = z.object({ enabled: z.boolean().optional(), allowAiAutoInvoke: z.boolean().optional() }).strict()
+      .refine(value => value.enabled !== undefined || value.allowAiAutoInvoke !== undefined, { message: '至少需要提供 enabled 或 allowAiAutoInvoke' })
+      .parse(request.body)
+    let plugin
+    if (input.enabled !== undefined) plugin = await service.setEnabled(tid, id, input.enabled)
+    if (input.allowAiAutoInvoke !== undefined) plugin = await service.setAllowAiAutoInvoke(tid, id, input.allowAiAutoInvoke)
+    return success({ plugin })
   })
   app.put('/plugins/:id/permissions', async request => {
     const tid = tenant(request), id = pluginId(request)
     const input = z.object({ grants: z.array(pluginCapabilityIdSchema).max(32), expectedRevision: z.number().int().positive().optional() }).strict().parse(request.body)
     return success({ plugin: await service.setPermissionGrants(tid, id, input.grants, input.expectedRevision) })
+  })
+  app.post('/plugins/:id/permissions/session', async request => {
+    const tid = tenant(request), id = pluginId(request)
+    const input = z.object({
+      sessionId: z.string().min(1).max(256),
+      expectedRevision: z.number().int().positive(),
+      capability: pluginCapabilityIdSchema,
+    }).strict().parse(request.body)
+    const record = await service.get(tid, id)
+    if (!record.enabled || record.publishedRevision !== input.expectedRevision) {
+      throw new PluginError('PLUGIN_STALE', '插件版本已变更或停用，请重新打开插件', 409, {
+        pluginId: id,
+        expectedRevision: input.expectedRevision,
+        latestRevision: record.publishedRevision ?? null,
+        enabled: record.enabled,
+      })
+    }
+    const manifest = await service.getPublishedManifest(tid, id, input.expectedRevision)
+    if (!manifest.permissions?.requested.includes(input.capability)) {
+      throw new PluginError('PLUGIN_CAPABILITY_UNDECLARED', `此插件未在清单中声明 ${input.capability} 权限，无法授予`, 403, {
+        pluginId: id,
+        revision: input.expectedRevision,
+        capability: input.capability,
+        declared: false,
+      })
+    }
+    grantPluginSessionPermission(tid, input.sessionId, id, input.expectedRevision, input.capability)
+    return success({ granted: true, scope: 'session', pluginId: id, revision: input.expectedRevision, capability: input.capability })
   })
   app.get('/plugins/:id/agent-tools', async request => {
     const tid = tenant(request), id = pluginId(request)
@@ -289,6 +516,19 @@ export async function pluginRoutes(app: FastifyInstance) {
     const { files: _files, ...job } = await importer.getImport(tenant(request), jobId(request))
     return success({ import: job })
   })
-  app.post('/plugins/imports/:jobId/install', async request => success({ plugin: await importer.installImport(tenant(request), jobId(request)) }))
+  app.post('/plugins/imports/:jobId/install', async request => {
+    const raw = request.body
+    let options: PluginInstallOptions = {}
+    if (raw !== undefined && raw !== null && (typeof raw !== 'object' || Object.keys(raw as Record<string, unknown>).length > 0)) {
+      options = z.object({
+        mode: z.enum(['draft', 'enable']).optional(),
+        grantedPermissions: z.array(pluginCapabilityIdSchema).max(32).optional(),
+        allowAiAutoInvoke: z.boolean().optional(),
+        allowUpgrade: z.boolean().optional(),
+        confirmOriginChange: z.boolean().optional(),
+      }).strict().parse(raw)
+    }
+    return success({ plugin: await importer.installImport(tenant(request), jobId(request), undefined, options) })
+  })
   app.delete('/plugins/imports/:jobId', async request => { await importer.cancelImport(tenant(request), jobId(request)); return success({ cancelled: true }) })
 }

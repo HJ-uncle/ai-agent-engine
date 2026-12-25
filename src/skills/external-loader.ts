@@ -42,6 +42,8 @@ export interface ExternalSkill {
    */
   version?: string
   author?: string
+  /** Read-only source plugin ID when projected from plugin contributes.skills. */
+  managedByPluginId?: string
 }
 
 interface SkillsConfig {

@@ -21,7 +21,7 @@ beforeEach(async () => {
   fixtures.projectDirectory.mockReset().mockImplementation((_tenantId: string, root: string) => root)
   fixtures.getAgent.mockReset().mockResolvedValue(null)
   fixtures.factory.mockImplementation(async (options: RegistryFactoryOptions) => {
-    const names = options.toolProfile === 'code' ? ['read_file', 'list_skills'] : ['read_file', 'agent_list', 'list_skills']
+    const names = ['read_file', 'agent_list', 'list_skills'].filter(name => !options.allowedTools || options.allowedTools.includes(name))
     return { registry: { list: () => names.map((name) => ({ name, description: name, parameters: { type: 'object' }, source: name === 'list_skills' ? 'skill' : undefined })) }, externalSkills: [], toolCategories: {} }
   })
   app = Fastify()
@@ -45,35 +45,22 @@ describe.each(['/tools', '/system-tools'])('%s tool-profile routing', (endpoint)
     expect(response.json().data.map((tool: { name: string }) => tool.name)).toContain('agent_list')
   })
 
-  it('passes the code header to the factory and returns its effective list', async () => {
-    const response = await app.inject({ method: 'GET', url: endpoint, headers: { 'X-Aether-Tool-Profile': 'code' } })
+  it.each(['general', 'code', 'unknown', 'CODE', 'code,general'])('ignores legacy header %s for catalogue discovery', async profile => {
+    const response = await app.inject({ method: 'GET', url: endpoint, headers: { 'X-Aether-Tool-Profile': profile } })
     expect(response.statusCode).toBe(200)
-    expect(fixtures.factory).toHaveBeenCalledWith({ toolProfile: 'code', allowedTools: null, allowedSkills: null, allowedMcpServers: null, workspaceRoot: undefined, toolExposure: 'catalogue' })
-    expect(response.json().data.map((tool: { name: string }) => tool.name)).toEqual(endpoint === '/tools' ? ['read_file', 'list_skills'] : ['read_file'])
-  })
-
-  it('accepts explicit general without retaining the preceding code request profile', async () => {
-    await app.inject({ method: 'GET', url: endpoint, headers: { 'x-aether-tool-profile': 'code' } })
-    const response = await app.inject({ method: 'GET', url: endpoint, headers: { 'x-aether-tool-profile': 'general' } })
-    expect(response.statusCode).toBe(200)
-    expect(fixtures.factory).toHaveBeenLastCalledWith({ toolProfile: 'general', allowedTools: null, allowedSkills: null, allowedMcpServers: null, workspaceRoot: undefined, toolExposure: 'catalogue' })
-    expect(response.json().data.map((tool: { name: string }) => tool.name)).toContain('agent_list')
-  })
-
-  it.each(['unknown', 'CODE', 'code,general'])('rejects invalid header %s before touching the factory or agent store', async (profile) => {
-    const response = await app.inject({ method: 'GET', url: `${endpoint}?agentId=fixture&toolProfile=code`, headers: { 'x-aether-tool-profile': profile } })
-    expect(response.statusCode).toBe(400)
-    expect(response.json().message).toBe('X-Aether-Tool-Profile must be code or general')
-    expect(fixtures.factory).not.toHaveBeenCalled()
+    expect(fixtures.factory).toHaveBeenCalledWith({ toolProfile: 'general', allowedTools: null, allowedSkills: null, allowedMcpServers: null, workspaceRoot: undefined, toolExposure: 'catalogue' })
     expect(fixtures.getAgent).not.toHaveBeenCalled()
+    expect(response.json().data.map((tool: { name: string }) => tool.name)).toEqual(
+      endpoint === '/tools' ? ['read_file', 'agent_list', 'list_skills'] : ['read_file', 'agent_list'])
   })
 
-  it('does not let query or stored agent settings replace the code header', async () => {
-    fixtures.getAgent.mockResolvedValue({ allowedTools: ['agent_list', 'read_file'], skills: ['fixture-skill'], mcpServers: ['project-mcp'], toolProfile: 'general' })
-    const response = await app.inject({ method: 'GET', url: `${endpoint}?agentId=fixture&toolProfile=general&profile=general`, headers: { 'x-aether-tool-profile': 'code' } })
+  it('honors the stored Agent ceiling regardless of legacy header, query and stored profile fields', async () => {
+    fixtures.getAgent.mockResolvedValue({ allowedTools: ['read_file'], skills: ['fixture-skill'], mcpServers: ['project-mcp'], toolProfile: 'code' })
+    const response = await app.inject({ method: 'GET', url: `${endpoint}?agentId=fixture&toolProfile=code&profile=code`, headers: { 'x-aether-tool-profile': 'code' } })
     expect(response.statusCode).toBe(200)
-    expect(fixtures.factory).toHaveBeenCalledWith({ toolProfile: 'code', allowedTools: ['agent_list', 'read_file'], allowedSkills: ['fixture-skill'], allowedMcpServers: ['project-mcp'], workspaceRoot: undefined })
-    expect(response.json().data.map((tool: { name: string }) => tool.name)).not.toContain('agent_list')
+    expect(fixtures.getAgent).toHaveBeenCalledWith('fixture', 'default')
+    expect(fixtures.factory).toHaveBeenCalledWith({ toolProfile: 'general', allowedTools: ['read_file'], allowedSkills: ['fixture-skill'], allowedMcpServers: ['project-mcp'], workspaceRoot: undefined })
+    expect(response.json().data.map((tool: { name: string }) => tool.name)).toEqual(['read_file'])
   })
 
   it('marks optional entries without removing them from the configuration catalogue', async () => {
@@ -95,7 +82,7 @@ describe.each(['/tools', '/system-tools'])('%s tool-profile routing', (endpoint)
     fixtures.getAgent.mockResolvedValue({ allowedTools: ['read_file'], skills: [], mcpServers: ['selected-server'] })
     const response = await app.inject({ method: 'GET', url: `${endpoint}?agentId=fixture&path=${encodeURIComponent('/selected/project')}`, headers: { 'x-aether-tool-profile': 'general' } })
     expect(response.statusCode).toBe(200)
-    expect(fixtures.projectDirectory).toHaveBeenCalledWith('default', '/selected/project')
+    expect(fixtures.projectDirectory).toHaveBeenCalledWith('default', '/selected/project', false)
     expect(fixtures.factory).toHaveBeenCalledWith({ toolProfile: 'general', allowedTools: ['read_file'], allowedSkills: [], allowedMcpServers: ['selected-server'], workspaceRoot: '/canonical/project' })
     expect(fixtures.getAgent).toHaveBeenCalledWith('fixture', 'default')
   })
@@ -118,14 +105,11 @@ describe.each(['/tools', '/system-tools'])('%s tool-profile routing', (endpoint)
 
 })
 
-describe('profile header authority', () => {
-  it('ignores body and query profile fields instead of upgrading the header selection', () => {
-    const request = { headers: { 'x-aether-tool-profile': 'code' }, body: { toolProfile: 'general', profile: 'general' }, query: { toolProfile: 'general' } }
-    expect(getRequestToolProfile(request)).toBe('code')
-    expect(getRequestToolProfile({ ...request, headers: {} })).toBe('general')
-  })
-
-  it('rejects repeated header values rather than guessing which profile wins', () => {
-    expect(() => getRequestToolProfile({ headers: { 'x-aether-tool-profile': ['code', 'general'] } })).toThrow('X-Aether-Tool-Profile must be code or general')
+describe('unified request profile', () => {
+  it('does not select tools from body, query or repeated header values', () => {
+    const request = { body: { toolProfile: 'code', profile: 'code' }, query: { toolProfile: 'code' } }
+    for (const headers of [{}, { 'x-aether-tool-profile': 'code' }, { 'x-aether-tool-profile': ['code', 'general'] }]) {
+      expect(getRequestToolProfile({ ...request, headers })).toBe('general')
+    }
   })
 })

@@ -1,12 +1,12 @@
-import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from 'node:fs'
-import os from 'node:os'
+import { mkdirSync, writeFileSync } from 'node:fs'
+import { createFixtureDirectory, removeFixtureDirectory } from '../../__tests__/fixture-directory.js'
 import path from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
 import { createBuildManifest, readBuildManifest } from '../build-identity.js'
 
 const fixtures: string[] = []
 function fixture(): string {
-  const root = mkdtempSync(path.join(os.tmpdir(), 'aether-build-identity-'))
+  const root = createFixtureDirectory('build-identity')
   fixtures.push(root)
   mkdirSync(path.join(root, 'src/runtime'), { recursive: true })
   mkdirSync(path.join(root, 'scripts'))
@@ -17,10 +17,7 @@ function fixture(): string {
   return root
 }
 afterEach(() => {
-  for (const root of fixtures.splice(0)) {
-    if (path.dirname(root) !== path.resolve(os.tmpdir()) || !path.basename(root).startsWith('aether-build-identity-')) throw new Error('Unsafe fixture path')
-    rmSync(root, { recursive: true, force: true })
-  }
+  for (const root of fixtures.splice(0)) removeFixtureDirectory(root)
 })
 
 describe('portable engine build identity', () => {
@@ -31,7 +28,7 @@ describe('portable engine build identity', () => {
     expect(createBuildManifest(root)).toEqual(before)
     writeFileSync(path.join(root, 'src/runtime/example.ts'), 'export const value = 2\n')
     expect(createBuildManifest(root).buildId).not.toBe(before.buildId)
-    expect(before).toMatchObject({ version: '9.8.7', protocolVersion: 1, toolProfiles: ['general', 'code'], subagentSchemaVersion: 1 })
+    expect(before).toMatchObject({ version: '9.8.7', protocolVersion: 1, toolProfiles: ['general'], subagentSchemaVersion: 1 })
     expect(before.buildId).toMatch(/^sha256:[a-f0-9]{64}$/)
   })
 
@@ -44,6 +41,18 @@ describe('portable engine build identity', () => {
     writeFileSync(path.join(root, 'package.json'), '{"version":"wrong-neighbour"}')
     expect(readBuildManifest(deployed)).toEqual(manifest)
     expect(JSON.stringify(readBuildManifest(deployed))).not.toContain('must not appear')
+  })
+
+  it('advertises only general when reading an older manifest and still requires general support', () => {
+    const root = fixture()
+    const manifest = createBuildManifest(root)
+    const deployed = path.join(root, 'dist/runtime')
+    mkdirSync(deployed, { recursive: true })
+    const file = path.join(deployed, 'build-manifest.json')
+    writeFileSync(file, JSON.stringify({ ...manifest, toolProfiles: ['general', 'code'] }))
+    expect(readBuildManifest(deployed)).toEqual(manifest)
+    writeFileSync(file, JSON.stringify({ ...manifest, toolProfiles: ['code'] }))
+    expect(() => readBuildManifest(deployed)).toThrow('Invalid engine build manifest')
   })
 
   it('requires an explicit manifest for compiled output and rejects malformed versions', () => {

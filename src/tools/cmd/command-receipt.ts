@@ -1,6 +1,16 @@
 import { commandJobs, type CommandJobManager, type CommandJobOutput, type CommandJobScope, type CommandJobSnapshot,
   type CommandOutputEntry } from '../../core/command-jobs/index.js'
+import type { OsSandboxMechanism, SandboxFsMode, SandboxNetworkMode } from '../../core/sandbox/types.js'
+import type { SandboxDenialCategory } from '../../core/sandbox/denial-classifier.js'
 import { commandChangeDetails } from './command-change-summary.js'
+
+export interface CommandReceiptSandbox {
+  enforced: boolean
+  fsMode?: SandboxFsMode
+  networkMode?: SandboxNetworkMode
+  mechanism: OsSandboxMechanism
+  blockedCategory?: SandboxDenialCategory
+}
 
 interface CommandFileChanges {
   count: number
@@ -27,6 +37,8 @@ export interface CommandReceipt {
   hasMore: boolean
   error?: { code: string; message?: string }
   fileChanges?: CommandFileChanges
+  /** Lightweight OS sandbox execution projection (version 1 backward-compatible). */
+  sandbox?: CommandReceiptSandbox
   /** Caller-provided source-change or other operational notice, included in its reserved budget. */
   notice?: string
 }
@@ -56,10 +68,19 @@ function budgetFailure(job: CommandJobSnapshot, budget: number, minimum: number)
 }
 
 function pageReceipt(page: CommandJobOutput): CommandReceipt {
+  const sbx = page.job.sandbox
   return { type: 'command_result', version: 1, jobId: page.job.jobId, status: page.job.status,
     exitCode: page.job.exitCode, signal: page.job.signal, entries: page.entries,
     nextCursor: page.nextCursor, nextOffset: page.nextOffset ?? 0, earliestCursor: page.earliestCursor,
     truncated: page.truncated, hasMore: page.hasMore,
+    ...(sbx ? {
+      sandbox: {
+        enforced: sbx.enforced,
+        ...(sbx.fsMode ? { fsMode: sbx.fsMode } : {}),
+        ...(sbx.networkMode ? { networkMode: sbx.networkMode } : {}),
+        mechanism: sbx.mechanism,
+      },
+    } : {}),
     ...(page.job.error ? { error: { code: page.job.error.code, message: Array.from(page.job.error.message).slice(0, 240).join('') } } : {}),
   }
 }

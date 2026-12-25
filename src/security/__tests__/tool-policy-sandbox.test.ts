@@ -69,6 +69,7 @@ describe('OS sandbox tool-policy & policy-engine integration', () => {
       processAndUiIsolated: true,
       workspaceWriteFsEnforced: true,
       networkIsolated: true,
+      ptySupported: true,
       integrityLevel: 'low',
       integritySid: 'S-1-16-4096',
     })
@@ -149,6 +150,19 @@ describe('OS sandbox tool-policy & policy-engine integration', () => {
     expect(fullDecision.sandbox).toBeUndefined()
   })
 
+  it('previews the approved command scope without granting permission or claiming enforcement', async () => {
+    const ctx = createCtx(tmpDir, 'preview-command-scope')
+    workspaceManager.init(ctx)
+    setSecurityMode(ctx.tenantId, ctx.sessionId, 'safe')
+    const requested = await preflightCommand({ command: 'npm', args: ['test'] }, ctx)
+    expect(requested?.needsConfirmation).toBe(true)
+    expect(requested?.pendingAction).toMatchObject({ reason: expect.stringContaining('请求工作区可写沙箱') })
+    const escalated = await preflightCommand({ command: 'echo', args: ['test'], unsandboxed: true, escalationReason: '单次测试' }, ctx)
+    expect(escalated?.needsConfirmation).toBe(true)
+    expect(escalated?.pendingAction).toMatchObject({ reason: expect.stringContaining('OS 沙箱外运行'), policyCategory: 'sandbox_escalation' })
+    expect(await commandJobs.list({ tenantId: ctx.tenantId, sessionId: ctx.sessionId })).toEqual([])
+  })
+
   const itWin32 = process.platform === 'win32' ? it : it.skip
 
   itWin32('executes safe-mode whitelist command inside OS read-only sandbox and falls back to confirmation when runner is tampered', async () => {
@@ -171,7 +185,7 @@ describe('OS sandbox tool-policy & policy-engine integration', () => {
     })
     expect((okRes.metadata?.sandbox as { integritySid?: string } | undefined)?.integritySid).toMatch(/^S-1-15-2-/)
 
-    // 2. Tampered sandbox binary in safe mode MUST Fail-Closed back to user confirmation (never run unsandboxed)
+    // 2. Tampered sandbox binary MUST hard-block (never downgrade to confirmation or run unsandboxed)
     const packagedPath = resolveWindowsSandboxRunner()
     const tamperedPath = path.join(tmpDir, 'tampered-runner.exe')
     const tamperedBytes = Buffer.from(fs.readFileSync(packagedPath))
@@ -181,15 +195,17 @@ describe('OS sandbox tool-policy & policy-engine integration', () => {
     process.env.AETHER_SANDBOX_RUNNER_PATH = tamperedPath
     resetWindowsSandboxRunnerCache()
 
-    const preflightRes = await preflightCommand({ command: 'echo', args: ['must-confirm'] }, ctx)
+    const preflightRes = await preflightCommand({ command: 'echo', args: ['must-block'] }, ctx)
     expect(preflightRes?.success).toBe(false)
-    expect(preflightRes?.needsConfirmation).toBe(true)
+    expect(preflightRes?.needsConfirmation).toBeUndefined()
+    expect(preflightRes?.error).toBe('SANDBOX_INTEGRITY_MISMATCH')
     expect(preflightRes?.metadata?.sandboxUnavailable).toBe(true)
     expect(preflightRes?.metadata?.sandboxErrorCode).toBe('SANDBOX_INTEGRITY_MISMATCH')
 
-    const execRes = await cmdTool.execute({ command: 'echo', args: ['must-confirm'] }, ctx)
+    const execRes = await cmdTool.execute({ command: 'echo', args: ['must-block'] }, ctx)
     expect(execRes.success).toBe(false)
-    expect(execRes.needsConfirmation).toBe(true)
+    expect(execRes.needsConfirmation).toBeUndefined()
+    expect(execRes.error).toBe('SANDBOX_INTEGRITY_MISMATCH')
     expect(execRes.metadata?.sandboxUnavailable).toBe(true)
     expect(execRes.metadata?.sandboxErrorCode).toBe('SANDBOX_INTEGRITY_MISMATCH')
 

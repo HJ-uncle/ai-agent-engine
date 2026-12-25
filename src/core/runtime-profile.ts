@@ -1345,7 +1345,9 @@ export function runtimeLaunchSummary(
     instructionPolicy: config.instructionPolicy,
     projectConfigMode: config.projectConfigMode,
     sources: config.sources,
-    environmentSummary: config.environmentSummary,
+    // The protected config route can show environment values and diagnostics;
+    // both may include absolute paths, even when top-level path fields are absent.
+    ...(options.redactPaths ? {} : { environmentSummary: config.environmentSummary }),
     workspaceBindingMode: 'session-cas',
     precedence: [
       'managed/operator',

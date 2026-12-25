@@ -40,6 +40,7 @@ const groups: ReadonlyArray<readonly [string, readonly string[]]> = [
 ]
 
 const MAX_MCP_CATALOGUE_TOOLS_PER_SERVER = 12
+const MAX_PLUGIN_CATALOGUE_TOOLS_PER_PLUGIN = 12
 const MAX_SELECTOR_COUNT = 128
 const MAX_EXPANDED_TOOLS = 256
 const compareLex = (a: string, b: string): number => (a < b ? -1 : a > b ? 1 : 0)
@@ -48,13 +49,27 @@ function isMcpServerSource(source: string | undefined): source is `mcp:${string}
   return typeof source === 'string' && source.startsWith('mcp:') && source.length > 4
 }
 
+function isPluginSelector(selector: string | undefined): selector is `plugin:${string}` {
+  return typeof selector === 'string' && selector.startsWith('plugin:') && selector.length > 7
+}
+
+function pluginSelectorOf(tool: Pick<Definition, 'source' | 'pluginId'>): `plugin:${string}` | undefined {
+  if (tool.source === 'plugin' && typeof tool.pluginId === 'string' && tool.pluginId.trim()) {
+    return `plugin:${tool.pluginId.trim()}`
+  }
+  return undefined
+}
+
 function catalogue(definitions: readonly Definition[], candidates?: ReadonlySet<string>): string {
   const names = new Set<string>()
   const sourceByName = new Map<string, string | undefined>()
+  const pluginByName = new Map<string, string>()
   for (const tool of definitions) {
     if (tool.name === 'load_tools') continue
     names.add(tool.name)
     sourceByName.set(tool.name, tool.source)
+    const pluginSel = pluginSelectorOf(tool)
+    if (pluginSel) pluginByName.set(tool.name, pluginSel.slice(7))
   }
 
   const lines: string[] = []
@@ -64,6 +79,7 @@ function catalogue(definitions: readonly Definition[], candidates?: ReadonlySet<
   }
 
   const mcpGroups = new Map<string, string[]>()
+  const pluginGroups = new Map<string, string[]>()
   for (const name of [...names]) {
     const source = sourceByName.get(name)
     if (isMcpServerSource(source)) {
@@ -72,6 +88,17 @@ function catalogue(definitions: readonly Definition[], candidates?: ReadonlySet<
       if (!bucket) {
         bucket = []
         mcpGroups.set(serverId, bucket)
+      }
+      bucket.push(name)
+      names.delete(name)
+      continue
+    }
+    const pluginId = pluginByName.get(name)
+    if (pluginId) {
+      let bucket = pluginGroups.get(pluginId)
+      if (!bucket) {
+        bucket = []
+        pluginGroups.set(pluginId, bucket)
       }
       bucket.push(name)
       names.delete(name)
@@ -90,6 +117,18 @@ function catalogue(definitions: readonly Definition[], candidates?: ReadonlySet<
     lines.push(`${header}: ${listed}`)
   }
 
+  for (const pluginId of [...pluginGroups.keys()].sort(compareLex)) {
+    const pluginTools = pluginGroups.get(pluginId)!.sort(compareLex)
+    const listed = pluginTools.length > MAX_PLUGIN_CATALOGUE_TOOLS_PER_PLUGIN
+      ? `${pluginTools.slice(0, MAX_PLUGIN_CATALOGUE_TOOLS_PER_PLUGIN).join(', ')}, ... (+${pluginTools.length - MAX_PLUGIN_CATALOGUE_TOOLS_PER_PLUGIN} more)`
+      : pluginTools.join(', ')
+    const hasDeferred = candidates ? pluginTools.some(name => candidates.has(name)) : true
+    const header = hasDeferred
+      ? `Plugin [${pluginId}] (load all: "plugin:${pluginId}")`
+      : `Plugin [${pluginId}]`
+    lines.push(`${header}: ${listed}`)
+  }
+
   if (names.size) lines.push(`Other: ${[...names].sort(compareLex).join(', ')}`)
   return lines.join('\n')
 }
@@ -98,6 +137,7 @@ function restoreSelection(
   history: readonly Message[],
   available: ReadonlySet<string>,
   sourceByName: ReadonlyMap<string, string | undefined>,
+  pluginSelectorByName: ReadonlyMap<string, `plugin:${string}`>,
   loaded: Set<string>,
 ): void {
   const dispatches = new Map<string, Message['toolCall']>()
@@ -125,17 +165,24 @@ function restoreSelection(
       const receipt = JSON.parse(message.content) as { loaded?: unknown }
       const requestedNames = new Set<string>()
       const requestedMcpSources = new Set<string>()
+      const requestedPluginSelectors = new Set<string>()
       if (Array.isArray(call.args?.names)) {
         for (const selector of call.args.names) {
           if (typeof selector !== 'string') continue
           if (isMcpServerSource(selector)) requestedMcpSources.add(selector)
+          else if (isPluginSelector(selector)) requestedPluginSelectors.add(selector)
           else requestedNames.add(selector)
         }
       }
       if (Array.isArray(receipt.loaded)) for (const name of receipt.loaded) {
         if (typeof name !== 'string' || !available.has(name)) continue
         const source = sourceByName.get(name)
-        if (requestedNames.has(name) || (isMcpServerSource(source) && requestedMcpSources.has(source))) {
+        const pluginSel = pluginSelectorByName.get(name)
+        if (
+          requestedNames.has(name) ||
+          (isMcpServerSource(source) && requestedMcpSources.has(source)) ||
+          (pluginSel && requestedPluginSelectors.has(pluginSel))
+        ) {
           loaded.add(name)
         }
       }
@@ -145,28 +192,36 @@ function restoreSelection(
 
 export function expandModelToolSelectors(definitions: readonly Definition[], names: readonly string[]): string[] {
   if (!Array.isArray(names) || !names.length || names.length > MAX_SELECTOR_COUNT || names.some(name => typeof name !== 'string' || !name.trim())) {
-    throw new Error(`names must contain 1..${MAX_SELECTOR_COUNT} exact nonempty tool names or mcp:<serverId> selectors`)
+    throw new Error(`names must contain 1..${MAX_SELECTOR_COUNT} exact nonempty tool names, mcp:<serverId>, or plugin:<pluginId> selectors`)
   }
   const available = new Set(definitions.map(tool => tool.name))
-  const bySource = new Map<string, string[]>()
-  for (const tool of definitions) {
-    if (tool.name === 'load_tools' || !isMcpServerSource(tool.source)) continue
-    let bucket = bySource.get(tool.source)
+  const byGroup = new Map<string, string[]>()
+  const addToGroup = (groupKey: string, toolName: string): void => {
+    let bucket = byGroup.get(groupKey)
     if (!bucket) {
       bucket = []
-      bySource.set(tool.source, bucket)
+      byGroup.set(groupKey, bucket)
     }
-    bucket.push(tool.name)
+    bucket.push(toolName)
   }
-  for (const bucket of bySource.values()) bucket.sort(compareLex)
+  for (const tool of definitions) {
+    if (tool.name === 'load_tools') continue
+    if (isMcpServerSource(tool.source)) {
+      addToGroup(tool.source, tool.name)
+      continue
+    }
+    const pluginSel = pluginSelectorOf(tool)
+    if (pluginSel) addToGroup(pluginSel, tool.name)
+  }
+  for (const bucket of byGroup.values()) bucket.sort(compareLex)
 
   const missing: string[] = []
   const seen = new Set<string>()
   const expanded: string[] = []
 
   for (const selector of names) {
-    if (selector.startsWith('mcp:')) {
-      const matched = isMcpServerSource(selector) ? bySource.get(selector) : undefined
+    if (selector.startsWith('mcp:') || selector.startsWith('plugin:')) {
+      const matched = (isMcpServerSource(selector) || isPluginSelector(selector)) ? byGroup.get(selector) : undefined
       if (!matched || matched.length === 0) {
         missing.push(selector)
         continue
@@ -213,7 +268,12 @@ export function selectRequestTools(definitions: readonly Definition[], candidate
   const available = new Set(definitions.map(tool => tool.name))
   for (const name of loaded) if (!available.has(name)) loaded.delete(name)
   const sourceByName = new Map(definitions.map(tool => [tool.name, tool.source]))
-  restoreSelection(history, new Set([...available].filter(name => !invalidatedHistory.has(name))), sourceByName, loaded)
+  const pluginSelectorByName = new Map<string, `plugin:${string}`>()
+  for (const tool of definitions) {
+    const sel = pluginSelectorOf(tool)
+    if (sel) pluginSelectorByName.set(tool.name, sel)
+  }
+  restoreSelection(history, new Set([...available].filter(name => !invalidatedHistory.has(name))), sourceByName, pluginSelectorByName, loaded)
   const byName = new Map(definitions.map(tool => [tool.name, tool]))
   const baseTools = definitions.filter(tool => !candidates.has(tool.name))
   const loadedTools: Definition[] = []
@@ -231,7 +291,7 @@ export function selectRequestTools(definitions: readonly Definition[], candidate
 /** No parent registry closure: a child executes this with its own scoped ctx.tools. */
 export const loadToolsTool: Tool = {
   name: 'load_tools', displayName: '加载工具定义',
-  description: 'Load exact tool names (or "mcp:<serverId>" to load all tools from an MCP server) from the available catalogue before calling tools whose typed schemas are absent. Batch related names. Their full schemas appear in the next model request; loading does not execute them or grant permissions. Already visible tools need no load.',
+  description: 'Load exact tool names (or "mcp:<serverId>" / "plugin:<pluginId>" to load all tools from an MCP server or plugin) from the available catalogue before calling tools whose typed schemas are absent. Batch related names. Their full schemas appear in the next model request; loading does not execute them or grant permissions. Already visible tools need no load.',
   parameters: { type: 'object', additionalProperties: false, required: ['names'], properties: {
     names: { type: 'array', minItems: 1, maxItems: 128, items: { type: 'string', minLength: 1 } },
   } },

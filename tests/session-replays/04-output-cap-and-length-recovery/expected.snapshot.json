@@ -1,0 +1,35 @@
+{
+  "schemaVersion": 1,
+  "scenarioId": "04-output-cap-and-length-recovery",
+  "turns": [
+    {
+      "turnIndex": 0,
+      "httpStatus": 200,
+      "finalContent": "第一段内容：第二段续写完成。",
+      "toolCalls": [],
+      "pendingActions": [],
+      "modelCalls": [
+        {
+          "actor": "main",
+          "toolCount": 17,
+          "hasLoadTools": true,
+          "messageCount": 1,
+          "addedTools": [],
+          "maxTokens": 1390
+        },
+        {
+          "actor": "main",
+          "toolCount": 17,
+          "hasLoadTools": true,
+          "messageCount": 3,
+          "addedTools": [],
+          "maxTokens": 1149
+        }
+      ]
+    }
+  ],
+  "spillFileCount": 0,
+  "fileChangeCount": 0,
+  "subagentRunCount": 1,
+  "workspaceFiles": {}
+}

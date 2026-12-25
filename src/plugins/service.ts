@@ -5,24 +5,97 @@ import { setTimeout as delay } from 'node:timers/promises'
 import { z } from 'zod'
 import { compilePluginSchema } from './schema.js'
 import { withFileLocks } from '../shared/file-version.js'
-import { PluginError, type CreatePluginInput, type PluginManifest, type PluginRecord, type PluginSnapshot, type UpdatePluginInput } from './types.js'
+import { PluginError, type CreatePluginInput, type PluginManifest, type PluginPermissionDiff, type PluginRecord, type PluginSnapshot, type UpdatePluginInput } from './types.js'
 import { describePluginRecord, type DescribedPluginRecord } from './metadata.js'
 import { pluginContributionsSchema } from './contributions.js'
 import { validateNativePluginDocument } from './native-ui.js'
 import { notifyPluginChanged } from './change-events.js'
 import { normalizePluginCapabilityRequests, pluginCapabilityIdSchema, type PluginCapabilityId, PLUGIN_CAPABILITIES } from './capabilities.js'
+import { revokePluginSessionPermissions } from './session-grants.js'
 
-const allowedExtensions = new Set(['.mjs', '.js', '.cjs', '.json', '.md', '.txt', '.svg', '.html', '.css', '.yaml', '.yml', '.csv'])
+/** Derive a stable origin fingerprint from an import source object for same-origin upgrade detection. */
+export function normalizePluginOriginFingerprint(source?: Record<string, unknown>, manifestId?: string): string | undefined {
+  if (!source || typeof source !== 'object') return undefined
+  if (typeof source.marketSourceId === 'string' && source.marketSourceId.trim() && manifestId) {
+    return `market:${source.marketSourceId.trim().toLowerCase()}:${manifestId}`
+  }
+  const type = typeof source.type === 'string' ? source.type : ''
+  if (type === 'github' && typeof source.repository === 'string' && source.repository.trim()) {
+    const repo = source.repository.trim().toLowerCase()
+    const subdir = typeof source.subdirectory === 'string' && source.subdirectory.trim()
+      ? `#${source.subdirectory.trim().replace(/^\/+|\/+$/g, '')}`
+      : ''
+    return `github:${repo}${subdir}`
+  }
+  if (type === 'local' && typeof source.path === 'string' && source.path.trim()) {
+    const normalized = path.resolve(source.path.trim()).replace(/\\/g, '/').toLowerCase()
+    const subdir = typeof source.subdirectory === 'string' && source.subdirectory.trim()
+      ? `#${source.subdirectory.trim().replace(/^\/+|\/+$/g, '')}`
+      : ''
+    return `local:${normalized}${subdir}`
+  }
+  if (type === 'zip' && manifestId) {
+    return `zip:${manifestId}`
+  }
+  return undefined
+}
+
+/** Compute retained / added / removed permissions when upgrading an existing plugin record. */
+export function diffPluginPermissions(
+  existing: Pick<PluginRecord, 'permissionGrants' | 'permissionRevision' | 'publishedRevision' | 'revision' | 'reviewedRequestedPermissions'>,
+  nextRequested: readonly PluginCapabilityId[] = [],
+): PluginPermissionDiff {
+  const nextSet = new Set(nextRequested)
+  const activeRevision = existing.publishedRevision ?? existing.revision
+  const currentGrants = existing.permissionRevision === activeRevision || existing.permissionRevision === existing.revision
+    ? (existing.permissionGrants ?? [])
+    : []
+  const reviewed = new Set(existing.reviewedRequestedPermissions ?? currentGrants)
+  const retained = currentGrants.filter(cap => nextSet.has(cap))
+  const added = nextRequested.filter(cap => !reviewed.has(cap))
+  const removed = currentGrants.filter(cap => !nextSet.has(cap))
+  return { retained, added, removed }
+}
+
+export interface InstallOrUpgradeOptions {
+  mode?: 'draft' | 'enable'
+  grantedPermissions?: PluginCapabilityId[]
+  allowAiAutoInvoke?: boolean
+  allowUpgrade?: boolean
+  originFingerprint?: string
+  /** When true (foreign replacement), do not carry over previous grants unless explicitly in grantedPermissions. */
+  resetPreviousGrants?: boolean
+}
+
+const allowedExtensions = new Set(['.mjs', '.js', '.cjs', '.ts', '.mts', '.json', '.md', '.txt', '.svg', '.html', '.css', '.yaml', '.yml', '.csv'])
 const forbiddenSegments = new Set(['node_modules', '.git', '.staging', '.versions', '__proto__', 'prototype', 'constructor'])
 const idRule = '插件 ID 使用 1–48 位小写字母、数字和单连字符（-），首尾为字母或数字；不能使用下划线或连续连字符，例如 currency-converter'
 const pluginIdSchema = z.string().regex(/^[a-z0-9](?:[a-z0-9-]{0,46}[a-z0-9])?$/, idRule)
+const httpToolConfigSchema = z.object({
+  method: z.enum(['GET', 'POST', 'PUT', 'PATCH', 'DELETE']),
+  urlTemplate: z.string().trim().min(1).max(2000),
+  headers: z.record(z.string().max(1000)).optional(),
+  bodyTemplate: z.unknown().optional(),
+  timeoutMs: z.number().int().min(1000).max(60_000).optional(),
+}).strict()
+const toolManifestSchema = z.object({
+  name: z.string().regex(/^[a-z][a-z0-9_]{0,31}$/, '本地工具名使用 1–32 位小写字母、数字和下划线（_），首位为字母，例如 convert_currency；不要填写 plugin_ 前缀或连字符'),
+  description: z.string().trim().min(1).max(4000),
+  inputSchema: z.record(z.unknown()),
+  kind: z.enum(['node', 'http']).optional(),
+  entry: z.string().max(300).optional(),
+  exportName: z.string().regex(/^[a-zA-Z_][a-zA-Z0-9_]{0,63}$/).optional(),
+  executionMode: z.enum(['ephemeral', 'persistent']).optional(),
+  http: httpToolConfigSchema.optional(),
+}).strict()
 const manifestSchema = z.object({
   apiVersion: z.literal(1), id: pluginIdSchema,
   name: z.string().trim().min(1).max(120), version: z.string().trim().min(1).max(64),
   description: z.string().trim().min(1).max(2000), runtime: z.literal('node'),
-  tools: z.array(z.object({ name: z.string().regex(/^[a-z][a-z0-9_]{0,31}$/, '本地工具名使用 1–32 位小写字母、数字和下划线（_），首位为字母，例如 convert_currency；不要填写 plugin_ 前缀或连字符'),
-    description: z.string().trim().min(1).max(4000), inputSchema: z.record(z.unknown()),
-    entry: z.string().max(300), }).strict()).min(1),
+  executionMode: z.enum(['ephemeral', 'persistent']).optional(),
+  engines: z.object({ aether: z.string().trim().min(1).max(80).optional() }).strict().optional(),
+  network: z.object({ allowHosts: z.array(z.string().trim().min(1).max(255)).max(32).optional() }).strict().optional(),
+  tools: z.array(toolManifestSchema),
   contributes: pluginContributionsSchema.optional(),
   permissions: z.object({ requested: z.array(pluginCapabilityIdSchema).max(PLUGIN_CAPABILITIES.length) }).strict().optional(),
 }).strict()
@@ -72,6 +145,14 @@ export function validatePluginInput(input: CreatePluginInput): CreatePluginInput
     manifest.permissions = { requested }
   }
   if (manifest.id.includes('--')) fail('PLUGIN_ID', `manifest.id: ${idRule}`)
+  const hasPassiveBundle = Boolean(
+    manifest.contributes?.pages?.length
+    || manifest.contributes?.skills?.length
+    || manifest.contributes?.connectors?.length,
+  )
+  if (manifest.tools.length === 0 && !hasPassiveBundle) {
+    fail('PLUGIN_MANIFEST', 'manifest.tools: 至少需要声明 1 个工具，或在 manifest.contributes 中声明 pages / skills / connectors')
+  }
   if (new Set(manifest.tools.map(tool => tool.name)).size !== manifest.tools.length) fail('PLUGIN_MANIFEST', 'manifest.tools: 本地工具名称重复；请为每个工具指定唯一 name')
   if (!object(input.files) || !Object.keys(input.files).length) fail('PLUGIN_FILES', 'files: 需要相对路径到完整 UTF-8 源码的非空映射；已有本地工程可用 plugin_import_preview({type:"local",path}) 导入')
   const names = new Set<string>()
@@ -82,11 +163,18 @@ export function validatePluginInput(input: CreatePluginInput): CreatePluginInput
     if (names.has(file.toLowerCase())) fail('PLUGIN_FILES', `${field}: 文件路径大小写冲突；请保留一个唯一拼写`)
     names.add(file.toLowerCase())
   }
+  const allowedNodeEntryRe = /\.(?:mjs|ts|mts)$/i
   for (const [index, tool] of manifest.tools.entries()) {
     const field = `manifest.tools[${index}]`
     if (`plugin_${manifest.id.replace(/-/g, '_')}_${tool.name}`.length > 64) fail('PLUGIN_MANIFEST', `${field}.name: 全局工具名超过 64 字符；请缩短 manifest.id 或本地工具 name，ID 的连字符会转换为下划线`)
-    try { validatePluginPath(tool.entry) } catch (error) { if (error instanceof PluginError) fail(error.code, `${field}.entry: ${error.message}；请指向 files 中的相对 .mjs 路径`); throw error }
-    if (!tool.entry.endsWith('.mjs') || !Object.hasOwn(input.files, tool.entry)) fail('PLUGIN_ENTRY', `${field}.entry: ${JSON.stringify(tool.entry)} 必须指向 files 中已有的 .mjs 文件；请同时提交入口源码`)
+    if (tool.kind === 'http') {
+      if (!tool.http) fail('PLUGIN_MANIFEST', `${field}.http: 声明式 HTTP 工具必须提供 http 配置`)
+      if (!(manifest.network?.allowHosts?.length)) fail('PLUGIN_MANIFEST', `${field}.http: 声明式 HTTP 工具必须在 manifest.network.allowHosts 中声明允许访问的主机白名单`)
+    } else {
+      if (!tool.entry) fail('PLUGIN_ENTRY', `${field}.entry: Node 工具必须指向 files 中已有的 .mjs / .ts / .mts 文件`)
+      try { validatePluginPath(tool.entry) } catch (error) { if (error instanceof PluginError) fail(error.code, `${field}.entry: ${error.message}；请指向 files 中的相对 .mjs/.ts/.mts 路径`); throw error }
+      if (!allowedNodeEntryRe.test(tool.entry) || !Object.hasOwn(input.files, tool.entry)) fail('PLUGIN_ENTRY', `${field}.entry: ${JSON.stringify(tool.entry)} 必须指向 files 中已有的 .mjs / .ts / .mts 文件；请同时提交入口源码`)
+    }
     try { compilePluginSchema(tool.inputSchema) } catch (error) { if (error instanceof PluginError) fail(error.code, `${field}.inputSchema: ${error.message}`); throw error }
   }
   const contributions = manifest.contributes
@@ -124,6 +212,27 @@ export function validatePluginInput(input: CreatePluginInput): CreatePluginInput
     if (contributions.background?.some(entry => entry.scope === 'session' || entry.when?.session === true || entry.when?.workspace === true)) fail('PLUGIN_MANIFEST', '后台任务独立于会话，不能要求会话或工作区条件')
     for (const entry of contributions.services ?? []) {
       assertTool(entry.tool); assertTool(entry.stopTool); assertTool(entry.statusTool)
+    }
+    for (const skill of contributions.skills ?? []) {
+      validatePluginPath(skill.entry)
+      const field = `manifest.contributes.skills[${JSON.stringify(skill.id)}].entry`
+      if (!skill.entry.toLowerCase().endsWith('.md')) fail('PLUGIN_MANIFEST', `${field}: 必须指向包内 .md 技能文档`)
+      const content = input.files[skill.entry]
+      if (typeof content !== 'string' || !content.trim()) fail('PLUGIN_MANIFEST', `${field}: files 中缺少非空技能文档 ${JSON.stringify(skill.entry)}`)
+      if (Buffer.byteLength(content, 'utf8') > 128 * 1024) fail('PLUGIN_MANIFEST', `${field}: 技能文档超过 128 KiB 上限`)
+    }
+    const allowHosts = new Set((manifest.network?.allowHosts ?? []).map(h => h.trim().toLowerCase()))
+    for (const conn of contributions.connectors ?? []) {
+      const field = `manifest.contributes.connectors[${JSON.stringify(conn.id)}]`
+      let parsedUrl: URL
+      try { parsedUrl = new URL(conn.url) } catch { fail('PLUGIN_MANIFEST', `${field}.url: 无效的 URL`); throw new Error() }
+      const allowLocal = process.env.AETHER_PLUGIN_HTTP_ALLOW_LOCAL === '1'
+      if (parsedUrl.protocol !== 'https:' && !(allowLocal && parsedUrl.protocol === 'http:')) {
+        fail('PLUGIN_MANIFEST', `${field}.url: 托管连接器必须使用 HTTPS 协议`)
+      }
+      if (!allowHosts.size || !allowHosts.has(parsedUrl.hostname.toLowerCase())) {
+        fail('PLUGIN_MANIFEST', `${field}.url: 主机 ${parsedUrl.hostname} 未在 manifest.network.allowHosts 白名单中声明`)
+      }
     }
   }
   // Management APIs edit the validated manifest. Keep its project-file mirror in
@@ -202,12 +311,41 @@ function tree(directory: string): { hash: string; files: number; bytes: number }
   return { hash: `sha256:${hash.digest('hex')}`, files, bytes }
 }
 
+const VERIFIED_SNAPSHOT_CACHE_LIMIT = 64
+interface VerifiedSnapshotEntry {
+  snapshot: PluginSnapshot
+  snapshotFile: string
+  snapshotSize: number
+  snapshotMtimeMs: number
+  entryStats: Array<{ file: string; size: number; mtimeMs: number }>
+}
+function snapshotStillIntact(entry: VerifiedSnapshotEntry): boolean {
+  try {
+    const metaStat = fs.lstatSync(entry.snapshotFile)
+    if (metaStat.isSymbolicLink() || !metaStat.isFile() || metaStat.size !== entry.snapshotSize || metaStat.mtimeMs !== entry.snapshotMtimeMs) return false
+    for (const item of entry.entryStats) {
+      const stat = fs.lstatSync(item.file)
+      if (stat.isSymbolicLink() || !stat.isFile() || stat.size !== item.size || stat.mtimeMs !== item.mtimeMs) return false
+    }
+    return true
+  } catch {
+    return false
+  }
+}
+
 export class PluginService {
   readonly rootDir: string
   readonly root: string
+  private verifiedSnapshots = new Map<string, VerifiedSnapshotEntry>()
   constructor(root?: string) {
     this.rootDir = path.resolve(root ?? path.join(path.dirname(path.resolve(process.env.DATA_DIR ?? './data/agent.db')), 'plugins'))
     this.root = this.rootDir
+  }
+  private invalidateVerifiedCache(tenantId: string, id: string): void {
+    const prefix = `${tenantId}\0${id}\0`
+    for (const key of this.verifiedSnapshots.keys()) {
+      if (key.startsWith(prefix)) this.verifiedSnapshots.delete(key)
+    }
   }
   private tenant(tenantId: string): string {
     if (typeof tenantId !== 'string' || !tenantId.trim() || tenantId.length > 256) fail('PLUGIN_TENANT', '无效租户')
@@ -348,31 +486,228 @@ export class PluginService {
     })
   }
   async publish(tenantId: string, id: string, expectedRevision: number): Promise<DescribedPluginRecord> {
-    return this.change(tenantId, id, async record => {
+    const result = await this.change(tenantId, id, async record => {
       if (expectedRevision !== record.revision) fail('PLUGIN_CONFLICT', '插件草稿已变化，请重新检查后发布', 409)
-      this.readSnapshot(tenantId, id, record.revision)
+      this.readSnapshot(tenantId, id, record.revision, { verifyFull: true })
       return { ...record, publishedRevision: record.revision, enabled: true,
         revisions: record.revisions.map(item => item.revision === record.revision ? { ...item, publishedAt: item.publishedAt ?? Date.now() } : item) }
     })
+    revokePluginSessionPermissions(tenantId, id)
+    return result
   }
   async setEnabled(tenantId: string, id: string, enabled: boolean, expectedRevision?: number): Promise<DescribedPluginRecord> {
     if (typeof enabled !== 'boolean') fail('PLUGIN_ENABLED', 'enabled 必须为布尔值')
-    return this.change(tenantId, id, async record => {
+    const result = await this.change(tenantId, id, async record => {
       if (expectedRevision !== undefined && expectedRevision !== record.revision) fail('PLUGIN_CONFLICT', '插件版本已变化，请重新检查后操作', 409)
       if (enabled && !record.publishedRevision) fail('PLUGIN_UNPUBLISHED', '请先发布插件再启用')
-      if (enabled) this.readSnapshot(tenantId, id, record.publishedRevision!)
+      if (enabled) this.readSnapshot(tenantId, id, record.publishedRevision!, { verifyFull: true })
       return { ...record, enabled }
+    })
+    if (!enabled) revokePluginSessionPermissions(tenantId, id)
+    return result
+  }
+  async setAllowAiAutoInvoke(tenantId: string, id: string, allowAiAutoInvoke: boolean, expectedRevision?: number): Promise<DescribedPluginRecord> {
+    if (typeof allowAiAutoInvoke !== 'boolean') fail('PLUGIN_ARGUMENTS', 'allowAiAutoInvoke 必须为布尔值')
+    return this.change(tenantId, id, async record => {
+      if (expectedRevision !== undefined && expectedRevision !== record.revision) fail('PLUGIN_CONFLICT', '插件版本已变化，请重新检查后操作', 409)
+      return { ...record, allowAiAutoInvoke }
     })
   }
   async setPermissionGrants(tenantId: string, id: string, grants: PluginCapabilityId[], expectedRevision?: number): Promise<DescribedPluginRecord> {
     const unique = [...new Set(grants)]
     if (unique.some(value => !pluginCapabilityIdSchema.safeParse(value).success)) fail('PLUGIN_PERMISSION', '包含未知插件权限')
-    return this.change(tenantId, id, async record => {
+    let revoked: PluginCapabilityId[] = []
+    const result = await this.change(tenantId, id, async record => {
       if (expectedRevision !== undefined && expectedRevision !== record.revision) fail('PLUGIN_CONFLICT', '插件版本已变化，请重新检查后操作', 409)
       const requested = new Set(record.manifest.permissions?.requested ?? [])
       if (unique.some(capability => !requested.has(capability))) fail('PLUGIN_PERMISSION', '只能授予清单中已声明的权限；请先更新插件权限请求')
-      return { ...record, permissionGrants: unique, permissionRevision: record.revision }
+      const nextSet = new Set(unique)
+      revoked = [...requested].filter(cap => !nextSet.has(cap))
+      return {
+        ...record,
+        permissionGrants: unique,
+        permissionRevision: record.revision,
+        reviewedRequestedPermissions: [...requested],
+      }
     })
+    if (revoked.length) revokePluginSessionPermissions(tenantId, id, revoked)
+    return result
+  }
+  /**
+   * Atomically create a new plugin or upgrade an existing same-ID plugin,
+   * optionally publishing, enabling, and recording initial/merged permission grants
+   * under a single lock with a single change notification.
+   */
+  async installOrUpgradeAndPublish(
+    tenantId: string,
+    raw: CreatePluginInput,
+    options: InstallOrUpgradeOptions = {},
+    dependencies?: PreparedPluginDependencies,
+  ): Promise<DescribedPluginRecord> {
+    const input = validatePluginInput(raw)
+    const id = input.manifest.id
+    const mode = options.mode ?? 'draft'
+    const requested = input.manifest.permissions?.requested ?? []
+    const requestedSet = new Set(requested)
+    const uniqueGrants = options.grantedPermissions !== undefined ? [...new Set(options.grantedPermissions)] : undefined
+    if (uniqueGrants) {
+      if (uniqueGrants.some(value => !pluginCapabilityIdSchema.safeParse(value).success)) {
+        fail('PLUGIN_PERMISSION', '包含未知插件权限')
+      }
+      if (uniqueGrants.some(capability => !requestedSet.has(capability))) {
+        fail('PLUGIN_PERMISSION', '只能授予清单中已声明的权限；请先更新插件权限请求')
+      }
+    }
+    const directory = this.directory(tenantId, id)
+    return withFileLocks([path.join(directory, 'record.json')], async () => {
+      noLinks(directory)
+      const exists = fs.existsSync(directory)
+      const fingerprint = options.originFingerprint ?? normalizePluginOriginFingerprint(input.source, id)
+      if (!exists) {
+        fs.mkdirSync(directory, { recursive: true })
+        try {
+          const installed = await this.createRevision(directory, input, 1, dependencies)
+          const grants = uniqueGrants ?? []
+          const enable = mode === 'enable'
+          const record: PluginRecord = {
+            id,
+            name: input.manifest.name,
+            description: input.manifest.description,
+            enabled: enable,
+            revision: 1,
+            ...(enable ? { publishedRevision: 1 } : {}),
+            manifest: input.manifest,
+            files: input.files,
+            revisions: [{ revision: 1, ...installed, ...(enable ? { publishedAt: installed.createdAt } : {}) }],
+            permissionGrants: grants,
+            permissionRevision: 1,
+            reviewedRequestedPermissions: [...requested],
+            ...(options.allowAiAutoInvoke !== undefined ? { allowAiAutoInvoke: options.allowAiAutoInvoke } : {}),
+            ...(fingerprint ? { originFingerprint: fingerprint } : {}),
+            ...(input.source === undefined ? {} : { source: input.source }),
+            createdAt: installed.createdAt,
+            updatedAt: installed.createdAt,
+          }
+          await atomicJson(path.join(directory, 'record.json'), record)
+          await atomicJson(path.join(this.tenant(tenantId), '.tenant.json'), { tenantId })
+          notifyPluginChanged(this.rootDir, tenantId, record.id)
+          return describePluginRecord(record)
+        } catch (error) {
+          noLinks(directory)
+          if (contained(this.tenant(tenantId), directory)) fs.rmSync(directory, { recursive: true, force: true })
+          throw error
+        }
+      }
+      if (!options.allowUpgrade) {
+        fail('PLUGIN_EXISTS', 'manifest.id: 插件 ID 已存在；请先 plugin_get 读取并用 plugin_update 编辑，或选择新的插件 ID', 409)
+      }
+      const previous = this.record(tenantId, id)
+      const revisionsDir = path.join(directory, 'revisions')
+      const revision = Math.max(previous.revision, ...fs.readdirSync(revisionsDir).filter(name => /^\d+$/.test(name)).map(Number)) + 1
+      const installed = await this.createRevision(directory, input, revision, dependencies)
+      const diff = diffPluginPermissions(previous, requested)
+      const nextGrants = uniqueGrants !== undefined
+        ? uniqueGrants
+        : options.resetPreviousGrants
+          ? []
+          : diff.retained
+      const enable = mode === 'enable'
+      const record: PluginRecord = {
+        ...previous,
+        name: input.manifest.name,
+        description: input.manifest.description,
+        manifest: input.manifest,
+        files: input.files,
+        revision,
+        ...(enable ? { publishedRevision: revision, enabled: true } : {}),
+        revisions: [...previous.revisions, { revision, ...installed, ...(enable ? { publishedAt: installed.createdAt } : {}) }],
+        permissionGrants: nextGrants,
+        permissionRevision: revision,
+        reviewedRequestedPermissions: [...requested],
+        ...(options.allowAiAutoInvoke !== undefined ? { allowAiAutoInvoke: options.allowAiAutoInvoke } : {}),
+        ...(fingerprint ? { originFingerprint: fingerprint } : {}),
+        ...(input.source === undefined ? {} : { source: input.source }),
+        updatedAt: installed.createdAt,
+      }
+      await atomicJson(path.join(directory, 'record.json'), record)
+      await atomicJson(path.join(this.tenant(tenantId), '.tenant.json'), { tenantId })
+      revokePluginSessionPermissions(tenantId, id)
+      notifyPluginChanged(this.rootDir, tenantId, id)
+      void this.pruneOldRevisionsLocked(directory, record).catch(() => undefined)
+      return describePluginRecord(record)
+    })
+  }
+  /** Roll back publishedRevision to an existing intact historical revision. */
+  async rollbackToRevision(
+    tenantId: string,
+    id: string,
+    targetRevision: number,
+    expectedRevision?: number,
+  ): Promise<DescribedPluginRecord> {
+    if (!Number.isInteger(targetRevision) || targetRevision < 1) fail('PLUGIN_REVISION', '目标版本号必须为正整数')
+    const result = await this.change(tenantId, id, async record => {
+      if (expectedRevision !== undefined && expectedRevision !== record.revision) {
+        fail('PLUGIN_CONFLICT', '插件版本已变化，请重新检查后回滚', 409)
+      }
+      const targetMeta = record.revisions.find(item => item.revision === targetRevision)
+      if (!targetMeta) fail('PLUGIN_REVISION', `目标修订 r${targetRevision} 不存在`, 404)
+      const snapshot = this.readSnapshot(tenantId, id, targetRevision, { verifyFull: true })
+      const now = Date.now()
+      return {
+        ...record,
+        name: snapshot.manifest.name,
+        description: snapshot.manifest.description,
+        manifest: snapshot.manifest,
+        files: snapshot.files,
+        publishedRevision: targetRevision,
+        enabled: true,
+        revisions: record.revisions.map(item => item.revision === targetRevision ? { ...item, publishedAt: item.publishedAt ?? now } : item),
+      }
+    })
+    revokePluginSessionPermissions(tenantId, id)
+    return result
+  }
+  /** Prune superseded revision directories & stale temp spool dirs while preserving latest & published revisions. */
+  async prunePluginRevisions(tenantId: string, id: string, keepCount = 3, minAgeMs = 0): Promise<number[]> {
+    if (process.env.AETHER_PLUGIN_GC_DISABLED === '1') return []
+    const directory = this.directory(tenantId, id)
+    return withFileLocks([path.join(directory, 'record.json')], async () => {
+      const record = this.record(tenantId, id)
+      return this.pruneOldRevisionsLocked(directory, record, keepCount, minAgeMs)
+    })
+  }
+  private async pruneOldRevisionsLocked(directory: string, record: PluginRecord, keepCount = 3, minAgeMs = 10 * 60_000): Promise<number[]> {
+    if (process.env.AETHER_PLUGIN_GC_DISABLED === '1') return []
+    const revisionsDir = path.join(directory, 'revisions')
+    if (!fs.existsSync(revisionsDir)) return []
+    const keep = new Set<number>([record.revision])
+    if (record.publishedRevision) keep.add(record.publishedRevision)
+    const sorted = record.revisions.map(r => r.revision).sort((a, b) => b - a)
+    for (const rev of sorted.slice(0, Math.max(1, keepCount))) keep.add(rev)
+    const removed: number[] = []
+    const now = Date.now()
+    for (const entry of fs.readdirSync(revisionsDir, { withFileTypes: true })) {
+      const target = path.join(revisionsDir, entry.name)
+      if (!contained(revisionsDir, target)) continue
+      if (entry.name.startsWith('.plugin-output-')) {
+        try {
+          const stat = fs.lstatSync(target)
+          if (!stat.isSymbolicLink() && now - stat.mtimeMs >= minAgeMs) fs.rmSync(target, { recursive: true, force: true })
+        } catch { /* Best-effort temp spool cleanup. */ }
+        continue
+      }
+      if (!/^\d+$/.test(entry.name)) continue
+      const revNum = Number(entry.name)
+      if (keep.has(revNum)) continue
+      try {
+        const stat = fs.lstatSync(target)
+        if (stat.isSymbolicLink()) continue
+        if (minAgeMs > 0 && now - stat.mtimeMs < minAgeMs) continue
+        fs.rmSync(target, { recursive: true, force: true })
+        removed.push(revNum)
+      } catch { /* Concurrent reader may still hold handle on Windows. */ }
+    }
+    return removed
   }
   async getSettings(tenantId: string, id: string): Promise<Record<string, unknown>> {
     this.record(tenantId, id)
@@ -409,18 +744,80 @@ export class PluginService {
       noLinks(directory)
       if (!contained(this.tenant(tenantId), directory)) fail('PLUGIN_PATH', '插件目录越界')
       fs.rmSync(directory, { recursive: true, force: false })
+      this.invalidateVerifiedCache(tenantId, id)
+      revokePluginSessionPermissions(tenantId, id)
       notifyPluginChanged(this.rootDir, tenantId, id)
     })
   }
-  private readSnapshot(tenantId: string, id: string, revision: number): PluginSnapshot {
+  /** Read manifest for a published revision without re-hashing the entire file tree on every capability check. */
+  async getPublishedManifest(tenantId: string, id: string, revision: number): Promise<PluginManifest> {
     const record = this.record(tenantId, id)
-    if (!Number.isSafeInteger(revision) || revision < 1 || !record.revisions.some(item => item.revision === revision)) fail('PLUGIN_REVISION', '插件版本不存在', 404)
+    const expected = record.revisions.find(item => item.revision === revision)
+    if (!Number.isSafeInteger(revision) || revision < 1 || expected?.publishedAt === undefined) {
+      fail('PLUGIN_REVISION', '已发布插件版本不存在', 409)
+    }
+    if (revision === record.revision) return record.manifest
+    const cacheKey = `${tenantId}\0${id}\0${revision}\0${expected.hash}`
+    const cached = this.verifiedSnapshots.get(cacheKey)
+    if (cached && process.env.AETHER_PLUGIN_VERIFY_ALWAYS !== '1' && snapshotStillIntact(cached)) {
+      this.verifiedSnapshots.delete(cacheKey)
+      this.verifiedSnapshots.set(cacheKey, cached)
+      return cached.snapshot.manifest
+    }
+    const file = path.join(this.directory(tenantId, id), 'revisions', String(revision), 'snapshot.json')
+    const saved = readJson<{ manifest: PluginManifest; hash: string; treeHash: string; revision: number }>(file)
+    if (saved.revision !== revision || saved.manifest?.id !== id ||
+      saved.hash !== expected.hash || `sha256:${digest(canonical({ manifest: saved.manifest, treeHash: saved.treeHash }))}` !== saved.hash) {
+      fail('PLUGIN_TAMPERED', '插件版本元数据已变化，拒绝加载', 409)
+    }
+    return saved.manifest
+  }
+  private readSnapshot(tenantId: string, id: string, revision: number, options: { verifyFull?: boolean } = {}): PluginSnapshot {
+    const record = this.record(tenantId, id)
+    const expected = record.revisions.find(item => item.revision === revision)
+    if (!Number.isSafeInteger(revision) || revision < 1 || !expected) fail('PLUGIN_REVISION', '插件版本不存在', 404)
+    const cacheable = !options.verifyFull && expected.publishedAt !== undefined && process.env.AETHER_PLUGIN_VERIFY_ALWAYS !== '1'
+    const cacheKey = `${tenantId}\0${id}\0${revision}\0${expected.hash}`
+    if (cacheable) {
+      const cached = this.verifiedSnapshots.get(cacheKey)
+      if (cached && snapshotStillIntact(cached)) {
+        this.verifiedSnapshots.delete(cacheKey)
+        this.verifiedSnapshots.set(cacheKey, cached)
+        return cached.snapshot
+      }
+      if (cached) this.verifiedSnapshots.delete(cacheKey)
+    }
     const revisionDirectory = path.join(this.directory(tenantId, id), 'revisions', String(revision)), directory = path.join(revisionDirectory, 'files')
-    const saved = readJson<{ manifest: PluginManifest; files: Record<string, string>; hash: string; treeHash: string; revision: number }>(path.join(revisionDirectory, 'snapshot.json'))
+    const snapshotFile = path.join(revisionDirectory, 'snapshot.json')
+    const saved = readJson<{ manifest: PluginManifest; files: Record<string, string>; hash: string; treeHash: string; revision: number }>(snapshotFile)
     const installed = tree(directory), hash = `sha256:${digest(canonical({ manifest: saved.manifest, treeHash: installed.hash }))}`
-    if (saved.revision !== revision || saved.manifest.id !== id || installed.hash !== saved.treeHash || hash !== saved.hash || record.revisions.find(item => item.revision === revision)?.hash !== hash) fail('PLUGIN_TAMPERED', '插件版本内容已变化，拒绝执行', 409)
+    if (saved.revision !== revision || saved.manifest.id !== id || installed.hash !== saved.treeHash || hash !== saved.hash || expected.hash !== hash) fail('PLUGIN_TAMPERED', '插件版本内容已变化，拒绝执行', 409)
     saved.manifest.tools.forEach(tool => compilePluginSchema(tool.inputSchema))
-    return { id, tenantId, manifest: saved.manifest, files: saved.files, directory, hash, revision }
+    const snapshot: PluginSnapshot = { id, tenantId, manifest: saved.manifest, files: saved.files, directory, hash, revision }
+    if (expected.publishedAt !== undefined && process.env.AETHER_PLUGIN_VERIFY_ALWAYS !== '1') {
+      try {
+        const metaStat = fs.lstatSync(snapshotFile)
+        const entryFiles = [...new Set(saved.manifest.tools.flatMap(tool => tool.entry ? [path.resolve(directory, tool.entry)] : []))]
+        const entryStats = entryFiles.map(file => {
+          const stat = fs.lstatSync(file)
+          return { file, size: stat.size, mtimeMs: stat.mtimeMs }
+        })
+        if (this.verifiedSnapshots.size >= VERIFIED_SNAPSHOT_CACHE_LIMIT) {
+          const oldest = this.verifiedSnapshots.keys().next().value
+          if (oldest !== undefined) this.verifiedSnapshots.delete(oldest)
+        }
+        this.verifiedSnapshots.set(cacheKey, {
+          snapshot,
+          snapshotFile,
+          snapshotSize: metaStat.size,
+          snapshotMtimeMs: metaStat.mtimeMs,
+          entryStats,
+        })
+      } catch {
+        // Best-effort cache population; verification already succeeded.
+      }
+    }
+    return snapshot
   }
   async snapshot(tenantId: string, id: string, revision: number, options: { allowDraft?: boolean } = {}): Promise<PluginSnapshot> {
     const record = this.record(tenantId, id)

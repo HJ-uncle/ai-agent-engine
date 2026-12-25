@@ -717,7 +717,12 @@ export class CommandJobManager {
         try {
           const { resolveActiveSandboxAdapter } = await import('../sandbox/registry.js')
           const { normalizeCommandSandboxSpec } = await import('../sandbox/types.js')
-          const { defaultSensitiveDenyReadPaths } = await import('../sandbox/extension-policy.js')
+          const {
+            applyCommandSandboxEnv,
+            collectToolchainRoDirs,
+            defaultSensitiveDenyReadPaths,
+            resolveWorkspaceSandboxCache,
+          } = await import('../sandbox/extension-policy.js')
           const { ensureDefaultSandboxPolicyProxy, shouldAutoEnableSandboxProxy } = await import('../sandbox/policy-proxy.js')
           const resolved = await resolveActiveSandboxAdapter({ windowsSandbox: this.options.windowsSandbox })
           if (!resolved.adapter) {
@@ -736,23 +741,53 @@ export class CommandJobManager {
               { code: 'COMMAND_SANDBOX_PTY_UNSUPPORTED', statusCode: 400 },
             )
           }
+          const preliminaryReadOnly = (input.sandbox!.fsMode ?? input.sandbox!.mode) !== 'workspace-write'
+          const cacheLayout = resolveWorkspaceSandboxCache({
+            kind: 'command',
+            workspaceRoot: binding.root,
+            readOnly: preliminaryReadOnly,
+          })
+          const toolchainRoDirs = collectToolchainRoDirs(input.env, plan.command)
           const spec = normalizeCommandSandboxSpec(input.sandbox!, {
             cwd: input.cwd,
             workspaceRoot: binding.root,
             workspacePaths: input.workspacePaths,
+            readableRoots: toolchainRoDirs,
             denyReadPaths: defaultSensitiveDenyReadPaths(),
+            cacheDir: preliminaryReadOnly ? undefined : cacheLayout.rootDir,
           })
+          const isReadOnlyFs = spec.fsMode !== 'workspace-write'
           // Lazy domain-level policy proxy: engage when proxy-only is explicitly requested,
           // or when safe-mode network isolation is active and the user enabled sandboxProxyEnabled + allowDomains.
+          // Note: linux-bwrap uses `--unshare-net` (isolated network namespace) where host loopback
+          // (127.0.0.1:<port>) is unreachable; keep networkMode='none' rather than fake-connected ECONNREFUSED.
+          const isBwrap = resolved.capabilities.mechanism === 'linux-bwrap'
+          let proxyEnv: Record<string, string> | undefined
+          if (isBwrap && spec.networkMode === 'proxy-only' && spec.proxyEndpoint?.kind === 'loopback') {
+            spec.networkMode = 'none'
+            spec.proxyEndpoint = undefined
+          }
           const wantsManagedProxy =
             (spec.networkMode === 'proxy-only' && !spec.proxyEndpoint)
             || (spec.networkMode === 'none' && !input.sandbox?.networkMode && await shouldAutoEnableSandboxProxy())
           if (wantsManagedProxy) {
             const lease = await ensureDefaultSandboxPolicyProxy()
-            spec.networkMode = 'proxy-only'
-            spec.proxyEndpoint = lease.endpoint
-            sandboxEnv = { ...input.env, ...lease.env }
+            if (isBwrap && lease.endpoint.kind === 'loopback') {
+              spec.networkMode = 'none'
+              spec.proxyEndpoint = undefined
+            } else {
+              spec.networkMode = 'proxy-only'
+              spec.proxyEndpoint = lease.endpoint
+              proxyEnv = lease.env
+            }
           }
+          sandboxEnv = applyCommandSandboxEnv(input.env, {
+            workspaceRoot: binding.root,
+            readOnly: isReadOnlyFs,
+            cacheLayout,
+            scratchDir: spec.scratchDir,
+            proxyEnv,
+          })
           if (spec.fsMode === 'workspace-write' && !resolved.capabilities.workspaceWriteFsEnforced) {
             throw Object.assign(
               new Error(`OS sandbox (${resolved.capabilities.mechanism}) does not enforce workspace-write mode`),
@@ -780,6 +815,15 @@ export class CommandJobManager {
             ? (error as { code: string }).code
             : 'SANDBOX_UNAVAILABLE'
           const reason = error instanceof Error ? error.message : String(error)
+          // Tampered/mismatched sandbox runner binary MUST ALWAYS fail closed, ignoring allowFallback
+          // across every security mode (safe and standard alike).
+          if (sandboxErrorCode === 'SANDBOX_INTEGRITY_MISMATCH') {
+            live.launchErrorCode = 'SANDBOX_INTEGRITY_MISMATCH'
+            throw Object.assign(
+              new Error(`OS sandbox binary integrity check failed (${sandboxErrorCode}): ${reason}`),
+              { code: 'COMMAND_SANDBOX_UNAVAILABLE', sandboxErrorCode: 'SANDBOX_INTEGRITY_MISMATCH', statusCode: 500, cause: error },
+            )
+          }
           if (sandboxErrorCode === 'COMMAND_SANDBOX_PTY_UNSUPPORTED') {
             if (input.sandbox?.allowFallback === true) {
               job.sandbox = {

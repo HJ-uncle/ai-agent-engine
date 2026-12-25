@@ -52,6 +52,43 @@ afterEach(async()=>{
   fs.rmSync(fixture,{recursive:true,force:true,maxRetries:3,retryDelay:50})
 })
 describe('Cron schema v2 and storage',()=>{
+  it('uses the built-in code Agent with unified tools and blocks unreviewed legacy jobs', async () => {
+    await up29(db)
+    const code = { ...configuration, toolProfile: 'code' }
+    const task = { name: 'Check', message: 'Review changes', agentId: 'builtin:developer', configuration }
+    const invalid = await app.inject({ method: 'POST', url: '/cron', payload: { ...task, configuration: code } })
+    expect(invalid.json()).toMatchObject({ code: 40001 })
+    const created = await service.create('default', { ...task, configuration: { ...configuration, toolProfile: undefined } })
+    expect(created).toMatchObject({ agentId: task.agentId, enabled: true, configuration: { toolProfile: 'general' } })
+    // Simulate an already enabled plan from an older installation, not a new write.
+    const now = Date.now()
+    await db.execute({ sql: 'UPDATE cron_jobs SET configuration_json=?, next_run_at=? WHERE id=?', args: [JSON.stringify(code), now, created.id] })
+    const old = (await store.getById(created.id, 'default'))!
+    expect(old).toMatchObject({ enabled: false, configuration: { toolProfile: 'code' } })
+    expect(old.nextRunAt).toBeUndefined()
+    expect(await store.listEnabled()).toEqual([])
+    expect(await new CronRunStore(db).claimDue(created, now, now + 60000, now)).toBeNull()
+    await expect(service.update('default', old.id, { enabled: true })).rejects.toThrow('工具范围')
+    await expect(service.update('default', old.id, { configuration, enabled: true, expectedRevision: old.revision })).rejects.toThrow('工具范围')
+    await expect(service.update('default', old.id, { configuration })).rejects.toThrow('工具范围')
+    const migration = { configuration, expectedRevision: old.revision, enabled: false }
+    await expect(service.update('default', old.id, migration)).rejects.toThrow('工具范围')
+    await expect(store.update(old.id, 'default', migration)).rejects.toThrow('工具范围')
+    await expect(service.update('default', old.id, { configuration, enabled: false, confirmToolMigration: true })).rejects.toThrow('工具范围')
+    await expect(service.update('default', old.id, { ...migration, enabled: true, confirmToolMigration: true })).rejects.toThrow('工具范围')
+    // Tool invocation must not be able to synthesize the editor's migration confirmation, even without schema filtering.
+    const forged = await cronTools.find(tool => tool.name === 'cron_update')!.execute(
+      { ...migration, id: old.id, confirmToolMigration: true },
+      { tenantId: 'default', sessionId: 'current-session', currentToolCallId: 'forged-migration' } as AgentContext)
+    expect(forged).toMatchObject({ success: false, output: expect.stringContaining('自动化编辑器') })
+    expect(forged.needsConfirmation).not.toBe(true)
+    const reviewed = await service.update('default', old.id, { ...migration, confirmToolMigration: true })
+    expect(reviewed).toMatchObject({ enabled: false, agentId: task.agentId, configuration })
+    const active = await service.update('default', old.id, { enabled: true })
+    expect(active?.enabled).toBe(true)
+    expect(active?.nextRunAt).toBeGreaterThan(now)
+  })
+
   it('atomically preserves legacy columns, custom indexes, false/null/zero and disabled state',async()=>{
     await db.execute("ALTER TABLE cron_jobs ADD COLUMN custom_value TEXT DEFAULT 'retained'")
     await db.execute('CREATE INDEX cron_custom_index ON cron_jobs(custom_value)')
@@ -204,6 +241,11 @@ describe('Shared Cron service, HTTP and AI tool contract',()=>{
     const job=await service.create('default',{name:'Agent task',message:'Synthetic',configuration,agentId:agent.id})
     expect((await service.update('default',job.id,{agentId:null}))?.agentId).toBeUndefined()
     await new SessionStore().bindAgent('reuse','default',agent.id)
+    const developer = await service.create('default', { name: 'Code', message: 'Synthetic', configuration, agentId: 'builtin:developer' })
+    const reused = await service.update('default', developer.id, { configuration: { ...configuration, target: { kind: 'session', sessionId: 'reuse' } } })
+    expect(reused?.sessionId).toBe('reuse')
+    expect(reused?.agentId).toBeUndefined()
+    expect((await new SessionStore().getBinding('reuse','default'))?.agentId).toBe(agent.id)
     const reuse=await service.create('default',{name:'Reuse',message:'Synthetic',configuration:{...configuration,target:{kind:'session',sessionId:'reuse'}},agentId:agent.id})
     await expect(service.update('default',reuse.id,{agentId:null})).rejects.toThrow('fixed Agent')
     expect((await store.getById(reuse.id,'default'))?.agentId).toBe(agent.id)

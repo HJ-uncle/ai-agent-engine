@@ -1,32 +1,59 @@
 /**
- * agent-engine-sdk 主入口
+ * agent-engine-sdk 主入口（Node 18+）
  *
- * AgentEngineSdk 封装双模式（embedded / remote）的 agent-engine 接入：
- *
- * - embedded 模式：在本地以子进程方式启动 bin/main.js，自动探测端口，
- *   等待就绪后暴露 baseUrl，Electron 退出时自动关闭子进程。
- *
- * - remote 模式：直接连接用户部署的 agent-engine 服务，不启动任何子进程。
+ * 导出：
+ * 1. AgentEngineSdk：双模式（embedded / remote）生命周期管理，并在 start() 后通过 sdk.client 暴露业务客户端；
+ * 2. AgentClient 与全部业务类型/错误类（跨运行时纯 Fetch 入口见 `agent-engine-sdk/client`）。
  *
  * 用法示例：
  * ```ts
- * const sdk = new AgentEngineSdk({ mode: 'embedded' })
- * const { baseUrl } = await sdk.start()
- * // 使用 baseUrl 初始化 AgentEngineProvider...
- * // 退出时：
+ * import { AgentEngineSdk } from 'agent-engine-sdk'
+ *
+ * const sdk = new AgentEngineSdk({
+ *   mode: 'remote',
+ *   remote: { baseUrl: 'http://127.0.0.1:12323' },
+ *   apiKey: 'your-api-key',
+ * })
+ * await sdk.start()
+ * const reply = await sdk.client.chatComplete({ sessionId: 'demo', message: '你好' })
  * await sdk.stop()
  * ```
  */
 import * as path from 'path'
 import * as fs from 'fs'
-import { AgentEngineSdkConfig, EngineHealthResult, SdkMode, SdkStartResult } from './types'
-import { findAvailablePort } from './embedded/portFinder'
-import { startProcess, ProcessHandle } from './embedded/processManager'
-import { waitUntilReady } from './embedded/readinessProbe'
-import { AgentEngineHttpClient } from './client/httpClient'
+import type {
+  AgentEngineSdkConfig,
+  EngineHealthResult,
+  SdkMode,
+  SdkStartResult,
+} from './types.js'
+import { findAvailablePort } from './embedded/portFinder.js'
+import { startProcess, type ProcessHandle } from './embedded/processManager.js'
+import { waitUntilReady } from './embedded/readinessProbe.js'
+import { getSdkPackageRoot } from './embedded/packageRoot.js'
+import { AgentClient } from './client/agent-client.js'
 
-export { AgentEngineSdkConfig, EngineHealthResult, SdkMode, SdkStartResult } from './types'
-export { EngineHttpError, EngineHttpTimeoutError, EngineHttpAbortedError } from './client/httpClient'
+export type {
+  AgentEngineSdkConfig,
+  EmbeddedOptions,
+  EngineHealthResult,
+  RemoteOptions,
+  SdkMode,
+  SdkStartResult,
+} from './types.js'
+
+export {
+  AgentClient,
+  agent,
+  EngineTransport,
+  EngineHttpError,
+  EngineApiError,
+  EngineHttpTimeoutError,
+  EngineHttpAbortedError,
+  SDK_CLIENT_VERSION,
+} from './client/index.js'
+export type { HttpTransportConfig } from './client/index.js'
+export type * from './client/types.js'
 
 // ==================== 默认值 ====================
 
@@ -40,14 +67,14 @@ export class AgentEngineSdk {
   private _baseUrl: string = ''
   private _started: boolean = false
   private processHandle: ProcessHandle | null = null
-  private http: AgentEngineHttpClient | null = null
+  private _client: AgentClient | null = null
 
   constructor(config: AgentEngineSdkConfig) {
     // 校验 remote 模式必须有 baseUrl
     if (config.mode === 'remote') {
       if (!config.remote?.baseUrl) {
         throw new Error(
-          '[AgentEngineSdk] remote.baseUrl is required when mode is "remote"'
+          '[AgentEngineSdk] remote.baseUrl is required when mode is "remote"',
         )
       }
     }
@@ -74,6 +101,19 @@ export class AgentEngineSdk {
     return this._started
   }
 
+  /**
+   * 已绑定当前 baseUrl 与鉴权配置的业务客户端（AgentClient）。
+   * 需在 start() 成功后访问；若未启动则抛出明确错误。
+   */
+  get client(): AgentClient {
+    if (!this._client) {
+      throw new Error(
+        '[AgentEngineSdk] SDK is not started. Call await sdk.start() before accessing sdk.client',
+      )
+    }
+    return this._client
+  }
+
   // ==================== 生命周期 ====================
 
   /**
@@ -82,11 +122,8 @@ export class AgentEngineSdk {
    * - embedded 模式：端口探测 → 启动子进程 → 就绪探测，resolve 实际 baseUrl
    * - remote 模式：直接 resolve config.remote.baseUrl
    * - 幂等：已启动时直接返回当前 baseUrl
-   *
-   * @returns SdkStartResult 含可用 baseUrl
    */
   async start(): Promise<SdkStartResult> {
-    // 幂等
     if (this._started) {
       return { baseUrl: this._baseUrl }
     }
@@ -97,13 +134,7 @@ export class AgentEngineSdk {
       this._startRemote()
     }
 
-    // 初始化 HTTP 客户端
-    this.http = new AgentEngineHttpClient({
-      baseUrl: this._baseUrl,
-      apiKey: this.config.apiKey,
-      timeoutMs: this.config.timeoutMs ?? 60000
-    })
-
+    this._client = this._createClient(this._baseUrl)
     this._started = true
     return { baseUrl: this._baseUrl }
   }
@@ -112,7 +143,7 @@ export class AgentEngineSdk {
    * 停止 SDK。
    *
    * - embedded 模式：终止子进程，清理状态
-   * - remote 模式：no-op
+   * - remote 模式：清空本地状态，不停止远端服务
    * - 未启动时：no-op
    */
   async stop(): Promise<void> {
@@ -131,14 +162,14 @@ export class AgentEngineSdk {
 
     this._baseUrl = ''
     this._started = false
-    this.http = null
+    this._client = null
   }
 
   /**
    * 健康检查。
    *
    * 发送 GET /health，返回 EngineHealthResult。
-   * 不 reject，失败时 ok=false + error 信息。
+   * 不 reject，失败时返回 ok=false + error 信息。
    */
   async healthCheck(): Promise<EngineHealthResult> {
     const baseUrl = this._baseUrl || this.config.remote?.baseUrl || ''
@@ -146,58 +177,67 @@ export class AgentEngineSdk {
       return { ok: false, error: 'SDK not started. Call sdk.start() before healthCheck()' }
     }
 
-    const client = this.http ?? new AgentEngineHttpClient({
-      baseUrl,
-      apiKey: this.config.apiKey,
-      timeoutMs: 5000
-    })
+    const client = this._client ?? this._createClient(baseUrl, 5000)
 
     const start = Date.now()
     try {
-      const result = await client.requestJson<unknown, { status?: string }>(
-        'GET',
-        '/health',
-        { timeoutMs: 5000 }
-      )
+      const result = await client.health({ timeoutMs: 5000 })
       const latencyMs = Date.now() - start
-      const ok = (result as { status?: string })?.status === 'ok' || !!result
+      const ok = result?.status === 'ok' || Boolean(result)
       return {
         ok,
         latencyMs,
-        detail: result ? JSON.stringify(result) : undefined
+        version: result?.version,
+        detail: result ? JSON.stringify(result) : undefined,
       }
     } catch (error) {
       return {
         ok: false,
         latencyMs: Date.now() - start,
-        error: error instanceof Error ? error.message : 'health check failed'
+        error: error instanceof Error ? error.message : 'health check failed',
       }
     }
   }
 
   // ==================== 私有方法 ====================
 
+  private _createClient(baseUrl: string, timeoutOverride?: number): AgentClient {
+    const resolvedInstanceToken =
+      this.config.instanceToken ??
+      (this.config.mode === 'embedded'
+        ? this.config.embedded?.env?.AETHER_INSTANCE_TOKEN
+        : undefined)
+
+    return new AgentClient({
+      baseUrl,
+      apiKey: this.config.apiKey,
+      bearerToken: this.config.bearerToken,
+      instanceToken: resolvedInstanceToken,
+      headers: this.config.headers,
+      timeout: timeoutOverride ?? this.config.timeoutMs ?? 60_000,
+    })
+  }
+
   private async _startEmbedded(): Promise<void> {
     const embeddedOpts = this.config.embedded ?? {}
     const preferredPort = embeddedOpts.preferredPort ?? DEFAULT_PREFERRED_PORT
     const startupTimeoutMs = embeddedOpts.startupTimeoutMs ?? DEFAULT_STARTUP_TIMEOUT_MS
+    const packageRoot = getSdkPackageRoot()
 
     // 1. 端口探测
     const port = await findAvailablePort(preferredPort)
 
-    // Relative ESM imports belong beside the emitted dist modules.
-    const binPath = embeddedOpts.binaryPath ?? path.join(__dirname, '..', 'bin', 'dist', 'main.js')
+    // 2. 解析入口脚本
+    const binPath = embeddedOpts.binaryPath ?? path.join(packageRoot, 'bin', 'dist', 'main.js')
 
-    // 3. 解析 dataDir
-    // 注意：默认值始终基于 SDK 包内 bin/ 同级的 data/，不跟随自定义 binaryPath 变化，
-    // 避免用户传入外部 binPath 时将数据写入意外位置。
+    // 3. 解析 dataDir（兼容历史目录路径与明确 SQLite 文件路径）
     const configuredData = embeddedOpts.dataDir
-    // Accept the SDK's historical directory option as well as the engine file
-    // contract. Existing Electron integrations must not open a directory as SQLite.
     const dataDir = configuredData
-      ? ((fs.existsSync(configuredData) && fs.statSync(configuredData).isDirectory()) || !path.extname(configuredData)
-          ? path.join(configuredData, 'agent.db') : configuredData)
-      : path.join(__dirname, '..', 'data', 'agent.db')
+      ? (fs.existsSync(configuredData) && fs.statSync(configuredData).isDirectory()) ||
+        !path.extname(configuredData)
+        ? path.join(configuredData, 'agent.db')
+        : configuredData
+      : path.join(packageRoot, 'data', 'agent.db')
 
     // 4. 启动子进程
     console.log(`[AgentEngineSdk] 启动内嵌 agent-engine，端口: ${port}，bin: ${binPath}`)
@@ -210,10 +250,10 @@ export class AgentEngineSdk {
       onExit: (code, signal) => {
         console.warn(`[AgentEngineSdk] agent-engine 子进程退出: code=${code}, signal=${signal}`)
         if (this._started) {
-          // 意外退出时标记状态
           this._started = false
+          this._client = null
         }
-      }
+      },
     })
 
     // 5. 就绪探测
@@ -221,7 +261,6 @@ export class AgentEngineSdk {
     try {
       await waitUntilReady({ baseUrl, timeoutMs: startupTimeoutMs })
     } catch (err) {
-      // 就绪超时，清理子进程
       await this.processHandle.stop().catch(() => {})
       this.processHandle = null
       throw err
@@ -232,7 +271,6 @@ export class AgentEngineSdk {
   }
 
   private _startRemote(): void {
-    // remote 模式：直接使用配置的 baseUrl
     this._baseUrl = this.config.remote!.baseUrl
     console.log(`[AgentEngineSdk] 使用远端 agent-engine: ${this._baseUrl}`)
   }

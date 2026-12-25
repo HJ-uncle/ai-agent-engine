@@ -119,6 +119,18 @@ describe('command workspace observation and guarded rollback', () => {
     expect(fs.existsSync(directory)).toBe(true)
   })
 
+  it('ignores OS sandbox cache writes under .ae/sandbox-cache', async () => {
+    const observer = await createCommandChangeObserver(ctx, workspace, fakeJob())
+    const cacheDir = path.join(workspace, '.ae', 'sandbox-cache', 'command', 'abc123', 'npm')
+    fs.mkdirSync(cacheDir, { recursive: true })
+    fs.writeFileSync(path.join(cacheDir, 'pkg.tgz'), 'cached-bytes')
+    const userFile = path.join(workspace, 'output.txt')
+    fs.writeFileSync(userFile, 'real-output')
+    const observed = await observer.finish(); observer.dispose()
+    expect(observed.changes.map(c => c.path)).toEqual([userFile])
+    expect(observed.changes.some(c => String(c.path ?? '').includes('sandbox-cache'))).toBe(false)
+  })
+
   it('records real script create/edit/delete/binary changes, requires explicit selection, and restores exact bytes', async () => {
     fs.writeFileSync(path.join(workspace, 'edit.txt'), 'original')
     fs.writeFileSync(path.join(workspace, 'remove.txt'), 'keep me')

@@ -145,7 +145,7 @@ export const CLI_USAGE = `用法：aether [chat] [选项] [消息]
   --global-dir <目录>   覆盖用户级 ~/.aether 配置目录
   --config-profile <名>  选择 ~/.aether/profiles/<名>.json 配置档案
   --project-config <模式>  本地引擎项目配置模式：trusted、instructions-only 或 disabled
-  --profile <类型>     code 或 general（默认 code）
+  --profile <类型>     兼容参数：general 或 code（默认 general）；当前引擎统一使用 general，不切换 Agent
   --session <ID>       固定会话 ID；不传则自动生成
   --no-tools           禁用所有工具，仅进行模型对话
   --show-thinking      在 stderr 展示模型思考增量
@@ -210,7 +210,7 @@ export function parseCliArgs(argv: readonly string[]): CliOptions {
   let sourceSqlite: string | undefined
   let apply = false
   let applyFlag: 'apply' | 'dry-run' | undefined
-  let profile: CliToolProfile = 'code'
+  let profile: CliToolProfile = 'general'
   let sessionId: string | undefined
   let showThinking = false
   let noTools = false

@@ -12,7 +12,7 @@ let fixture: string
 const fixtureParent = path.resolve(fileURLToPath(new URL('../../../.e2e-tmp/admin-enterprise/instance-guard/fixtures/', import.meta.url)))
 let closeDb: () => Promise<unknown>
 const token = 'd0-test-instance-token-not-a-production-secret'
-const authenticated = { 'X-Aether-Instance-Token': token, 'X-Aether-Tool-Profile': 'code' }
+const authenticated = { 'X-Aether-Instance-Token': token }
 const modelRequests: LLMAdapterOptions[] = []
 
 beforeAll(async () => {
@@ -24,7 +24,7 @@ beforeAll(async () => {
     PROGRAMDATA: path.join(fixture, 'managed'), MEMORY_DB_PATH: path.join(fixture, 'memory.db'),
     MCP_CONFIG_PATH: path.join(fixture, 'mcp.json'), CODEGRAPH_DATA_DIR: path.join(fixture, 'codegraph'),
     QA_LOG_DIR: path.join(fixture, 'qa'), PUBLIC_DIR: path.join(fixture, 'absent-public'), LOG_LEVEL: 'silent', QA_LOG_ENABLED: 'false',
-    AUTH_ENABLED: 'false', AETHER_INSTANCE_TOKEN: token, ENABLE_LONG_TERM_MEMORY: 'false',
+    OSM_MODE: 'balanced', AUTH_ENABLED: 'false', AETHER_INSTANCE_TOKEN: token, ENABLE_LONG_TERM_MEMORY: 'false',
     ENCRYPTION_KEY: '1'.repeat(64), LLM_MODEL: 'd0-fixture', LLM_PRIMARY_MODEL: 'd0-fixture',
   })) vi.stubEnv(key, value)
   fs.mkdirSync(path.join(fixture, 'workspace'), { recursive: true })
@@ -40,7 +40,7 @@ beforeAll(async () => {
     complete: async () => { throw new Error('Unexpected model completion') },
     async *stream(_messages, options) {
       if (options) modelRequests.push(options)
-      yield { done: false, content: 'Authenticated code profile reached the model.' }
+      yield { done: false, content: 'Authenticated chat reached the model.' }
       yield { done: true, finishReason: 'stop', promptTokens: 10, completionTokens: 5, model: 'd0-fixture' }
     },
   }
@@ -80,21 +80,26 @@ function observedCancellation(signal: AbortSignal | undefined): Promise<void> {
 
 describe('D0 owned instance handshake and route gate', () => {
   it('exposes the health and metadata handshake without leaking secrets or depending on cwd', async () => {
+    const dataSources = () => [process.env.DATA_DIR, process.env.AETHER_ASSOCIATED_DB, process.env.AETHER_HISTORY_DATA_DIR, process.env.WORKSPACE_ROOT]
+    const before = dataSources()
     const first = await app.inject({ method: 'GET', url: '/meta' })
     expect(first.statusCode).toBe(200)
     const identity = first.json().data
-    expect(identity).toMatchObject({ protocolVersion: 1, toolProfiles: ['general', 'code'], subagentSchemaVersion: 1 })
+    expect(identity).toMatchObject({ protocolVersion: 1, toolProfiles: ['general'], subagentSchemaVersion: 1 })
     expect(identity.buildId).toMatch(/^sha256:[a-f0-9]{64}$/)
     expect(identity.version).not.toBe('unknown')
     expect(identity.instanceId).toMatch(/^[a-f0-9-]{36}$/)
     expect(first.body).not.toContain(token)
-    expect(Object.keys(identity).sort()).toEqual(['buildId', 'dependencyPatchDigest', 'dependencyPatchSchemaVersion', 'instanceId', 'protocolVersion', 'subagentSchemaVersion', 'toolProfiles', 'version'])
+    expect(Object.keys(identity).sort()).toEqual(['buildId', 'dependencyPatchDigest', 'dependencyPatchSchemaVersion', 'instanceId', 'launchContract', 'protocolVersion', 'subagentSchemaVersion', 'toolProfiles', 'version'])
+    expect(JSON.stringify(identity)).not.toContain(JSON.stringify(fixture).slice(1, -1))
+    expect(dataSources()).toEqual(before)
     const originalCwd = process.cwd()
     fs.writeFileSync(path.join(fixture, 'package.json'), '{"version":"incorrect-cwd-package"}')
     try {
       process.chdir(fixture)
       expect((await app.inject({ method: 'GET', url: '/meta?probe=1' })).json().data).toEqual(identity)
       expect((await app.inject({ method: 'GET', url: '/health?probe=1' })).statusCode).toBe(200)
+      expect(dataSources()).toEqual(before)
     } finally { process.chdir(originalCwd) }
   })
 
@@ -112,39 +117,49 @@ describe('D0 owned instance handshake and route gate', () => {
     }
   })
 
-  it('accepts the token without widening the HTTP code profile', async () => {
+  it('authenticates discovery without enabling optional catalogue entries', async () => {
     const response = await app.inject({ method: 'GET', url: '/api/v1/tools', headers: authenticated })
     expect(response.statusCode).toBe(200)
     expect(response.json().code).toBe(200)
     const names = response.json().data.map((tool: { name: string }) => tool.name)
     expect(names).toEqual(expect.arrayContaining(['read_file', 'execute_cmd', 'subagent']))
     expect(names).not.toContain('remember')
-    expect(names).not.toContain('agent_list')
+    expect(response.json().data).toContainEqual(expect.objectContaining({ name: 'agent_list', defaultEnabled: false }))
   })
 
-  it('accepts authenticated POST chat SSE and retains code tools in the actual model request', async () => {
+  it.each([
+    { label: 'default Agent with a legacy header', agentId: undefined, legacy: true },
+    { label: 'explicit developer Agent', agentId: 'builtin:developer', legacy: false },
+  ])('authenticates SSE without selecting an identity or granting tools: $label', async ({ agentId, legacy }) => {
+    const requestCount = modelRequests.length
     // Use a real loopback response: LightMyRequest has no ServerResponse.setTimeout used by the SSE sink.
     const response = await fetch(`${baseUrl}/api/v1/chat`, { method: 'POST',
-      headers: { ...authenticated, 'Content-Type': 'application/json' },
-      body: JSON.stringify({ sessionId: 'd0-chat-fixture', message: 'Describe the fixture.', model: 'd0-fixture',
+      headers: { ...authenticated, ...(legacy ? { 'X-Aether-Tool-Profile': 'code' } : {}), 'Content-Type': 'application/json' },
+      body: JSON.stringify({ sessionId: agentId ? 'd0-chat-developer' : 'd0-chat-default', agentId, message: 'Describe the fixture.', model: 'd0-fixture',
         modelApiKey: 'fixture-only', modelProvider: 'openai', workspacePaths: [path.join(fixture, 'workspace')] }),
       signal: AbortSignal.timeout(10_000) })
     const body = await response.text()
     expect(response.status, body).toBe(200)
     expect(response.headers.get('content-type')).toContain('text/event-stream')
     expect(body).toContain('event: done')
-    expect(body).toContain('Authenticated code')
-    expect(modelRequests).toHaveLength(1)
+    expect(body).toContain('Authenticated chat reached the model.')
+    expect(modelRequests).toHaveLength(requestCount + 1)
+    const modelRequest = modelRequests[requestCount]
     // The discovery endpoint includes legacy implementations; the first model call exposes the modern core subset.
-    const names = modelRequests[0].tools?.map(tool => tool.name)
+    const names = modelRequest.tools?.map(tool => tool.name)
     expect(names).toEqual(expect.arrayContaining(['read_file', 'execute_cmd', 'subagent_start']))
     expect(names).not.toContain('subagent_directory')
     expect(names).not.toContain('subagent')
     expect(names).not.toContain('remember')
     expect(names).not.toContain('agent_list')
-    expect(modelRequests[0].systemPrompt).toContain('## Aether Code 模式执行协议')
-    expect(modelRequests[0].systemPrompt).toContain('没有新鲜验证证据时，不得声称“已完成”')
-    expect(modelRequests[0].systemPrompt).toContain('结论 → 已完成/已修复 → 支持/使用方式 → 核心文件 → 验证结果 → 未完成与限制')
+    expect(modelRequest.systemPrompt).not.toContain('## Aether Code 模式执行协议')
+    if (agentId) {
+      expect(modelRequest.systemPrompt).toContain('你是 Aether 的 Aether Code')
+      expect(modelRequest.systemPrompt).toContain('最小充分验证')
+      expect(modelRequest.systemPrompt).toContain('未覆盖风险与环境限制')
+    } else {
+      expect(modelRequest.systemPrompt).not.toContain('你是 Aether 的 Aether Code')
+    }
     expect(body).not.toContain(token)
   })
 
@@ -164,7 +179,7 @@ describe('D0 owned instance handshake and route gate', () => {
     const sessionId = 'd3-cancel-accepted-approval'
     const marker = path.join(fixture, 'workspace', 'must-not-execute.txt')
     const run = await rootRunStore.create('default', sessionId, 'd0-fixture', [path.join(fixture, 'workspace')], {
-      model: 'd0-fixture', modelProvider: 'openai', toolProfile: 'code',
+      model: 'd0-fixture', modelProvider: 'openai', toolProfile: 'general',
     })
     await rootRunStore.pending('default', run.runId, { requestId: 'command-approval', toolCallId: 'command-approval',
       toolName: 'execute_cmd', kind: 'permission', args: { command: process.execPath, args: ['-e', `require('node:fs').writeFileSync(${JSON.stringify(marker)}, 'unexpected')`] } })
@@ -185,7 +200,9 @@ describe('D0 owned instance handshake and route gate', () => {
         headers: { ...authenticated, 'Content-Type': 'application/json' },
         body: JSON.stringify({ sessionId, message: '', toolResponse: { runId: run.runId, requestId: 'command-approval',
           toolCallId: 'command-approval', name: 'execute_cmd', output: 'approved' } }), signal: AbortSignal.timeout(15_000) })
-      await claimed
+      await Promise.race([claimed, answerResponse.then(response => {
+        throw new Error(`Approval was not claimed: HTTP ${response.status}`)
+      })])
       const stopping = app.inject({ method: 'POST', url: '/api/v1/chat/cancel', headers: authenticated, payload: { sessionId } }).then(r => r)
       await cancelled
       release()
@@ -310,7 +327,9 @@ describe('D0 owned instance handshake and route gate', () => {
       const body = await stream.text()
       const snapshot = await snapshotResponse
       expect(snapshot.status).toBe(200)
-      const state = (await snapshot.json()).data
+      const envelope = await snapshot.json()
+      expect(envelope, JSON.stringify(envelope)).toMatchObject({ code: 200, data: expect.any(Object) })
+      const state = envelope.data
       expect(state.run).toMatchObject({ runId: createdRunId, status: 'cancelled' })
       expect(state.run.runId).not.toBe(previous.runId)
       expect(state.runs).toHaveLength(2)

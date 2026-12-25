@@ -1,0 +1,2 @@
+{"step":1,"actor":"main","chunks":[{"done":false,"content":"第一段内容："},{"done":true,"finishReason":"length","promptTokens":400,"completionTokens":64}]}
+{"step":2,"actor":"main","chunks":[{"done":false,"content":"第二段续写完成。"},{"done":true,"finishReason":"stop","promptTokens":480,"completionTokens":16}]}

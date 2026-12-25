@@ -44,6 +44,7 @@ export interface CronConfigurationV2 {
   schedule: CronSchedule
   target: { kind: 'session'; sessionId: string } | { kind: 'standalone' } | { kind: 'workspace'; sourceSessionId: string }
   notificationPolicy: CronNotificationPolicy
+  /** 'code' is read-only legacy data. Select Aether Code with agentId. */
   toolProfile: 'general' | 'code'
 }
 export interface CronPreviewResponse { schedule: CronSchedule; summary: string; nextRunAt: number | null; occurrences: number[] }
@@ -170,7 +171,7 @@ export function normalizeCronSchedule(value: unknown, options: { allowInvalidLeg
   }
   throw new CronValidationError('Unsupported schedule kind')
 }
-export function normalizeCronConfiguration(value: unknown, options: { allowInvalidLegacy?: boolean } = {}): CronConfigurationV2 {
+export function normalizeCronConfiguration(value: unknown, options: { allowInvalidLegacy?: boolean; fromStorage?: boolean } = {}): CronConfigurationV2 {
   if (!object(value) || value.version !== 2 || !object(value.target)) throw new CronValidationError('configuration.version must be 2 and target is required')
   supportedFields(value,['version','schedule','target','notificationPolicy','toolProfile'])
   supportedFields(value.target,value.target.kind==='session'?['kind','sessionId']:value.target.kind==='workspace'?['kind','sourceSessionId']:['kind'])
@@ -180,9 +181,11 @@ export function normalizeCronConfiguration(value: unknown, options: { allowInval
   else if (value.target.kind === 'workspace') target = { kind: 'workspace', sourceSessionId: text(value.target.sourceSessionId,'target.sourceSessionId') }
   else throw new CronValidationError('Unsupported target kind')
   if (value.notificationPolicy !== 'all_runs' && value.notificationPolicy !== 'on_alert' && value.notificationPolicy !== 'silent') throw new CronValidationError('Unsupported notificationPolicy')
-  if (value.toolProfile !== 'general' && value.toolProfile !== 'code') throw new CronValidationError('Unsupported toolProfile')
+  const toolProfile = value.toolProfile === undefined && !options.fromStorage ? 'general' : value.toolProfile
+  if (toolProfile === 'code' && !options.fromStorage) throw new CronValidationError('旧版代码工具范围已停用。开发任务请在 Agent 中选择 Aether Code。')
+  if (toolProfile !== 'general' && toolProfile !== 'code') throw new CronValidationError('Unsupported toolProfile')
   return { version:2, schedule:normalizeCronSchedule(value.schedule,options), target,
-    notificationPolicy:value.notificationPolicy,toolProfile:value.toolProfile }
+    notificationPolicy:value.notificationPolicy,toolProfile }
 }
 
 export function nextOccurrence(schedule: CronSchedule, after: number): number | null {

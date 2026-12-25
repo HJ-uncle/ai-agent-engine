@@ -19,10 +19,22 @@ export interface DevPluginSessionView {
   agentDisabledTools: string[]
 }
 export interface DevPluginSessionResponse { session: DevPluginSessionView; examples: PluginApplication['examples']; application: PluginApplication }
+export interface DevPluginCapabilityTraceEntry {
+  capability: string
+  method: string
+  durationMs: number
+  ok: boolean
+  error?: string
+}
+export type DevPluginChangeEvent =
+  | ({ type: 'reloaded' } & DevPluginSessionResponse)
+  | { type: 'error'; message: string; updatedAt: number }
+  | { type: 'closed'; devSessionId: string }
 interface DevPluginSession extends DevPluginSessionView {
   tenantId: string; watcher?: fs.FSWatcher; timer?: ReturnType<typeof setTimeout>
   abort: AbortController; invocations: Set<Promise<unknown>>
   settings: Record<string, unknown>
+  listeners: Set<(event: DevPluginChangeEvent) => void>
 }
 export interface DevPluginRevision { revision: number; hash: string }
 const sessions = new Map<string, DevPluginSession>()
@@ -61,8 +73,13 @@ function ownedSession(tenantId: string, id: string): DevPluginSession {
   return session
 }
 function view(session: DevPluginSession): DevPluginSessionView {
-  const { tenantId: _tenantId, watcher: _watcher, timer: _timer, abort: _abort, invocations: _invocations, settings: _settings, ...safe } = session
+  const { tenantId: _tenantId, watcher: _watcher, timer: _timer, abort: _abort, invocations: _invocations, settings: _settings, listeners: _listeners, ...safe } = session
   return structuredClone(safe)
+}
+function emitDevEvent(session: DevPluginSession, event: DevPluginChangeEvent): void {
+  for (const listener of [...session.listeners]) {
+    try { listener(event) } catch { /* Listener failure must never break session watch loop. */ }
+  }
 }
 function assertRevision(session: DevPluginSession, expected: DevPluginRevision, hash: string): void {
   if (hash !== session.hash || session.revision !== expected.revision || session.hash !== expected.hash)
@@ -78,20 +95,37 @@ function response(session: DevPluginSession, project: { manifest: PluginManifest
 export function openDevPlugin(tenantId: string, directory: string, watch = false): DevPluginSessionResponse {
   const root = path.resolve(directory), project = readProject(root), devSessionId = randomUUID()
   const session: DevPluginSession = { tenantId, devSessionId, path: root, manifest: project.manifest, hash: project.hash, revision: 1,
-    watch: Boolean(watch), updatedAt: Date.now(), permissionGrants: [], agentDisabledTools: [], abort: new AbortController(), invocations: new Set(), settings: {} }
+    watch: Boolean(watch), updatedAt: Date.now(), permissionGrants: [], agentDisabledTools: [], abort: new AbortController(), invocations: new Set(), settings: {}, listeners: new Set() }
   if (watch) {
     session.watcher = fs.watch(root, { recursive: true }, () => {
       clearTimeout(session.timer)
       session.timer = setTimeout(() => {
         if (!sessions.has(devSessionId)) return
-        try { refreshDevPlugin(tenantId, devSessionId) } catch (error) { session.lastError = error instanceof Error ? error.message : String(error) }
+        const prevHash = session.hash, hadError = Boolean(session.lastError)
+        try {
+          const updated = refreshDevPlugin(tenantId, devSessionId)
+          if (updated.session.hash !== prevHash || hadError) emitDevEvent(session, { type: 'reloaded', ...updated })
+        } catch (error) {
+          const message = error instanceof Error ? error.message : String(error)
+          session.lastError = message
+          session.updatedAt = Date.now()
+          emitDevEvent(session, { type: 'error', message, updatedAt: session.updatedAt })
+        }
       }, 150)
       session.timer.unref()
     })
-    session.watcher.on('error', error => { session.lastError = error.message; session.watcher?.close(); session.watch = false })
+    session.watcher.on('error', error => {
+      session.lastError = error.message; session.watcher?.close(); session.watch = false
+      emitDevEvent(session, { type: 'error', message: error.message, updatedAt: Date.now() })
+    })
   }
   sessions.set(devSessionId, session)
   return response(session, project)
+}
+export function subscribeDevPluginChanges(tenantId: string, devSessionId: string, listener: (event: DevPluginChangeEvent) => void): () => void {
+  const session = ownedSession(tenantId, devSessionId)
+  session.listeners.add(listener)
+  return () => { session.listeners.delete(listener) }
 }
 export function getDevPlugin(tenantId: string, devSessionId: string): DevPluginSessionView { return view(ownedSession(tenantId, devSessionId)) }
 export function refreshDevPlugin(tenantId: string, devSessionId: string): DevPluginSessionResponse {
@@ -161,7 +195,7 @@ export async function streamDevPluginCapability(tenantId: string, devSessionId: 
   session.invocations.add(invocation)
   try { return await invocation } finally { session.invocations.delete(invocation) }
 }
-export async function invokeDevPlugin(tenantId: string, devSessionId: string, tool: string, args: Record<string, unknown>, expected: DevPluginRevision, signal?: AbortSignal, sessionId?: string, hostContext?: PluginHostContext, parentExecution?: PluginExecutionContext): Promise<PluginRunResult & { plugin: { id: string; revision: number; hash: string } }> {
+export async function invokeDevPlugin(tenantId: string, devSessionId: string, tool: string, args: Record<string, unknown>, expected: DevPluginRevision, signal?: AbortSignal, sessionId?: string, hostContext?: PluginHostContext, parentExecution?: PluginExecutionContext): Promise<PluginRunResult & { plugin: { id: string; revision: number; hash: string }; capabilityTrace?: DevPluginCapabilityTraceEntry[] }> {
   const session = ownedSession(tenantId, devSessionId), denial = parentExecution?.workspaceContext ? extensionPolicy(parentExecution.workspaceContext) : undefined
   const policy = parentExecution?.workspaceContext ? { allowed: !denial, reason: denial?.output } : pluginApplicationExecutionPolicy()
   if (!policy.allowed) throw new PluginError('PLUGIN_FORBIDDEN', policy.reason!, 403)
@@ -170,22 +204,33 @@ export async function invokeDevPlugin(tenantId: string, devSessionId: string, to
   const snapshot: PluginSnapshot = { ...project, id: project.manifest.id, tenantId, directory: session.path, revision: session.revision }
   const context = parentExecution?.workspaceContext ?? (sessionId ? { tenantId, sessionId } : undefined)
   const executionContext = context ? { ...parentExecution, workspaceContext: context, workspaceBinding: parentExecution?.workspaceBinding ?? workspaceManager.getBindingSnapshot(context) } : undefined
+  const capabilityTrace: DevPluginCapabilityTraceEntry[] = []
   const execution = withTemporaryPluginSnapshot(snapshot, sealed => runPlugin(sealed, tool, args, {
     signal: signal ? AbortSignal.any([signal, session.abort.signal]) : session.abort.signal, tenantId,
-    hostContext: { ...hostContext, sessionId, workspacePath: executionContext?.workspaceBinding.root }, capability: (raw, abort, onEvent) => {
+    hostContext: { ...hostContext, sessionId, workspacePath: executionContext?.workspaceBinding.root }, capability: async (raw, abort, onEvent) => {
       const call = capabilityCallSchema.parse({ ...raw, sessionId, expectedRevision: expected.revision })
-      return call.method === 'stream'
-        ? streamDevPluginCapability(tenantId, devSessionId, expected, call, onEvent ?? (() => undefined), abort, executionContext)
-        : invokeDevPluginCapability(tenantId, devSessionId, expected, call, abort, executionContext)
+      const started = Date.now()
+      try {
+        const result = call.method === 'stream'
+          ? await streamDevPluginCapability(tenantId, devSessionId, expected, call, onEvent ?? (() => undefined), abort, executionContext)
+          : await invokeDevPluginCapability(tenantId, devSessionId, expected, call, abort, executionContext)
+        if (capabilityTrace.length < 100) capabilityTrace.push({ capability: call.capability, method: call.method, durationMs: Date.now() - started, ok: true })
+        return result
+      } catch (error) {
+        if (capabilityTrace.length < 100) capabilityTrace.push({ capability: call.capability, method: call.method, durationMs: Date.now() - started, ok: false, error: (error instanceof Error ? error.message : String(error)).slice(0, 200) })
+        throw error
+      }
     },
   }))
   session.invocations.add(execution)
-  try { return { ...await execution, plugin: { id: snapshot.id, revision: snapshot.revision, hash: snapshot.hash } } }
+  try { return { ...await execution, plugin: { id: snapshot.id, revision: snapshot.revision, hash: snapshot.hash }, ...(capabilityTrace.length ? { capabilityTrace } : {}) } }
   finally { session.invocations.delete(execution) }
 }
 export async function closeDevPlugin(tenantId: string, devSessionId: string): Promise<void> {
   const session = ownedSession(tenantId, devSessionId)
   sessions.delete(devSessionId); clearTimeout(session.timer); session.watcher?.close(); session.abort.abort()
+  emitDevEvent(session, { type: 'closed', devSessionId })
+  session.listeners.clear()
   const { cancelPluginAgents } = await import('./agent-capability.js')
   await Promise.allSettled([...session.invocations, cancelPluginAgents(tenantId, 'dev:' + devSessionId)])
   // Join an admission that raced the close before it returned its run handle.

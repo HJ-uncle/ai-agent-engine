@@ -1,0 +1,4 @@
+{"step":1,"actor":"main","chunks":[{"done":false,"toolCalls":[{"id":"call_load_1","name":"load_tools","args":"{\"names\":[\"create_dir\"]}"}]},{"done":true,"finishReason":"tool_calls","promptTokens":100,"completionTokens":18}]}
+{"step":2,"actor":"main","chunks":[{"done":false,"toolCalls":[{"id":"call_mkdir_1","name":"create_dir","args":"{\"path\":\"generated/subdir\"}"}]},{"done":true,"finishReason":"tool_calls","promptTokens":180,"completionTokens":16}]}
+{"step":3,"actor":"main","chunks":[{"done":false,"toolCalls":[{"id":"call_write_1","name":"write_file","args":"{\"path\":\"generated/subdir/ok.txt\",\"data\":\"loaded-on-demand\\n\"}"}]},{"done":true,"finishReason":"tool_calls","promptTokens":240,"completionTokens":24}]}
+{"step":4,"actor":"main","chunks":[{"done":false,"content":"已按需加载 create_dir 并写入 generated/subdir/ok.txt。"},{"done":true,"finishReason":"stop","promptTokens":300,"completionTokens":18}]}

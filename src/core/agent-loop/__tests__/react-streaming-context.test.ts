@@ -2,6 +2,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest'
 import type { AgentContext, Message, ToolResult } from '../../agent-context/index.js'
 import type { LLMAdapter, LLMAdapterOptions, LLMStreamChunk } from '../../llm-adapter/types.js'
 import type { RunOutcome } from '../../subagent/types.js'
+import { fitOutputCap } from '../../context-budget.js'
 import { RequestBudget } from '../../subagent/budget.js'
 import { ReActStrategy, projectModelMessage, type ReActOptions } from '../react.js'
 import { estimateRequestInput } from '../finalization.js'
@@ -25,7 +26,7 @@ function fixture(seed: Message[] = []) {
   const outcomes: RunOutcome[] = []
   const ctx = {
     tenantId: 'tenant', sessionId: 'session', rootRunId: 'root-1', turnId: 'turn-1',
-    userMessageId: 'user-1', assistantMessageId: 'assistant-1', workspaceDir: '.', tokenBudget: 100_000,
+    userMessageId: 'user-1', assistantMessageId: 'assistant-1', workspaceDir: '.', toolProfile: 'general', tokenBudget: 100_000,
     logger: { debug: vi.fn(), info: vi.fn(), warn: vi.fn(), error: vi.fn() },
     history: {
       append: vi.fn(async (message: Message) => { history.push(message); return message.id ?? 'test' }),
@@ -54,7 +55,7 @@ function fixture(seed: Message[] = []) {
   }
   async function run(options: ReActOptions = {}, input: string | null = 'task', onFrame?: (frame: string) => void) {
     const frames: string[] = []
-    for await (const frame of new ReActStrategy(llm, { maxIterations: 3, maxOutputTokens: ctx.toolProfile === 'code' ? undefined : 100, ...options }).run(input, ctx)) {
+    for await (const frame of new ReActStrategy(llm, { maxIterations: 3, maxOutputTokens: 100, ...options }).run(input, ctx)) {
       frames.push(frame)
       onFrame?.(frame)
     }
@@ -181,7 +182,7 @@ describe('context snapshots and cumulative input usage', () => {
 
   it('retains fixed request estimates and distinguishes gateway-start input from corrected terminal input', async () => {
     const f = fixture()
-    f.ctx.toolProfile = 'code'
+    f.ctx.tokenBudget = undefined
     f.ctx.modelCaps = { contextWindow: 128_000 }
     f.llm.stream = vi.fn(async function* () {
       yield { done: false, content: 'Working.', promptTokens: 19_848 }
@@ -326,9 +327,9 @@ describe('context snapshots and cumulative input usage', () => {
   })
 
   it.each([true, false])('keeps latest context separate from cumulative billing across tools and compaction (provider usage: %s)', async providerUsage => {
-    vi.stubEnv('CODE_TOOL_OUTPUT_MAX_CHARS', '600000')
+    vi.stubEnv('OSM_MODE', 'off')
+    vi.stubEnv('TOOL_OUTPUT_MAX_CHARS', '600000')
     const f = fixture()
-    f.ctx.toolProfile = 'code'
     f.ctx.modelCaps = { contextWindow: 100_000 }
     f.ctx.tools.list = () => [{ name: 'read_file', description: 'Read a project file', parameters: { type: 'object' } }]
     let toolRequests = 0
@@ -348,7 +349,7 @@ describe('context snapshots and cumulative input usage', () => {
       yield { done: true, content: toolCalls ? '' : 'Verified final result.', toolCalls,
         promptTokens: providerUsage ? [12_000, 22_000, 10_000][index] : undefined, completionTokens: 20 }
     })
-    const frames = await f.run()
+    const frames = await f.run({ maxIterations: 4 })
     const snapshots = usage(frames).filter(frame => typeof frame.promptTokens === 'number')
     const inputs = providerUsage ? [12_000, 22_000, 10_000]
       : vi.mocked(f.llm.stream).mock.calls.map(([, options]) => options!.requestInputTokenEstimate!)
@@ -537,13 +538,13 @@ describe('D5 provider streaming and partial evidence', () => {
 })
 
 describe('D5 complete request context admission', () => {
-  it.each(['code', 'general'] as const)('uses the default 268K window in %s and compacts before a 1M model fills up', async profile => {
+  it.each([undefined, 'builtin:developer'])('uses the default 268K window for Agent %s and compacts before a 1M model fills up', async agentId => {
     vi.stubEnv('CONTEXT_WINDOW_BUDGET', '')
     vi.stubEnv('COMPRESS_THRESHOLD_RATIO', '0.92')
     vi.stubEnv('OSM_MODE', 'off')
     vi.stubEnv('TOKEN_BUDGET', '900')
     const f = fixture([{ id: 'old', role: 'assistant', content: 'old context '.repeat(100_000) }])
-    f.ctx.toolProfile = profile
+    f.ctx.agentId = agentId
     f.ctx.tokenBudget = undefined
     f.ctx.modelCaps = { contextWindow: 1_000_000 }
     expect(estimateRequestInput(f.history, undefined, [])).toBeGreaterThan(246_560)
@@ -597,7 +598,7 @@ describe('D5 complete request context admission', () => {
     expect(usage(cappedFrames).every(frame => frame.contextWindow === 400_000)).toBe(true)
   })
 
-  it('admits a Qwen code request with large replay/diff metadata while preserving the complete stored evidence', async () => {
+  it('admits a developer Agent request with large replay/diff metadata while preserving the complete stored evidence', async () => {
     const metadata = { change: { oldContent: 'old source '.repeat(30_000), newContent: 'new source '.repeat(30_000) },
       subagent: { events: [{ output: 'child replay '.repeat(20_000) }] }, outputPreview: 'tool preview '.repeat(10_000) }
     const previous: Message[] = [
@@ -607,27 +608,29 @@ describe('D5 complete request context admission', () => {
       { id: 'prior-result', role: 'tool', content: 'File written.', toolCallId: 'write-1', metadata },
     ]
     const f = fixture(previous)
-    f.ctx.toolProfile = 'code'
+    f.ctx.agentId = 'builtin:developer'
+    f.ctx.tokenBudget = undefined
     f.ctx.modelCaps = { contextWindow: 128_000 }
-    await f.run({}, 'Continue and verify the project.')
+    await f.run({ maxOutputTokens: undefined }, 'Continue and verify the project.')
     expect(f.llm.stream).toHaveBeenCalledTimes(1)
     expect(f.ctx.history.compress).not.toHaveBeenCalled()
     const [request, options] = vi.mocked(f.llm.stream).mock.calls[0]
     expect(options!.requestInputTokenEstimate).toBeLessThan(12_000)
-    expect(options!.maxTokens! + options!.requestInputTokenEstimate!).toBe(128_000)
+    expect(options!.contextWindow).toBe(128_000)
+    expect(options!.maxTokens).toBe(fitOutputCap({ contextWindow: 128_000, estimatedInputTokens: options!.requestInputTokenEstimate! }).maxTokens)
     expect(request.find(message => message.id === 'prior-result')?.metadata.change).toEqual(metadata.change)
     expect(f.history.find(message => message.id === 'prior-result')?.metadata).toEqual(metadata)
   })
 
   it('compacts a tool-grown request before the second model call without repeating the write', async () => {
     vi.stubEnv('COMPRESS_THRESHOLD_RATIO', '0.92')
-    vi.stubEnv('CODE_TOOL_OUTPUT_MAX_CHARS', '60000')
+    vi.stubEnv('OSM_MODE', 'off')
+    vi.stubEnv('TOOL_OUTPUT_MAX_CHARS', '60000')
     const f = fixture([
       { id: 'old-user', role: 'user', content: 'Review the patch.' },
       { id: 'old-call', role: 'assistant', content: '', toolCall: { id: 'old', name: 'read_file', args: { path: 'old.ts' } } },
       { id: 'old-result', role: 'tool', toolCallId: 'old', toolName: 'read_file', content: 'OLD_EVIDENCE '.repeat(100) },
     ])
-    f.ctx.toolProfile = 'code'
     f.ctx.modelCaps = { contextWindow: 100_000 }
     f.ctx.tools.list = () => [{ name: 'write_file', description: 'Write a file.', parameters: { type: 'object' } }]
     const written: unknown[] = []
@@ -660,7 +663,6 @@ describe('D5 complete request context admission', () => {
       { id: 'old-call', role: 'assistant', content: '', toolCall: { id: 'old', name: 'read_file', args: { path: 'old.ts' } } },
       { id: 'old-result', role: 'tool', toolCallId: 'old', toolName: 'read_file', content: 'OLD_EVIDENCE '.repeat(100) },
     ])
-    pressured.ctx.toolProfile = 'code'
     pressured.ctx.tools.list = f.ctx.tools.list
     const pressuredWrites: unknown[] = []
     pressured.ctx.tools.execute = vi.fn(async (_call: unknown) => {
@@ -711,7 +713,6 @@ describe('D5 complete request context admission', () => {
 
   it('preserves local context admission details after a completed tool without replaying it', async () => {
     const f = fixture()
-    f.ctx.toolProfile = 'code'
     f.ctx.tools.list = () => [{ name: 'write_file', description: 'Write a file.', parameters: { type: 'object' } }]
     const written: unknown[] = []
     f.ctx.tools.execute = vi.fn(async (_call: unknown) => {
@@ -759,28 +760,37 @@ describe('D5 complete request context admission', () => {
     expect(f.outcomes.at(-1)).toMatchObject({ status: 'succeeded' })
   })
 
-  it('reserves code completion headroom even though its wire output cap is omitted', async () => {
+  it('reserves completion headroom when no explicit output cap is supplied', async () => {
     const f = fixture()
-    f.ctx.toolProfile = 'code'
     f.ctx.modelCaps = { contextWindow: 2_000 }
     const input = 'x '.repeat(2_950)
     expect(estimateRequestInput([{ role: 'user', content: input }], undefined, [])).toBeLessThan(2_000)
-    await f.run({}, input)
+    await f.run({ maxOutputTokens: undefined }, input)
     expect(f.llm.stream).not.toHaveBeenCalled()
     expect(f.outcomes.at(-1)).toMatchObject({ status: 'failed', stopReason: 'context_limit',
       error: { message: expect.stringContaining('output reservation (256)') } })
     expect(f.outcomes.at(-1)?.error?.message).not.toContain('undefined')
   })
 
-  it('Code mode uses the remaining context capacity and ignores the local token budget', async () => {
+  it.each([undefined, 'builtin:developer'])('enforces the explicit local token budget for Agent %s before dispatch', async agentId => {
     const f = fixture()
-    f.ctx.toolProfile = 'code'
+    f.ctx.agentId = agentId
     f.ctx.tokenBudget = 1
+    f.ctx.modelCaps = { contextWindow: 20_000 }
+    await f.run({ maxOutputTokens: undefined }, 'Give a short answer.')
+    expect(f.llm.stream).not.toHaveBeenCalled()
+    expect(f.outcomes.at(-1)).toMatchObject({ status: 'failed', stopReason: 'context_limit', error: { code: 'CONTEXT_LIMIT' } })
+  })
+
+  it('uses the remaining context minus the safety margin for the developer Agent without an explicit cap', async () => {
+    const f = fixture()
+    f.ctx.agentId = 'builtin:developer'
     f.ctx.modelCaps = { contextWindow: 20_000 }
     await f.run({ maxOutputTokens: undefined }, 'Give a short answer.')
     expect(f.llm.stream).toHaveBeenCalledTimes(1)
     const options = vi.mocked(f.llm.stream).mock.calls[0][1]!
-    expect(options.maxTokens! + options.requestInputTokenEstimate!).toBe(20_000)
+    const room = 20_000 - options.requestInputTokenEstimate!
+    expect(options.maxTokens).toBe(room - Math.floor(room / 4))
     expect(options.maxTokens).toBeGreaterThan(8_192)
     expect(options.unboundedOutput).toBe(true)
     expect(options.contextWindow).toBe(20_000)
@@ -791,12 +801,12 @@ describe('D5 complete request context admission', () => {
     ('keeps %s reasoning plus answer allowance inside the configured 100K context', async model => {
       const f = fixture()
       Object.defineProperty(f.llm, 'model', { value: model })
-      f.ctx.toolProfile = 'code'
+      f.ctx.agentId = 'builtin:developer'
       f.ctx.modelCaps = { contextWindow: 100_000 }
-      await f.run({}, 'Complete the retained project without changing historical decisions.')
+      await f.run({ maxOutputTokens: undefined }, 'Complete the retained project without changing historical decisions.')
       const options = vi.mocked(f.llm.stream).mock.calls[0][1]!
       expect(options.contextWindow).toBe(100_000)
-      expect(options.maxTokens! + options.requestInputTokenEstimate!).toBe(100_000)
+      expect(options.maxTokens).toBe(fitOutputCap({ contextWindow: 100_000, estimatedInputTokens: options.requestInputTokenEstimate! }).maxTokens)
       expect(options.maxTokens).toBeGreaterThan(8_192)
     })
 
@@ -874,8 +884,10 @@ describe('D5 complete request context admission', () => {
       expect(userContents[0]).toContain('Current isolated request.')
       expect(userContents[0]).toContain('## 本次模型请求环境')
       expect(options?.systemPrompt).toMatch(/^Follow the explicitly approved current scope\./)
-      expect(options?.requestContext).toBeUndefined()
+      expect(options?.requestContext ?? '').not.toMatch(/Old session|## 本次模型请求环境/)
     }
+    expect(calls[0][1]?.requestContext).toBeUndefined()
+    expect(calls[1][1]?.requestContext).toContain('当前阶段已汇报')
     expect(calls[1][0]).toEqual(expect.arrayContaining([
       expect.objectContaining({ role: 'assistant', toolCallId: 'current-read' }),
       expect.objectContaining({ role: 'tool', toolCallId: 'current-read', content: 'file contents' }),
@@ -940,7 +952,6 @@ describe('D5 complete request context admission', () => {
   it('budgets processed attachment content before compaction and never substitutes it into an older user row', async () => {
     const older: Message = { id: 'old-user', role: 'user', content: 'Earlier original instruction.' }
     const f = fixture([older])
-    f.ctx.toolProfile = 'code'
     f.ctx.modelCaps = { contextWindow: 6_000 }
     const processed = 'Extracted attachment detail '.repeat(4_000) + 'CURRENT_LIMIT=43'
     let summarizedMessages: Message[] = []
@@ -1077,15 +1088,16 @@ describe('thinking Off during finalization', () => {
     expect(requests[1].tools).toEqual([])
     expect(requests[1].thinkingEnabled).toBe(false)
     expect(requests[1].thinkingConfig).toEqual(offConfig)
-    expect(requests[1].requestContext).toContain('探索已停止')
+    expect(requests[1].requestStage).toBe('finalization')
+    expect(requests[1].requestContext).toContain('不再调用工具')
   })
 })
 
 describe('browser screenshot settlement', () => {
   it('keeps a large image-free keyboard receipt parseable across history, observer, stream and next model input', async () => {
-    vi.stubEnv('CODE_TOOL_OUTPUT_MAX_CHARS', '65536')
+    vi.stubEnv('OSM_MODE', 'off')
+    vi.stubEnv('TOOL_OUTPUT_MAX_CHARS', '65536')
     const f = fixture()
-    f.ctx.toolProfile = 'code'
     const tab = { title: '围棋', url: 'https://example.test/board', navigationId: 10,
       availability: { window: 'visible', surface: 'visible', initialization: 'ready', interaction: 'ready' },
       viewport: { width: 375, height: 667, mobile: true, deviceScaleFactor: 2 } }

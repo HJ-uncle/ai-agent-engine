@@ -10,7 +10,7 @@ import { runPlugin } from './runtime.js'
 import { assertPluginManagementAccess } from './access.js'
 import { pluginSummary } from './catalogue.js'
 import { extensionPolicy } from '../security/tool-policy.js'
-import { PluginError, type CreatePluginInput, type PluginRecord, type PluginSnapshot } from './types.js'
+import { PluginError, type CreatePluginInput, type PluginManifest, type PluginRecord, type PluginSnapshot } from './types.js'
 import { pluginProjectCases, writePluginProject } from './project.js'
 import { listPluginTemplates } from './templates.js'
 import { PLUGIN_CONTRIBUTION_JSON_SCHEMA } from './contributions.js'
@@ -27,22 +27,35 @@ import { workspaceManager } from '../workspace/index.js'
 const id: JSONSchema = { type: 'string', minLength: 1, maxLength: 48, pattern: '^(?!.*--)[a-z0-9](?:[a-z0-9-]{0,46}[a-z0-9])?$',
   description: '插件 ID；已有插件沿用 plugin_list 返回值。仅小写字母、数字、单连字符，最多48位；例如 currency-converter，不能用 currency_converter。' }
 const manifest: JSONSchema = { type: 'object', additionalProperties: false,
-  description: '清单。id 使用小写字母/数字/单连字符；本地 tools.name 使用字母/数字/下划线。返回 globalToolNames 和 toolNameMap 是准确调用名：ID 连字符转换为下划线，例如 currency-converter + convert → plugin_currency_converter_convert，总长不超过64。',
+  description: '清单。id 使用小写字母/数字/单连字符；本地 tools.name 使用字母/数字/下划线。支持 .mjs/.ts/.mts 入口、$AE.defineTools()、executionMode:"persistent" 热进程池、声明式 kind:"http" 工具、engines.aether 及纯 UI/连接器 tools:[]。',
   required: ['apiVersion', 'id', 'name', 'version', 'description', 'runtime', 'tools'], properties: {
     apiVersion: { type: 'integer', enum: [1] }, id,
     name: { type: 'string', minLength: 1, maxLength: 120 }, version: { type: 'string', minLength: 1, maxLength: 64 },
     description: { type: 'string', minLength: 1, maxLength: 2000 }, runtime: { type: 'string', enum: ['node'] },
+    executionMode: { type: 'string', enum: ['ephemeral', 'persistent'] },
+    engines: { type: 'object', additionalProperties: false, properties: { aether: { type: 'string', minLength: 1, maxLength: 80 } } },
+    network: { type: 'object', additionalProperties: false, properties: { allowHosts: { type: 'array', maxItems: 32, items: { type: 'string', minLength: 1, maxLength: 255 } } } },
     contributes: PLUGIN_CONTRIBUTION_JSON_SCHEMA,
     permissions: PLUGIN_CAPABILITY_JSON_SCHEMA,
-    tools: { type: 'array', minItems: 1, items: { type: 'object', additionalProperties: false,
-      required: ['name', 'description', 'inputSchema', 'entry'], properties: {
+    tools: { type: 'array', items: { type: 'object', additionalProperties: false,
+      required: ['name', 'description', 'inputSchema'], properties: {
         name: { type: 'string', minLength: 1, maxLength: 32, pattern: '^[a-z][a-z0-9_]{0,31}$', description: '本地工具名，例如 convert_currency；不填全局plugin_前缀。' },
         description: { type: 'string', minLength: 1, maxLength: 4000 },
         inputSchema: { type: 'object', additionalProperties: true, description: '参数JSON Schema，根type必须为object；支持字段类型/required/enum/minimum等，不支持pattern/format/$ref。' },
-        entry: { type: 'string', minLength: 1, maxLength: 300, description: 'files中已有的包内相对.mjs入口，例如 main.mjs。' },
+        kind: { type: 'string', enum: ['node', 'http'] },
+        entry: { type: 'string', minLength: 1, maxLength: 300, description: 'files中已有的包内相对 .mjs/.ts/.mts 入口，例如 main.ts。' },
+        exportName: { type: 'string', minLength: 1, maxLength: 64 },
+        executionMode: { type: 'string', enum: ['ephemeral', 'persistent'] },
+        http: { type: 'object', additionalProperties: false, required: ['method', 'urlTemplate'], properties: {
+          method: { type: 'string', enum: ['GET', 'POST', 'PUT', 'PATCH', 'DELETE'] },
+          urlTemplate: { type: 'string', minLength: 1, maxLength: 2000 },
+          headers: { type: 'object', additionalProperties: { type: 'string' } },
+          bodyTemplate: {},
+          timeoutMs: { type: 'integer', minimum: 1000, maximum: 60000 },
+        } },
       } } },
   } }
-const files: JSONSchema = { type: 'object', additionalProperties: { type: 'string' }, description: '相对路径→完整 UTF-8 源码。Node .mjs 从 stdin 读 JSON {tool,args}，stdout 输出一行 JSON {result,artifacts?:[{path,content}]}。只能使用 Node 内置库和包内文件，不自动安装依赖。若已有完整本地工程（根目录有aether-plugin.json），优先 plugin_import_preview({type:"local",path:工程绝对路径}) → plugin_import_install，无需重新读取和复录全部源码。' }
+const files: JSONSchema = { type: 'object', additionalProperties: { type: 'string' }, description: '相对路径→完整 UTF-8 源码。支持 Node 24 .ts/.mts/.mjs 直跑与 $AE.defineTools({ toolName: (args) => result })，也兼容旧 stdin/stdout JSON 协议。若已有完整本地工程，优先 plugin_import_preview({type:"local",path}) → plugin_import_install。' }
 const expectedRevision: JSONSchema = { type: 'integer', minimum: 1, description: 'plugin_get 返回的当前 revision，防止覆盖并发编辑。' }
 const testCaseSchema = z.object({ name: z.string().min(1).max(200).optional(), tool: z.string().min(1), args: z.record(z.unknown()), expected: z.unknown().optional() }).strict()
 function testCases(input: Record<string, unknown>): { batched: boolean; cases: Array<z.infer<typeof testCaseSchema>> } {
@@ -89,7 +102,13 @@ async function runPluginCases(snapshot: PluginSnapshot, cases: ScaffoldCase[], c
 /** Execute template examples before persisting a scaffold. The temporary directory
  * is deliberately outside plugin storage so a failed scaffold leaves no draft. */
 async function testScaffoldInput(input: CreatePluginInput, cases: ScaffoldCase[], ctx: AgentContext): Promise<PluginTestSummary> {
-  const snapshot: PluginSnapshot = { ...input, id: input.manifest.id, tenantId: ctx.tenantId, directory: '', hash: 'scaffold-preview', revision: 1 }
+  // Temporary preview directories are deleted right after testing; never retain them in the warm worker pool.
+  const ephemeralManifest: PluginManifest = {
+    ...input.manifest,
+    executionMode: 'ephemeral',
+    tools: input.manifest.tools.map(tool => ({ ...tool, executionMode: 'ephemeral' })),
+  }
+  const snapshot: PluginSnapshot = { ...input, manifest: ephemeralManifest, id: input.manifest.id, tenantId: ctx.tenantId, directory: '', hash: 'scaffold-preview', revision: 1 }
   return withTemporaryPluginSnapshot(snapshot, sealed => runPluginCases(sealed, cases, ctx))
 }
 
@@ -240,7 +259,142 @@ export function createPluginManagementTools(service = new PluginService()): Tool
         metadata: { ...receipt.metadata, test: testSummary, resourceChange: { kind: 'plugin', action: 'scaffold', id: created.id } } }
     },
   })
+  const deliver = createApprovedMutationTool({
+    name: 'plugin_deliver',
+    displayName: '生成并交付插件',
+    description: '原子完成「生成/更新 → 自动跑测试用例 → 发布并可选启用」的一次性审批闭环，输出对话内可立即打开或一键撤销的交付卡片。支持传 {templateId,id,name?,description?} 或自定义 {manifest,files}，可选 cases、mode("enable"|"draft")、grantedPermissions、allowAiAutoInvoke。测试用例任一失败时不落盘脏数据。',
+    parameters: {
+      type: 'object',
+      additionalProperties: false,
+      properties: {
+        templateId: { type: 'string', enum: listPluginTemplates().map(template => template.id) },
+        id: { ...id },
+        name: { type: 'string', minLength: 1, maxLength: 120 },
+        description: { type: 'string', minLength: 1, maxLength: 2000 },
+        manifest,
+        files,
+        cases: { type: 'array', minItems: 1, items: { type: 'object', additionalProperties: false, required: ['tool', 'args'], properties: { name: { type: 'string', minLength: 1, maxLength: 200 }, tool: { type: 'string', minLength: 1 }, args: { type: 'object' }, expected: {} } } },
+        mode: { type: 'string', enum: ['draft', 'enable'], description: '默认 enable：测试全部通过后原子发布并启用；传 draft 仅保存为草稿。' },
+        grantedPermissions: { type: 'array', items: { type: 'string' }, description: '可选：本次批准同步授予的清单内权限子集。' },
+        allowAiAutoInvoke: { type: 'boolean', description: '可选：是否允许对话通过 load_tools 按需自动发现调用此插件。' },
+      },
+      oneOf: [
+        { required: ['templateId', 'id'], not: { anyOf: [{ required: ['manifest'] }, { required: ['files'] }] } },
+        { required: ['manifest', 'files'], not: { anyOf: ['templateId', 'id', 'name', 'description'].map(key => ({ required: [key] })) } },
+      ],
+    },
+    async prepare(raw, ctx) {
+      authorize(ctx)
+      const denied = extensionPolicy(ctx); if (denied) throw new Error(denied.output)
+      const input = z.record(z.unknown()).parse(raw)
+      const mode = input.mode === 'draft' ? 'draft' : 'enable'
+      const grantedPermissions = input.grantedPermissions === undefined ? undefined : z.array(z.string()).parse(input.grantedPermissions)
+      const allowAiAutoInvoke = input.allowAiAutoInvoke === undefined ? undefined : z.boolean().parse(input.allowAiAutoInvoke)
+      const authoredCases = input.cases === undefined ? [] : z.array(testCaseSchema).min(1).parse(input.cases)
+      const createArgs: Record<string, unknown> = input.templateId
+        ? { templateId: input.templateId, id: input.id, ...(input.name !== undefined ? { name: input.name } : {}), ...(input.description !== undefined ? { description: input.description } : {}) }
+        : { manifest: input.manifest, files: input.files }
+      const project = resolvePluginCreateInput(createArgs)
+      const cases = [...(input.templateId ? pluginProjectCases(project) : []), ...authoredCases]
+      for (const example of cases) {
+        const tool = project.manifest.tools.find(item => item.name === example.tool)
+        if (!tool) throw new PluginError('PLUGIN_TOOL', '插件工具不存在：' + example.tool)
+        validatePluginArguments(tool.inputSchema, example.args)
+      }
+      let existing: PluginRecord | undefined
+      try { existing = await service.get(ctx.tenantId, project.manifest.id) } catch { existing = undefined }
+      return {
+        version: 1 as const,
+        tenantId: ctx.tenantId,
+        action: 'plugin_deliver',
+        input: { project, cases, mode, grantedPermissions, allowAiAutoInvoke },
+        ...(existing ? { expectedRevision: existing.revision, expectedUpdatedAt: existing.updatedAt, previousPublishedRevision: existing.publishedRevision ?? null } : {}),
+        preview: {
+          action: 'plugin_deliver',
+          id: project.manifest.id,
+          name: project.manifest.name,
+          version: project.manifest.version,
+          description: project.manifest.description,
+          mode,
+          isUpgrade: Boolean(existing),
+          ...(existing ? { existingVersion: existing.manifest.version, existingRevision: existing.revision } : {}),
+          tools: project.manifest.tools.map(t => t.name),
+          pages: (project.manifest.contributes?.pages ?? []).map(p => ({ id: p.id, title: p.title, kind: p.kind })),
+          skills: (project.manifest.contributes?.skills ?? []).map(s => ({ id: s.id, title: s.title })),
+          connectors: (project.manifest.contributes?.connectors ?? []).map(c => ({ id: c.id, title: c.title, url: c.url })),
+          requestedPermissions: project.manifest.permissions?.requested ?? [],
+          grantedPermissions: grantedPermissions ?? [],
+          allowAiAutoInvoke: allowAiAutoInvoke ?? false,
+          fileCount: Object.keys(project.files).length,
+          tests: cases.map(example => ({ name: example.name ?? example.tool, tool: example.tool })),
+        },
+      }
+    },
+    preview: operation => operation.preview,
+    async apply(operation, ctx) {
+      authorize(ctx)
+      const denied = extensionPolicy(ctx); if (denied) return denied
+      const { project, cases, mode, grantedPermissions, allowAiAutoInvoke } = operation.input as {
+        project: CreatePluginInput
+        cases: Array<z.infer<typeof testCaseSchema>>
+        mode: 'draft' | 'enable'
+        grantedPermissions?: string[]
+        allowAiAutoInvoke?: boolean
+      }
+      if (operation.expectedRevision !== undefined) {
+        const current = await service.get(ctx.tenantId, project.manifest.id)
+        if (current.revision !== operation.expectedRevision || current.updatedAt !== operation.expectedUpdatedAt) {
+          throw new PluginError('PLUGIN_CONFLICT', '批准期间插件已变化，请重新发起交付', 409)
+        }
+      }
+      let testSummary: { total: number; passed: number; failed: number } = { total: 0, passed: 0, failed: 0 }
+      if (cases.length > 0) {
+        const test = await testScaffoldInput(project, cases, ctx)
+        if (test.failed > 0) {
+          return { success: false, status: 'failed', output: JSON.stringify({ test }), error: `${test.failed} 个插件测试用例失败，未保存插件` }
+        }
+        testSummary = { total: test.total, passed: test.passed, failed: test.failed }
+      }
+      const createdNew = operation.expectedRevision === undefined
+      const delivered = await service.installOrUpgradeAndPublish(ctx.tenantId, project, {
+        mode,
+        allowUpgrade: !createdNew,
+        ...(grantedPermissions !== undefined ? { grantedPermissions: grantedPermissions as Parameters<PluginService['setPermissionGrants']>[2] } : {}),
+        ...(allowAiAutoInvoke !== undefined ? { allowAiAutoInvoke } : {}),
+      })
+      const primaryPage = delivered.manifest.contributes?.pages?.[0]
+      const card = {
+        pluginId: delivered.id,
+        name: delivered.name,
+        version: delivered.manifest.version,
+        description: delivered.description,
+        revision: delivered.revision,
+        publishedRevision: delivered.publishedRevision ?? null,
+        enabled: delivered.enabled,
+        primaryPageId: primaryPage?.id ?? null,
+        primaryPageKind: primaryPage?.kind ?? null,
+        tools: delivered.manifest.tools.map(t => t.name),
+        testSummary,
+        rollback: {
+          createdNew,
+          previousRevision: operation.expectedRevision ?? null,
+          previousPublishedRevision: operation.previousPublishedRevision ?? null,
+        },
+      }
+      const receipt = pluginMutationResult(createdNew ? 'plugin_create' : 'plugin_update', delivered, ctx)
+      return {
+        ...receipt,
+        metadata: {
+          ...receipt.metadata,
+          test: testSummary,
+          pluginDeliveryCard: card,
+          resourceChange: { kind: 'plugin', action: createdNew ? 'deliver_create' : 'deliver_upgrade', id: delivered.id },
+        },
+      }
+    },
+  })
   return [
+    ...(process.env.AETHER_PLUGIN_DELIVER_ENABLED === '0' ? [] : [deliver]),
     scaffold,
     { name: 'plugin_get_template', displayName: '插件工程模板', description: '只读发现标准模板和真实工程协议；大结果返回紧凑目录，不截断源码。无id发现模板，传id读模板；用section:manifest读精确清单JSON，section:file+file读原始源码，section:protocol+protocol读uiBridge/uiTheme/download等单字段，section:contributions读完整能力目录。分页返回content/offset/nextOffset/totalChars/revision，连续拼接content至nextOffset=null，续读携带同一revision；不要猜未读取的协议或源码。匹配模板时用plugin_scaffold({templateId:模板id,id:新插件id})直接生成并验证完整工程，不必逐文件读取或复录。desktop-timer不支持跨重启提醒。',
       parameters: { type: 'object', properties: { id: { type: 'string', description: '模板 ID：json-tool、markdown-report、time-calculator、currency-converter、desktop-timer；省略则发现模板及读取公共协议。' }, ...pluginReadProperties }, additionalProperties: false },

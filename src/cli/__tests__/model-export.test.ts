@@ -1,7 +1,8 @@
 import fs from 'node:fs'
 import { randomUUID } from 'node:crypto'
 import path from 'node:path'
-import { createClient } from '@libsql/client'
+import { createFixtureDirectory, removeFixtureDirectory } from '../../__tests__/fixture-directory.js'
+import { LocalSqliteProcessClient } from '../../storage/sqlite/local-process-client.js'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { closeDb } from '../../storage/sqlite/db.js'
 import { runModelExport } from '../model-export.js'
@@ -13,7 +14,7 @@ vi.hoisted(() => { process.env.ENCRYPTION_KEY = 'a1'.repeat(32) })
 function options(sourceSqlite: string, globalDir: string): CliOptions {
   return {
     command: 'models-export', dataDir: path.join(globalDir, 'state', 'associations.db'), cwd: process.cwd(),
-    tenantId: 'default', globalDir, sourceSqlite, apply: true, profile: 'code',
+    tenantId: 'default', globalDir, sourceSqlite, apply: true, profile: 'general',
     showThinking: false, noTools: false, json: true,
   }
 }
@@ -25,12 +26,12 @@ describe('model export source selection', () => {
   })
 
   it('opens the requested legacy database instead of cli-lite associations.db', async () => {
-    const root = fs.mkdtempSync(path.resolve('.e2e-tmp', 'model-export-source-'))
+    const root = createFixtureDirectory('model-export-source')
     const source = path.join(root, 'legacy.db')
     const target = path.join(root, 'target')
-    let sourceDb: ReturnType<typeof createClient> | undefined
+    let sourceDb: LocalSqliteProcessClient | undefined
     try {
-      sourceDb = createClient({ url: `file:${source}` })
+      sourceDb = new LocalSqliteProcessClient({ url: `file:${source}` })
       await sourceDb.batch([
         { sql: `CREATE TABLE models (
           id TEXT PRIMARY KEY, tenant_id TEXT NOT NULL, provider TEXT NOT NULL, model_id TEXT NOT NULL,
@@ -50,6 +51,9 @@ describe('model export source selection', () => {
       const stored = encryptImageHeaders(imageUrl, { 'x-project': headerValue })!
       await sourceDb.execute({ sql: `INSERT INTO models (id, tenant_id, provider, model_id, api_key, base_url, is_enabled, created_at, updated_at, model_kind, image_headers)
         VALUES ('source-image', 'default', 'custom', 'fixture-draw', '', ?, 1, 10, 20, 'image', ?)`, args: [imageUrl, stored] })
+      // Release the native file owner before the export reopens the legacy database on Windows.
+      expect((await sourceDb.closeWithReceipt()).healthy).toBe(true)
+      sourceDb = undefined
       vi.stubEnv('AETHER_ASSOCIATED_DB', path.join(root, 'wrong-associations.db'))
       vi.stubEnv('AETHER_SQLITE_MODE', 'memory')
       vi.stubEnv('DATA_DIR', path.join(root, 'ignored-data.db'))
@@ -75,10 +79,9 @@ describe('model export source selection', () => {
       expect(process.env.AETHER_ASSOCIATED_DB).toBe(path.join(root, 'wrong-associations.db'))
       expect(process.env.AETHER_SQLITE_MODE).toBe('memory')
     } finally {
-      await (sourceDb as { close?: () => Promise<void> } | undefined)?.close?.()
+      if (sourceDb) expect((await sourceDb.closeWithReceipt()).healthy).toBe(true)
       await closeDb()
-      if (path.dirname(root) !== path.resolve('.e2e-tmp') || !path.basename(root).startsWith('model-export-source-')) throw new Error('Unsafe fixture cleanup')
-      fs.rmSync(root, { recursive: true, force: true, maxRetries: 3, retryDelay: 100 })
+      removeFixtureDirectory(root)
     }
   })
 })

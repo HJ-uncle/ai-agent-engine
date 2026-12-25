@@ -221,6 +221,158 @@ process.stdout.write(JSON.stringify({ result }) + '\\n')`), [
 review.files['ui/index.html'] = sessionReviewHtml
 templates.push(review)
 
+const nativeDashboard = template({
+  id: 'native-dashboard',
+  name: 'Native 2.0 轻量看板',
+  description: '零 iframe 原生界面模板：onMount 自动加载、搜索列表、状态徽章、详情面板与热进程池。',
+}, {
+  apiVersion: 1,
+  id: 'my-native-dashboard',
+  name: '项目看板',
+  version: '1.0.0',
+  description: '使用 Native 2.0 与热进程池实现毫秒级响应的轻量任务看板。',
+  runtime: 'node',
+  executionMode: 'persistent',
+  engines: { aether: '>=1.2.0' },
+  tools: [
+    {
+      name: 'list_items',
+      description: '返回当前示例条目列表与汇总统计。',
+      entry: 'main.ts',
+      inputSchema: { type: 'object', properties: { filter: { type: 'string' } }, additionalProperties: false },
+    },
+    {
+      name: 'inspect_item',
+      description: '读取指定条目的详情信息。',
+      entry: 'main.ts',
+      inputSchema: { type: 'object', properties: { id: { type: 'string' } }, required: ['id'], additionalProperties: false },
+    },
+  ],
+  contributes: {
+    pages: [{ id: 'board', title: '项目看板', kind: 'native', entry: 'ui/board.json', tools: ['list_items', 'inspect_item'] }],
+    navigation: [{ id: 'board', title: '项目看板', page: 'board', icon: 'view-dashboard-outline', order: 75 }],
+  },
+}, '', [
+  { name: '拉取看板列表', tool: 'list_items', args: {}, expected: { total: 2, status: '就绪', items: [{ id: 'task-1', title: '接入 Native 2.0 列表', subtitle: '零 iframe 原生渲染', status: '已完成' }, { id: 'task-2', title: '开启热进程池', subtitle: '连续调用 <15ms', status: '进行中' }] } },
+  { name: '查看条目详情', tool: 'inspect_item', args: { id: 'task-1' }, expected: { id: 'task-1', title: '接入 Native 2.0 列表', owner: 'Aether', status: '已完成' } },
+], '优先推荐的 Native 2.0 + TypeScript 模板：无需打包构建、无需 iframe，使用 $AE.defineTools() 单文件承载多工具并自动复用热进程池。')
+delete nativeDashboard.files['main.mjs']
+nativeDashboard.files['main.ts'] = `interface BoardItem {
+  id: string
+  title: string
+  subtitle: string
+  status: string
+}
+
+const ITEMS: BoardItem[] = [
+  { id: 'task-1', title: '接入 Native 2.0 列表', subtitle: '零 iframe 原生渲染', status: '已完成' },
+  { id: 'task-2', title: '开启热进程池', subtitle: '连续调用 <15ms', status: '进行中' },
+]
+
+$AE.defineTools({
+  list_items: ({ filter }: { filter?: string }) => {
+    const q = (filter ?? '').trim().toLowerCase()
+    const items = q ? ITEMS.filter(item => item.title.toLowerCase().includes(q) || item.subtitle.toLowerCase().includes(q)) : ITEMS
+    return { total: items.length, status: '就绪', items }
+  },
+  inspect_item: ({ id }: { id: string }) => {
+    const found = ITEMS.find(item => item.id === id)
+    if (!found) throw new Error('未找到条目：' + id)
+    return { id: found.id, title: found.title, owner: 'Aether', status: found.status }
+  },
+})
+`
+nativeDashboard.files['ui/board.json'] = JSON.stringify({
+  version: 2,
+  initialState: { board: { total: 0, status: '加载中', items: [] }, selected: null },
+  onMount: { tool: 'list_items', args: {}, resultTarget: 'board' },
+  root: {
+    type: 'stack',
+    children: [
+      {
+        type: 'row',
+        children: [
+          { type: 'heading', text: '项目看板' },
+          { type: 'badge', textFrom: 'board.status', variant: 'success' },
+        ],
+      },
+      {
+        type: 'actionPanel',
+        children: [
+          { type: 'button', label: '刷新数据', variant: 'primary', action: { tool: 'list_items', args: {}, resultTarget: 'board' } },
+        ],
+      },
+      {
+        type: 'list',
+        label: '任务列表',
+        itemsFrom: 'board.items',
+        titleKey: 'title',
+        subtitleKey: 'subtitle',
+        badgeKey: 'status',
+        searchable: true,
+        emptyText: '暂无匹配任务',
+        itemAction: { tool: 'inspect_item', args: { id: { $item: 'id' } }, resultTarget: 'selected' },
+      },
+      {
+        type: 'detail',
+        label: '条目详情',
+        visibleWhen: { stateKey: 'selected.id', truthy: true },
+        fields: [
+          { label: 'ID', path: 'selected.id' },
+          { label: '标题', path: 'selected.title' },
+          { label: '负责人', path: 'selected.owner' },
+          { label: '状态', path: 'selected.status' },
+        ],
+      },
+    ],
+  },
+}, null, 2) + '\n'
+templates.push(nativeDashboard)
+
+const serviceConnector = template({
+  id: 'service-connector',
+  name: '外部服务连接器（Skill + MCP）',
+  description: '打包 Native 2.0 状态页 + 配套领域 Skill + 托管远端 MCP 连接器与加密凭据占位符的官方示范。',
+}, {
+  apiVersion: 1,
+  id: 'my-service-connector',
+  name: '服务连接器',
+  version: '1.0.0',
+  description: '一键接入外部服务的技能指引与托管远端 MCP 工具，凭据由宿主独立加密托管。',
+  runtime: 'node',
+  engines: { aether: '>=1.2.0' },
+  network: { allowHosts: ['mcp.example.com'] },
+  tools: [],
+  contributes: {
+    pages: [{ id: 'overview', title: '连接器概览', kind: 'native', entry: 'ui/overview.json', tools: [] }],
+    skills: [{ id: 'playbook', title: '服务工作流指南', description: '指导 Agent 规范调用外部服务连接器工具。', entry: 'skills/playbook.md' }],
+    connectors: [{
+      id: 'remote-mcp',
+      title: '远端 MCP 服务',
+      description: '使用宿主托管加密凭据连接远端 MCP 端点（默认按需加载）。',
+      transportType: 'streamableHttp',
+      url: 'https://mcp.example.com/mcp',
+      headers: { Authorization: 'Bearer ${secret:api_token}' },
+      toolLoading: 'on-demand',
+      auth: { kind: 'bearer', secretKey: 'api_token', headerName: 'Authorization' },
+    }],
+  },
+}, '', [], '单包聚合连接器模板：安装启用后自动在「扩展中心 → 技能 / 连接器」中挂载配套 Skill 与托管 MCP 连接器；停用或卸载时自动清理零残留。')
+delete serviceConnector.files['main.mjs']
+serviceConnector.files['ui/overview.json'] = JSON.stringify({
+  version: 2,
+  root: {
+    type: 'stack',
+    children: [
+      { type: 'heading', text: '外部服务连接器' },
+      { type: 'badge', text: '托管 MCP + 配套 Skill', variant: 'info' },
+      { type: 'text', text: '请在「扩展中心 → 连接器」为本连接器配置加密凭据（api_token），配置完成后 Agent 即可通过 load_tools 按需调用远端 MCP 工具并自动参考配套 Skill 指南。' },
+    ],
+  },
+}, null, 2) + '\n'
+serviceConnector.files['skills/playbook.md'] = `# 服务连接器使用指南\n\n当用户请求查询或操作对应外部服务时：\n1. 先通过 \`load_tools\` 按需加载该连接器的 MCP 工具。\n2. 优先执行只读查询确认上下文，再进行写入类操作。\n3. 遇到认证失败时，提示用户前往「扩展中心 → 连接器」更新托管密钥。\n`
+templates.push(serviceConnector)
+
 for (const item of templates) {
   item.files['aether-sdk.d.ts'] = pluginSdkTypes
   item.files['QUICKSTART.md'] = Object.entries(PLUGIN_SDK_QUICKSTART).map(([name, value]) => `## ${name}\n\n${value}`).join('\n\n') + '\n'

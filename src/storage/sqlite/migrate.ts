@@ -246,7 +246,7 @@ async function migrate() {
 
     console.log('Migration complete!')
   } finally {
-    closeDb()
+    await closeDb()
   }
 }
 

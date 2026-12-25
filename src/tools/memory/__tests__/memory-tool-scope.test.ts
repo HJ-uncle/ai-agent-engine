@@ -1,5 +1,4 @@
-import fs from 'node:fs'
-import os from 'node:os'
+import { createFixtureDirectory, removeFixtureDirectory } from '../../../__tests__/fixture-directory.js'
 import path from 'node:path'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { closeMemoryDb, initMemoryDb } from '../../../storage/memory/db.js'
@@ -11,13 +10,13 @@ import { createMemoryTools } from '../memory-tool.js'
 describe('memory tools scope policy', () => {
   let fixture: string
   let tools: ReturnType<typeof createMemoryTools>
-  const previousDataDir = process.env.DATA_DIR
 
   beforeEach(async () => {
     await closeMemoryDb()
     vi.stubEnv('ENABLE_LONG_TERM_MEMORY', 'true')
-    fixture = fs.mkdtempSync(path.join(os.tmpdir(), 'aether-memory-tools-'))
-    process.env.DATA_DIR = path.join(fixture, 'agent.db')
+    fixture = createFixtureDirectory('memory-tools')
+    vi.stubEnv('DATA_DIR', path.join(fixture, 'agent.db'))
+    vi.stubEnv('MEMORY_DB_PATH', path.join(fixture, 'memory.db'))
     await initMemoryDb(MEMORY_SCHEMA)
     tools = createMemoryTools()
   })
@@ -25,9 +24,7 @@ describe('memory tools scope policy', () => {
   afterEach(async () => {
     await closeMemoryDb()
     vi.unstubAllEnvs()
-    if (previousDataDir === undefined) delete process.env.DATA_DIR
-    else process.env.DATA_DIR = previousDataDir
-    try { fs.rmSync(fixture, { recursive: true, force: true }) } catch { /* SQLite may release the file shortly after close. */ }
+    removeFixtureDirectory(fixture)
   })
 
   function context(sessionId: string, memoryScope: 'off' | 'global' | 'session') {
@@ -54,16 +51,16 @@ describe('memory tools scope policy', () => {
     expect(bList.output).toContain('记忆体为空。')
   })
 
-  it('allows global memory to be shared while keeping code profile off by default', async () => {
+  it('shares explicit global memory but never grants it from an Agent identity or a legacy profile', async () => {
     const created = await tool('remember').execute({ content: 'shared', type: 'fact', tags: ['shared'] }, context('A', 'global'))
     expect(created.success).toBe(true)
     const bList = await tool('list_memories').execute({}, context('B', 'global'))
     expect(bList.output).toContain('shared')
 
-    const codeContext = { tenantId: 'tenant-tools', sessionId: 'C', toolProfile: 'code' } as any
-    const codeResult = await tool('list_memories').execute({}, codeContext)
-    expect(codeResult.success).toBe(false)
-    expect(codeResult.error).toBe('MEMORY_DISABLED')
+    for (const identity of [{ toolProfile: 'general', agentId: 'builtin:developer' }, { toolProfile: 'code' }]) {
+      const unscoped = { tenantId: 'tenant-tools', sessionId: 'C', ...identity } as AgentContext
+      expect(await tool('list_memories').execute({}, unscoped)).toMatchObject({ success: false, error: 'MEMORY_DISABLED' })
+    }
   })
   it('exposes every authorized duplicate ID for precise management and writes only to the current session', async () => {
     const manager = new SQLiteMemoryManager()

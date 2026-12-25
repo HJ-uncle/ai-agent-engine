@@ -1,17 +1,16 @@
 import fs from 'node:fs'
-import os from 'node:os'
+import { createFixtureDirectory, removeFixtureDirectory } from '../../__tests__/fixture-directory.js'
 import path from 'node:path'
 import http from 'node:http'
 import dns from 'node:dns/promises'
 import type { LookupAddress } from 'node:dns'
 import type { AddressInfo } from 'node:net'
-import { createClient, type Client } from '@libsql/client'
 import { pino } from 'pino'
 import { beforeEach, afterEach, describe, expect, it, vi } from 'vitest'
 import type { AgentContext, Tool } from '../../core/agent-context/index.js'
 import { ToolRegistry } from '../../core/tool-registry/registry.js'
-import * as database from '../../storage/sqlite/db.js'
-import { up as securitySchema } from '../../storage/sqlite/migrations/011_add_security_and_perf.js'
+import { initDb, closeDb } from '../../storage/sqlite/db.js'
+import { auditLogStore } from '../audit-log.js'
 import { policyEngine, setSecurityMode, clearSecurityMode, approveCommand } from '../policy-engine.js'
 import { trustBuiltinTool } from '../tool-policy.js'
 import { guardedHttp } from '../guarded-http.js'
@@ -21,7 +20,7 @@ import { runSkillScriptTool } from '../../tools/skill/run-skill-script.js'
 import { webFetchTool } from '../../tools/web-fetch/web-fetch-tool.js'
 import { HTTPMCPClient } from '../../tools/mcp/client.js'
 
-let db: Client
+let directory: string
 let fixture: string
 let ctx: AgentContext
 let server: http.Server
@@ -30,14 +29,18 @@ let calls: string[]
 let mcpMethods: string[]
 
 beforeEach(async () => {
-  fixture = fs.mkdtempSync(path.join(os.tmpdir(), 'aether-d3-policy-'))
+  directory = createFixtureDirectory('execution-boundaries')
+  fixture = path.join(directory, 'workspace')
+  fs.mkdirSync(fixture)
   vi.stubEnv('AUTH_ENABLED', 'false')
-  db = createClient({ url: 'file::memory:' })
-  vi.spyOn(database, 'getDb').mockReturnValue(db)
-  await securitySchema(db)
+  // Audit and policy stores hold separate references to getDb. Bind both to the same migrated fixture.
+  await closeDb()
+  vi.stubEnv('AETHER_ASSOCIATED_DB', path.join(directory, 'policy.db'))
+  vi.stubEnv('WORKSPACE_ROOT', fixture)
+  await initDb()
   await policyEngine.resetDefaults()
-  ctx = { tenantId: 'policy-test', sessionId: path.basename(fixture), workspaceDir: fixture, workspacePaths: [fixture],
-    cwd: fixture, toolProfile: 'code', currentToolCallId: 'tool-1', logger: pino({ level: 'silent' }) } as AgentContext
+  ctx = { tenantId: 'policy-test', sessionId: path.basename(directory), workspaceDir: fixture, workspacePaths: [fixture],
+    cwd: fixture, toolProfile: 'general', currentToolCallId: 'tool-1', logger: pino({ level: 'silent' }) } as AgentContext
   setSecurityMode(ctx.tenantId, ctx.sessionId, 'safe')
   calls = []
   mcpMethods = []
@@ -74,15 +77,19 @@ afterEach(async () => {
   clearSecurityMode(ctx.tenantId, ctx.sessionId)
   server.closeAllConnections()
   await new Promise<void>(done => server.close(() => done()))
-  db.close()
+  expect((await closeDb())?.healthy).toBe(true)
   vi.restoreAllMocks()
   vi.unstubAllEnvs()
-  if (path.dirname(fixture) !== os.tmpdir() || !path.basename(fixture).startsWith('aether-d3-policy-')) throw new Error('Unsafe fixture')
-  fs.rmSync(fixture, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 })
+  removeFixtureDirectory(directory)
 })
 
 describe('D3 common execution boundaries', () => {
-  it('approves one exact command invocation without a second whitelist failure or session-wide grant', async () => {
+  it.each([
+    { toolProfile: 'general', agentId: undefined },
+    { toolProfile: 'general', agentId: 'builtin:developer' },
+    { toolProfile: 'code', agentId: undefined },
+  ] as const)('approves only the exact command call for $agentId ($toolProfile)', async identity => {
+    ctx = { ...ctx, ...identity }
     const script = path.join(fixture, 'write.cjs')
     const marker = path.join(fixture, 'effect.txt')
     fs.writeFileSync(script, "require('node:fs').writeFileSync(process.argv[2], 'approved')")
@@ -100,8 +107,14 @@ describe('D3 common execution boundaries', () => {
     expect(fs.readFileSync(marker, 'utf8')).toBe('approved')
     fs.unlinkSync(marker)
     approveCommand(ctx.tenantId, ctx.sessionId, input.command, input.args)
-    expect((await registry.execute('execute_cmd', input, { ...granted, currentToolCallId: 'tool-2' })).needsConfirmation).toBe(true)
+    const stale = { ...granted, currentToolCallId: 'tool-2' }
+    // Ordinary session grants remain usable; they cannot rescue a mismatched single-call approval.
+    expect(await registry.preflight('execute_cmd', input, ctx)).toBeUndefined()
+    expect((await registry.preflight('execute_cmd', input, stale))?.needsConfirmation).toBe(true)
+    expect((await registry.execute('execute_cmd', input, stale)).needsConfirmation).toBe(true)
     expect(fs.existsSync(marker)).toBe(false)
+    const audit = await auditLogStore.query({ tenantId: ctx.tenantId, category: 'cmd', limit: 1 })
+    expect(audit.list[0]).toMatchObject({ sessionId: ctx.sessionId, decision: 'ask' })
   })
 
   it('preflight refuses denied commands before they spawn, even when called outside the registry', async () => {

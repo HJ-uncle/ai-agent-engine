@@ -121,7 +121,7 @@ export async function buildServer(startup: RequestAuthenticationStartup = {}, pa
 
   // Global error handler
   fastify.setErrorHandler(async (error, request, reply) => {
-    const err = error as Error & { statusCode?: number }
+    const err = error as Error & { statusCode?: number; code?: unknown; details?: Record<string, unknown> }
     logger.error({ err, requestId: request.id }, 'Unhandled error')
     
     // In production, mask internal error details
@@ -130,8 +130,13 @@ export async function buildServer(startup: RequestAuthenticationStartup = {}, pa
       ? 'Internal server error'
       : err.message || 'Unknown error'
 
+    const errorCode = typeof err.code === 'string' && err.code.startsWith('PLUGIN_') ? err.code : undefined
+    const errorData = errorCode
+      ? { errorCode, ...(err.details ? { details: err.details } : {}) }
+      : null
+
     // All errors should return 200 with standard fail JSON
-    return reply.code(200).send(fail(err.statusCode ?? 50000, message))
+    return reply.code(200).send(fail(err.statusCode ?? 50000, message, errorData))
   })
 
   // WebSocket 插件（终端路由依赖，必须在路由注册前完成）

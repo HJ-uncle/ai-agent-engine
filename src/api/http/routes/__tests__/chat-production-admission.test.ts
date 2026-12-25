@@ -8,6 +8,8 @@ import * as database from '../../../../storage/sqlite/db.js'
 import { ModelsStore } from '../../../../storage/sqlite/models.js'
 import { LocalSqliteProcessClient } from '../../../../storage/sqlite/local-process-client.js'
 import { rootRunStore } from '../../../../storage/root-runs/index.js'
+import { cronDispatchBody, cronDispatchHeaders } from '../../../../scheduler/cron-dispatch.js'
+import { CronService } from '../../../../scheduler/cron-service.js'
 import { CronStore } from '../../../../storage/cron/index.js'
 import { CronRunStore } from '../../../../storage/cron/runs.js'
 import { createConversationHistory } from '../../../../storage/conversation/factory.js'
@@ -18,18 +20,18 @@ import { controllerSubject } from '../../../../core/collaboration/controller-ori
 import { getSubagentStore } from '../../../../core/subagent/store.js'
 import { readAdmissionSeed } from '../../../../storage/root-admission/projection.js'
 import { markPluginRootRequest } from '../../../../storage/root-admission/plugin-owner.js'
-import { serviceForOwner } from '../../../../core/collaboration/execution-owner.js'
-import { getCollaborationRuntime } from '../../../../core/collaboration/runtime.js'
+import { admitInput } from '../../../../core/agent-loop/steer-queue.js'
 import * as modelResolver from '../../../../core/llm-adapter/resolve-model.js'
 import { resolveCapabilities } from '../../../../core/model-capabilities/index.js'
 import { activeStreams } from '../../../../core/stream-pipeline/stream-bus.js'
+import { ReActStrategy } from '../../../../core/agent-loop/index.js'
 import { chatRoutes } from '../chat.js'
 import { onAgentLifecycleEvent, type AgentLifecycleEvent } from '../../../../core/runtime-events.js'
 import { workspaceManager } from '../../../../workspace/index.js'
 
-const tenant = 'default', transport = { toolProfile: 'code', runLifetime: 'durable', subagentProtocol: 2 as const }
-const headers = { 'x-aether-tool-profile': 'code', 'x-aether-run-lifetime': 'durable', 'x-aether-subagent-protocol': '2' }
-let directory: string, app: FastifyInstance, db: LocalSqliteProcessClient, contexts: AgentContext[], calls: Message[][], sentIds: string[]
+const tenant = 'default', transport = { toolProfile: 'general', runLifetime: 'durable', subagentProtocol: 2 as const }
+const headers = { 'x-aether-tool-profile': 'general', 'x-aether-run-lifetime': 'durable', 'x-aether-subagent-protocol': '2' }
+let directory: string, app: FastifyInstance, db: LocalSqliteProcessClient, contexts: AgentContext[], calls: Message[][]
 let lifecycle: AgentLifecycleEvent[], offLifecycle: (() => void) | undefined
 let discoveryCalls: number
 beforeEach(async () => {
@@ -43,7 +45,13 @@ beforeEach(async () => {
   fs.writeFileSync(path.join(directory, 'fixture.txt'), 'Exact child disk evidence')
   db = new LocalSqliteProcessClient({ url: 'file:' + path.join(directory, 'fixture.db').replaceAll('\\', '/') })
   vi.spyOn(database, 'getDb').mockImplementation(() => db); await database.initDb()
-  contexts = []; calls = []; sentIds = []; discoveryCalls = 0
+  contexts = []; calls = []; discoveryCalls = 0
+  // Observe actual execution contexts without substituting the root or child loop.
+  const run = ReActStrategy.prototype.run
+  vi.spyOn(ReActStrategy.prototype, 'run').mockImplementation(function (this: ReActStrategy, input, ctx) {
+    contexts.push(ctx)
+    return run.call(this, input, ctx)
+  })
   vi.spyOn(modelResolver, 'resolveModelConfig').mockImplementation(async ({ model }) => ({ model: model ?? 'scripted-only', provider: 'fixture',
     capabilities: resolveCapabilities({ model: 'gpt-4o', provider: 'openai' }), thinkingEnabled: false }))
   vi.spyOn(modelResolver, 'createAdapterFromResolved').mockImplementation(config => ({ provider: 'fixture', model: config.model,
@@ -61,20 +69,22 @@ beforeEach(async () => {
       calls.push(messages)
       const root = contexts.find(ctx => !ctx.runId), child = contexts.find(ctx => ctx.runId)
       if (!root) throw new Error('PRODUCTION_ROOT_BOUNDARY_MISSING')
-      const runtime = getCollaborationRuntime()
+      const participant = (ctx: AgentContext) => ctx.runId ? 'child:' + ctx.sessionId : 'root:' + ctx.rootRunId
+      const send = async (from: AgentContext, to: AgentContext, message: string) => {
+        const runId = to.runId ?? to.rootRunId
+        const sent = await admitInput(to.sessionId, { clientMessageId: participant(to), message, enqueuedAt: Date.now(),
+          source: 'subagent_send', senderParticipantId: participant(from), recipientParticipantId: participant(to) }, runId)
+        expect(sent).toEqual({ ok: true, runId })
+      }
       if (calls.length === 1) {
         expect(messages.some(message => String(message.content).includes('Exact admitted parent input'))).toBe(true)
-        const sent = await runtime.send(serviceForOwner(root.executionOwner!).producerForExecution(root.executionOwner!), {
-          recipientParticipantId: 'root:' + root.rootRunId, message: 'Parent canonical mailbox evidence', requestKey: 'root-self' })
-        sentIds.push(sent.messageId)
+        await send(root, root, 'Parent canonical mailbox evidence')
         yield { done: true, finishReason: 'tool_calls', toolCalls: [{ id: 'actual-child', index: 0, name: 'subagent', args: JSON.stringify({ task: 'Exact actual child task', description: 'Admission child', model: 'scripted-only' }) }] }
       } else if (calls.length === 2) {
         if (!child) throw new Error('PRODUCTION_CHILD_BOUNDARY_MISSING')
         expect(messages.some(message => String(message.content).includes('Exact actual child task'))).toBe(true)
-        const producer = serviceForOwner(child.executionOwner!).producerForExecution(child.executionOwner!)
-        for (const [recipientParticipantId, message] of [['child:' + child.sessionId, 'Child canonical mailbox evidence'], ['root:' + root.rootRunId, 'Child to parent canonical evidence']]) {
-          const sent = await runtime.send(producer, { recipientParticipantId, message, requestKey: recipientParticipantId }); sentIds.push(sent.messageId)
-        }
+        await send(child, child, 'Child canonical mailbox evidence')
+        await send(child, root, 'Child to parent canonical evidence')
         yield { done: true, finishReason: 'tool_calls', toolCalls: [{ id: 'actual-read', index: 0, name: 'read_file', args: JSON.stringify({ path: path.join(directory, 'fixture.txt') }) }] }
       } else if (calls.length === 3) {
         expect(messages.some(message => String(message.content).includes('Child canonical mailbox evidence'))).toBe(true)
@@ -95,7 +105,7 @@ afterEach(async () => {
   for (const [key, bus] of activeStreams) { if (bus.disconnectTimeout) clearTimeout(bus.disconnectTimeout); await bus.endOrdered(); activeStreams.delete(key) }
   await app.close(); database.closeDb(); expect((await db.closeWithReceipt()).healthy).toBe(true)
   await (await import('../../../../storage/memory/db.js')).closeMemoryDb()
-  vi.restoreAllMocks(); vi.unstubAllEnvs()
+  vi.restoreAllMocks(); vi.unstubAllEnvs(); requestAuthentication.configureRequestAuthentication()
   if (path.dirname(directory) !== path.resolve('.e2e-tmp') || !path.basename(directory).startsWith('chat-production-admission-')) throw new Error('Unsafe fixture cleanup')
   fs.rmSync(directory, { recursive: true, force: true, maxRetries: 10, retryDelay: 30 })
 })
@@ -114,7 +124,7 @@ describe.each(['jsonl', 'sqlite'])('%s actual production creator admission', bac
     await store.createModel({ ...config, modelId: 'no-tools', capabilities: { toolCalling: false } })
     const sessionId = 'switch-model'
     const before = await rootRunStore.create(tenant, sessionId, 'old', [directory], { message: 'Continue this task', modelRef: 'stale',
-      modelProvider: 'stale', modelBaseUrl: 'https://stale.invalid', capabilities: { toolCalling: false }, toolProfile: 'code', memoryScope: 'off' }, undefined, undefined, undefined, actor)
+      modelProvider: 'stale', modelBaseUrl: 'https://stale.invalid', capabilities: { toolCalling: false }, toolProfile: transport.toolProfile, memoryScope: 'off' }, undefined, undefined, undefined, actor)
     await rootRunStore.update(tenant, before.runId, { status: 'cancelled', actualModelId: 'old' })
     await app.register(chatRoutes, { liveChildRecovery: true, newStreamPublication: true, durableChildRecovery: true })
     const context = await rootRunStore.userAdmissionContext(tenant, sessionId)
@@ -156,7 +166,7 @@ describe.each(['jsonl', 'sqlite'])('%s actual production creator admission', bac
     }))
     const sessionId = 'unstarted-continuation'
     const before = await rootRunStore.create(tenant, sessionId, 'scripted-only', [directory], { message: 'Task accepted before engine restart',
-      toolProfile: 'code', memoryScope: 'off', skills: [], mcpServers: [], knowledgeBases: [] }, undefined, undefined, undefined, actor)
+      toolProfile: transport.toolProfile, memoryScope: 'off', skills: [], mcpServers: [], knowledgeBases: [] }, undefined, undefined, undefined, actor)
     await app.register(chatRoutes, { liveChildRecovery: true, newStreamPublication: true, durableChildRecovery: true })
     expect((await rootRunStore.latest(tenant, sessionId))?.status).toBe('interrupted')
     const context = await rootRunStore.userAdmissionContext(tenant, sessionId)
@@ -171,6 +181,7 @@ describe.each(['jsonl', 'sqlite'])('%s actual production creator admission', bac
   })
 
   it('explicitly continues one selected child through the same parent turn without another child user task', async () => {
+    vi.stubEnv('OSM_MODE', 'balanced')
     vi.stubEnv('HISTORY_BACKEND', backend)
     const actor = controllerSubject({ kind: 'account', tenantId: tenant, userId: 'continuation-user' }, 'jwt')
     vi.spyOn(requestAuthentication, 'controllerSubjectFromRequest').mockReturnValue(actor)
@@ -310,20 +321,52 @@ describe.each(['jsonl', 'sqlite'])('%s actual production creator admission', bac
     expect(rows.filter(row => row.id === root.userMessageId)).toHaveLength(1)
     expect(rows.find(row => row.id === root.userMessageId)?.content).toBe('')
   })
+  it('dispatches a scheduled Aether Code turn through /chat and records the resolved Agent', async () => {
+    vi.stubEnv('HISTORY_BACKEND', backend)
+    await app.register(chatRoutes, { liveChildRecovery: true, newStreamPublication: true, durableChildRecovery: true })
+    vi.mocked(modelResolver.createAdapterFromResolved).mockImplementation(config => ({
+      provider: 'fixture', model: config.model, countTokens: text => Math.ceil(text.length / 4),
+      complete: async () => { throw new Error('UNEXPECTED_COMPLETION') },
+      async *stream(messages) {
+        calls.push(messages)
+        yield { done: true, finishReason: 'stop', content: 'Code automation completed' }
+      },
+    }))
+    const jobs = new CronStore(), runs = new CronRunStore(db), now = Date.now()
+    requestAuthentication.configureRequestAuthentication()
+    const job = await new CronService(jobs).create(tenant, { name: 'Code check', message: 'Review the checkout', agentId: 'builtin:developer',
+      configuration: { version: 2, schedule: { kind: 'interval', everyMinutes: 1, anchorAt: now }, target: { kind: 'standalone' }, notificationPolicy: 'silent', toolProfile: 'general' } })
+    await db.execute({ sql: 'UPDATE cron_jobs SET next_run_at=? WHERE id=?', args: [now, job.id] })
+    const occurrence = (await runs.claimDue((await jobs.getById(job.id, tenant))!, now, now + 60000, now + 1))!
+    const dispatch = { method: 'POST' as const, url: '/chat', headers: cronDispatchHeaders('http://127.0.0.1', occurrence), payload: await cronDispatchBody(occurrence) }
+    const rejected = await app.inject({ ...dispatch, payload: { ...dispatch.payload, agentId: 'builtin:other' } })
+    expect(rejected.statusCode).toBe(409)
+    expect(calls).toHaveLength(0)
+    const response = await app.inject(dispatch)
+    expect(response.statusCode, response.body).toBe(200)
+    expect(response.body).toContain('Code automation completed')
+    expect(calls).toHaveLength(1)
+    expect((await app.inject(dispatch)).statusCode).toBe(409)
+    expect(calls).toHaveLength(1)
+    expect(await runs.get(tenant, occurrence.id)).toMatchObject({ status: 'succeeded', snapshot: { effectiveAgentId: 'builtin:developer', effectiveAgentName: 'Aether Code' } })
+  })
+
   it.each(['modern', 'legacy', 'cron'])('%s installs exact root and child boundaries through real /chat', async mode => {
     vi.stubEnv('HISTORY_BACKEND', backend)
     await app.register(chatRoutes, { liveChildRecovery: true, newStreamPublication: true, durableChildRecovery: true })
+    // This case explicitly exercises child execution; the minimal OSM set excludes subagent.
+    vi.stubEnv('OSM_MODE', 'balanced')
     let sessionId = 'actual-' + mode
     let body: Record<string, unknown> = { sessionId, message: 'Exact admitted parent input', model: 'scripted-only', workspacePaths: [directory], memoryScope: 'off', thinkingMode: false, skills: [], mcpServers: [], knowledgeBases: [] }
     let occurrenceId: string | undefined
     if (mode === 'cron') {
       const jobs = new CronStore(), runs = new CronRunStore(db), now = Math.floor(Date.now() / 60000) * 60000
-      const job = await jobs.create(tenant, { name: 'Actual route occurrence', message: String(body.message), thinkingMode: false,
-        configuration: { version: 2, schedule: { kind: 'interval', everyMinutes: 1, anchorAt: now }, target: { kind: 'standalone' }, notificationPolicy: 'silent', toolProfile: 'code' } })
+      const job = await jobs.create(tenant, { name: 'Actual route occurrence', message: String(body.message), thinkingMode: false, agentId: 'builtin:developer',
+        configuration: { version: 2, schedule: { kind: 'interval', everyMinutes: 1, anchorAt: now }, target: { kind: 'standalone' }, notificationPolicy: 'silent', toolProfile: 'general' } })
       await db.execute({ sql: 'UPDATE cron_jobs SET next_run_at=? WHERE id=?', args: [now, job.id] })
       const occurrence = (await runs.claimDue((await jobs.getById(job.id, tenant))!, now, now + 60000, now + 1))!
       occurrenceId = occurrence.id; sessionId = occurrence.sessionId
-      body = { sessionId, message: occurrence.snapshot.message, automationRunId: occurrence.id, cronJobId: occurrence.jobId, thinkingMode: false, toolProfile: 'code' }
+      body = await cronDispatchBody(occurrence)
     } else if (mode === 'modern') {
       const context = await rootRunStore.userAdmissionContext(tenant, sessionId)
       const selector = { protocolVersion: 1 as const, namespace: context.namespace, owner: 'work' as const, predecessor: context.predecessor }
@@ -352,6 +395,7 @@ describe.each(['jsonl', 'sqlite'])('%s actual production creator admission', bac
   })
 
   it('parks multiple waiting calls in one /chat batch, receipts partial answers, and resumes once all are answered', async () => {
+    vi.stubEnv('OSM_MODE', 'balanced')
     vi.stubEnv('HISTORY_BACKEND', backend)
     vi.stubEnv('DEFAULT_SECURITY_MODE', 'safe')
     const parseSseRuns = (raw: string) => raw

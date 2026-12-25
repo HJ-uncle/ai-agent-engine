@@ -31,6 +31,7 @@ function launchProjectRoot(): string {
 export class SkillsRegistry {
   private skills: ExternalSkill[] = loadBuiltinOfficeSkills().filter(skill => skill.enabled)
   private allSkills: ExternalSkill[] = loadBuiltinOfficeSkills()
+  private pluginSkills: ExternalSkill[] = []
   private watchers: fs.FSWatcher[] = []
   private watchedRoots = new Set<string>()
   private debounceTimer: ReturnType<typeof setTimeout> | null = null
@@ -164,10 +165,22 @@ export class SkillsRegistry {
     }, this.DEBOUNCE_MS)
   }
 
+  /** Inject read-only virtual skills projected from enabled plugins (lowest precedence, never touches disk). */
+  setPluginSkillsLayer(skills: ExternalSkill[]): void {
+    this.pluginSkills = skills.map(skill => ({ ...skill }))
+    this.reload()
+  }
+
+  getPluginSkills(): ExternalSkill[] {
+    return this.pluginSkills.map(skill => ({ ...skill }))
+  }
+
   /** 重新扫描并更新内存中的技能列表（双层合并，项目层同名覆盖全局层） */
   reload(): void {
     const before = this.skills.length
     const merged = new Map<string, ExternalSkill>()
+    // Plugin-projected skills have lowest precedence so user/global/project skills always win.
+    for (const skill of this.pluginSkills) merged.set(skill.name.toLowerCase(), skill)
     // Explicit start(root) retains isolated deployment/test semantics. Global
     // and project copies (including disabled copies) override packaged defaults.
     if (!this.singleRootMode) for (const skill of loadBuiltinOfficeSkills()) merged.set(skill.name.toLowerCase(), skill)
@@ -254,6 +267,7 @@ export class SkillsRegistry {
     if (this.explicitRoot && !projectRoots.includes(this.explicitRoot)) roots.push([this.explicitRoot, 'global'])
     if (this.globalRoot && this.globalRoot !== this.explicitRoot) roots.push([this.globalRoot, 'global'])
     const merged = new Map<string, ExternalSkill>()
+    for (const skill of this.pluginSkills) merged.set(skill.name.toLowerCase(), skill)
     if (!this.singleRootMode) for (const skill of loadBuiltinOfficeSkills()) merged.set(skill.name.toLowerCase(), skill)
     for (const [root, scope] of roots) {
       if (!root) continue

@@ -31,6 +31,7 @@ import { isTaskPlanControl } from '../task-plan/control.js'
 import { TASK_PLAN_EXECUTION_PROMPT } from '../task-plan-prompt.js'
 import type { CompactionState, RunOutcome } from '../subagent/types.js'
 import { finalizationLimit, FINALIZATION_PROMPT, estimateRequestInput, finalizationMessages, fallbackSummary, TerminalCommitter } from './finalization.js'
+import { calibrateInputTokens, createCalibrationAnchor, restoreCalibrationAnchor, type PromptCalibrationAnchor } from './token-calibration.js'
 import { normalizeToolResult, notExecutedResult, observeBatchResult, type BatchPlanState, type BatchExecution, type RegisteredToolCall, type ParsedToolCall } from './tool-batch.js'
 import { assertOwnedDispatch } from '../collaboration/execution-owner.js'
 import { readAuthenticatedJSONLHistory } from '../../storage/conversation/jsonl-origin.js'
@@ -1439,7 +1440,8 @@ export class ReActStrategy implements LoopStrategy {
     let historyBudgetRefreshes = 0
     let contextWindowRecoveryAttempts = 0
     let pendingContextWindowExceeded: { requestInputTokenEstimate: number; contextWindow: number } | undefined
-    let lastObservedPromptTokens: number | undefined
+    let promptCalibrationAnchor: PromptCalibrationAnchor | undefined
+    let calibrationInitialized = false
     let streamInterruptRecoveryAttempts = 0
     let pendingStreamContinuationNotice: string | undefined
     interface FoldedTurnBaseline {
@@ -1708,12 +1710,14 @@ export class ReActStrategy implements LoopStrategy {
         return
       }
       // 压缩、请求准入和用量显示必须使用同一个有效窗口。
+      if (!calibrationInitialized) {
+        calibrationInitialized = true
+        promptCalibrationAnchor = restoreCalibrationAnchor(messages, this.llm.model)
+      }
       const compressThreshold = Math.floor(effectiveBudget * compressRatio)
       const writeProjectionThreshold = Math.floor(effectiveBudget * Math.min(0.75, compressRatio))
-      const estimatedRawTokens = estimateRequestInput(messages, baseSystemPrompt, effectiveTools, requestContext) + outputReservation
-      let rawTokens = lastObservedPromptTokens !== undefined
-        ? Math.max(estimatedRawTokens, lastObservedPromptTokens + outputReservation)
-        : estimatedRawTokens
+      let rawEstimatedInput = estimateRequestInput(messages, baseSystemPrompt, effectiveTools, requestContext)
+      let rawTokens = calibrateInputTokens(rawEstimatedInput, promptCalibrationAnchor, this.llm.model) + outputReservation
       const ensureArchiveRecoveryToolLoaded = (): boolean => {
         if (ctx.modelCaps?.toolCalling === false || ctx.tools.has?.('search_history') !== true) return false
         if (toolList.some(tool => tool.name === 'search_history')) return false
@@ -1730,10 +1734,8 @@ export class ReActStrategy implements LoopStrategy {
         writeProjectionActive = true
         ensureArchiveRecoveryToolLoaded()
         messages = await readCurrentModelHistory()
-        const projectedRawTokens = estimateRequestInput(messages, baseSystemPrompt, effectiveTools, requestContext) + outputReservation
-        rawTokens = lastObservedPromptTokens !== undefined
-          ? Math.max(projectedRawTokens, lastObservedPromptTokens + outputReservation)
-          : projectedRawTokens
+        rawEstimatedInput = estimateRequestInput(messages, baseSystemPrompt, effectiveTools, requestContext)
+        rawTokens = calibrateInputTokens(rawEstimatedInput, promptCalibrationAnchor, this.llm.model) + outputReservation
       }
       const READONLY_EXPLORE_TOOLS = new Set([
         'read_file', 'grep', 'glob', 'list_files', 'codegraph',
@@ -1803,8 +1805,9 @@ export class ReActStrategy implements LoopStrategy {
           ensureArchiveRecoveryToolLoaded()
           messages = await readCurrentModelHistory()
           this.turnCodexGuards.syncActiveHistory(messages)
-          lastObservedPromptTokens = undefined
-          const splicedRequestTokens = estimateRequestInput(messages, baseSystemPrompt, effectiveTools, requestContext) + outputReservation
+          promptCalibrationAnchor = undefined
+          rawEstimatedInput = estimateRequestInput(messages, baseSystemPrompt, effectiveTools, requestContext)
+          const splicedRequestTokens = rawEstimatedInput + outputReservation
           ctx.logger.info({
             preTokens: installed.preTokens,
             postTokens: installed.postTokens,
@@ -1893,14 +1896,16 @@ export class ReActStrategy implements LoopStrategy {
               totalFreedTokens += micro.freedTokens ?? 0
               ensureArchiveRecoveryToolLoaded()
               messages = await readCurrentModelHistory()
-              rawTokens = estimateRequestInput(messages, baseSystemPrompt, effectiveTools, requestContext) + outputReservation
+              promptCalibrationAnchor = undefined
+              rawEstimatedInput = estimateRequestInput(messages, baseSystemPrompt, effectiveTools, requestContext)
+              rawTokens = rawEstimatedInput + outputReservation
             }
             if (rawTokens <= microCompactTarget) break
           }
           if (totalCleared > 0) {
             this.turnCodexGuards.syncActiveHistory(messages)
             forcedCompactionReduced = true
-            lastObservedPromptTokens = undefined
+            promptCalibrationAnchor = undefined
             ctx.logger.info({ cleared: totalCleared, freedTokens: totalFreedTokens, rawTokens, target: microCompactTarget }, 'Micro-compact done')
           }
         } catch (err: any) {
@@ -1945,7 +1950,13 @@ export class ReActStrategy implements LoopStrategy {
       for (let compressionPass = 0; compressionPass < 4 && (rawTokens > compressThreshold || (forceCompact && compressionPass === 0))
         && typeof ctx.history.compress === 'function'
         && (!ctx.requestBudget || ctx.requestBudget.canAfford(rawTokens * 3 + 16_384)); compressionPass++) {
-        ctx.logger.info({ rawTokens, threshold: compressThreshold }, 'Compressing conversation history')
+        ctx.logger.info({
+          rawTokens,
+          rawEstimate: rawEstimatedInput + outputReservation,
+          threshold: compressThreshold,
+          observedAnchor: promptCalibrationAnchor?.observedPromptTokens,
+          estimatedAtAnchor: promptCalibrationAnchor?.estimatedAtAnchor,
+        }, 'Compressing conversation history')
         let compaction: CompactionState | undefined = sharedCompactionNotice
         sharedCompactionNotice = undefined
         const commit = compression.commit('foreground', { compressionPass, forceCompact, rawTokens, effectiveBudget, compressThreshold })
@@ -1992,8 +2003,9 @@ export class ReActStrategy implements LoopStrategy {
           ensureArchiveRecoveryToolLoaded()
           const compressedMessages = await readCurrentModelHistory()
           this.turnCodexGuards.syncActiveHistory(compressedMessages)
-          lastObservedPromptTokens = undefined
-          const compressedRequestTokens = estimateRequestInput(compressedMessages, baseSystemPrompt, effectiveTools, requestContext) + outputReservation
+          promptCalibrationAnchor = undefined
+          rawEstimatedInput = estimateRequestInput(compressedMessages, baseSystemPrompt, effectiveTools, requestContext)
+          const compressedRequestTokens = rawEstimatedInput + outputReservation
           ctx.logger.info({ preTokens: stats.preTokens, postTokens: stats.postTokens,
             preRequestTokens: rawTokens, postRequestTokens: compressedRequestTokens, compressionPass }, 'Compression done')
           rawTokens = compressedRequestTokens
@@ -2070,9 +2082,11 @@ export class ReActStrategy implements LoopStrategy {
 
       let finalizationReason: 'budget' | 'max_steps' | 'duration' | 'repeated_failure' | undefined
       let systemPrompt = baseSystemPrompt
-      let requestInputTokenEstimate = estimateRequestInput(messages, systemPrompt, effectiveTools, requestContext)
+      let rawRequestInputTokenEstimate = estimateRequestInput(messages, systemPrompt, effectiveTools, requestContext)
+      let requestInputTokenEstimate = calibrateInputTokens(rawRequestInputTokenEstimate, promptCalibrationAnchor, this.llm.model)
       // One more exploration request must leave enough for a summary, including likely tool-result growth.
-      const summaryReserve = unboundedCode ? 0 : estimateRequestInput(messages, systemPrompt, [], requestContext) + 4096 + 8192
+      const summaryReserve = unboundedCode ? 0 : calibrateInputTokens(
+        estimateRequestInput(messages, systemPrompt, [], requestContext), promptCalibrationAnchor, this.llm.model) + 4096 + 8192
       ctx.finalizationReserveTokens = unboundedCode ? 0 : summaryReserve + 8192
       if (coordinator.failureStop) {
         finalizationReason = 'repeated_failure'
@@ -2102,12 +2116,14 @@ export class ReActStrategy implements LoopStrategy {
         systemPrompt = [this.options.systemPrompt, finalExtras].filter(Boolean).join('\n\n')
         injectedSystemTokens = estimateTokens(finalExtras) + estimateModelMessageTokens(requestContextMessage(requestContext))
         if (!unboundedCode) maxOutputTokens = Math.min(maxOutputTokens ?? Infinity, 4096)
-        requestInputTokenEstimate = estimateRequestInput(messages, systemPrompt, [], requestContext)
+        rawRequestInputTokenEstimate = estimateRequestInput(messages, systemPrompt, [], requestContext)
+        requestInputTokenEstimate = calibrateInputTokens(rawRequestInputTokenEstimate, promptCalibrationAnchor, this.llm.model)
         if (!unboundedCode && ctx.requestBudget && !ctx.requestBudget.canAfford(requestInputTokenEstimate + maxOutputTokens!)) {
           messages = [...messages.filter(message => message.role === 'system'), ...finalizationMessages(messages)]
           requestContext = buildFinalRequestContext(true)
           injectedSystemTokens = estimateTokens(finalExtras) + estimateModelMessageTokens(requestContextMessage(requestContext))
-          requestInputTokenEstimate = estimateRequestInput(messages, systemPrompt, [], requestContext)
+          rawRequestInputTokenEstimate = estimateRequestInput(messages, systemPrompt, [], requestContext)
+          requestInputTokenEstimate = calibrateInputTokens(rawRequestInputTokenEstimate, promptCalibrationAnchor, this.llm.model)
         }
         if (!unboundedCode && ctx.requestBudget && !ctx.requestBudget.canAfford(requestInputTokenEstimate + maxOutputTokens!)) {
           const evidence = emittedOutput.trim() ? emittedOutput : fallbackSummary(messages, 'budget', governor.unknownCount)
@@ -2182,6 +2198,7 @@ export class ReActStrategy implements LoopStrategy {
         unboundedOutput: maxOutputTokens === undefined && boundedModelMaxOutput === undefined,
         contextWindow: Number.isFinite(effectiveBudget) ? effectiveBudget : undefined,
         requestInputTokenEstimate,
+        ...(promptCalibrationAnchor ? { inputCalibration: promptCalibrationAnchor } : {}),
         onRequestAttempt: ctx.onRequestAttempt,
         requestStage: finalizationReason ? 'finalization' : 'normal',
         telemetryContext: {
@@ -2291,7 +2308,7 @@ export class ReActStrategy implements LoopStrategy {
               : recoveryKind === 'empty' ? { emptyOutputRecovery: true }
               : recoveryIndex !== undefined ? { outputToolRecovery: true } : {}),
             contextUsageEstimated: !promptUsageReported,
-            contextUsageProvisional: promptUsageReported && !receivedTerminalChunk, requestInputTokenEstimate,
+            contextUsageProvisional: promptUsageReported && !receivedTerminalChunk, requestInputTokenEstimate, rawRequestInputTokenEstimate,
             usageEstimated: !promptUsageReported || !completionUsageReported },
         } as Message, ctx)
         partialSaved = true
@@ -2359,8 +2376,9 @@ export class ReActStrategy implements LoopStrategy {
           assertOwnedDispatch(ctx.executionOwner)
           if (input !== messages) {
             messages = input
-            requestInputTokenEstimate = estimateRequestInput(messages, systemPrompt, effectiveTools, requestContext)
-            ctx.logger.warn({ iteration, requestInputTokenEstimate }, 'HTTP 413: retrying once with smaller analysis images')
+            rawRequestInputTokenEstimate = estimateRequestInput(messages, systemPrompt, effectiveTools, requestContext)
+            requestInputTokenEstimate = calibrateInputTokens(rawRequestInputTokenEstimate, promptCalibrationAnchor, this.llm.model)
+            ctx.logger.warn({ iteration, requestInputTokenEstimate, rawRequestInputTokenEstimate }, 'HTTP 413: retrying once with smaller analysis images')
           }
           return this.llm.stream(messages, {
             ...llmOptions, requestInputTokenEstimate,
@@ -2557,7 +2575,11 @@ export class ReActStrategy implements LoopStrategy {
         streamCompleted = true
         streamInterruptRecoveryAttempts = 0
         if (promptUsageReported && Number.isFinite(response.promptTokens) && response.promptTokens > 0) {
-          lastObservedPromptTokens = response.promptTokens
+          promptCalibrationAnchor = createCalibrationAnchor(
+            response.model || this.llm.model,
+            response.promptTokens,
+            rawRequestInputTokenEstimate,
+          )
         }
       } catch (err: any) {
         if (!explicit413(err) && (err?.code === 'CONTEXT_WINDOW_EXCEEDED' || isContextOverflowError(err)) && streamChunkCount === 0 && !ctx.signal?.aborted
@@ -2951,7 +2973,7 @@ export class ReActStrategy implements LoopStrategy {
             usage: currentUsage as unknown as Record<string, number>, modelId: response.model, conversationId,
             metadata: { rootRunId: ctx.rootRunId, turnId: ctx.turnId, outputContinuation: true,
               usageEstimated, contextUsageEstimated: !promptUsageReported,
-              contextUsageProvisional: promptUsageReported && !receivedTerminalChunk, requestInputTokenEstimate,
+              contextUsageProvisional: promptUsageReported && !receivedTerminalChunk, requestInputTokenEstimate, rawRequestInputTokenEstimate,
               continuationIndex: continuedResponseFingerprints.size, stopReason: 'output_limit' },
           } as Message, ctx)
           outputContinuation = { messageId, suffix: String(response.content).slice(-2048) }
@@ -3028,8 +3050,8 @@ export class ReActStrategy implements LoopStrategy {
       }
       // Register the complete batch before any invocation can start.
       if (response.toolCalls && response.toolCalls.length > 0) {
-        const preCompactObservedTokens = lastObservedPromptTokens !== undefined
-          ? Math.max(rawTokens, lastObservedPromptTokens + outputReservation)
+        const preCompactObservedTokens = promptUsageReported && promptCalibrationAnchor
+          ? promptCalibrationAnchor.observedPromptTokens + outputReservation
           : rawTokens
         if (!compression.enabled) compression.skip('disabled')
         else if (pendingPreCompact) compression.skip('pending')
@@ -3136,7 +3158,7 @@ export class ReActStrategy implements LoopStrategy {
               ...(call.planStepId ? { planStepId: call.planStepId } : {}),
               ...(call._providerId !== undefined ? { providerToolCallId: call._providerId } : {}),
               ...(index === 0 ? { usageEstimated, contextUsageEstimated: !promptUsageReported,
-                contextUsageProvisional: promptUsageReported && !receivedTerminalChunk, requestInputTokenEstimate } : {}) },
+                contextUsageProvisional: promptUsageReported && !receivedTerminalChunk, requestInputTokenEstimate, rawRequestInputTokenEstimate } : {}) },
           } as Message, ctx)
           if (index === 0) yield `\x00__usage__${JSON.stringify({ ...cumulativeUsage,
             ...contextSnapshot(), conversationId: messageId })}`
@@ -3335,7 +3357,7 @@ export class ReActStrategy implements LoopStrategy {
             usage: currentUsage as unknown as Record<string, number>, modelId: response.model, conversationId,
             metadata: { rootRunId: ctx.rootRunId, turnId: ctx.turnId, collaborationContinuation: true,
               usageEstimated, contextUsageEstimated: !promptUsageReported,
-              contextUsageProvisional: promptUsageReported && !receivedTerminalChunk, requestInputTokenEstimate },
+              contextUsageProvisional: promptUsageReported && !receivedTerminalChunk, requestInputTokenEstimate, rawRequestInputTokenEstimate },
           } as Message, ctx)
           finalTextPrefix = ''
           deferredTextPrefix = ''
@@ -3375,13 +3397,14 @@ export class ReActStrategy implements LoopStrategy {
             contextUsageEstimated: !promptUsageReported,
             contextUsageProvisional: promptUsageReported && !receivedTerminalChunk,
             requestInputTokenEstimate,
+            rawRequestInputTokenEstimate,
           },
         } as Message, ctx)
         ctx.logger.info({ windowNumber, maxAutoContinueWindows, reason: finalizationReason }, 'Auto-continuing into next execution window after soft-landing')
         iteration = -1
         turnStartedAt = Date.now()
         budgetReminder = new TurnBudgetReminder()
-        lastObservedPromptTokens = undefined
+        promptCalibrationAnchor = undefined
         pendingDurationBreakMessage = undefined
         finalTextPrefix = ''
         deferredTextPrefix = ''
@@ -3434,7 +3457,7 @@ export class ReActStrategy implements LoopStrategy {
         // it for public replay without duplicating it in subsequent requests.
         ...(finalDeferredPrefix ? { modelInputContent: response.content || '' } : {}),
         metadata: { rootRunId: ctx.rootRunId, turnId: ctx.turnId, usageEstimated, contextUsageEstimated: !promptUsageReported,
-          contextUsageProvisional: promptUsageReported && !receivedTerminalChunk, requestInputTokenEstimate,
+          contextUsageProvisional: promptUsageReported && !receivedTerminalChunk, requestInputTokenEstimate, rawRequestInputTokenEstimate,
           ...(limit ? { partial: true, status: 'failed', ...limit } : {}),
           ...(finalResult ? { finalResult } : {}) },
         reasoningContent: response.reasoningContent,

@@ -15,12 +15,16 @@ const configuration:JSONSchema={type:'object',additionalProperties:false,propert
   target:{oneOf:[{type:'object',additionalProperties:false,properties:{kind:{const:'session'},sessionId:{type:'string'}},required:['kind','sessionId']},
     {type:'object',additionalProperties:false,properties:{kind:{const:'standalone'}},required:['kind']},
     {type:'object',additionalProperties:false,properties:{kind:{const:'workspace'},sourceSessionId:{type:'string'}},required:['kind','sourceSessionId']}]},
-  notificationPolicy:{type:'string',enum:['all_runs','on_alert','silent'],description:'all_runs: notify every run; on_alert: Heartbeat mode, stay silent when reply is HEARTBEAT_OK and notify only on alerts/failures/waiting; silent: never notify'},toolProfile:{type:'string',enum:['general','code']}},required:['version','schedule','target','notificationPolicy','toolProfile']}
+  notificationPolicy:{type:'string',enum:['all_runs','on_alert','silent'],description:'all_runs: notify every run; on_alert: Heartbeat mode, stay silent when reply is HEARTBEAT_OK and notify only on alerts/failures/waiting; silent: never notify'},toolProfile:{const:'general'}},required:['version','schedule','target','notificationPolicy']}
 const properties:Record<string,JSONSchema>={name:{type:'string'},description:{type:'string'},message:{type:'string',description:'Task sent to the Agent at each occurrence'},
   configuration,cronExpr:{type:'string',description:'Legacy five-field rule; prefer configuration'},sessionId:{type:'string',description:'Legacy reuse target, defaults to current conversation'},
-  agentId:{type:['string','null'],description:'null clears the selection for new-session targets; reuse keeps its fixed Agent'},thinkingMode:{anyOf:[{type:'boolean'},{type:'null'},{type:'string',minLength:1,maxLength:64,pattern:'^[a-zA-Z0-9][a-zA-Z0-9._:-]{0,63}$'}]},timeoutSeconds:{type:['integer','null'],minimum:0,description:'0 or null means no deadline'},enabled:{type:'boolean'}}
+  agentId:{type:['string','null'],description:'Use builtin:developer for Aether Code in new sessions; null clears selection. Reuse keeps its fixed Agent.'},thinkingMode:{anyOf:[{type:'boolean'},{type:'null'},{type:'string',minLength:1,maxLength:64,pattern:'^[a-zA-Z0-9][a-zA-Z0-9._:-]{0,63}$'}]},timeoutSeconds:{type:['integer','null'],minimum:0,description:'0 or null means no deadline'},enabled:{type:'boolean'}}
 function object(value:unknown):Record<string,unknown>{if(!value||typeof value!=='object'||Array.isArray(value))throw new Error('Tool arguments must be an object');return value as Record<string,unknown>}
 function id(args:Record<string,unknown>):string{if(typeof args.id!=='string'||!args.id.trim())throw new Error('Exact automation id is required');return args.id}
+// Migration is a separate user decision, not a normal (potentially auto-approved) tool mutation.
+function rejectToolMigration(input: object): void {
+  if (Object.hasOwn(input, 'confirmToolMigration')) throw new Error('旧版工具范围只能在自动化编辑器中核对并确认。')
+}
 function receipt(job:CronJob,operation:'created'|'updated'|'enabled'|'disabled'):ToolResult{
   return {success:true,status:'succeeded',metadata:{resourceChange:{kind:'automation',action:operation==='created'?'create':'update',id:job.id}},output:JSON.stringify({automationReceipt:{kind:'automation',schemaVersion:2,jobId:job.id,operation},
     summary:job.name+' · '+summarizeCronSchedule(job.configuration.schedule),job:{id:job.id,name:job.name,enabled:job.enabled,nextRunAt:job.nextRunAt,configuration:job.configuration}})}
@@ -46,6 +50,7 @@ export const cronTools:Tool[]=[
     parameters:{type:'object',additionalProperties:false,properties:{id:{type:'string'},...properties,expectedRevision:{type:'integer',minimum:1}},required:['id']},
     prepare:async(raw,ctx)=>{
       const args=object(raw),jobId=id(args),{id:_,...updates}=args
+      rejectToolMigration(updates)
       if(!Object.keys(updates).some(key=>key!=='expectedRevision'))throw new Error('至少提供一个更新字段')
       const before=await cronService.get(ctx.tenantId,jobId)
       if(!before)throw new Error('Automation not found; use its exact id')
@@ -55,6 +60,7 @@ export const cronTools:Tool[]=[
     },
     preview:operation=>({before:operation.before,changes:operation.input}),
     apply:async(operation,ctx)=>{
+      rejectToolMigration(operation.input)
       const job=await cronService.update(ctx.tenantId,operation.id,operation.input,ctx.signal)
       if(!job)throw new Error('Automation no longer exists')
       const updates=operation.input

@@ -5,15 +5,25 @@ import { assertCapability, publishedCapabilityAccess } from './capability-runtim
 import { invokePluginApplication } from './application.js'
 import { withPluginEventOrigin } from './lifecycle-runtime.js'
 
+const MAX_CONSECUTIVE_FAILURES = 5
+const MAX_BACKOFF_MS = 30 * 60_000
+const DEFAULT_BACKGROUND_TIMEOUT_MS = 60_000
 const taskSchema = z.object({ pluginId: z.string(), revision: z.number().int().positive(), id: z.string(), title: z.string(), intervalMs: z.number().int().min(1000),
-  nextRunAt: z.number().finite(), status: z.enum(['scheduled', 'running', 'error']), lastRunAt: z.number().optional(), lastFinishedAt: z.number().optional(), lastError: z.string().max(200).optional() }).strict()
+  nextRunAt: z.number().finite(), status: z.enum(['scheduled', 'running', 'error', 'paused']), lastRunAt: z.number().optional(), lastFinishedAt: z.number().optional(), lastError: z.string().max(200).optional(),
+  consecutiveFailures: z.number().int().min(0).optional() }).strict()
 export type PluginBackgroundTask = z.infer<typeof taskSchema>
 const stateSchema = z.object({ version: z.literal(1), tasks: z.array(taskSchema) }).strict()
 const keyFor = (task: Pick<PluginBackgroundTask, 'pluginId' | 'revision' | 'id'>) => JSON.stringify([task.pluginId, task.revision, task.id])
+function sanitizeTaskError(error: unknown): string {
+  const raw = error instanceof Error ? error.message : String(error ?? '')
+  const cleaned = raw.replace(/[A-Za-z]:\\[^\s'"]+|\/(?:Users|home|var|tmp|etc|opt|mnt)\/[^\s'"]+/g, '<path>').replace(/\s+/g, ' ').trim()
+  return (cleaned || '后台任务执行失败，请检查插件工具与权限').slice(0, 200)
+}
 
 /** Engine-owned persisted scheduler; no renderer or browser timer participates. */
 export class PluginBackgroundScheduler {
-  private timer?: ReturnType<typeof setInterval>
+  private timer?: ReturnType<typeof setTimeout>
+  private started = false
   private unsubscribe?: () => void
   private stopping = false
   private generation = 0
@@ -26,14 +36,34 @@ export class PluginBackgroundScheduler {
   private active = new Map<string, { tenantId: string; pluginId: string; controller: AbortController; completion: Promise<void> }>()
   constructor(readonly service: PluginService, private readonly options: { now?: () => number; pollMs?: number } = {}) {}
   private now() { return this.options.now?.() ?? Date.now() }
+  private scheduleNext(): void {
+    if (this.timer) { clearTimeout(this.timer); this.timer = undefined }
+    if (!this.started || this.stopping) return
+    let earliest = Number.POSITIVE_INFINITY
+    for (const [tenantId, tenantTasks] of this.tasks) {
+      for (const [key, task] of tenantTasks) {
+        if (task.status === 'paused' || this.active.has(JSON.stringify([tenantId, key]))) continue
+        if (task.nextRunAt < earliest) earliest = task.nextRunAt
+      }
+    }
+    if (!Number.isFinite(earliest)) return
+    const remaining = Math.max(50, earliest - this.now())
+    const waitMs = this.options.pollMs !== undefined ? Math.max(remaining, this.options.pollMs) : Math.min(remaining, MAX_BACKOFF_MS)
+    this.timer = setTimeout(() => {
+      this.timer = undefined
+      void this.checkAndRun().catch(() => undefined).finally(() => this.scheduleNext())
+    }, waitMs)
+    this.timer.unref()
+  }
   async start(): Promise<void> {
-    if (this.timer) return
+    if (this.started) return
+    this.started = true
     this.stopping = false
     this.unsubscribe = onPluginChanged(change => {
-      if (change.root === this.service.rootDir) void this.syncTenant(change.tenantId).catch(() => undefined)
+      if (change.root === this.service.rootDir) void this.syncTenant(change.tenantId).catch(() => undefined).finally(() => this.scheduleNext())
     })
     await this.checkAndRun()
-    if (!this.stopping) { this.timer = setInterval(() => { void this.checkAndRun().catch(() => undefined) }, this.options.pollMs ?? 1000); this.timer.unref() }
+    this.scheduleNext()
   }
   private persist(tenantId: string): Promise<void> {
     const write = (this.saves.get(tenantId) ?? Promise.resolve()).catch(() => undefined).then(async () => {
@@ -99,7 +129,7 @@ export class PluginBackgroundScheduler {
         try { await this.syncs.get(tenantId) } catch { continue }
         if (this.stopping || generation !== this.generation) return
         for (const [key, task] of this.tasks.get(tenantId) ?? []) {
-          if (task.nextRunAt > this.now() || this.active.has(JSON.stringify([tenantId, key]))) continue
+          if (task.status === 'paused' || task.nextRunAt > this.now() || this.active.has(JSON.stringify([tenantId, key]))) continue
           await this.fire(tenantId, key, task, generation)
         }
       }
@@ -114,30 +144,49 @@ export class PluginBackgroundScheduler {
     await this.persist(tenantId)
     if (this.stopping || generation !== this.generation || this.tasks.get(tenantId)?.get(key) !== task) return
     const completion = Promise.resolve().then(async () => {
+      let failed = false
       try {
         const access = await publishedCapabilityAccess(this.service, tenantId, task.pluginId, task.revision)
         assertCapability(access, 'background.run', task.revision); controller.signal.throwIfAborted()
         const job = access.manifest.contributes?.background?.find(item => item.id === task.id)
         if (!job) return
         await withPluginEventOrigin(task.pluginId, () => invokePluginApplication(this.service, tenantId, task.pluginId, task.revision, job.tool,
-          { ...job.args }, controller.signal))
+          { ...job.args }, controller.signal, undefined, undefined, undefined, { timeoutMs: DEFAULT_BACKGROUND_TIMEOUT_MS }))
         task.status = 'scheduled'
-      } catch {
-        task.status = controller.signal.aborted ? 'scheduled' : 'error'
-        if (!controller.signal.aborted) task.lastError = '后台任务执行失败，请检查插件工具与权限'
+        delete task.consecutiveFailures
+        delete task.lastError
+      } catch (error) {
+        if (controller.signal.aborted) {
+          task.status = 'scheduled'
+        } else {
+          failed = true
+          const failures = (task.consecutiveFailures ?? 0) + 1
+          task.consecutiveFailures = failures
+          task.lastError = sanitizeTaskError(error)
+          task.status = failures >= MAX_CONSECUTIVE_FAILURES ? 'paused' : 'error'
+        }
       } finally {
         this.active.delete(activeKey)
-        task.lastFinishedAt = this.now(); task.nextRunAt = this.now() + task.intervalMs
+        task.lastFinishedAt = this.now()
+        if (failed && task.status === 'error') {
+          const backoffMs = Math.min(task.intervalMs * (2 ** (task.consecutiveFailures ?? 1)), MAX_BACKOFF_MS)
+          task.nextRunAt = this.now() + backoffMs
+        } else if (failed && task.status === 'paused') {
+          task.nextRunAt = this.now() + MAX_BACKOFF_MS
+        } else {
+          task.nextRunAt = this.now() + task.intervalMs
+        }
         if (controller.signal.aborted && this.stopping) task.nextRunAt = this.now()
         await this.persist(tenantId)
+        this.scheduleNext()
       }
     })
     this.active.set(activeKey, { tenantId, pluginId: task.pluginId, controller, completion })
     void completion.catch(() => undefined)
   }
   async stop(): Promise<void> {
-    this.stopping = true; this.generation++
-    if (this.timer) clearInterval(this.timer); this.timer = undefined; this.unsubscribe?.(); this.unsubscribe = undefined
+    this.stopping = true; this.started = false; this.generation++
+    if (this.timer) clearTimeout(this.timer); this.timer = undefined; this.unsubscribe?.(); this.unsubscribe = undefined
     await this.check
     await Promise.allSettled([...this.syncs.values()])
     for (const run of this.active.values()) run.controller.abort()

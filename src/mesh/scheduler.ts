@@ -78,6 +78,15 @@ export function scorePeerCandidates(
       }
     }
 
+    // Trust permits dispatch; it does not mean the peer has an executor installed.
+    if (profile?.nodeId !== peer.nodeId || profile.capabilities?.taskExecution !== true) {
+      return {
+        nodeId: peer.nodeId, displayName: peer.displayName, deviceClass, online, eligible: false,
+        score: 0, latencyMs, reasons, profile: effectiveProfile,
+        disqualifyReason: '设备未配置任务执行器或版本过旧',
+      }
+    }
+
     const peerTags = new Set([
       ...peer.tags.map(t => t.toLowerCase()),
       ...(effectiveProfile.capabilities.tags ?? []).map(t => t.toLowerCase()),

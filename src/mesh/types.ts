@@ -23,6 +23,8 @@ export interface NodeCapabilityProfile {
     totalMemMB: number
   }
   capabilities: {
+    /** Only explicit support counts: older nodes may only echo the prompt. */
+    taskExecution?: boolean
     repoRemotes: string[]
     tags: string[]
   }
@@ -252,6 +254,7 @@ export interface MeshStatusSnapshot {
   discoveredPeerCount: number
   /** Phase 3B/3C live telemetry */
   activeLeasesCount?: number
+  verifiedDispatch?: boolean
   activeDispatchCount?: number
   relayConnected?: boolean
   relayUrl?: string
@@ -273,6 +276,7 @@ export type MeshErrorCode =
   | 'LEASE_CONFLICT'
   | 'LEASE_NOT_FOUND'
   | 'DISPATCH_NOT_FOUND'
+  | 'DISPATCH_UNAVAILABLE'
   | 'DISPATCH_FAILED'
   | 'APPROVAL_NOT_FOUND'
   | 'TRANSFER_INVALID'

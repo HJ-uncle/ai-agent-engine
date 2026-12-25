@@ -23,6 +23,7 @@ import type { AgentContext, Message } from '../core/agent-context/types.js'
 import type { WorkspaceBindingSnapshot } from '../workspace/manager.js'
 import { noCapabilityArgs, PLUGIN_AGENT_CAPABILITY_METHODS as capabilityMethods } from './capability-contract.js'
 import { awaitPluginStream, pluginStreamError, type PluginStreamListener } from './capability-stream-types.js'
+import { getPluginSessionPermissions } from './session-grants.js'
 
 /** Captured only by host dispatchers. Never accepted in plugin JSON or HTTP bodies. */
 export interface PluginExecutionContext {
@@ -67,8 +68,9 @@ export type CapabilityCall = z.infer<typeof capabilityCallSchema>
 export function publishedCapabilityDispatcher(service: PluginService, tenantId: string, id: string, revision: number, sessionId?: string, execution?: PluginExecutionContext) {
   return async (raw: { capability: string; method: string; args: Record<string, unknown> }, signal: AbortSignal, onEvent?: PluginStreamListener) => {
     const call = capabilityCallSchema.parse({ ...raw, expectedRevision: revision, sessionId })
-    if (call.method === 'stream') return streamPluginCapability(await publishedCapabilityAccess(service, tenantId, id, revision), tenantId, call, onEvent ?? (() => undefined), signal, execution)
-    return invokePluginCapability(await publishedCapabilityAccess(service, tenantId, id, revision), tenantId, call, signal, execution)
+    const effectiveSessionId = call.sessionId ?? sessionId
+    if (call.method === 'stream') return streamPluginCapability(await publishedCapabilityAccess(service, tenantId, id, revision, effectiveSessionId), tenantId, call, onEvent ?? (() => undefined), signal, execution)
+    return invokePluginCapability(await publishedCapabilityAccess(service, tenantId, id, revision, effectiveSessionId), tenantId, call, signal, execution)
   }
 }
 export interface CapabilityAccess {
@@ -81,27 +83,47 @@ export interface CapabilityAccess {
   /** Host-bound execution of a tool in this exact plugin revision; never accepts another plugin/path. */
   invokeTool?(tool: string, args: Record<string, unknown>, signal: AbortSignal | undefined, execution: PluginExecutionContext): Promise<PluginRunResult>
 }
-export async function publishedCapabilityAccess(service: PluginService, tenantId: string, id: string, revision: number): Promise<CapabilityAccess> {
+export async function publishedCapabilityAccess(service: PluginService, tenantId: string, id: string, revision: number, sessionId?: string): Promise<CapabilityAccess> {
   const record = await service.get(tenantId, id)
-  if (!record.enabled || record.publishedRevision !== revision) throw new PluginError('PLUGIN_STALE', '插件版本已变更或停用，请重新打开插件', 409)
-  const snapshot = await service.snapshot(tenantId, id, revision)
-  const access: CapabilityAccess = { runtimeRoot: service.rootDir, id, revision, manifest: snapshot.manifest, grants: record.permissionRevision === revision ? record.permissionGrants ?? [] : [], agentDisabledTools: record.agentDisabledTools ?? [],
+  if (!record.enabled || record.publishedRevision !== revision) {
+    throw new PluginError('PLUGIN_STALE', '插件版本已变更或停用，请重新打开插件', 409, {
+      pluginId: id,
+      expectedRevision: revision,
+      latestRevision: record.publishedRevision ?? null,
+      enabled: record.enabled,
+    })
+  }
+  const manifest = await service.getPublishedManifest(tenantId, id, revision)
+  const mergedGrants = (persistent: readonly PluginCapabilityId[] | undefined, grantedRevision: number | undefined): PluginCapabilityId[] => {
+    const base = grantedRevision === revision ? (persistent ?? []) : []
+    const session = getPluginSessionPermissions(tenantId, sessionId, id, revision)
+    return session.length ? [...new Set([...base, ...session])] : [...base]
+  }
+  const access: CapabilityAccess = { runtimeRoot: service.rootDir, id, revision, manifest, grants: mergedGrants(record.permissionGrants, record.permissionRevision), agentDisabledTools: record.agentDisabledTools ?? [],
     refresh: async () => {
       const current = await service.get(tenantId, id)
-      if (!current.enabled || current.publishedRevision !== revision) throw new PluginError('PLUGIN_STALE', '插件版本已变更或停用，请重新打开插件', 409)
+      if (!current.enabled || current.publishedRevision !== revision) {
+        throw new PluginError('PLUGIN_STALE', '插件版本已变更或停用，请重新打开插件', 409, {
+          pluginId: id,
+          expectedRevision: revision,
+          latestRevision: current.publishedRevision ?? null,
+          enabled: current.enabled,
+        })
+      }
       // Published revisions are immutable; live authorization only needs the record,
       // not another read/hash of every source file for every streamed token.
-      return { ...access, grants: current.permissionRevision === revision ? current.permissionGrants ?? [] : [], agentDisabledTools: current.agentDisabledTools ?? [] }
+      return { ...access, grants: mergedGrants(current.permissionGrants, current.permissionRevision), agentDisabledTools: current.agentDisabledTools ?? [] }
     },
     getSettings: () => service.getSettings(tenantId, id), setSettings: value => service.setSettings(tenantId, id, value),
     invokeTool: async (tool, args, signal, execution) => {
-      const live = await publishedCapabilityAccess(service, tenantId, id, revision)
+      const live = await publishedCapabilityAccess(service, tenantId, id, revision, sessionId)
       assertCapability(live, 'agents.manage', revision)
       const ctx = execution.workspaceContext
       if (!ctx || ctx.tenantId !== tenantId || !ctx.sessionId) throw new PluginError('PLUGIN_AUTHORITY', '插件工具需要宿主绑定会话', 403)
       const denied = extensionPolicy(ctx)
       if (denied) throw new PluginError('PLUGIN_FORBIDDEN', denied.output, 403)
       workspaceManager.bindingReadGuard(ctx, execution.workspaceBinding).assertCurrent()
+      const snapshot = await service.snapshot(tenantId, id, revision)
       const { runPlugin } = await import('./runtime.js')
       // The published revision includes its validated installed dependencies.
       // Copying only source files would silently drop node_modules.
@@ -112,9 +134,30 @@ export async function publishedCapabilityAccess(service: PluginService, tenantId
   return access
 }
 export function assertCapability(access: CapabilityAccess, capability: PluginCapabilityId, revision: number): void {
-  if (access.revision !== revision) throw new PluginError('PLUGIN_STALE', '插件源码已变化，请刷新页面', 409)
-  if (!access.manifest.permissions?.requested.includes(capability) || !access.grants.includes(capability))
-    throw new PluginError('PLUGIN_PERMISSION', `此插件尚未获准使用 ${capability}，请在插件权限中开启`, 403)
+  if (access.revision !== revision) {
+    throw new PluginError('PLUGIN_STALE', '插件源码已变化，请刷新页面', 409, {
+      pluginId: access.id,
+      expectedRevision: revision,
+      latestRevision: access.revision,
+    })
+  }
+  const declared = Boolean(access.manifest.permissions?.requested.includes(capability))
+  if (!declared) {
+    throw new PluginError('PLUGIN_CAPABILITY_UNDECLARED', `此插件未在清单中声明 ${capability} 权限，无法授予`, 403, {
+      pluginId: access.id,
+      revision: access.revision,
+      capability,
+      declared: false,
+    })
+  }
+  if (!access.grants.includes(capability)) {
+    throw new PluginError('PLUGIN_PERMISSION', `此插件尚未获准使用 ${capability}，请在插件权限中开启`, 403, {
+      pluginId: access.id,
+      revision: access.revision,
+      capability,
+      declared: true,
+    })
+  }
 }
 /** One dispatcher for installed pages and local source previews. Authority never comes from args. */
 export async function invokePluginCapability(access: CapabilityAccess, tenantId: string, call: CapabilityCall, signal?: AbortSignal, execution?: PluginExecutionContext): Promise<unknown> {

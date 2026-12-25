@@ -4,7 +4,7 @@ import { runPlugin } from './runtime.js'
 import { getDefaultSecurityMode } from '../security/policy-engine.js'
 import { workspaceManager } from '../workspace/index.js'
 import { publishedCapabilityDispatcher, type PluginExecutionContext } from './capability-runtime.js'
-import { PluginError, type PluginManifest, type PluginRunResult, type PluginSnapshot } from './types.js'
+import { PluginError, type PluginManifest, type PluginRunOptions, type PluginRunResult, type PluginSnapshot } from './types.js'
 import type { PluginHostContext } from './host-context.js'
 
 export interface PluginApplicationExample { name: string; tool: string; args: Record<string, unknown> }
@@ -52,25 +52,51 @@ export function pluginApplicationExamples(snapshot: Pick<PluginSnapshot, 'files'
 }
 
 /** Only sealed published metadata and explicitly declared HTML documents reach the UI, without host paths or executable Node source. */
-export async function getPluginApplication(service: PluginService, tenantId: string, id: string, revision?: number): Promise<PluginApplication> {
+export async function getPluginApplication(
+  service: PluginService,
+  tenantId: string,
+  id: string,
+  revision?: number,
+  options: { includeDocuments?: boolean } = {},
+): Promise<PluginApplication> {
   const record = await service.get(tenantId, id)
   const pinned = revision ?? record.publishedRevision
   if (!pinned) throw new PluginError('PLUGIN_UNPUBLISHED', '请先发布并启用插件后再打开使用', 409)
   const snapshot = await service.snapshot(tenantId, id, pinned)
-  const documents = Object.fromEntries((snapshot.manifest.contributes?.pages ?? []).flatMap(page => page.kind !== 'tool' ? [[page.id, snapshot.files[page.entry]]] : []))
+  const includeDocuments = options.includeDocuments !== false
+  const documents = includeDocuments
+    ? Object.fromEntries((snapshot.manifest.contributes?.pages ?? []).flatMap(page => page.kind !== 'tool' ? [[page.id, snapshot.files[page.entry]]] : []))
+    : {}
   return { id, name: snapshot.manifest.name, description: snapshot.manifest.description, revision: snapshot.revision,
     hash: snapshot.hash, manifest: snapshot.manifest, examples: pluginApplicationExamples(snapshot), execution: pluginApplicationExecutionPolicy(),
     ...(Object.keys(documents).length ? { uiDocuments: documents } : {}) }
 }
 
+/** On-demand single-page UI document read for a pinned published revision. */
+export async function getPluginUiDocument(
+  service: PluginService,
+  tenantId: string,
+  id: string,
+  revision: number,
+  pageId: string,
+): Promise<{ pluginId: string; revision: number; hash: string; pageId: string; kind: 'webview' | 'native'; document: string }> {
+  const snapshot = await service.snapshot(tenantId, id, revision)
+  const page = (snapshot.manifest.contributes?.pages ?? []).find(item => item.id === pageId)
+  if (!page || page.kind === 'tool') throw new PluginError('PLUGIN_PAGE_NOT_FOUND', `插件页面不存在或不含界面文档：${pageId}`, 404)
+  const document = snapshot.files[page.entry]
+  if (typeof document !== 'string') throw new PluginError('PLUGIN_PAGE_NOT_FOUND', `插件页面文件缺失：${pageId}`, 404)
+  return { pluginId: id, revision: snapshot.revision, hash: snapshot.hash, pageId: page.id, kind: page.kind, document }
+}
+
 /** User-operated execution stays pinned; it does not register tools in any agent session or write returned artifacts. */
 export async function invokePluginApplication(service: PluginService, tenantId: string, id: string, revision: number,
-  tool: string, args: Record<string, unknown>, signal?: AbortSignal, sessionId?: string, hostContext?: PluginHostContext, parentExecution?: PluginExecutionContext): Promise<PluginRunResult & { plugin: { id: string; revision: number; hash: string } }> {
+  tool: string, args: Record<string, unknown>, signal?: AbortSignal, sessionId?: string, hostContext?: PluginHostContext, parentExecution?: PluginExecutionContext,
+  runLimits?: Pick<PluginRunOptions, 'timeoutMs' | 'maxInputBytes' | 'maxOutputBytes' | 'maxStderrBytes' | 'maxMemoryMb'>): Promise<PluginRunResult & { plugin: { id: string; revision: number; hash: string } }> {
   const policy = pluginApplicationExecutionPolicy()
   if (!policy.allowed) throw new PluginError('PLUGIN_FORBIDDEN', policy.reason!, 403)
   const snapshot = await service.snapshot(tenantId, id, revision)
   const execution = sessionId ? { ...parentExecution, workspaceContext: { tenantId, sessionId }, workspaceBinding: workspaceManager.getBindingSnapshot({ tenantId, sessionId }) } : parentExecution
-  const output = await runPlugin(snapshot, tool, args, { signal, tenantId, hostContext: { ...hostContext, sessionId, workspacePath: execution?.workspaceBinding?.root },
+  const output = await runPlugin(snapshot, tool, args, { ...runLimits, signal, tenantId, hostContext: { ...hostContext, sessionId, workspacePath: execution?.workspaceBinding?.root },
     capability: publishedCapabilityDispatcher(service, tenantId, id, revision, sessionId, execution) })
   return { ...output, plugin: { id, revision: snapshot.revision, hash: snapshot.hash } }
 }

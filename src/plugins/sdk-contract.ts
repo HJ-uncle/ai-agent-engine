@@ -74,6 +74,7 @@ interface AetherPluginStreamOptions<R=unknown> {
 interface AetherPluginSDK {
  context():Promise<AetherPluginContext>;
  call(capability:string,method:string,args?:Args):Promise<unknown>;
+ defineTools(handlers:Record<string,(args:Args,meta:{context:AetherPluginContext;tool:string})=>unknown|Promise<unknown>>):void;
  models:{list():Promise<{models:Array<{id:string;modelId:string;name:string;provider:string;capabilities:{vision?:boolean;thinking?:boolean;toolCalling?:boolean;jsonMode?:boolean;streamUsage?:boolean;contextWindow?:number}}>}>};
  ai:{run(args:AetherPluginAIInput):Promise<AetherPluginAIResult>;stream(args:AetherPluginAIInput,options?:AetherPluginStreamOptions<AetherPluginAIResult>):Promise<AetherPluginAIResult>};
  session:{messages(args?:{offset?:number;limit?:number;ids?:string[]}):Promise<{messages:AetherPluginSessionMessage[];total:number;nextOffset:number|null;revision?:string}>};
@@ -95,6 +96,8 @@ interface AetherPluginPageSDK extends AetherPluginSDK {
  composer:{get():Promise<unknown>;set(text:string):Promise<unknown>;insert(text:string):Promise<unknown>;submit():Promise<unknown>}};
  invoke(tool:string,args?:Args):Promise<{result:unknown;artifacts:unknown[]}>;
  navigate(page:string):Promise<unknown>;
+ onContextChange(listener:(context:AetherPluginContext & {engineReady:boolean})=>void):()=>void;
+ onVisibilityChange(listener:(state:{visible:boolean})=>void):()=>void;
  download(input:{fileName:string;content:string;encoding?:'utf8'|'base64'}):Promise<{saved:boolean;bytes?:number}>;
  services:{get():Promise<unknown>;start(id:string,args?:Args):Promise<unknown>;stop(id:string):Promise<unknown>;refresh(id:string):Promise<unknown>;subscribe(listener:(value:unknown)=>void):()=>void};
 }

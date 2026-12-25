@@ -1,0 +1,18 @@
+{
+  "id": "08-subagent-plan-wakeup",
+  "description": "验证异步子代理委派 + plan_update(wakeWhen + awaitDependencies) 无轮询事件唤醒主代理",
+  "securityMode": "full-access",
+  "toolProfile": "general",
+  "headers": {
+    "x-aether-run-lifetime": "durable",
+    "x-aether-subagent-protocol": "2"
+  },
+  "turns": [
+    {
+      "message": "派一个研究子代理读取 VERSION 文件，等它完成后汇总结果。"
+    }
+  ],
+  "assertions": {
+    "expectSubagentRunCountAtLeast": 1
+  }
+}

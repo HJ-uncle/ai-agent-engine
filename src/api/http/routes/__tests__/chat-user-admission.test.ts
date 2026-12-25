@@ -172,4 +172,49 @@ describe('WQ2 actual admission HTTP reconciliation', () => {
       expect(activeStreams.has(`${tenant}:${failedSession}`)).toBe(false)
     } finally { write.mockRestore() }
   })
+  it('includes matching projection in inline JSON admission responses for initial submit and replay', async () => {
+    const jsonSession = session + '-inline-json'
+    const jsonHeaders = { ...headers, accept: 'application/json' }
+    const context = (await app.inject('/chat/admission/context?sessionId=' + jsonSession)).json().data
+    const body: Record<string, unknown> = { ...requestBody('inline json admission projection'), sessionId: jsonSession, workspacePaths: [path.join(fixture, 'scratch')] }
+    const selector = { protocolVersion: 1 as const, namespace, owner: 'work' as const, predecessor: context.predecessor }
+    body.admission = { ...selector, requestKey: 'inline-json-key', bodyDigest: userAdmissionDigest(body, transport, selector) }
+    const initial = await app.inject({ method: 'POST', url: '/chat', payload: body, headers: jsonHeaders })
+    expect(initial.statusCode, initial.body).toBe(200)
+    expect(initial.headers['content-type']).toContain('application/json')
+    const initialPayload = initial.json()
+    expect(initialPayload.ok).toBe(true)
+    expect(initialPayload.data).toMatchObject({
+      protocolVersion: 1,
+      status: 'accepted',
+      receipt: { requestKey: 'inline-json-key', bodyDigest: (body.admission as { bodyDigest: string }).bodyDigest },
+      run: { sessionId: jsonSession },
+      projection: {
+        rootVersion: initialPayload.data.run.version,
+        rootAttemptId: expect.any(String),
+        user: { messageId: initialPayload.data.receipt.userMessageId, state: expect.stringMatching(/^(pending|projected)$/) },
+        assistant: { anchorMessageId: initialPayload.data.receipt.assistantMessageId, state: expect.stringMatching(/^(unwritten|persisted)$/) }
+      }
+    })
+    // Wait for the in-process producer to settle so afterAll closes cleanly and replay sees final state.
+    const deadline = Date.now() + 5000
+    while (Date.now() < deadline) {
+      const current = await rootRunStore.get(tenant, initialPayload.data.run.runId)
+      if (current && current.status !== 'running' && current.status !== 'waiting') break
+      await new Promise(resolve => setTimeout(resolve, 20))
+    }
+    const replay = await app.inject({ method: 'POST', url: '/chat', payload: body, headers: jsonHeaders })
+    expect(replay.statusCode, replay.body).toBe(200)
+    const replayPayload = replay.json()
+    const receipt = (await app.inject({
+      method: 'POST',
+      url: '/chat/admission/receipt',
+      payload: { sessionId: jsonSession, namespace, requestKey: 'inline-json-key', bodyDigest: (body.admission as { bodyDigest: string }).bodyDigest }
+    })).json().data
+    expect(replayPayload.ok).toBe(true)
+    expect(replayPayload.data.projection).toEqual(receipt.projection)
+    expect(replayPayload.data.projection.rootVersion).toBe(replayPayload.data.run.version)
+    expect(replayPayload.data.projection.user.state).toBe('projected')
+    expect(replayPayload.data.projection.assistant.state).toBe('persisted')
+  })
 })

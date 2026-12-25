@@ -1,0 +1,13 @@
+{
+  "id": "04-output-cap-and-length-recovery",
+  "description": "验证 fitOutputCap 动态收紧超窗 maxTokens，以及 finishReason=length 时 ReAct 自动续写恢复",
+  "securityMode": "standard",
+  "toolProfile": "general",
+  "contextWindow": 16000,
+  "maxTokens": 32000,
+  "turns": [
+    {
+      "message": "输出一段完整两段式摘要。"
+    }
+  ]
+}

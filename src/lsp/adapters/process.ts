@@ -67,17 +67,26 @@ export function runDiagnosticProcess(command: string, args: string[], options: {
     child.stdout.on('data', chunk => append('stdout', chunk))
     child.stderr.on('data', chunk => append('stderr', chunk))
     child.once('error', error => { terminationError ??= error })
-    child.once('close', async exitCode => {
+    child.once('close', exitCode => {
       closed = true
-      await termination
-      if (settled) return
-      stdout += stdoutDecoder.end(); stderr += stderrDecoder.end()
-      settled = true
-      cleanup()
-      if (terminationError) reject(terminationError)
-      else if (signal?.aborted) reject(signal.reason ?? new DOMException('诊断已取消', 'AbortError'))
-      else if (stoppedError) reject(stoppedError)
-      else resolve({ stdout, stderr, exitCode })
+      void (async () => {
+        try {
+          await termination
+          if (settled) return
+          stdout += stdoutDecoder.end(); stderr += stderrDecoder.end()
+          settled = true
+          cleanup()
+          if (terminationError) reject(terminationError)
+          else if (signal?.aborted) reject(signal.reason ?? new DOMException('诊断已取消', 'AbortError'))
+          else if (stoppedError) reject(stoppedError)
+          else resolve({ stdout, stderr, exitCode })
+        } catch (error) {
+          if (settled) return
+          settled = true
+          cleanup()
+          reject(error)
+        }
+      })()
     })
     // EPIPE can occur when a failed CLI exits before consuming unsaved content.
     child.stdin.on('error', () => {})

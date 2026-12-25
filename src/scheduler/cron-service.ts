@@ -1,4 +1,4 @@
-import { CronStore, validateCronFields, type CronJob, type CreateCronJobInput, type UpdateCronJobInput } from '../storage/cron/index.js'
+import { CronStore, updatedCronAgentId, validateCronFields, validateToolMigration, type CronJob, type CreateCronJobInput, type UpdateCronJobInput } from '../storage/cron/index.js'
 import { SQLiteAgentStore } from '../storage/agent/index.js'
 import { SessionStore } from '../storage/session/index.js'
 import { workspaceManager } from '../workspace/manager.js'
@@ -8,7 +8,7 @@ import { resolveMainAgent } from '../core/builtin-agents.js'
 import { recommendedAgentTools } from '../core/agent-management.js'
 
 const record=(value:unknown):value is Record<string,unknown>=>Boolean(value && typeof value==='object' && !Array.isArray(value))
-const fields=new Set(['name','description','cronExpr','message','sessionId','agentId','thinkingMode','timeoutSeconds','enabled','configuration','expectedRevision'])
+const fields=new Set(['name','description','cronExpr','message','sessionId','agentId','thinkingMode','timeoutSeconds','enabled','configuration','expectedRevision','confirmToolMigration'])
 export interface CronCapabilities {
   version:2;executionSupported:boolean;reason?:'authenticated_dispatch_not_supported'
   schedules:Array<'once'|'interval'|'calendar'|'legacy'>;targets:Array<'session'|'standalone'|'workspace'>
@@ -23,7 +23,7 @@ export function cronCapabilities():CronCapabilities {
 }
 function input(value:unknown,create:boolean):CreateCronJobInput|UpdateCronJobInput{
   if(!record(value))throw new CronValidationError('Cron configuration body must be an object')
-  for(const key of Object.keys(value))if(!fields.has(key)||create&&key==='expectedRevision')throw new CronValidationError('Unsupported cron field: '+key)
+  for(const key of Object.keys(value))if(!fields.has(key)||create&&(key==='expectedRevision'||key==='confirmToolMigration'))throw new CronValidationError('Unsupported cron field: '+key)
   if(create){for(const key of ['name','message'])if(typeof value[key]!=='string'||!String(value[key]).trim())throw new CronValidationError(key+' is required')}
   const normalized={...value,...(value.configuration!==undefined?{configuration:normalizeCronConfiguration(value.configuration)}:{})} as CreateCronJobInput|UpdateCronJobInput
   validateCronFields(normalized)
@@ -72,6 +72,7 @@ export class CronService {
     // guessed future revision that could match a later concurrent activation.
     if(value.expectedRevision!==undefined && value.expectedRevision!==existing.revision)
       throw new CronValidationError('Automation was modified; reload before saving',409,'CRON_REVISION_CONFLICT')
+    validateToolMigration(existing,value)
     // Revalidate execution only when this mutation keeps or makes the plan live.
     // A draft save must not smuggle activation through an omitted enabled field.
     const remainsEnabled=value.enabled??existing.enabled
@@ -83,7 +84,7 @@ export class CronService {
         target:{kind:'session',sessionId:value.sessionId??configuration.target.sessionId}})
     }
     if(value.configuration!==undefined || value.enabled===true || value.agentId!==undefined || value.sessionId!==undefined)
-      await this.validateTarget(tenantId,configuration,value.agentId!==undefined?value.agentId:existing.agentId)
+      await this.validateTarget(tenantId, configuration, updatedCronAgentId(existing, configuration.target, value))
     // Bind the validated target to this revision; a concurrent edit must be reviewed again.
     return {...value,expectedRevision:existing.revision}
   }

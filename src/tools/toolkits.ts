@@ -22,10 +22,13 @@ export const TOOLKIT_CATALOGUE = [
 ] as const
 export const TOOLKIT_IDS = TOOLKIT_CATALOGUE.map(toolkit => toolkit.id)
 export type BuiltinToolkitId = typeof TOOLKIT_IDS[number]
-export type ToolkitId = BuiltinToolkitId | `plugin-${string}--r${number}`
-export function parsePluginToolkit(id: string): { id: string; revision: number } | undefined {
-  const match = /^plugin-([a-z0-9][a-z0-9-]{0,47})--r([1-9][0-9]{0,8})$/.exec(id)
-  return match ? { id: match[1], revision: Number(match[2]) } : undefined
+export type ToolkitId = BuiltinToolkitId | `plugin-${string}--r${number}` | `plugin:${string}`
+export function parsePluginToolkit(id: string): { id: string; revision?: number } | undefined {
+  const pinned = /^plugin-([a-z0-9][a-z0-9-]{0,47})--r([1-9][0-9]{0,8})$/.exec(id)
+  if (pinned) return { id: pinned[1], revision: Number(pinned[2]) }
+  const stable = /^plugin:([a-z0-9](?:[a-z0-9-]{0,46}[a-z0-9])?)$/.exec(id)
+  if (stable) return { id: stable[1] }
+  return undefined
 }
 const managementNames: ReadonlySet<string> = new Set(AGENT_MANAGEMENT_TOOLS)
 export const MANAGEMENT_TOOL_NAMES: ReadonlySet<string> = new Set(TOOLKIT_CATALOGUE.flatMap(toolkit => [...toolkit.toolNames]))
@@ -36,7 +39,7 @@ export function normalizeToolkits(raw: unknown, profile: ToolProfile = 'general'
   if (raw === undefined) return undefined
   if (!Array.isArray(raw) || raw.length > 32 || new Set(raw).size !== raw.length || raw.some(id => typeof id !== 'string' || (!TOOLKIT_IDS.includes(id as BuiltinToolkitId) && !parsePluginToolkit(id))))
     throw Object.assign(new Error(`toolkits 必须为已知工具包 ID 的数组：${TOOLKIT_IDS.join(', ')}`), { statusCode: 400 })
-  if (profile !== 'general' && raw.length)
+  if (profile !== 'general' && raw.some(id => TOOLKIT_IDS.includes(id as BuiltinToolkitId)))
     throw Object.assign(new Error('管理工具包仅适用于 general 工具档位，code 工具档位不可启用'), { statusCode: 400 })
   const plugins = raw.flatMap(id => { const plugin = parsePluginToolkit(id); return plugin ? [plugin.id] : [] })
   if (new Set(plugins).size !== plugins.length) throw Object.assign(new Error('同一插件只能选择一个发布版本'), { statusCode: 400 })

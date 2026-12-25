@@ -1,4 +1,5 @@
 import { afterEach, describe, expect, it, vi } from 'vitest'
+import { parseCliArgs } from '../args.js'
 import { CliChatClient, pendingFromPayload } from '../chat-client.js'
 
 const connection = {
@@ -27,14 +28,14 @@ function brokenSseResponse(prefix: string): Response {
   return new Response(stream, { status: 200, headers: { 'content-type': 'text/event-stream' } })
 }
 
-function client(): CliChatClient {
+function client(args: string[] = []): CliChatClient {
   return new CliChatClient({
     connection,
     sessionId: 'cli-session',
     tenantId: 'default',
     model: 'model-1',
     cwd: 'D:/workspace',
-    profile: 'code',
+    profile: parseCliArgs(['chat', ...args]).profile,
     noTools: false,
     showThinking: false,
   })
@@ -45,6 +46,22 @@ afterEach(() => {
 })
 
 describe('CLI chat client', () => {
+  it.each([
+    { args: [], expected: 'general' },
+    { args: ['--profile', 'code'], expected: 'code' },
+  ])('sends $expected to compatible engines without selecting an Agent', async ({ args, expected }) => {
+    const fetchMock = vi.fn(async (_input: RequestInfo | URL, init?: RequestInit) => {
+      expect(new Headers(init?.headers).get('x-aether-tool-profile')).toBe(expected)
+      const body = JSON.parse(String(init?.body))
+      expect(body.toolProfile).toBe(expected)
+      expect(body).not.toHaveProperty('agentId')
+      return sseResponse('data: {"content":"ok"}\n\nevent: done\ndata: [DONE]\n\n')
+    })
+    vi.stubGlobal('fetch', fetchMock)
+    await expect(client(args).turn('hello')).resolves.toMatchObject({ text: 'ok' })
+    expect(fetchMock).toHaveBeenCalledOnce()
+  })
+
   it('normalizes legacy and modern pending envelopes into a resumable response', () => {
     expect(pendingFromPayload({ ask_user: { toolCallId: 'ask-1', question: '继续吗？' } }, 'run-1')).toMatchObject({
       requestId: 'ask-1', toolCallId: 'ask-1', name: 'ask_user', kind: 'ask', question: '继续吗？', runId: 'run-1',
@@ -117,7 +134,7 @@ describe('CLI chat client', () => {
 
     const lateModelClient = new CliChatClient({
       connection, sessionId: 'cli-session', tenantId: 'default', cwd: 'D:/workspace',
-      profile: 'code', noTools: false, showThinking: false,
+      profile: 'general', noTools: false, showThinking: false,
     })
     await expect(lateModelClient.turn('启动后再配置模型')).resolves.toMatchObject({ status: 'succeeded', text: 'ok' })
   })

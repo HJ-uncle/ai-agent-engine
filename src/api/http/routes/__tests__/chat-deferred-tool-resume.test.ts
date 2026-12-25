@@ -16,7 +16,7 @@ import { chatRoutes, stopAllOwnedExecutions, stopOwnedRoot } from '../chat.js'
 
 const tenantId = 'http-deferred-tools'
 const sessionId = 'http-deferred-tools-session'
-const headers = { 'x-aether-tool-profile': 'code', 'x-aether-run-lifetime': 'durable', 'x-aether-subagent-protocol': '2' }
+const headers = { 'x-aether-run-lifetime': 'durable', 'x-aether-subagent-protocol': '2' }
 let directory: string
 let app: FastifyInstance
 let actualStoredRun: () => ReturnType<typeof rootRunStore.get>
@@ -29,7 +29,7 @@ beforeEach(async () => {
     DATA_DIR: path.join(directory, 'agent.db'), MEMORY_DB_PATH: path.join(directory, 'memory.db'),
     AETHER_GLOBAL_DIR: path.join(directory, 'global'), SKILLS_ROOT: path.join(directory, 'skills'),
     WORKSPACE_ROOT: directory, HISTORY_BACKEND: 'jsonl', ENABLE_LONG_TERM_MEMORY: 'false',
-    QA_LOG_ENABLED: 'false', OSM_MODE: 'off', LOG_LEVEL: 'silent', AUTH_ENABLED: 'false',
+    QA_LOG_ENABLED: 'false', OSM_MODE: 'balanced', LOG_LEVEL: 'silent', AUTH_ENABLED: 'false',
   })) vi.stubEnv(key, value)
   fs.mkdirSync(path.join(directory, 'skills'))
   await initDb()
@@ -60,9 +60,9 @@ function deferred(id: string, parkedAttemptId: string, name = 'run_command'): De
   return { toolCall: { id, name, args: { original: id } }, messageId: id + '-message', batchIndex: 7, parkedAttemptId }
 }
 
-async function waitingRoot(deferredForAttempt: (parkedAttemptId: string) => DeferredToolCall[] = () => []) {
+async function waitingRoot(deferredForAttempt: (parkedAttemptId: string) => DeferredToolCall[] = () => [], toolProfile: 'general' | 'code' = 'general') {
   const run = await rootRunStore.create(tenantId, sessionId, 'synthetic-no-provider', [directory], {
-    message: 'Original task', toolProfile: 'code', memoryScope: 'off', skills: [], mcpServers: [], knowledgeBases: [],
+    message: 'Original task', toolProfile, memoryScope: 'off', skills: [], mcpServers: [], knowledgeBases: [],
   })
   const stored = await rootRunStore.get(tenantId, run.runId)
   const parkedAttemptId = stored!.attemptId
@@ -76,13 +76,24 @@ async function waitingRoot(deferredForAttempt: (parkedAttemptId: string) => Defe
   return { run, parkedAttemptId }
 }
 
-async function answer(runId: string) {
-  return app.inject({ method: 'POST', url: '/chat', headers, payload: {
+async function answer(runId: string, requestHeaders = headers) {
+  return app.inject({ method: 'POST', url: '/chat', headers: requestHeaders, payload: {
     sessionId, message: '', toolResponse: { runId, requestId: 'approval', toolCallId: 'approval', name: 'ask_user', output: 'continue' },
   } })
 }
 
 describe('HTTP host deferred tool restoration', () => {
+  it('does not upgrade an old code approval even when the client repeats its legacy header', async () => {
+    const { run } = await waitingRoot(undefined, 'code')
+    const execute = vi.spyOn(ReActStrategy.prototype, 'run')
+    const legacyHeaders = { ...headers, 'x-aether-tool-profile': 'code' }
+    const response = await answer(run.runId, legacyHeaders)
+    expect(response.statusCode).toBe(409)
+    expect(response.json()).toMatchObject({ code: 40900, message: 'Resume must use the original tool profile' })
+    expect(await actualStoredRun()).toMatchObject({ status: 'waiting', pending: [{ requestId: 'approval' }] })
+    expect(execute).not.toHaveBeenCalled()
+  })
+
   it('restores only the selected parked batch with original invocations and canonical names', async () => {
     const { run, parkedAttemptId } = await waitingRoot(attempt => [
       deferred('first', attempt), deferred('older', 'older-attempt'), deferred('last', attempt),

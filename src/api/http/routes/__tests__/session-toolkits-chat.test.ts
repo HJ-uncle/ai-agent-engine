@@ -1,6 +1,6 @@
 // Actual HTTP admission/registry/SQLite, with only model and external discovery isolated.
 import fs from 'node:fs'
-import os from 'node:os'
+import { createFixtureDirectory, removeFixtureDirectory } from '../../../../__tests__/fixture-directory.js'
 import path from 'node:path'
 import Fastify, { type FastifyInstance } from 'fastify'
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest'
@@ -15,7 +15,7 @@ let nextToolCall: { id: string; name: string; args: Record<string, unknown> } | 
 const tenantId = 'toolkit-http-fixture'
 
 beforeAll(async () => {
-  fixture = fs.mkdtempSync(path.join(os.tmpdir(), 'aether-toolkit-http-'))
+  fixture = createFixtureDirectory('toolkit-http')
   for (const [key, value] of Object.entries({ DATA_DIR: path.join(fixture, 'agent.db'), WORKSPACE_ROOT: path.join(fixture, 'scratch'),
     HISTORY_BACKEND: 'jsonl', MEMORY_DB_PATH: path.join(fixture, 'memory.db'), AETHER_GLOBAL_DIR: path.join(fixture, 'global'),
     SKILLS_ROOT: path.join(fixture, 'skills'), OSM_MODE: 'off', AUTH_ENABLED: 'false', LOG_LEVEL: 'silent', QA_LOG_ENABLED: 'false',
@@ -68,8 +68,7 @@ afterAll(async () => {
   await app?.close()
   await closeDatabase?.()
   vi.restoreAllMocks(); vi.unstubAllEnvs()
-  if (path.dirname(fixture) !== path.resolve(os.tmpdir()) || !path.basename(fixture).startsWith('aether-toolkit-http-')) throw new Error('Unsafe cleanup target')
-  fs.rmSync(fixture, { recursive: true, force: true, maxRetries: 5, retryDelay: 30 })
+  removeFixtureDirectory(fixture)
 })
 
 async function chat(sessionId: string, fields: Record<string, unknown> = {}, profile = 'general', tenant = tenantId) {
@@ -90,12 +89,14 @@ describe('Work session toolkit admission', () => {
     const local = await (await fetch(baseUrl + '/toolkits', { headers: { 'x-test-tenant': 'default' } })).json() as typeof catalogue
     expect(local.data.toolkits.find(item => item.id === 'mcp-management')?.available).toBe(true)
     const code = await (await fetch(baseUrl + '/toolkits', { headers: { 'x-aether-tool-profile': 'code' } })).json() as typeof catalogue
-    expect(code.data.toolkits).toEqual([])
+    expect(code.data.toolkits).toEqual(catalogue.data.toolkits)
     const restricted = await (await fetch(baseUrl + '/toolkits?agentId=' + restrictedAgentId)).json() as typeof catalogue
     expect(restricted.data.toolkits.every(item => !item.available)).toBe(true)
-    expect((await chat('multi-package', { toolkits: [...TOOLKIT_IDS].reverse() })).body).toContain('TOOLKIT_MODEL_RESULT')
-    expect(await selection('multi-package')).toEqual(TOOLKIT_IDS)
-    for (const name of toolkitToolNames(TOOLKIT_IDS)) expect(offered.at(-1), name).toContain(name)
+    const available = TOOLKIT_IDS.filter(id => id !== 'mcp-management')
+    expect((await chat('multi-package', { toolkits: [...available].reverse() })).body).toContain('TOOLKIT_MODEL_RESULT')
+    expect(await selection('multi-package')).toEqual(available)
+    for (const name of toolkitToolNames(available)) expect(offered.at(-1), name).toContain(name)
+    expect(offered.at(-1)).not.toContain('mcp_server_create')
     const remaining = ['skill-management', 'automation']
     expect((await chat('multi-package', { toolkits: remaining })).body).toContain('TOOLKIT_MODEL_RESULT')
     expect(await selection('multi-package')).toEqual(remaining)
@@ -289,7 +290,7 @@ describe('Work session toolkit admission', () => {
     expect((await rootRunStore.list(tenantId, 'management')).at(-1)?.requestConfig?.toolkits).toEqual([])
   }, 30_000)
 
-  it('lets the built-in developer select only requested management packages in general mode', async () => {
+  it('lets the built-in developer select only requested management packages regardless of legacy headers', async () => {
     const catalogue = await (await fetch(baseUrl + '/toolkits?agentId=builtin%3Adeveloper')).json() as { data: { toolkits: Array<{ id: string; available: boolean; reason?: string }> } }
     for (const toolkit of catalogue.data.toolkits) {
       if (toolkit.id === 'mcp-management') continue
@@ -313,9 +314,12 @@ describe('Work session toolkit admission', () => {
     const narrowed = await chat(sessionId, { toolkits: ['agent-management'], allowedTools: [...AGENT_MANAGEMENT_TOOLS.slice(0, -1)] })
     expect(narrowed.status).toBe(403)
     expect(narrowed.body).toContain('agent_delete')
-    const code = await chat('builtin-developer-code', { agentId: 'builtin:developer', toolkits: ['agent-management'] }, 'code')
-    expect(code.status).toBe(400)
     expect(offered).toHaveLength(calls)
+    const legacy = await chat('developer-legacy-header', { agentId: 'builtin:developer', toolkits: ['agent-management'] }, 'code')
+    expect(legacy.status).toBe(200)
+    expect(legacy.body).toContain('TOOLKIT_MODEL_RESULT')
+    expect(offered.at(-1)?.filter(name => name.startsWith('agent_'))).toEqual(AGENT_MANAGEMENT_TOOLS)
+    expect(offered.at(-1)).not.toContain('mcp_server_create')
   }, 30_000)
 
   it('keeps resource scopes and mutation approval after a developer selects a management package', async () => {
@@ -403,20 +407,25 @@ describe('Work session toolkit admission', () => {
     expect(ordinary.includes(tenantIdentity), 'default identity').toBe(true)
     expect(ordinary.includes(developerIdentity), 'default session must stay unbound').toBe(false)
     const ordinaryContinued = await ask('ordinary-identity', {
-      agentId: 'builtin:developer', message: '你可以做什么？', systemPrompt: requestIdentity, inlineAgent,
+      message: '你可以做什么？', systemPrompt: requestIdentity, inlineAgent,
     })
     expect(ordinaryContinued.includes(tenantIdentity), 'default identity on continuation').toBe(true)
     expect(ordinaryContinued.includes(requestIdentity), 'ordinary request override').toBe(true)
     expect(ordinaryContinued.includes(developerIdentity), 'default binding on continuation').toBe(false)
     expect(ordinaryContinued.includes(inlineAgent.systemPrompt), 'ordinary inline fallback priority').toBe(false)
 
+    const switched = await ask('ordinary-identity', { agentId: 'builtin:developer', systemPrompt: requestIdentity, inlineAgent })
+    const retained = await ask('ordinary-identity', {})
+    const cleared = await ask('ordinary-identity', { agentId: null })
+    expect(cleared).toContain(tenantIdentity)
+    expect(cleared).not.toContain(developerIdentity)
     const first = await ask('developer-identity', {
       agentId: 'builtin:developer', message: '你是谁？', systemPrompt: requestIdentity, inlineAgent,
     })
     const continued = await ask('developer-identity', {
       message: '你可以做什么？', systemPrompt: '', inlineAgent,
     })
-    for (const [turn, prompt] of [['first', first], ['continued', continued]]) {
+    for (const [turn, prompt] of [['first', first], ['continued', continued], ['switched', switched], ['retained', retained]]) {
       expect(prompt.includes(developerIdentity), `${turn}: developer identity`).toBe(true)
       for (const capability of ['读代码', '查问题', '改功能', '审查', '验证']) {
         expect(prompt.includes(capability), `${turn}: developer capability ${capability}`).toBe(true)
@@ -427,13 +436,15 @@ describe('Work session toolkit admission', () => {
     }
   }, 30_000)
 
-  it('rejects Code and unknown packages before model execution or settings mutation', async () => {
+  it('does not let a legacy header bypass Agent or toolkit validation before model execution or settings mutation', async () => {
     const calls = offered.length
-    const code = await chat('code', { toolkits: ['agent-management'] }, 'code')
-    expect(code.status).toBe(400); expect(code.body).toContain('code 工具档位不可启用')
-    expect((await chat('unknown', { toolkits: ['arbitrary-tool'] })).status).toBe(400)
+    const denied = await chat('legacy-restricted', { agentId: restrictedAgentId, toolkits: ['agent-management'] }, 'code')
+    expect(denied.status).toBe(403)
+    expect(denied.body).toContain('agent_delete')
+    expect((await chat('unknown', { toolkits: ['arbitrary-tool'] }, 'code')).status).toBe(400)
     expect(offered).toHaveLength(calls)
-    expect(await selection('code')).toEqual([])
+    expect(await selection('legacy-restricted')).toEqual([])
+    expect(await selection('unknown')).toEqual([])
   })
 
   it('does not let request-level allowedTools override the bound Agent ceiling', async () => {
@@ -513,7 +524,6 @@ describe('Work session toolkit admission', () => {
     const agent = await created.json() as { data: { allowedTools: string[] } }
     expect(agent.data.allowedTools.slice().sort()).toEqual(defaults)
     const code = await (await fetch(baseUrl + '/tools', { headers: { 'x-aether-tool-profile': 'code' } })).json() as typeof body
-    expect(code.data.find(tool => tool.name === 'execute_cmd')).toMatchObject({ defaultEnabled: true })
-    expect(code.data.some(tool => tool.name.startsWith('agent_'))).toBe(false)
+    expect(code.data).toEqual(body.data)
   })
 })

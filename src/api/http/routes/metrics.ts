@@ -4,11 +4,11 @@ import { success } from '../response.js'
 import * as fs from 'fs'
 import * as path from 'path'
 import { getRuntimeIdentity } from '../../../runtime/identity.js'
-import { resolveRuntimeLaunchConfig, runtimeFeatures, runtimeLaunchSummary } from '../../../core/runtime-profile.js'
+import { prepareRuntimeEnvironment, resolveRuntimeLaunchConfig, runtimeFeatures, runtimeLaunchSummary } from '../../../core/runtime-profile.js'
 
 export async function metricsRoutes(fastify: FastifyInstance) {
   fastify.get('/health', async (_request, reply) => {
-    return reply.code(200).send(success({ status: 'ok', timestamp: new Date().toISOString(), runtime: runtimeFeatures() }))
+    return reply.code(200).send(success({ status: 'ok', timestamp: new Date().toISOString(), runtime: runtimeFeatures({ ...process.env }) }))
   })
 
   // 引擎元信息：版本等只读描述。与 /health 同级（root 前缀 + 白名单），
@@ -17,7 +17,8 @@ export async function metricsRoutes(fastify: FastifyInstance) {
     // Keep this summary deliberately free of secrets and provider credentials.
     // It is the handshake used by CLI/Desktop to verify that every launcher is
     // running the same profile, storage split, and workspace binding contract.
-    const launch = resolveRuntimeLaunchConfig()
+    // Discovery must not apply startup defaults to a running server's history or database.
+    const launch = resolveRuntimeLaunchConfig({ env: prepareRuntimeEnvironment() })
     return reply.code(200).send(success({
       ...getRuntimeIdentity(),
       // /meta is whitelisted for health checks and remote discovery; never

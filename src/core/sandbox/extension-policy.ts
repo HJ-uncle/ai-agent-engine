@@ -48,9 +48,10 @@ const FORBIDDEN_EXACT_ENV_KEYS = new Set([
 ])
 
 const FORBIDDEN_ENV_PATTERNS: readonly RegExp[] = [
-  /^AETHER_.*(?:TOKEN|SECRET|KEY|PASSWORD|CREDENTIAL|COOKIE)/i,
+  /^AETHER_/i,
   /^ENGINE_.*(?:TOKEN|SECRET|KEY|PASSWORD)/i,
-  /^(?:OPENAI|ANTHROPIC|GEMINI|GOOGLE|AZURE_OPENAI|DEEPSEEK|OPENROUTER)_API_KEY$/i,
+  /^DYLD_/i,
+  /_API_KEY$/i,
 ]
 
 const SAFE_BASE_ENV_KEYS_POSIX = ['PATH', 'LANG', 'LC_ALL', 'LC_CTYPE', 'TERM', 'TZ'] as const
@@ -183,6 +184,293 @@ export function defaultSensitiveDenyReadPaths(extraPaths: readonly string[] = []
     out.push(resolved)
   }
   return out
+}
+
+function isBroadOrSensitiveToolchainDir(
+  dir: string,
+  platform: NodeJS.Platform,
+  sensitiveRoots: readonly string[],
+): boolean {
+  const pathMod = platform === 'win32' ? path.win32 : path.posix
+  const resolved = pathMod.resolve(dir).replace(/[\\/]+$/, '') || (platform === 'win32' ? dir : '/')
+  const cmp = platform === 'win32' ? resolved.toLowerCase() : resolved
+  const sep = platform === 'win32' ? '\\' : '/'
+
+  if (platform === 'win32') {
+    if (/^[a-z]:$/i.test(cmp)) return true
+    const systemRoot = (process.env.SystemRoot || 'C:\\Windows').replace(/[\\/]+$/, '').toLowerCase()
+    if (cmp === systemRoot || cmp.startsWith(`${systemRoot}\\`)) return true
+    const home = os.homedir().replace(/[\\/]+$/, '').toLowerCase()
+    if (home && cmp === home) return true
+    const usersDir = home ? path.win32.dirname(home).toLowerCase() : ''
+    if (usersDir && cmp === usersDir) return true
+    const programFiles = (process.env.ProgramFiles || 'C:\\Program Files').replace(/[\\/]+$/, '').toLowerCase()
+    const programFilesX86 = (process.env['ProgramFiles(x86)'] || 'C:\\Program Files (x86)').replace(/[\\/]+$/, '').toLowerCase()
+    const programData = (process.env.ProgramData || 'C:\\ProgramData').replace(/[\\/]+$/, '').toLowerCase()
+    if (cmp === programFiles || cmp === programFilesX86 || cmp === programData) return true
+    const appData = (process.env.APPDATA || '').replace(/[\\/]+$/, '').toLowerCase()
+    const localAppData = (process.env.LOCALAPPDATA || '').replace(/[\\/]+$/, '').toLowerCase()
+    if ((appData && cmp === appData) || (localAppData && cmp === localAppData)) return true
+  } else {
+    const broadPosix = new Set([
+      '/',
+      '/home',
+      '/Users',
+      '/root',
+      '/etc',
+      '/var',
+      '/tmp',
+      '/private',
+      '/private/tmp',
+      '/private/var',
+      '/private/etc',
+      '/dev',
+      '/proc',
+      '/sys',
+    ])
+    if (broadPosix.has(cmp)) return true
+    const home = os.homedir().replace(/\/+$/, '')
+    if (home && cmp === home) return true
+  }
+
+  for (const sensitive of sensitiveRoots) {
+    const normSens = (platform === 'win32' ? sensitive.toLowerCase() : sensitive).replace(/[\\/]+$/, '')
+    if (!normSens) continue
+    if (cmp === normSens || cmp.startsWith(`${normSens}${sep}`)) return true
+  }
+  return false
+}
+
+function expandNarrowToolchainDir(dir: string, platform: NodeJS.Platform): string {
+  const pathMod = platform === 'win32' ? path.win32 : path.posix
+  const norm = pathMod.resolve(dir).replace(/[\\/]+$/, '')
+  if (platform !== 'win32') return norm
+  const lower = norm.toLowerCase()
+  const base = path.win32.basename(lower)
+  const parent = path.win32.dirname(norm)
+  const parentBase = path.win32.basename(parent).toLowerCase()
+
+  if (parentBase === 'win32-x64' && path.win32.basename(path.win32.dirname(parent)).toLowerCase() === 'toolchains') {
+    return parent
+  }
+  if (
+    (base === 'cmd' || base === 'bin') &&
+    (fs.existsSync(path.win32.join(parent, 'mingw64')) ||
+      fs.existsSync(path.win32.join(parent, 'ucrt64')) ||
+      fs.existsSync(path.win32.join(parent, 'usr')))
+  ) {
+    return parent
+  }
+  if (base === 'scripts' && fs.existsSync(path.win32.join(parent, 'python.exe'))) {
+    return parent
+  }
+  return norm
+}
+
+function tryRealpath(target: string): string | undefined {
+  try {
+    return fs.realpathSync(target)
+  } catch {
+    return undefined
+  }
+}
+
+/**
+ * Cross-platform collector for narrow read-only toolchain directories required by
+ * sandboxed commands (from PATH, process.execPath, and resolved command including realpathSync).
+ * Strictly excludes `/`, drive roots, `$HOME`, sensitive directories, and broad system directories.
+ */
+export function collectToolchainRoDirs(
+  env: NodeJS.ProcessEnv,
+  command?: string,
+  platform: NodeJS.Platform = process.platform,
+): string[] {
+  const windows = platform === 'win32'
+  const pathMod = windows ? path.win32 : path.posix
+  const delimiter = windows ? ';' : ':'
+  const sensitiveRoots = defaultSensitiveDenyReadPaths()
+  const candidates: string[] = []
+
+  const addFileOrDirWithRealpath = (raw: string | undefined, isFileHint = false): void => {
+    if (!raw || !raw.trim()) return
+    const cleaned = raw.trim().replace(/^"(.*)"$/, '$1')
+    if (!pathMod.isAbsolute(cleaned)) return
+    const baseDir = isFileHint ? pathMod.dirname(cleaned) : cleaned
+    candidates.push(expandNarrowToolchainDir(baseDir, platform))
+    const real = tryRealpath(cleaned)
+    if (real && real !== cleaned) {
+      const realDir = isFileHint ? pathMod.dirname(real) : real
+      candidates.push(expandNarrowToolchainDir(realDir, platform))
+    }
+  }
+
+  if (process.execPath) {
+    addFileOrDirWithRealpath(process.execPath, true)
+  }
+
+  const lookupEnv = (name: string): string | undefined => {
+    if (!windows) return env[name]
+    const key = Object.keys(env).find(k => k.toUpperCase() === name.toUpperCase())
+    return key ? env[key] : undefined
+  }
+
+  const officeRoot = lookupEnv('AETHER_OFFICE_RUNTIME_ROOT')
+  if (officeRoot) addFileOrDirWithRealpath(officeRoot, false)
+  const rgPath = lookupEnv('AETHER_RG_PATH')
+  if (rgPath) addFileOrDirWithRealpath(rgPath, true)
+
+  const rawPath = lookupEnv('PATH')
+  const pathEntries: string[] = []
+  if (rawPath) {
+    for (const rawEntry of rawPath.split(delimiter)) {
+      const cleaned = rawEntry.trim().replace(/^"(.*)"$/, '$1')
+      if (!cleaned || !pathMod.isAbsolute(cleaned)) continue
+      pathEntries.push(cleaned)
+      addFileOrDirWithRealpath(cleaned, false)
+    }
+  }
+
+  if (command && command.trim()) {
+    const trimmedCmd = command.trim()
+    if (pathMod.isAbsolute(trimmedCmd)) {
+      addFileOrDirWithRealpath(trimmedCmd, true)
+    } else if (pathEntries.length > 0) {
+      const exts = windows
+        ? (/\.(?:com|exe|cmd|bat)$/i.test(trimmedCmd)
+          ? ['']
+          : (lookupEnv('PATHEXT') || '.COM;.EXE;.BAT;.CMD').split(';').filter(ext => /^\.(?:com|exe|cmd|bat)$/i.test(ext)))
+        : ['']
+      outer: for (const dir of pathEntries) {
+        for (const ext of exts) {
+          const probe = pathMod.join(dir, trimmedCmd + ext)
+          try {
+            if (fs.statSync(probe).isFile()) {
+              addFileOrDirWithRealpath(probe, true)
+              break outer
+            }
+          } catch {
+            // continue probing PATH
+          }
+        }
+      }
+    }
+  }
+
+  const result: string[] = []
+  const seen = new Set<string>()
+  for (const raw of candidates) {
+    if (!raw) continue
+    let resolved: string
+    try {
+      resolved = pathMod.resolve(raw).replace(/[\\/]+$/, '')
+    } catch {
+      continue
+    }
+    if (!resolved || isBroadOrSensitiveToolchainDir(resolved, platform, sensitiveRoots)) continue
+    if (!fs.existsSync(resolved)) continue
+    try {
+      const st = fs.statSync(resolved)
+      if (!st.isDirectory()) resolved = pathMod.dirname(resolved)
+    } catch {
+      continue
+    }
+    if (isBroadOrSensitiveToolchainDir(resolved, platform, sensitiveRoots)) continue
+    const key = windows ? resolved.toLowerCase() : resolved
+    if (seen.has(key)) continue
+    seen.add(key)
+    result.push(resolved)
+  }
+  return result
+}
+
+export interface ApplyCommandSandboxEnvOptions {
+  workspaceRoot?: string
+  readOnly: boolean
+  cacheLayout?: WorkspaceSandboxCacheLayout
+  platform?: NodeJS.Platform
+  scratchDir?: string
+  proxyEnv?: Record<string, string>
+}
+
+/**
+ * Prepare a sanitized, cache-redirected environment for OS-sandboxed shell commands:
+ * - Filters out forbidden runtime/injection/secret keys via `isForbiddenSandboxEnvKey()`.
+ * - Redirects package/toolchain caches into workspace-scoped `.ae/sandbox-cache/command/<hash>`.
+ * - Sets `GIT_OPTIONAL_LOCKS=0` in read-only mode to prevent spurious index lock failures.
+ * - On Windows, redirects `HOME`/`USERPROFILE`/`APPDATA`/`LOCALAPPDATA` into the isolated cache/scratch dir.
+ */
+export function applyCommandSandboxEnv(
+  baseEnv: NodeJS.ProcessEnv,
+  opts: ApplyCommandSandboxEnvOptions,
+): NodeJS.ProcessEnv {
+  const platform = opts.platform ?? process.platform
+  const windows = platform === 'win32'
+  const pathMod = windows ? path.win32 : path.posix
+  const env: NodeJS.ProcessEnv = {}
+
+  for (const [key, value] of Object.entries(baseEnv)) {
+    if (value === undefined) continue
+    if (isForbiddenSandboxEnvKey(key)) continue
+    env[key] = value
+  }
+
+  const setEnv = (name: string, value: string): void => {
+    if (windows) {
+      const upper = name.toUpperCase()
+      for (const existing of Object.keys(env)) {
+        if (existing.toUpperCase() === upper && existing !== name) {
+          delete env[existing]
+        }
+      }
+    }
+    env[name] = value
+  }
+
+  const cacheLayout = opts.cacheLayout ?? resolveWorkspaceSandboxCache({
+    kind: 'command',
+    workspaceRoot: opts.workspaceRoot,
+    readOnly: opts.readOnly,
+  })
+
+  setEnv('NPM_CONFIG_CACHE', cacheLayout.npmCacheDir)
+  setEnv('PIP_CACHE_DIR', cacheLayout.pipCacheDir)
+  setEnv('XDG_CACHE_HOME', cacheLayout.xdgCacheDir)
+  setEnv('COREPACK_HOME', pathMod.join(cacheLayout.xdgCacheDir, 'corepack'))
+  setEnv('UV_CACHE_DIR', pathMod.join(cacheLayout.xdgCacheDir, 'uv'))
+  setEnv('TS_NODE_CACHE_DIRECTORY', pathMod.join(cacheLayout.xdgCacheDir, 'ts-node'))
+
+  if (opts.readOnly) {
+    setEnv('GIT_OPTIONAL_LOCKS', '0')
+  }
+
+  if (windows) {
+    const isolatedRoot = opts.scratchDir ?? cacheLayout.tmpDir
+    const appDataRoaming = pathMod.join(isolatedRoot, 'appdata-roaming')
+    const appDataLocal = pathMod.join(isolatedRoot, 'appdata-local')
+    setEnv('HOME', isolatedRoot)
+    setEnv('USERPROFILE', isolatedRoot)
+    setEnv('APPDATA', appDataRoaming)
+    // Redirect LOCALAPPDATA only when we own a writable persistent cache dir;
+    // in read-only or runner-managed --sandbox-temp-dir modes, keep host LOCALAPPDATA intact
+    // so AppContainer's AC\Temp and runner-owned temp directory remain writable and cleanly removable.
+    if (!opts.readOnly && !opts.scratchDir) {
+      for (const dir of [appDataRoaming, appDataLocal]) {
+        if (!fs.existsSync(dir)) {
+          try { fs.mkdirSync(dir, { recursive: true, mode: 0o700 }) } catch { /* best-effort */ }
+        }
+      }
+      setEnv('LOCALAPPDATA', appDataLocal)
+    }
+  }
+
+  if (opts.proxyEnv) {
+    for (const [key, value] of Object.entries(opts.proxyEnv)) {
+      if (value === undefined || isForbiddenSandboxEnvKey(key)) continue
+      setEnv(key, value)
+    }
+  }
+
+  return env
 }
 
 /**

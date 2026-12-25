@@ -1,0 +1,57 @@
+{
+  "schemaVersion": 1,
+  "scenarioId": "02-tool-output-spill",
+  "turns": [
+    {
+      "turnIndex": 0,
+      "httpStatus": 200,
+      "finalContent": "大输出已触发溢出落盘并回读前 3 行。",
+      "toolCalls": [
+        {
+          "name": "grep",
+          "ok": true,
+          "hasSpillNotice": true,
+          "blocked": false,
+          "summary": "Found 30 match(es) [ripgrep]: offset=0 count=30 maxResults=60 hasMore=false nextOffset=null 1:ROW_0001 deterministic payload record alpha-00"
+        },
+        {
+          "name": "read_file",
+          "ok": true,
+          "hasSpillNotice": false,
+          "blocked": false,
+          "summary": "{\"path\":\"<FIXTURE>\\\\scratch\\\\default\\\\replay-02-tool-output-spill\\\\.ae/spill/<SPILL_FILE>\",\"expectedHash\":\"sha256:<HASH>\",\"encoding\":\"utf-8\""
+        }
+      ],
+      "pendingActions": [],
+      "modelCalls": [
+        {
+          "actor": "main",
+          "toolCount": 17,
+          "hasLoadTools": true,
+          "messageCount": 1,
+          "addedTools": []
+        },
+        {
+          "actor": "main",
+          "toolCount": 17,
+          "hasLoadTools": true,
+          "messageCount": 3,
+          "addedTools": []
+        },
+        {
+          "actor": "main",
+          "toolCount": 17,
+          "hasLoadTools": true,
+          "messageCount": 5,
+          "addedTools": []
+        }
+      ]
+    }
+  ],
+  "spillFileCount": 1,
+  "fileChangeCount": 0,
+  "subagentRunCount": 1,
+  "workspaceFiles": {
+    "big-log.txt": "ROW_0001 deterministic payload record alpha-0001-xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\nROW_0002 deterministic payload record alpha-0002-xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\nROW_0003 deterministic payload record alpha-0003-xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\nROW_0004 deterministic payload record alpha-0004-xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\nROW_0005 deterministic payload record alpha-0005-xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\nROW_0006 deterministic payload record alpha-0006-xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\nROW_0007 deterministic payload record alpha-0007-xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\nROW_0008 deterministic payload record alpha-0008-xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\nROW_0009 deterministic payload record alpha-0009-xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\nROW_0010 deterministic payload record alpha-0010-xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\nROW_0011 deterministic payload record alpha-0011-xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\nROW_0012 deterministic payload record alpha-0012-xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\nROW_0013 deterministic payload record alpha-0013-xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\nROW_0014 deterministic payload record alpha-0014-xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\nROW_0015 deterministic payload record alpha-0015-xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\nROW_0016 deterministic payload record alpha-0016-xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\nROW_0017 deterministic payload record alpha-0017-xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\nROW_0018 deterministic payload record alpha-0018-xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\nROW_0019 deterministic payload record alpha-0019-xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\nROW_0020 deterministic payload record alpha-0020-xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\nROW_0021 deterministic payload record alpha-0021-xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\nROW_0022 deterministic payload record alpha-0022-xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\nROW_0023 deterministic payload record alpha-0023-xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\nROW_0024 deterministic payload record alpha-0024-xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\nROW_0025 deterministic payload record alpha-0025-xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\nROW_0026 deterministic payload record alpha-0026-xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\nROW_0027 deterministic payload record alpha-0027-xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\nROW_0028 deterministic payload record alpha-0028-xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\nROW_0029 deterministic payload record alpha-0029-xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\nROW_0030 deterministic payload record alpha-0030-xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\n"
+  }
+}

@@ -18,7 +18,7 @@ export class PluginCatalogueStream {
   }
   get connectionCount(): number { return this.connections.size }
 
-  open(request: FastifyRequest, reply: FastifyReply, tenantId: string): void {
+  open(request: FastifyRequest, reply: FastifyReply, tenantId: string, options?: { skipInitialRefresh?: boolean }): void {
     if (this.stopped) { reply.code(503).send({ code: 503, message: 'Plugin catalogue stream is stopping', data: null }); return }
     reply.hijack()
     const response = reply.raw
@@ -72,7 +72,8 @@ export class PluginCatalogueStream {
     request.raw.once('aborted', cleanup)
     response.once('close', cleanup); response.once('error', cleanup); response.on('drain', drain)
     heartbeat = setInterval(() => { if (!blocked) write(': heartbeat\n\n') }, this.options.heartbeatMs ?? 15_000); heartbeat.unref()
-    write(frame({ kind: 'plugin', action: 'refresh', id: '*' }))
+    if (options?.skipInitialRefresh) write(': connected\n\n')
+    else write(frame({ kind: 'plugin', action: 'refresh', id: '*' }))
   }
 
   close(): void {

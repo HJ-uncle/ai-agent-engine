@@ -1,5 +1,5 @@
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest'
-import os from 'node:os'
+import { createFixtureDirectory, removeFixtureDirectory } from '../../../__tests__/fixture-directory.js'
 import fs from 'node:fs'
 import path from 'node:path'
 import { createAgentContext } from '../factory.js'
@@ -47,13 +47,13 @@ const deps = () => ({
 
 beforeEach(() => {
   __resetOSMWarnFlagsForTests()
-  tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'agent-ctx-test-'))
-  process.env.WORKSPACE_ROOT = tmpRoot
+  tmpRoot = createFixtureDirectory('agent-context')
+  vi.stubEnv('WORKSPACE_ROOT', tmpRoot)
 })
 
 afterEach(() => {
-  delete process.env.WORKSPACE_ROOT
-  try { fs.rmSync(tmpRoot, { recursive: true, force: true }) } catch {}
+  vi.unstubAllEnvs()
+  removeFixtureDirectory(tmpRoot)
 })
 
 describe('createAgentContext / artifact directories', () => {
@@ -85,10 +85,13 @@ describe('createAgentContext / artifact directories', () => {
 })
 
 describe('createAgentContext / tokenBudget', () => {
-  it('Code mode ignores configured local token budgets', () => {
+  it.each([
+    { agentId: 'builtin:developer', toolProfile: 'general' },
+    { agentId: undefined, toolProfile: 'code' },
+  ] as const)('keeps explicit budgets for $agentId with profile $toolProfile', ({ agentId, toolProfile }) => {
     withEnv({ SUPERPOWER_MODE: 'balanced', SUPERPOWER_ENABLED: undefined, TOKEN_BUDGET: '60000' }, () => {
-      const ctx = createAgentContext({ ...deps(), toolProfile: 'code', tokenBudget: 30000 })
-      expect(ctx.tokenBudget).toBeUndefined()
+      const ctx = createAgentContext({ ...deps(), agentId, toolProfile, tokenBudget: 30000 })
+      expect(ctx.tokenBudget).toBe(30000)
     })
   })
 

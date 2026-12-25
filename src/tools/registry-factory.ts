@@ -15,7 +15,7 @@ import { effectiveMemoryScopes } from '../middleware/memory/policy.js'
 import { ToolRegistry } from '../core/tool-registry/index.js'
 import type { Tool, AgentContext } from '../core/agent-context/index.js'
 import { trustBuiltinTool } from '../security/tool-policy.js'
-import { isCodeProfileTool, normalizeAllowedTools, normalizeToolName, type ToolProfile } from './tool-profile.js'
+import { normalizeAllowedTools, normalizeToolName, RESERVED_SERVICE_TOOL_NAMES, type ToolProfile } from './tool-profile.js'
 import { isDefaultTool, REMOVED_TOOL_NAMES } from './tool-exposure.js'
 import { compactBuiltinToolDefinition } from './model-tool-definitions.js'
 import { loadToolsTool } from './model-tool-loading.js'
@@ -24,7 +24,7 @@ import { createSkillManagementTools } from './skill/management-tools.js'
 import { createKnowledgeManagementTools, createKnowledgeReadTools } from './knowledge/management-tools.js'
 import { createMcpManagementTools } from './mcp/management-tools.js'
 import { createPluginManagementTools } from '../plugins/management-tools.js'
-import { createSelectedPluginTools } from '../plugins/catalogue.js'
+import { createAutoDiscoverablePluginTools, createSelectedPluginTools } from '../plugins/catalogue.js'
 import { bindPluginRegistry } from '../plugins/identity.js'
 import { skillsRegistry } from '../skills/index.js'
 import {
@@ -87,7 +87,7 @@ export interface RegistryFactoryOptions {
   delegatedAudioMusicRequested?: boolean
   /** Project root used to resolve project-scoped MCP configuration. */
   workspaceRoot?: string
-  /** general preserves service capabilities; code selects the IDE's executable programming tools. */
+  /** New runs use general; historical records may still carry the old profile. */
   toolProfile?: ToolProfile
   /** Explicit root-session capability selections; never inherited by child registries. */
   toolkits?: readonly string[]
@@ -181,7 +181,11 @@ export async function createToolRegistry(opts: RegistryFactoryOptions = {}): Pro
   const toolkits = normalizeToolkits(opts.toolkits, profile) ?? []
   assertToolkitPermissions(toolkits, opts.toolkitAllowedTools, explicitAllowedTools)
   const toolkitNames = new Set(toolkitToolNames(toolkits))
-  const selectedPluginTools = await createSelectedPluginTools(opts.securityContext?.tenantId ?? 'default', toolkits, [opts.toolkitAllowedTools, explicitAllowedTools])
+  const tenantId = opts.securityContext?.tenantId ?? 'default'
+  const selectedPluginTools = await createSelectedPluginTools(tenantId, toolkits, [opts.toolkitAllowedTools, explicitAllowedTools], undefined, { followLatest: true })
+  const selectedPluginIds = new Set(selectedPluginTools.flatMap(tool => tool.pluginId ? [tool.pluginId] : []))
+  const autoPluginTools = await createAutoDiscoverablePluginTools(tenantId, selectedPluginIds, [opts.toolkitAllowedTools, explicitAllowedTools])
+  const allPluginTools = [...selectedPluginTools, ...autoPluginTools]
   for (const tool of selectedPluginTools) toolkitNames.add(tool.name)
   const agentTools = createAgentTools(opts.inlineAgents ?? [])
   const skillManagementTools = createSkillManagementTools()
@@ -192,11 +196,11 @@ export async function createToolRegistry(opts: RegistryFactoryOptions = {}): Pro
   const pluginManagementTools = createPluginManagementTools()
   const mcpManagementTools = createMcpManagementTools()
   const managementImplementations = new Set([...agentTools, ...skillManagementTools, ...knowledgeManagementTools, ...knowledgeReadTools, ...pluginManagementTools, ...mcpManagementTools, ...cronTools])
-  const pluginImplementations = new Set(selectedPluginTools)
+  const pluginImplementations = new Set(allPluginTools)
   const defaultExposure = opts.toolExposure !== 'catalogue' && explicitAllowedTools === undefined
   const memoryTools = createMemoryTools()
   const memoryEnabled = effectiveMemoryScopes({ ...opts, toolProfile: profile }).length > 0
-  const memoryImplementations = new Set(memoryTools)
+  const serviceImplementations = new Set([...memoryTools, officeDocumentTool, officeEnvironmentTool])
   const internalPlanTools = new Set(todoTools.filter(tool => tool.name === 'plan_update'))
   const ownedControls = new Set(opts.ownedCollaboration ? ownedCollaborationTools : [])
   const ownedControlNames = new Set([...ownedControls].map(tool => tool.name))
@@ -206,6 +210,10 @@ export async function createToolRegistry(opts: RegistryFactoryOptions = {}): Pro
     && isDesktopCuaEnabled()
     && !isManagedChildTenant(opts.securityContext?.tenantId ?? '')
   const registry = new ToolRegistry(tool => {
+    // Normalize aliases in saved selections only. An extension cannot claim a reserved
+    // name just because its trusted implementation is disabled or not registered yet.
+    if (normalizeToolName(tool.name) !== tool.name) return false
+    if (RESERVED_SERVICE_TOOL_NAMES.has(tool.name) && !serviceImplementations.has(tool)) return false
     if (tool.name === 'generate_image') return opts.delegatedImageRequested === true && isDelegatedImageTool(tool)
       && (!managementCeiling || managementCeiling.includes(tool.name)) && (!explicitAllowedTools || explicitAllowedTools.includes(tool.name))
     if (tool.name === 'generate_video') return opts.delegatedVideoRequested === true && isDelegatedVideoTool(tool)
@@ -239,7 +247,7 @@ export async function createToolRegistry(opts: RegistryFactoryOptions = {}): Pro
     }
     // Apply this at insertion so built-in skills and late registrations cannot
     // accidentally restore optional legacy/service tools to ordinary runs.
-    if (defaultExposure && !isDefaultTool(tool.name) && !toolkitNames.has(tool.name)) return false
+    if (defaultExposure && !isDefaultTool(tool.name) && !toolkitNames.has(tool.name) && !pluginImplementations.has(tool)) return false
     return explicitAllowedTools === undefined || explicitAllowedTools.includes(normalizeToolName(tool.name))
   })
 
@@ -283,7 +291,6 @@ export async function createToolRegistry(opts: RegistryFactoryOptions = {}): Pro
   // 当调用方没有显式指定 allowedTools 时，根据 superpower 开关决定默认工具集：
   //   ON  → 全量工具（undefined，走现有全注册逻辑）
   //   OFF → 仅核心工具（安全省 token）
-  // Code capabilities are independent of OSM; an explicit list may only narrow the profile.
   let effectiveAllowedTools = opts.toolExposure === 'catalogue'
     ? explicitAllowedTools
     : normalizeAllowedTools(resolveDefaultAllowedTools(opts.allowedTools))
@@ -346,7 +353,7 @@ export async function createToolRegistry(opts: RegistryFactoryOptions = {}): Pro
   // 4. Explicit capability selection also applies to interactive tools in unattended runs.
   if (shouldRegister(askUserTool.name)) registerBuiltin(askUserTool)
 
-  // Only these builtin implementations may extend the code profile, not an extension with the same name.
+  // Memory requires an authorized scope in addition to the tool selection.
   if (memoryEnabled) memoryTools.forEach(t => {
     if (shouldRegister(t.name)) registerBuiltin(t)
   })
@@ -471,7 +478,7 @@ export async function createToolRegistry(opts: RegistryFactoryOptions = {}): Pro
     if (shouldRegister(tool.name)) registerBuiltin(tool)
   }
   knowledgeReadTools.forEach(registerBuiltin)
-  for (const tool of selectedPluginTools) registry.register(tool, { description: tool.description, parameters: tool.parameters })
+  for (const tool of allPluginTools) registry.register(tool, { description: tool.description, parameters: tool.parameters })
 
   // 18. 代码诊断工具（LSP：tsc + eslint），用于 AI 自动检查/修复代码
   if (shouldRegister('code_diagnose')) registerBuiltin(lspDiagnoseTool)
@@ -479,8 +486,7 @@ export async function createToolRegistry(opts: RegistryFactoryOptions = {}): Pro
   // 19. 代码图查询工具（codegraph：只读查询符号/调用关系/影响面；索引缺失仅提示）
   if (shouldRegister('codegraph')) registerBuiltin(codegraphTool)
 
-  // Both modes use the same session-owned transport; the profile and explicit
-  // allowlist still determine which actions are executable.
+  // Browser actions share the session-owned transport and respect the tool selection.
   browserTools.forEach(tool => { if (shouldRegister(tool.name)) registerBuiltin(tool) })
   if (desktopCuaAdmitted) {
     desktopTools.forEach(tool => { if (shouldRegister(tool.name)) registerBuiltin(tool) })
@@ -517,6 +523,6 @@ export async function createToolRegistry(opts: RegistryFactoryOptions = {}): Pro
       && (!(skill.builtin && skill.name === 'aether-office') || nativeOfficeVersion !== undefined
         && registry.modelToolRegistrationVersion('office_document') === nativeOfficeVersion)) : [],
   })
-  bindPluginRegistry(registryWithSkills, selectedPluginTools)
+  bindPluginRegistry(registryWithSkills, allPluginTools)
   return { registry: registryWithSkills, externalSkills, toolCategories }
 }

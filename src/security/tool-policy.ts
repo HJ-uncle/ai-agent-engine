@@ -4,7 +4,7 @@ import {
   resolveExtensionFsMode,
   resolveExtensionNetworkPolicy,
 } from '../core/sandbox/extension-policy.js'
-import { getCachedDetectedOsSandboxCapabilities } from '../core/sandbox/registry.js'
+import { getCachedDetectedOsSandboxCapabilities, resolveActiveSandboxAdapter } from '../core/sandbox/registry.js'
 import type {
   ExtensionKind,
   ExtensionSandboxConfig,
@@ -167,7 +167,12 @@ export function extensionPolicy(
 export async function preflightTool(tool: Tool, args: unknown, ctx: AgentContext): Promise<ToolResult | undefined> {
   const source = (tool as Tool & { source?: string }).source
   if (!trustedModes.has(tool) && (source === 'skill' || source === 'mcp' || source === 'plugin' || tool.name.startsWith('mcp_'))) {
-    const denied = extensionPolicy(ctx)
+    let options: ExtensionPolicyOptions | undefined
+    if (source === 'plugin' && getSecurityMode(ctx.tenantId, ctx.sessionId) === 'safe') {
+      const resolvedSandbox = await resolveActiveSandboxAdapter()
+      options = { kind: 'plugin', containedInOsSandbox: Boolean(resolvedSandbox?.adapter) }
+    }
+    const denied = extensionPolicy(ctx, options)
     if (denied) return denied
   }
   return tool.preflight?.(args, ctx)

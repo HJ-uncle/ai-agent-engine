@@ -36,9 +36,13 @@ async function migrate() {
   console.log('Memory database migration complete!')
 }
 
-migrate().catch((err) => {
-  console.error('Memory migration failed:', err)
-  process.exit(1)
-}).finally(() => {
-  closeMemoryDb()
-})
+void (async () => {
+  try {
+    await migrate()
+  } catch (err) {
+    console.error('Memory migration failed:', err)
+    process.exitCode = 1
+  } finally {
+    await closeMemoryDb()
+  }
+})()

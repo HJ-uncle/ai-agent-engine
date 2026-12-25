@@ -88,12 +88,12 @@ it('sends the bound developer role in the upstream system message on first and l
       ? (system as Array<{ text?: string }>).map(block => block.text ?? '').join('\n') : ''
   }
 
-  const developerSections = ['自主工作', '工程判断与关联影响', '持续推进', '验证与交付']
-  const developerGuidance = ['只读取证，不改文件', '小问题直接解决', '主要调用方', '拒绝与失败恢复', '停止扩查', '工具被拒绝，不换入口绕过', '命令已启动不等于执行结束', '一并修复并验证', '继续独立工作', '不混入无关优化']
+  const developerGuidance = ['纯咨询或只读审查不改文件', '工具被拒绝不绕过', '检查直接调用方与共享状态',
+    '不混入无关优化', '最小充分验证', '未覆盖风险与环境限制', '不削弱断言']
   const ordinary = await send('ordinary-role', '你是谁？')
   expect(ordinary.includes(defaultIdentity), 'tenant default identity').toBe(true)
   expect(ordinary.includes(developerIdentity), 'developer identity absent from the default session').toBe(false)
-  for (const section of developerSections) {
+  for (const section of developerGuidance) {
     expect(ordinary.includes(section), `default session: no developer section ${section}`).toBe(false)
   }
   const first = await send('developer-role', '你是谁？', 'builtin:developer')
@@ -104,7 +104,7 @@ it('sends the bound developer role in the upstream system message on first and l
     for (const capability of ['读代码', '查问题', '改功能', '审查', '验证']) {
       expect(prompt.includes(capability), `${turn}: developer capability ${capability}`).toBe(true)
     }
-    for (const guidance of [...developerSections, ...developerGuidance]) {
+    for (const guidance of developerGuidance) {
       expect(prompt.includes(guidance), `${turn}: developer guidance ${guidance}`).toBe(true)
     }
   }
@@ -122,7 +122,7 @@ describe('chat thinking family on an Aliyun Anthropic endpoint', () => {
     await new ModelsStore().createModel({ tenantId: 'default', provider, modelId: model, apiKey: 'synthetic-fixture-key',
       baseUrl: endpoint, isEnabled: true, capabilities: { thinking: true, contextWindow: 128000 } })
     const response = await app.inject({ method: 'POST', url: '/chat',
-      headers: { 'x-aether-tool-profile': 'code', 'x-aether-run-lifetime': 'durable' },
+      headers: { 'x-aether-run-lifetime': 'durable' },
       payload: { sessionId: 'thinking-family-session', message: 'Hello.', model, thinkingMode,
         workspacePaths: [directory], memoryScope: 'off', skills: [], mcpServers: [], knowledgeBases: [] } })
     expect(response.statusCode, response.body).toBe(200)
@@ -165,7 +165,7 @@ describe('chat thinking family on an Aliyun Anthropic endpoint', () => {
       const response = await app.inject({
         method: 'POST',
         url: '/chat',
-        headers: { 'x-aether-tool-profile': 'code', 'x-aether-run-lifetime': 'durable' },
+        headers: { 'x-aether-run-lifetime': 'durable' },
         payload: {
           sessionId: 'responses-no-thinking-session',
           message: 'Hello.',
@@ -233,7 +233,7 @@ describe('chat thinking family on an Aliyun Anthropic endpoint', () => {
       const response = await app.inject({
         method: 'POST',
         url: '/chat',
-        headers: { 'x-aether-tool-profile': 'code', 'x-aether-run-lifetime': 'durable' },
+        headers: { 'x-aether-run-lifetime': 'durable' },
         payload: {
           sessionId: 'responses-configured-params-session',
           thinkingMode,

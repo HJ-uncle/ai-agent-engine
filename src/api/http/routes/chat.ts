@@ -80,7 +80,7 @@ import { getExecutionOwners, serviceForOwner, type ExecutionOwner } from '../../
 import { prepareUserAdmission, type UserAdmissionSelector } from '../../../storage/root-admission/index.js'
 import { prepareRootContinuation, switchedModelRequest, type RootContinuationSelector } from '../../../storage/root-admission/continuation.js'
 import { admissionProjectingHistory, projectTerminalAdmissionUsers, readAdmissionSeed } from '../../../storage/root-admission/projection.js'
-import { registerUserAdmissionRoutes } from './chat-admission.js'
+import { buildUserAdmissionReceiptPayload, registerUserAdmissionRoutes } from './chat-admission.js'
 import { registerChildRecoveryPages, checkedChildEnvelope, childProjectionReferences, sendChildRecoveryFailure } from './live-child-recovery.js'
 import { ChildRecoveryRequiredError, requireChildRecovery } from '../../../core/subagent/child-usage-authority.js'
 import { publishRootAgentEvent } from '../root-agent-events.js'
@@ -819,8 +819,14 @@ export async function chatRoutes(fastify: FastifyInstance, options: ChatRouteOpt
     if (keyedAdmission) {
       const previous = await rootRunStore.findUserAdmission(getTenantId(request), keyedAdmission.sessionId, keyedAdmission)
       if (previous) {
+        if (wantsJsonAdmission) {
+          const scope = { tenantId: getTenantId(request), sessionId: keyedAdmission.sessionId }
+          return reply.send({ ok: true, data: await withHistoryLock(scope.tenantId, async () => {
+            const current = await rootRunStore.findUserAdmission(scope.tenantId, scope.sessionId, keyedAdmission) ?? previous
+            return buildUserAdmissionReceiptPayload(rootRunStore, snapshotHistory, scope, { ...current, run: rootRunStore.public(current.run) })
+          }) })
+        }
         await projectTerminalAdmissionUsers(await rootRunStore.admissionDatabase(), snapshotHistory, { tenantId: getTenantId(request), sessionId: keyedAdmission.sessionId }, previous.run.runId)
-        if (wantsJsonAdmission) return reply.send({ ok: true, data: { protocolVersion: 1, status: 'accepted', run: rootRunStore.public(previous.run), receipt: previous.receipt } })
         async function* duplicateAdmission() { yield '\x00__run__' + JSON.stringify(rootRunStore.public(previous!.run)) }
         await sseStream(duplicateAdmission(), reply)
         return
@@ -2188,10 +2194,25 @@ export async function chatRoutes(fastify: FastifyInstance, options: ChatRouteOpt
     }
     preparingWorkspace.assertCurrent()
     releaseWorkspaceRebind()
+    const inlineJsonAdmissionPayload = async () => {
+      if (continuation || !keyedAdmission) {
+        return { protocolVersion: 1 as const, status: 'accepted' as const, run: rootRun, receipt: continuation ? rootRun.continuationReceipt : rootRun.admissionReceipt }
+      }
+      const scope = { tenantId, sessionId: keyedAdmission.sessionId }
+      return withHistoryLock(tenantId, async () => {
+        const accepted = await rootRunStore.findUserAdmission(tenantId, scope.sessionId, keyedAdmission)
+        if (accepted) return buildUserAdmissionReceiptPayload(rootRunStore, snapshotHistory, scope, { ...accepted, run: rootRunStore.public(accepted.run) })
+        return buildUserAdmissionReceiptPayload(rootRunStore, snapshotHistory, scope, {
+          run: rootRun,
+          receipt: rootRun.admissionReceipt,
+          attemptId: attemptId || rootRun.attemptId || ''
+        })
+      })
+    }
     if (admission === 'receipt') {
       if (wantsJsonAdmission) {
         cleanupRequestListeners({ clearDisconnectTimeout: true })
-        return reply.send({ ok: true, data: { protocolVersion: 1, status: 'accepted', run: rootRun, receipt: continuation ? rootRun.continuationReceipt : rootRun.admissionReceipt } })
+        return reply.send({ ok: true, data: await inlineJsonAdmissionPayload() })
       }
       async function* receipt() { yield '\x00__run__' + JSON.stringify(rootRun) }
       try { await sseStream(receipt(), reply) } finally { cleanupRequestListeners() }
@@ -2200,7 +2221,7 @@ export async function chatRoutes(fastify: FastifyInstance, options: ChatRouteOpt
     if (admission === 'stopped') {
       if (wantsJsonAdmission) {
         cleanupRequestListeners({ clearDisconnectTimeout: true })
-        return reply.send({ ok: true, data: { protocolVersion: 1, status: 'accepted', run: rootRun, receipt: continuation ? rootRun.continuationReceipt : rootRun.admissionReceipt } })
+        return reply.send({ ok: true, data: await inlineJsonAdmissionPayload() })
       }
       try { await sseStream(subagentProtocolStream(busToIterable(streamBus), { protocol: subagentProtocol, tenantId, store: snapshotSubagents }), reply) } finally { cleanupRequestListeners() }
       return
@@ -2551,7 +2572,7 @@ export async function chatRoutes(fastify: FastifyInstance, options: ChatRouteOpt
 
     if (wantsJsonAdmission) {
       cleanupRequestListeners({ clearDisconnectTimeout: true })
-      return reply.send({ ok: true, data: { protocolVersion: 1, status: 'accepted', run: rootRun, receipt: continuation ? rootRun.continuationReceipt : rootRun.admissionReceipt } })
+      return reply.send({ ok: true, data: await inlineJsonAdmissionPayload() })
     }
 
     try {

@@ -1,0 +1,23 @@
+{
+  "id": "03-anthropic-thinking-chain",
+  "description": "验证真实 AnthropicAdapter + 思考签名哈希链：工具链内前缀未变时保留带签名 thinking 块(wireThinkingBlockCount=1)，前缀变更后自动剥离(wireThinkingBlockCount=0)",
+  "securityMode": "standard",
+  "toolProfile": "general",
+  "provider": "anthropic",
+  "wireMode": "anthropic-fetch",
+  "model": "claude-sonnet-4-5-replay",
+  "thinkingSupported": true,
+  "turns": [
+    {
+      "message": "列出当前工作区目录并汇报。",
+      "thinkingMode": true
+    },
+    {
+      "message": "系统前缀已变更，请安全回复 OK2。",
+      "thinkingMode": true,
+      "beforeTurn": {
+        "updateTenantDefaultIdentity": "CHANGED_PREFIX_IDENTITY_FOR_REPLAY_V2"
+      }
+    }
+  ]
+}

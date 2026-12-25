@@ -68,54 +68,114 @@ export async function pluginCatalogue(tenantId: string, ceilings: Array<readonly
   })
 }
 
-/** Every selected ID contains an immutable revision, including parked runs and child registries. */
-export async function createSelectedPluginTools(tenantId: string, selections: readonly string[],
-  ceilings: Array<readonly string[] | null | undefined> = [], service = new PluginService()): Promise<Tool[]> {
+/** Every selected ID resolves to an immutable published snapshot for this run. */
+function buildPluginToolsForSnapshot(
+  tenantId: string,
+  pluginId: string,
+  revision: number,
+  snapshot: Awaited<ReturnType<PluginService['snapshot']>>,
+  ceilings: Array<readonly string[] | null | undefined>,
+  service: PluginService,
+  strictCeiling: boolean,
+): Tool[] {
+  const tools: Tool[] = []
+  for (const spec of snapshot.manifest.tools) {
+    const name = pluginToolName(pluginId, spec.name)
+    let allowedByAll = true
+    for (const ceiling of ceilings) {
+      const allowed = normalizeAllowedTools(ceiling)
+      if (allowed && !allowed.includes(name)) {
+        if (strictCeiling) throw new PluginError('PLUGIN_FORBIDDEN', `工具白名单不允许 ${name}`, 403)
+        allowedByAll = false
+        break
+      }
+    }
+    if (!allowedByAll) continue
+    tools.push(trustPluginTool<Tool>({ name, displayName: `${snapshot.manifest.name} · ${spec.name}`, source: 'plugin', pluginId,
+      description: `${spec.description} [${snapshot.manifest.name} v${snapshot.manifest.version}, revision ${snapshot.revision}]`,
+      parameters: spec.inputSchema,
+      async execute(args, ctx) {
+        const securityMode = getSecurityMode(ctx.tenantId, ctx.sessionId)
+        const resolvedSandbox = securityMode === 'safe' ? await resolveActiveSandboxAdapter() : undefined
+        const denied = extensionPolicy(ctx, {
+          kind: 'plugin',
+          containedInOsSandbox: Boolean(resolvedSandbox?.adapter),
+        })
+        if (denied) return denied
+        try {
+          if (ctx.tenantId !== tenantId) throw new PluginError('PLUGIN_FORBIDDEN', '插件租户不匹配', 403)
+          if (!(await service.get(tenantId, pluginId)).enabled) throw new PluginError('PLUGIN_DISABLED', '插件已停用', 409)
+          // Revalidate sealed bytes; the registered schema and revision never follow a new publication.
+          const sealed = await service.snapshot(tenantId, pluginId, revision)
+          const hostController = await inheritedController(ctx)
+          const result = await runPlugin(sealed, spec.name, args, { signal: ctx.signal, tenantId, securityMode,
+            hostContext: { sessionId: ctx.sessionId, workspacePath: ctx.projectRoot },
+            capability: publishedCapabilityDispatcher(service, tenantId, pluginId, revision, ctx.sessionId,
+              { childAgent: Boolean(ctx.parentSessionId), workspaceContext: ctx, workspaceBinding: workspaceManager.getBindingSnapshot(ctx),
+                browserAuthority: ctx.browserAuthority, browserPrincipal: ctx.browserPrincipal, controllerSubject: hostController }) })
+          const written = await emitPluginArtifacts(result.artifacts, ctx)
+          if (!written.success) return written
+          return { success: true, output: JSON.stringify({ result: result.result, artifacts: JSON.parse(written.output) }), changes: written.changes,
+            metadata: { plugin: { id: pluginId, revision, hash: sealed.hash }, durationMs: result.durationMs } }
+        } catch (error) {
+          const pluginErr = error instanceof PluginError ? error : undefined
+          return {
+            success: false,
+            output: error instanceof Error ? error.message : String(error),
+            status: ctx.signal?.aborted ? 'cancelled' : 'failed',
+            ...(pluginErr ? { metadata: { errorCode: pluginErr.code, ...(pluginErr.details ? { details: pluginErr.details } : {}) } } : {}),
+          }
+        }
+      },
+    }, { tenantId, id: pluginId, revision, hash: snapshot.hash }))
+  }
+  return tools
+}
+
+export async function createSelectedPluginTools(
+  tenantId: string,
+  selections: readonly string[],
+  ceilings: Array<readonly string[] | null | undefined> = [],
+  service = new PluginService(),
+  options: { followLatest?: boolean } = {},
+): Promise<Tool[]> {
   const tools: Tool[] = []
   for (const selection of selections) {
     const selected = parsePluginToolkit(selection)
     if (!selected) continue
     const record = await service.get(tenantId, selected.id)
-    if (!record.enabled || !record.revisions.some(revision => revision.revision === selected.revision && revision.publishedAt))
+    const targetRevision = selected.revision === undefined || (options.followLatest && record.publishedRevision !== undefined)
+      ? record.publishedRevision
+      : selected.revision
+    if (!record.enabled || !targetRevision || !record.revisions.some(revision => revision.revision === targetRevision && revision.publishedAt))
       throw new PluginError('PLUGIN_NOT_AVAILABLE', '所选插件版本未发布或已停用，请重新选择插件', 409)
-    const snapshot = await service.snapshot(tenantId, selected.id, selected.revision)
-    for (const spec of snapshot.manifest.tools) {
-      const name = pluginToolName(selected.id, spec.name)
-      for (const ceiling of ceilings) {
-        const allowed = normalizeAllowedTools(ceiling)
-        if (allowed && !allowed.includes(name)) throw new PluginError('PLUGIN_FORBIDDEN', `工具白名单不允许 ${name}`, 403)
-      }
-      tools.push(trustPluginTool<Tool>({ name, displayName: `${snapshot.manifest.name} · ${spec.name}`, source: 'plugin',
-        description: `${spec.description} [${snapshot.manifest.name} v${snapshot.manifest.version}, revision ${snapshot.revision}]`,
-        parameters: spec.inputSchema,
-        async execute(args, ctx) {
-          const securityMode = getSecurityMode(ctx.tenantId, ctx.sessionId)
-          const resolvedSandbox = securityMode === 'safe' ? await resolveActiveSandboxAdapter() : undefined
-          const denied = extensionPolicy(ctx, {
-            kind: 'plugin',
-            containedInOsSandbox: Boolean(resolvedSandbox?.adapter),
-          })
-          if (denied) return denied
-          try {
-            if (ctx.tenantId !== tenantId) throw new PluginError('PLUGIN_FORBIDDEN', '插件租户不匹配', 403)
-            if (!(await service.get(tenantId, selected.id)).enabled) throw new PluginError('PLUGIN_DISABLED', '插件已停用', 409)
-            // Revalidate sealed bytes; the registered schema and revision never follow a new publication.
-            const sealed = await service.snapshot(tenantId, selected.id, selected.revision)
-            const hostController = await inheritedController(ctx)
-            const result = await runPlugin(sealed, spec.name, args, { signal: ctx.signal, tenantId, securityMode,
-              hostContext: { sessionId: ctx.sessionId, workspacePath: ctx.projectRoot },
-              capability: publishedCapabilityDispatcher(service, tenantId, selected.id, selected.revision, ctx.sessionId,
-                { childAgent: Boolean(ctx.parentSessionId), workspaceContext: ctx, workspaceBinding: workspaceManager.getBindingSnapshot(ctx),
-                  browserAuthority: ctx.browserAuthority, browserPrincipal: ctx.browserPrincipal, controllerSubject: hostController }) })
-            const written = await emitPluginArtifacts(result.artifacts, ctx)
-            if (!written.success) return written
-            return { success: true, output: JSON.stringify({ result: result.result, artifacts: JSON.parse(written.output) }), changes: written.changes,
-              metadata: { plugin: { id: selected.id, revision: selected.revision, hash: sealed.hash }, durationMs: result.durationMs } }
-          } catch (error) {
-            return { success: false, output: error instanceof Error ? error.message : String(error), status: ctx.signal?.aborted ? 'cancelled' : 'failed' }
-          }
-        },
-      }, { tenantId, id: selected.id, revision: selected.revision, hash: snapshot.hash }))
+    const snapshot = await service.snapshot(tenantId, selected.id, targetRevision)
+    tools.push(...buildPluginToolsForSnapshot(tenantId, selected.id, targetRevision, snapshot, ceilings, service, true))
+  }
+  return tools
+}
+
+/**
+ * Discover enabled published plugins opted into AI auto-invocation (`allowAiAutoInvoke: true`).
+ * Returned tools are registered as deferred `load_tools("plugin:<id>")` candidates so they
+ * add zero schema tokens on turn 1 while remaining safely verifiable on invocation.
+ */
+export async function createAutoDiscoverablePluginTools(
+  tenantId: string,
+  excludePluginIds: ReadonlySet<string> = new Set(),
+  ceilings: Array<readonly string[] | null | undefined> = [],
+  service = new PluginService(),
+): Promise<Tool[]> {
+  const records = await service.list(tenantId)
+  const tools: Tool[] = []
+  for (const record of records) {
+    if (!record.enabled || !record.publishedRevision || record.allowAiAutoInvoke !== true) continue
+    if (excludePluginIds.has(record.id)) continue
+    try {
+      const snapshot = await service.snapshot(tenantId, record.id, record.publishedRevision)
+      tools.push(...buildPluginToolsForSnapshot(tenantId, record.id, record.publishedRevision, snapshot, ceilings, service, false))
+    } catch {
+      // Isolate a damaged or tampered plugin from blocking unrelated conversations.
     }
   }
   return tools

@@ -1,5 +1,6 @@
 import { randomUUID, createHash } from 'node:crypto'
 import type { Client, Transaction } from '@libsql/client'
+import { BUILTIN_DEVELOPER_AGENT_ID } from '../../core/builtin-agent-identity.js'
 import { getDb } from '../sqlite/db.js'
 import { cronJobFromRow, type CronJob, type CronThinkingMode } from './index.js'
 import { shouldNotifyCronRun, type CronConfigurationV2 } from '../../scheduler/cron-schedule.js'
@@ -105,13 +106,16 @@ export async function validateAutomationAdmission(q: Query, tenantId: string, se
   if (snapshot.configuration.target.kind !== 'session' && (request.agentId ?? null) !== (snapshot.agentId ?? null)) conflict('Automation Agent selection changed')
   if (snapshot.configuration.target.kind === 'session') {
     const binding = await q.execute({ sql: 'SELECT agent_id FROM sessions WHERE tenant_id=? AND session_id=?', args: [tenantId,sessionId] })
-    const bound = binding.rows[0]?.agent_id
-    if (bound !== undefined && (request.agentId ?? null) !== (bound ?? null)) conflict('Automation must use the session Agent binding')
+    const expected = binding.rows[0] ? binding.rows[0].agent_id : snapshot.agentId
+    if ((request.agentId ?? null) !== (expected ?? null)) conflict('Automation must use the session Agent binding')
   }
   if(request.agentId !== undefined) {
     if(typeof request.agentId !== 'string' || !request.agentId.trim())conflict('Automation Agent selection is invalid')
-    const agent=await q.execute({sql:'SELECT 1 FROM agents WHERE tenant_id=? AND id=?',args:[tenantId,request.agentId]})
-    if(!agent.rows.length)conflict('Automation Agent is no longer available in this tenant')
+    // The built-in Agent is resolved by the engine; only custom Agents have tenant rows.
+    if (request.agentId !== BUILTIN_DEVELOPER_AGENT_ID) {
+      const agent=await q.execute({sql:'SELECT 1 FROM agents WHERE tenant_id=? AND id=?',args:[tenantId,request.agentId]})
+      if(!agent.rows.length)conflict('Automation Agent is no longer available in this tenant')
+    }
   }
   for (const key of ['model','modelBaseUrl','modelApiKey','modelProvider','systemPrompt','inlineAgent','inlineAgents','inlineSkills','inlineKnowledgeBases','skills','mcpServers','knowledgeBases','allowedTools','memoryScope','metadata','workspacePaths','utilityModel','subagentModel','inheritContext','maxAskUserCount','ragTopK','capabilities']) {
     if (Object.hasOwn(request,key)) conflict('Automation request cannot override ' + key)

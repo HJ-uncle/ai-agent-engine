@@ -1,3 +1,4 @@
+import crypto from 'node:crypto'
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
@@ -66,11 +67,37 @@ export function expandWindowsToolchainRoot(dir: string): string {
   return norm
 }
 
+function tryRealpathWin32(target: string): string | undefined {
+  try {
+    return fs.realpathSync(target)
+  } catch {
+    return undefined
+  }
+}
+
+/**
+ * Derive a deterministic Windows AppContainer profile name scoped to a workspace root
+ * and filesystem mode (`aether.ro.<sha256_16>` vs `aether.ws.<sha256_16>`).
+ * Reusing a stable SID avoids re-propagating inherited ACLs across large `node_modules` trees
+ * on every command invocation. Returns undefined for standalone/ephemeral calls without a workspaceRoot.
+ */
+export function computeWindowsAppContainerProfileName(
+  fsMode: 'read-only' | 'workspace-write',
+  workspaceRoot: string | undefined,
+): string | undefined {
+  const trimmed = workspaceRoot?.trim()
+  if (!trimmed) return undefined
+  const norm = path.win32.resolve(trimmed).replace(/[\\/]+$/, '').toLowerCase()
+  if (!norm || /^[a-z]:$/i.test(norm)) return undefined
+  const digest = crypto.createHash('sha256').update(norm).digest('hex').slice(0, 16)
+  return fsMode === 'workspace-write' ? `aether.ws.${digest}` : `aether.ro.${digest}`
+}
+
 /**
  * Collect safe read+execute directories for Windows AppContainer processes:
  * - explicit `readableRoots`
- * - current Node runtime & bundled Aether toolchains tree
- * - `AETHER_OFFICE_RUNTIME_ROOT`, `AETHER_RG_PATH` parent, and narrow PATH toolchain entries
+ * - current Node runtime & bundled Aether toolchains tree (including realpathSync targets)
+ * - `AETHER_OFFICE_RUNTIME_ROOT`, `AETHER_RG_PATH` parent, and narrow PATH toolchain entries (including realpathSync)
  * Never includes drive roots, `C:\Windows`, or user home root.
  */
 export function collectWindowsAppContainerRoDirs(request: {
@@ -80,31 +107,71 @@ export function collectWindowsAppContainerRoDirs(request: {
   readableRoots?: string[]
 }): string[] {
   const candidates: string[] = []
+  const pushWithRealpath = (raw: string | undefined, isFile = false): void => {
+    if (!raw || !raw.trim()) return
+    const cleaned = raw.trim().replace(/^"(.*)"$/, '$1')
+    if (!path.win32.isAbsolute(cleaned)) return
+    const directDir = expandWindowsToolchainRoot(isFile ? path.win32.dirname(cleaned) : cleaned)
+    if (!isBroadOrSystemWindowsDir(directDir)) {
+      candidates.push(directDir)
+    }
+    const real = tryRealpathWin32(cleaned)
+    if (real && real.toLowerCase() !== cleaned.toLowerCase()) {
+      const realDir = expandWindowsToolchainRoot(isFile ? path.win32.dirname(real) : real)
+      if (!isBroadOrSystemWindowsDir(realDir)) {
+        candidates.push(realDir)
+      }
+    }
+  }
+
   if (request.readableRoots) candidates.push(...request.readableRoots)
   if (request.cwd) candidates.push(request.cwd)
 
   // Always allow reading the running Node runtime (and sibling bundled toolchains)
   if (process.execPath) {
-    candidates.push(expandWindowsToolchainRoot(path.win32.dirname(process.execPath)))
-  }
-  if (request.command && path.win32.isAbsolute(request.command)) {
-    candidates.push(expandWindowsToolchainRoot(path.win32.dirname(request.command)))
+    pushWithRealpath(process.execPath, true)
   }
 
   const officeRoot = request.env.AETHER_OFFICE_RUNTIME_ROOT
-  if (officeRoot) candidates.push(officeRoot)
+  if (officeRoot) pushWithRealpath(officeRoot, false)
   const rgPath = request.env.AETHER_RG_PATH
-  if (rgPath) candidates.push(path.win32.dirname(rgPath))
+  if (rgPath) pushWithRealpath(rgPath, true)
 
   const pathKey = Object.keys(request.env).find(k => k.toUpperCase() === 'PATH')
   const rawPath = pathKey ? request.env[pathKey] : undefined
+  const pathEntries: string[] = []
   if (rawPath) {
     for (const rawEntry of rawPath.split(';')) {
       const cleaned = rawEntry.trim().replace(/^"(.*)"$/, '$1')
       if (!cleaned || !path.win32.isAbsolute(cleaned)) continue
-      const expanded = expandWindowsToolchainRoot(cleaned)
-      if (!isBroadOrSystemWindowsDir(expanded)) {
-        candidates.push(expanded)
+      pathEntries.push(cleaned)
+      pushWithRealpath(cleaned, false)
+    }
+  }
+
+  if (request.command && request.command.trim()) {
+    const trimmedCmd = request.command.trim()
+    if (path.win32.isAbsolute(trimmedCmd)) {
+      pushWithRealpath(trimmedCmd, true)
+    } else if (pathEntries.length > 0) {
+      const pathextKey = Object.keys(request.env).find(k => k.toUpperCase() === 'PATHEXT')
+      const exts = /\.(?:com|exe|cmd|bat)$/i.test(trimmedCmd)
+        ? ['']
+        : ((pathextKey ? request.env[pathextKey] : undefined) || '.COM;.EXE;.BAT;.CMD')
+            .split(';')
+            .filter(ext => /^\.(?:com|exe|cmd|bat)$/i.test(ext))
+      outer: for (const dir of pathEntries) {
+        for (const ext of exts) {
+          const probe = path.win32.join(dir, trimmedCmd + ext)
+          try {
+            if (fs.statSync(probe).isFile()) {
+              pushWithRealpath(probe, true)
+              break outer
+            }
+          } catch {
+            // continue probing PATH
+          }
+        }
       }
     }
   }
@@ -250,6 +317,8 @@ export class WindowsSandboxAdapter implements ProcessSandboxAdapter {
       allowPipePaths.push(request.spec.proxyEndpoint.path)
     }
 
+    const profileName = computeWindowsAppContainerProfileName(fsMode, request.spec.workspaceRoot)
+
     const handle = spawnSandboxedWindowsCommand({
       runnerPath,
       plan,
@@ -260,10 +329,11 @@ export class WindowsSandboxAdapter implements ProcessSandboxAdapter {
       pty: request.pty,
       protocolVersion: 2,
       backend: 'appcontainer',
+      profileName,
       allowRoPaths,
       allowRwPaths,
       allowPipePaths,
-      cleanupAcls: true,
+      cleanupAcls: !profileName,
       sandbox: {
         mode: fsMode === 'workspace-write' ? 'workspace-write' : 'read-only',
         fsMode,

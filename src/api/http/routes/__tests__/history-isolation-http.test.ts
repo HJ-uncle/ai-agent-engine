@@ -1,5 +1,4 @@
 import fs from 'node:fs'
-import os from 'node:os'
 import path from 'node:path'
 import { EventEmitter } from 'node:events'
 import Fastify, { type FastifyInstance } from 'fastify'
@@ -8,6 +7,7 @@ import { closeDb, getDb, initDb } from '../../../../storage/sqlite/db.js'
 import type { LocalSqliteProcessClient } from '../../../../storage/sqlite/local-process-client.js'
 import { closeMemoryDb } from '../../../../storage/memory/db.js'
 import { ModelsStore } from '../../../../storage/sqlite/models.js'
+import { JSONLConversationHistory } from '../../../../storage/conversation/jsonl-history.js'
 import { createConversationHistory } from '../../../../storage/conversation/factory.js'
 import { rootRunStore, type RootRun } from '../../../../storage/root-runs/index.js'
 import { ReActStrategy } from '../../../../core/agent-loop/index.js'
@@ -132,7 +132,7 @@ function collectStream(response: Response) {
 }
 
 async function startChat() {
-  const response = await fetch(base + '/chat', { method: 'POST', headers: { 'content-type': 'application/json', 'x-aether-tool-profile': 'code' },
+  const response = await fetch(base + '/chat', { method: 'POST', headers: { 'content-type': 'application/json' },
     body: JSON.stringify({ message: task, model, sessionId, skills: [], mcpServers: [], knowledgeBases: [], memoryScope: 'off' }),
     signal: AbortSignal.timeout(15_000) })
   expect(response.status).toBe(200)
@@ -193,8 +193,8 @@ async function assertTerminal(original: ReturnType<typeof collectStream>, replay
   }
 }
 
-describe('HTTP automatic compaction progress while the summarizer is pending', () => {
-  it('keeps running compaction recoverable when the next chat admission is already waiting for its history lock', async () => {
+describe('HTTP automatic compaction progress during summary generation and commit', () => {
+  it('keeps a committing compaction recoverable while the next chat admission waits for its history lock', async () => {
     const nextAdmission = deferred()
     const createRun = rootRunStore.create.bind(rootRunStore)
     let admissionCount = 0, invocationCount = 0, nextResponseReturned = false
@@ -202,10 +202,17 @@ describe('HTTP automatic compaction progress while the summarizer is pending', (
       if (++admissionCount === 2) nextAdmission.resolve()
       return createRun(...args)
     })
-    vi.spyOn(compactPrompt, 'buildCompactSummarizeFn').mockImplementation(() => async () => {
-      entered.resolve()
-      await release.promise
-      return 'Earlier verified requirements are retained.'
+    // The next turn may preempt a pending summarizer. Pause after the real JSONL commit releases
+    // the file lock but before the outer maintenance lease publishes its final state.
+    vi.spyOn(compactPrompt, 'buildCompactSummarizeFn').mockImplementation(() => async () => 'Earlier verified requirements are retained.')
+    const compress = JSONLConversationHistory.prototype.compress
+    vi.spyOn(JSONLConversationHistory.prototype, 'compress').mockImplementation(async function (this: JSONLConversationHistory, ...args) {
+      const result = await compress.apply(this, args)
+      if (args[0].tenantId === tenantId && args[0].sessionId === sessionId) {
+        entered.resolve()
+        await release.promise
+      }
+      return result
     })
     vi.spyOn(ReActStrategy.prototype, 'run').mockImplementation(async function* (_prompt, agentCtx) {
       const invocation = ++invocationCount
@@ -219,7 +226,7 @@ describe('HTTP automatic compaction progress while the summarizer is pending', (
     await entered.promise
     await original.waitFor(frame => frame.payload.run?.compaction?.phase === 'running')
     const queued = startChat().then(stream => { nextResponseReturned = true; return stream })
-    await nextAdmission.promise
+    await Promise.race([nextAdmission.promise, queued])
     expect(nextResponseReturned).toBe(false)
     expect(invocationCount).toBe(1)
     const { running, replay } = await assertLiveRecovery(original)

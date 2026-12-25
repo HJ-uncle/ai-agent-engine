@@ -1,0 +1,14 @@
+{
+  "id": "01-file-edit-optimistic-lock",
+  "description": "验证 read_file 获取 SHA-256 -> edit_file 错哈希被乐观锁拒绝 -> 用真实哈希重试落盘及变更账本记录",
+  "securityMode": "full-access",
+  "toolProfile": "general",
+  "turns": [
+    {
+      "message": "把 notes.txt 里的 version=1 更新为 version=2。"
+    }
+  ],
+  "assertions": {
+    "expectRollbackJournalOrChanges": true
+  }
+}

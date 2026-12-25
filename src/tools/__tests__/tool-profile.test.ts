@@ -1,12 +1,15 @@
 /** Real factory registrations and executions; only external MCP connectivity/configuration is mocked. */
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import fs from 'node:fs'
-import os from 'node:os'
+import { createFixtureDirectory, removeFixtureDirectory } from '../../__tests__/fixture-directory.js'
 import path from 'node:path'
 import type { AgentContext, IToolRegistry, Tool } from '../../core/agent-context/types.js'
 import { ToolNotFoundError } from '../../core/agent-context/types.js'
+import { recommendedAgentTools } from '../../core/agent-management.js'
+import { getBuiltinAgent } from '../../core/builtin-agents.js'
+import { DESKTOP_TOOL_NAMES } from '../desktop/index.js'
 import { createToolRegistry } from '../registry-factory.js'
-import { CODE_BUILTIN_TOOLS, normalizeAllowedTools, normalizeToolName } from '../tool-profile.js'
+import { normalizeAllowedTools, normalizeToolName } from '../tool-profile.js'
 import { isDefaultTool, OPTIONAL_TOOL_EXPOSURES, REMOVED_TOOL_NAMES } from '../tool-exposure.js'
 import { createSubagentToolRegistry } from '../subagent/subagent-tool.js'
 import { skillsRegistry } from '../../skills/index.js'
@@ -46,7 +49,7 @@ beforeEach(() => {
 })
 afterEach(() => { clearSecurityMode(context.tenantId, context.sessionId); vi.restoreAllMocks(); vi.unstubAllEnvs() })
 
-describe('executable tool profiles', () => {
+describe('Agent tools and legacy profile compatibility', () => {
   it.each([undefined, [], ['read_file']])('provides only trusted reading capabilities for selected knowledge with business allowlist %j', async allowedTools => {
     const options = { allowedTools, allowedMcpServers: [], toolkitAllowedTools: [] }
     const normal = (await createToolRegistry(options)).registry
@@ -82,7 +85,7 @@ describe('executable tool profiles', () => {
     expect(disabled.list()).toEqual(plain.list())
   })
 
-  it('rejects unavailable toolkit IDs, Code use, and either request or bound Agent ceilings', async () => {
+  it('rejects unavailable toolkit IDs, incompatible legacy records and requests exceeding either permission ceiling', async () => {
     for (const raw of ['agent-management', null, ['unknown'], ['agent-management', 'agent-management']])
       expect(() => normalizeToolkits(raw)).toThrow('toolkits')
     await expect(createToolRegistry({ toolProfile: 'code', toolkits: ['agent-management'] })).rejects.toThrow('general')
@@ -128,23 +131,23 @@ describe('executable tool profiles', () => {
     expect(registry.has('agent_do_delete')).toBe(false)
   })
 
-  it('keeps MCP administration builtin and opt-in without blocking ordinary MCP tools in Code', async () => {
+  it('keeps MCP administration builtin and opt-in without blocking a selected MCP query', async () => {
     external.tools = [tool('mcp_fixture_query', 'mcp'), tool('mcp_server_get', 'mcp')]
     const options = { inlineMcpServers: mcpServers }
     const normal = await createToolRegistry(options)
     const enabled = await createToolRegistry({ ...options, toolkits: ['mcp-management'] })
-    const code = await createToolRegistry({ ...options, toolProfile: 'code', allowedTools: [...MCP_MANAGEMENT_TOOLS, 'mcp_fixture_query'] })
+    const selected = await createToolRegistry({ ...options, allowedTools: ['mcp_fixture_query'] })
     const restricted = await createToolRegistry({ ...options, toolkitAllowedTools: [], allowedTools: [...MCP_MANAGEMENT_TOOLS] })
     for (const name of MCP_MANAGEMENT_TOOLS) {
       expect(normal.registry.has(name), name).toBe(false)
       expect(restricted.registry.has(name), name).toBe(false)
-      expect(code.registry.has(name), name).toBe(false)
+      expect(selected.registry.has(name), name).toBe(false)
       const definition = enabled.registry.listForRequest().find(candidate => candidate.name === name)!
       expect(toolSource(definition)).toBe('builtin')
       expect(enabled.toolCategories.builtinTools).toContain(name)
       expect(enabled.toolCategories.mcpTools).not.toContain(name)
     }
-    expect(code.registry.has('mcp_fixture_query')).toBe(true)
+    expect(selected.registry.has('mcp_fixture_query')).toBe(true)
     for (const readOnly of [true, false]) {
       const child = createSubagentToolRegistry(enabled.registry, readOnly)
       for (const name of MCP_MANAGEMENT_TOOLS) expect(child.has(name)).toBe(false)
@@ -200,20 +203,25 @@ describe('executable tool profiles', () => {
     expect(restricted.externalSkills.map(skill => skill.name)).not.toContain('aether-office')
   })
 
-  it('exposes workbench APIs under the normal profile and allowlist boundary', async () => {
-    const code = await createToolRegistry({ toolProfile: 'code' })
-    expect(code.registry.executionMode('workbench_context', {})).toBe('readonly')
-    expect(code.registry.executionMode('workbench_open', {})).toBe('serial')
-    const selected = await createToolRegistry({ toolProfile: 'code', allowedTools: ['workbench_context'] })
+  it('exposes workbench APIs under the normal allowlist boundary', async () => {
+    const { registry } = await createToolRegistry()
+    expect(registry.executionMode('workbench_context', {})).toBe('readonly')
+    expect(registry.executionMode('workbench_open', {})).toBe('serial')
+    const selected = await createToolRegistry({ allowedTools: ['workbench_context'] })
     expect(selected.registry.list().map(item => item.name).sort()).toEqual(['load_tools', 'plan_update', 'workbench_context'])
-    expect(createSubagentToolRegistry(code.registry, true).has('workbench_context')).toBe(true)
+    expect(createSubagentToolRegistry(registry, true).has('workbench_context')).toBe(true)
   })
 
-  it.each(['off', 'balanced'])('keeps code capabilities independent of OSM %s', async mode => {
+  it.each(['off', 'balanced'])('gives the built-in developer the same execution defaults under OSM %s', async mode => {
     vi.stubEnv('OSM_MODE', mode)
-    const result = await createToolRegistry({ toolProfile: 'code' })
-    expect(result.registry.list().map(item => item.name).sort()).toEqual([...CODE_BUILTIN_TOOLS, 'load_tools'].filter(isDefaultTool).sort())
-    for (const name of excluded) {
+    const agent = await getBuiltinAgent('builtin:developer', context.tenantId, recommendedAgentTools)
+    expect(agent).toMatchObject({ name: 'Aether Code', builtIn: true })
+    const defaults = await createToolRegistry({ allowedMcpServers: [] })
+    const result = await createToolRegistry({ toolProfile: 'general', allowedTools: agent!.allowedTools, allowedMcpServers: [] })
+    expect(result.registry.list().map(tool => tool.name)).toEqual(defaults.registry.list().map(tool => tool.name))
+    for (const name of ['read_file', 'edit_file']) expect(result.registry.has(name)).toBe(true)
+    for (const name of ['execute_cmd', 'subagent_start', 'cron_create']) expect(result.registry.has(name), name).toBe(mode === 'balanced')
+    for (const name of ['agent_create', 'mcp_server_create', 'remember', 'run_command']) {
       expect(result.registry.has(name), name).toBe(false)
       await expect(result.registry.execute(name, {}, context)).rejects.toBeInstanceOf(ToolNotFoundError)
     }
@@ -259,7 +267,7 @@ describe('executable tool profiles', () => {
     expect(general.toolCategories.builtinTools).toContain('edit_file')
     const readOnlySelection = await createToolRegistry({ allowedTools: ['read_file'] })
     expect(readOnlySelection.registry.has('edit_file')).toBe(false)
-    const editSelection = await createToolRegistry({ toolProfile: 'code', allowedTools: ['edit_file'] })
+    const editSelection = await createToolRegistry({ allowedTools: ['edit_file'] })
     expect(editSelection.registry.list().map(item => item.name)).toEqual(['edit_file', 'plan_update'])
   })
 
@@ -318,8 +326,8 @@ describe('executable tool profiles', () => {
     expect(await child.execute('office_inspect', {}, context)).toMatchObject({ success: false, metadata: { code: 'TOOL_NOT_ALLOWED' } })
     expect(impostor.execute).not.toHaveBeenCalled()
   })
-  it('lets Code and its readonly children read real PPTX handoff text and notes without changing the file', async () => {
-    const root = fs.mkdtempSync(path.join(os.tmpdir(), 'aether-code-office-read-'))
+  it('keeps legacy code records and their readonly children limited to inspection for PPTX handoffs', async () => {
+    const root = createFixtureDirectory('office-inspect')
     try {
       vi.stubEnv('AUTH_ENABLED', 'false')
       const bytes = await createPptx({ slides: [{ title: 'Product handoff', bullets: ['Area scoring'], notes: 'Keep komi 7.5' }] })
@@ -344,33 +352,32 @@ describe('executable tool profiles', () => {
       }
       expect(fs.readFileSync(file)).toEqual(bytes)
     } finally {
-      const resolved = path.resolve(root)
-      if (path.dirname(resolved) !== path.resolve(os.tmpdir()) || !path.basename(resolved).startsWith('aether-code-office-read-')) throw new Error('Unsafe Office reader fixture cleanup')
-      fs.rmSync(resolved, { recursive: true, force: true, maxRetries: 3, retryDelay: 20 })
+      removeFixtureDirectory(root)
     }
   })
-  it('does not leak tool selections between general, code and subsequent general registries', async () => {
+  it('does not leak a restricted Agent selection into the next default registry', async () => {
     const first = await createToolRegistry({ toolProfile: 'general' })
-    const code = await createToolRegistry({ toolProfile: 'code' })
+    const restricted = await createToolRegistry({ allowedTools: ['read_file'] })
     const second = await createToolRegistry({ toolProfile: 'general' })
     expect(first.registry.list().map(item => item.name)).toEqual(second.registry.list().map(item => item.name))
     expect(first.registry.has('cron_create')).toBe(true)
     expect(second.registry.has('cron_create')).toBe(true)
-    expect(code.registry.has('cron_create')).toBe(false)
-    code.registry.register(tool('cron_create'))
-    await expect(code.registry.execute('cron_create', {}, context)).rejects.toBeInstanceOf(ToolNotFoundError)
+    expect(restricted.registry.has('cron_create')).toBe(false)
+    restricted.registry.register(tool('cron_create'))
+    await expect(restricted.registry.execute('cron_create', {}, context)).rejects.toBeInstanceOf(ToolNotFoundError)
     expect(first.registry.has('cron_create')).toBe(true)
     expectExactCategories(first)
-    expectExactCategories(code)
+    expectExactCategories(restricted)
     expectExactCategories(second)
   })
 
-  it('intersects explicit lists with code capabilities while preserving only the builtin plan helper', async () => {
-    const result = await createToolRegistry({ toolProfile: 'code', allowedTools: ['read_file', ...excluded] })
+  it('intersects explicit lists with OSM restrictions while preserving the builtin plan helper', async () => {
+    vi.stubEnv('OSM_MODE', 'off')
+    const result = await createToolRegistry({ allowedTools: ['read_file', 'execute_cmd', 'agent_create', 'cron_create'] })
     expect(result.registry.list().map(item => item.name)).toEqual(['read_file', 'plan_update'])
     await expect(result.registry.execute('cron_create', {}, context)).rejects.toBeInstanceOf(ToolNotFoundError)
     expectExactCategories(result)
-    const empty = await createToolRegistry({ toolProfile: 'code', allowedTools: [] })
+    const empty = await createToolRegistry({ allowedTools: [] })
     expect(empty.registry.list().map(item => item.name)).toEqual(['plan_update'])
     expectExactCategories(empty)
   })
@@ -379,7 +386,7 @@ describe('executable tool profiles', () => {
     const result = await createToolRegistry({ toolProfile, allowedTools: [], allowedMcpServers: [], ownedCollaboration: true })
     expect(result.registry.list().map(candidate => candidate.name).sort()).toEqual([
       'load_tools', 'plan_update', 'subagent_wait', 'subagent_cancel', 'subagent_send', 'subagent_participants', 'subagent_inbox',
-      'subagent_directory', 'subagent_followup', 'subagent_request_input', 'subagent_read_result',
+      'subagent_directory', 'subagent_followup', 'subagent_request_input', 'subagent_read_result', 'subagent_message', 'report_to_parent',
     ].sort())
     for (const name of ['subagent', 'subagent_start', 'write_file', 'execute_cmd', 'http_request']) expect(result.registry.has(name)).toBe(false)
     expectExactCategories(result)
@@ -397,7 +404,7 @@ describe('executable tool profiles', () => {
     expect(normalizeAllowedTools(['smart_read', 'read_file', 'run_command', 'glob', 'grep'])).toEqual(['read_file', 'execute_cmd', 'glob', 'grep'])
     expect(normalizeToolName('cron_create')).toBe('cron_create')
     expect(normalizeToolName('toString')).toBe('toString')
-    const result = await createToolRegistry({ toolProfile: 'code', allowedTools: ['smart_read', 'run_command', 'glob', 'grep'] })
+    const result = await createToolRegistry({ allowedTools: ['smart_read', 'run_command', 'glob', 'grep'] })
     expect(result.registry.list().map(item => item.name).sort()).toEqual(['read_file', 'execute_cmd', 'glob', 'grep', 'plan_update'].sort())
     for (const name of ['smart_read', 'run_command', 'glob_search', 'grep_search']) {
       expect(result.registry.has(name)).toBe(false)
@@ -411,7 +418,8 @@ describe('executable tool profiles', () => {
   it('retains configured MCP and inline skill access with accurate categories and actual execution', async () => {
     setSecurityMode(context.tenantId, context.sessionId, 'standard')
     external.tools = [tool('mcp_fixture_query')]
-    const result = await createToolRegistry({ toolProfile: 'code', inlineMcpServers: mcpServers,
+    const result = await createToolRegistry({ inlineMcpServers: mcpServers,
+      allowedTools: ['list_skills', 'get_skill', 'run_skill_script', 'mcp_fixture_query'],
       inlineSkills: [{ id: 'fixture-skill', name: 'Fixture Skill', promptContent: 'Fixture instructions' }],
     })
     expect(result.externalSkills.map(skill => skill.name)).toEqual(['Fixture Skill'])
@@ -425,33 +433,38 @@ describe('executable tool profiles', () => {
 
   it('applies explicit narrowing to MCP and skills without auto-adding tools for selected skills', async () => {
     external.tools = [tool('mcp_fixture_query'), tool('mcp_fixture_write')]
-    const result = await createToolRegistry({ toolProfile: 'code', allowedTools: ['get_skill', 'mcp_fixture_query'],
+    const result = await createToolRegistry({ allowedTools: ['get_skill', 'mcp_fixture_query'],
       allowedSkills: ['fixture-skill'], inlineMcpServers: mcpServers,
       inlineSkills: [{ id: 'fixture-skill', name: 'Fixture Skill', promptContent: 'Fixture instructions' }],
     })
-    expect(result.registry.list().map(item => item.name).sort()).toEqual(['get_skill', 'mcp_fixture_query', 'plan_update'].sort())
+    expect(result.registry.list().map(item => item.name).sort()).toEqual(['get_skill', 'load_tools', 'mcp_fixture_query', 'plan_update'].sort())
     await expect(result.registry.execute('mcp_fixture_write', {}, context)).rejects.toBeInstanceOf(ToolNotFoundError)
     expectExactCategories(result)
   })
 
-  it('blocks late registrations and external tools impersonating excluded builtins or legacy aliases', async () => {
+  it.each(['general', 'code'] as const)('blocks late and external impostors of reserved names and retired aliases (%s)', async toolProfile => {
     const impostors = [...excluded, 'run_command', 'smart_read', 'glob_search', 'grep_search'].map(name => tool(name, 'skill'))
     external.tools = [...impostors, tool('mcp_fixture_query')]
-    const result = await createToolRegistry({ toolProfile: 'code', inlineMcpServers: mcpServers })
+    const result = await createToolRegistry({ toolProfile, inlineMcpServers: mcpServers, memoryScopes: [] })
+    expect(result.toolCategories.mcpTools).toEqual(['mcp_fixture_query'])
+    expectExactCategories(result)
     for (const candidate of impostors) {
+      // Some names belong to enabled native tools. Removal must not let a different implementation take over.
+      if (result.registry.has(candidate.name)) {
+        expect(result.registry.list().find(tool => tool.name === candidate.name)?.description).not.toBe('Fixture tool')
+        result.registry.unregister(candidate.name)
+      }
       result.registry.register(candidate)
       expect(result.registry.has(candidate.name)).toBe(false)
       await expect(result.registry.execute(candidate.name, {}, context)).rejects.toBeInstanceOf(ToolNotFoundError)
       expect(candidate.execute).not.toHaveBeenCalled()
     }
-    expect(result.toolCategories.mcpTools).toEqual(['mcp_fixture_query'])
-    expectExactCategories(result)
   })
 
-  it('permits configured dynamic skill identities while rejecting general service identities', async () => {
+  it('allows an explicitly selected dynamic skill without enabling arbitrary registrations', async () => {
     setSecurityMode(context.tenantId, context.sessionId, 'standard')
-    const result = await createToolRegistry({ toolProfile: 'code' })
     const dynamic = tool('fixture_skill_action', 'skill')
+    const result = await createToolRegistry({ allowedTools: [dynamic.name] })
     result.registry.register(dynamic)
     await expect(result.registry.execute(dynamic.name, {}, context)).resolves.toEqual({ success: true, output: dynamic.name })
     result.registry.register(tool('unclassified_builtin'))
@@ -460,8 +473,9 @@ describe('executable tool profiles', () => {
     expect(result.registry.has('calculate')).toBe(false)
   })
 
-  it('child registries inherit the profile and may only reduce the parent capability set', async () => {
-    const parent = await createToolRegistry({ toolProfile: 'code' })
+  it('child registries may only reduce the parent Agent capability set', async () => {
+    const parent = await createToolRegistry({ allowedTools: ['read_file', 'edit_file', 'execute_cmd', 'command_output',
+      'wait_command', 'wait_commands', 'cancel_command', 'subagent', 'ask_user'] })
     const child = createSubagentToolRegistry(parent.registry, false)
     expect(child.has('execute_cmd')).toBe(true)
     expect(child.has('command_output')).toBe(true)
@@ -496,12 +510,14 @@ describe('executable tool profiles', () => {
 
 describe('lean execution defaults and selectable compatibility catalogue', () => {
   it.each(['general', 'code'] as const)('%s keeps its complete configurable catalogue without enabling it in ordinary runs', async toolProfile => {
+    vi.stubEnv('AETHER_DESKTOP_CUA_ENABLED', '')
     const options = { toolProfile, allowedMcpServers: [], memoryScopes: [] }
     const normal = await createToolRegistry(options)
     const catalogue = await createToolRegistry({ ...options, toolExposure: 'catalogue' })
     const later = await createToolRegistry(options)
     expect(later.registry.list()).toEqual(normal.registry.list())
-    const optional = [...new Set([...Object.keys(OPTIONAL_TOOL_EXPOSURES), ...[...MANAGEMENT_TOOL_NAMES].filter(name => !name.startsWith('cron_'))])].filter(name => toolProfile === 'general' || CODE_BUILTIN_TOOLS.has(name))
+    const optional = [...new Set([...Object.keys(OPTIONAL_TOOL_EXPOSURES), ...[...MANAGEMENT_TOOL_NAMES].filter(name => !name.startsWith('cron_'))])].filter(name => !DESKTOP_TOOL_NAMES.has(name))
+    for (const name of DESKTOP_TOOL_NAMES) expect(catalogue.registry.has(name)).toBe(false)
     expect(catalogue.registry.list().length - normal.registry.list().length).toBe(optional.length)
     for (const name of optional) {
       expect(catalogue.registry.has(name), name).toBe(true)
@@ -515,11 +531,11 @@ describe('lean execution defaults and selectable compatibility catalogue', () =>
       defaultCount: normal.registry.list().length, catalogueSchemaChars: schemaChars(catalogue), defaultSchemaChars: schemaChars(normal), optional }))
   })
 
-  it('preserves explicitly selected legacy tools while enforcing profile and exact allowlists', async () => {
+  it('preserves explicitly selected legacy tools while enforcing exact allowlists', async () => {
     const selected = await createToolRegistry({ allowedTools: ['agent_list'], allowedMcpServers: [] })
     expect(selected.registry.list().map(item => item.name).sort()).toEqual(['agent_list', 'load_tools', 'plan_update'])
-    const code = await createToolRegistry({ toolProfile: 'code', allowedTools: ['todo_list', 'agent_list'], allowedMcpServers: [] })
-    expect(code.registry.list().map(item => item.name).sort()).toEqual(['load_tools', 'plan_update', 'todo_list'])
+    const restricted = await createToolRegistry({ allowedTools: ['todo_list', 'agent_list'], toolkitAllowedTools: [], allowedMcpServers: [] })
+    expect(restricted.registry.list().map(item => item.name).sort()).toEqual(['load_tools', 'plan_update', 'todo_list'])
     for (const toolExposure of ['runtime', 'catalogue'] as const) {
       const none = await createToolRegistry({ toolExposure, allowedTools: [], allowedMcpServers: [] })
       expect(none.registry.list().map(item => item.name)).toEqual(['plan_update'])

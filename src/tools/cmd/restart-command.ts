@@ -37,10 +37,9 @@ export async function restartStoredCommand(
   const context: AgentContext = {
     ...scope, logger: identity.logger, signal: identity.signal,
     workspaceDir: workspaceManager.getScratchDirectory(scope),
-    // This profile rejects legacy session-wide approvals. No model is run;
-    // the registry/history complete the native tool context without granting
-    // business capabilities or writing conversation messages.
-    toolProfile: 'code', tools: new ToolRegistry(), history: createConversationHistory(),
+    // A restart has no approving tool call. Never derive authorization from a profile or Agent.
+    toolProfile: 'general', ignoreSessionCommandApproval: true,
+    tools: new ToolRegistry(), history: createConversationHistory(),
   }
   const binding = workspaceManager.getBindingSnapshot(context)
   try {

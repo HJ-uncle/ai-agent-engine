@@ -147,7 +147,7 @@ Remove-Item Env:AETHER_INSTANCE_TOKEN
 - `models`：列出模型；加 `--json` 输出机器可读结果。没有模型时也会先启动引擎，不会在启动阶段失败。
 - `--model <id>`：指定模型 ID 或数据库记录 ID。
 - `--session <id>`：固定会话 ID；不传时为本次 CLI 自动生成。
-- `--profile code|general`：选择工具 profile；默认是 `code`。
+- `--profile general|code`：默认 `general`。保留 `code` 用于兼容旧引擎；当前引擎统一使用 `general`，此参数不会选择 Aether Code Agent，也不用于限制工具权限。
 - `--config-profile <name>`：选择 `~/.aether/profiles/<name>.json` 配置档案。
 - `--no-tools`：只做模型对话，不向模型提供工具。
 - `--show-thinking`：在 stderr 显示思考增量。

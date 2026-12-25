@@ -1,5 +1,5 @@
 import fs from 'node:fs'
-import os from 'node:os'
+import { createFixtureDirectory, removeFixtureDirectory } from '../../../../__tests__/fixture-directory.js'
 import path from 'node:path'
 import Fastify, { type FastifyInstance } from 'fastify'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
@@ -21,7 +21,7 @@ type StoredMessage = Message & { conversationId?: string }
 const append = (message: StoredMessage, target = ctx) => history.append(message, target)
 
 beforeEach(async () => {
-  fixture = fs.mkdtempSync(path.join(os.tmpdir(), 'aether-chat-usage-'))
+  fixture = createFixtureDirectory('chat-usage')
   vi.stubEnv('DATA_DIR', path.join(fixture, 'agent.db'))
   vi.stubEnv('MEMORY_DB_PATH', path.join(fixture, 'memory.db'))
   vi.stubEnv('MCP_CONFIG_PATH', path.join(fixture, 'mcp.json'))
@@ -54,10 +54,7 @@ afterEach(async () => {
   closeDb()
   await Promise.all([closeMemoryDb(), db.whenClosed()])
   vi.restoreAllMocks(); vi.unstubAllEnvs()
-  if (path.dirname(fixture) !== path.resolve(os.tmpdir()) || !path.basename(fixture).startsWith('aether-chat-usage-')) {
-    throw new Error('Unsafe chat usage cleanup')
-  }
-  fs.rmSync(fixture, { recursive: true, force: true, maxRetries: 5, retryDelay: 20 })
+  removeFixtureDirectory(fixture)
 })
 
 function usages(body: string): Array<Record<string, unknown>> {
@@ -72,7 +69,7 @@ describe('HTTP durable turn usage across approval attempts', () => {
     await append({ id: 'unrelated-old-turn', role: 'assistant', content: 'prior turn', conversationId: old.turnId,
       usage: { promptTokens: 1000, completionTokens: 100, totalTokens: 1100 } }, ctx)
     const run = await rootRunStore.create(tenantId, sessionId, 'fixture-model', [fixture], {
-      toolProfile: 'code', memoryScope: 'off', model: 'fixture-model', skills: [], mcpServers: [], knowledgeBases: [],
+      toolProfile: 'general', memoryScope: 'off', model: 'fixture-model', skills: [], mcpServers: [], knowledgeBases: [],
     })
     await append({ id: run.userMessageId, role: 'user', content: 'continue task', conversationId: run.turnId, tokens: 3 }, ctx)
     await append({ id: 'prior-call-a', role: 'assistant', content: 'first step', conversationId: run.turnId,
@@ -107,7 +104,7 @@ describe('HTTP durable turn usage across approval attempts', () => {
       yield 'resumed task complete'
     })
     const response = await fetch(base + '/chat', { method: 'POST', headers: {
-      'content-type': 'application/json', 'x-aether-tool-profile': 'code',
+      'content-type': 'application/json',
     }, body: JSON.stringify({ message: '', sessionId, toolResponse: {
       runId: run.runId, requestId: 'approval-request', toolCallId: 'ask-tool', name: 'ask_user', output: 'continue',
     } }), signal: AbortSignal.timeout(10_000) })
@@ -128,7 +125,7 @@ describe('HTTP durable turn usage across approval attempts', () => {
     expect(strategy).toHaveBeenCalledOnce()
     // Re-sending the same answer replays durable state without another model call or usage addition.
     const duplicate = await fetch(base + '/chat', { method: 'POST', headers: {
-      'content-type': 'application/json', 'x-aether-tool-profile': 'code',
+      'content-type': 'application/json',
     }, body: JSON.stringify({ sessionId, toolResponse: {
       runId: run.runId, requestId: 'approval-request', toolCallId: 'ask-tool', name: 'ask_user', output: 'continue',
     } }), signal: AbortSignal.timeout(10_000) })

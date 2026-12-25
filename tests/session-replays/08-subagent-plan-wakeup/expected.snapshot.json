@@ -1,0 +1,76 @@
+{
+  "schemaVersion": 1,
+  "scenarioId": "08-subagent-plan-wakeup",
+  "turns": [
+    {
+      "turnIndex": 0,
+      "httpStatus": 200,
+      "finalContent": "主代理已由事件唤醒，确认当前版本为 2.2.5。",
+      "toolCalls": [
+        {
+          "name": "subagent_start",
+          "ok": true,
+          "hasSpillNotice": false,
+          "blocked": false,
+          "summary": "{\"state\":\"admitted\",\"runId\":\"<UUID>\",\"childSessionId\":\"subagent-<UUID>\",\"admittedSeq\":1,\"taskKey\":\"read_ver\"}"
+        }
+      ],
+      "pendingActions": [],
+      "modelCalls": [
+        {
+          "actor": "main",
+          "toolCount": 17,
+          "hasLoadTools": true,
+          "messageCount": 1,
+          "addedTools": []
+        },
+        {
+          "actor": "main",
+          "toolCount": 22,
+          "hasLoadTools": true,
+          "messageCount": 3,
+          "addedTools": [
+            "subagent_cancel",
+            "subagent_followup",
+            "subagent_read_result",
+            "subagent_send",
+            "subagent_wait"
+          ]
+        },
+        {
+          "actor": "main",
+          "toolCount": 22,
+          "hasLoadTools": true,
+          "messageCount": 7,
+          "addedTools": [
+            "subagent_cancel",
+            "subagent_followup",
+            "subagent_read_result",
+            "subagent_send",
+            "subagent_wait"
+          ]
+        },
+        {
+          "actor": "subagent",
+          "toolCount": 8,
+          "hasLoadTools": true,
+          "messageCount": 1,
+          "addedTools": []
+        },
+        {
+          "actor": "subagent",
+          "toolCount": 8,
+          "hasLoadTools": true,
+          "messageCount": 3,
+          "addedTools": []
+        }
+      ]
+    }
+  ],
+  "spillFileCount": 0,
+  "fileChangeCount": 0,
+  "subagentRunCount": 1,
+  "workspaceFiles": {
+    "VERSION": "2.2.5\n"
+  }
+}

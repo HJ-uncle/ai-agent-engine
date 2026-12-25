@@ -1,0 +1,3 @@
+{"step":1,"actor":"main","chunks":[{"done":false,"toolCalls":[{"id":"call_spill_grep","name":"grep","args":"{\"pattern\":\"ROW_\",\"path\":\"big-log.txt\",\"maxResults\":60}"}]},{"done":true,"finishReason":"tool_calls","promptTokens":110,"completionTokens":22}]}
+{"step":2,"actor":"main","chunks":[{"done":false,"toolCalls":[{"id":"call_read_spill","name":"read_file","args":"{\"path\":\"{{LAST_SPILL_PATH}}\",\"mode\":\"auto\",\"start_line\":1,\"end_line\":3}"}]},{"done":true,"finishReason":"tool_calls","promptTokens":320,"completionTokens":36}]}
+{"step":3,"actor":"main","chunks":[{"done":false,"content":"大输出已触发溢出落盘并回读前 3 行。"},{"done":true,"finishReason":"stop","promptTokens":410,"completionTokens":20}]}

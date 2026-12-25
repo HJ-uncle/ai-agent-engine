@@ -8,6 +8,14 @@ describe('CLI argument parser', () => {
     expect(result.dataDir).toMatch(/agent\.db$/)
   })
 
+  it('defaults chat to general and accepts the legacy profile only as an explicit compatibility setting', () => {
+    expect(parseCliArgs(['chat']).profile).toBe('general')
+    expect(parseCliArgs(['hello']).profile).toBe('general')
+    expect(parseCliArgs(['chat', '--profile', 'code']).profile).toBe('code')
+    expect(() => parseCliArgs(['chat', '--profile', 'developer'])).toThrow('--profile')
+    expect(CLI_USAGE).toMatch(/--profile <类型>[^\n]*默认 general/)
+  })
+
   it('supports models and attached engine options', () => {
     expect(parseCliArgs(['models', '--url', 'http://127.0.0.1:12323', '--json'])).toMatchObject({ command: 'models', url: 'http://127.0.0.1:12323', json: true })
   })

@@ -10,6 +10,8 @@ import { rootRunStore } from '../../../../storage/root-runs/index.js'
 import { createConversationHistory } from '../../../../storage/conversation/factory.js'
 import * as modelResolver from '../../../../core/llm-adapter/resolve-model.js'
 import { resolveCapabilities } from '../../../../core/model-capabilities/index.js'
+import { admitInput, pendingInterrupt } from '../../../../core/agent-loop/steer-queue.js'
+import { ReActStrategy } from '../../../../core/agent-loop/index.js'
 import { activeStreams } from '../../../../core/stream-pipeline/stream-bus.js'
 import { chatRoutes } from '../chat.js'
 import { COLLABORATOR_LIMITS } from '../../../../core/subagent/collaborators.js'
@@ -17,10 +19,9 @@ import { WorkspaceManager, workspaceManager } from '../../../../workspace/index.
 import * as toolFactory from '../../../../tools/registry-factory.js'
 import { userAdmissionDigest } from '../../../../storage/root-admission/index.js'
 
-const headers = { 'x-aether-tool-profile': 'code', 'x-aether-run-lifetime': 'durable', 'x-aether-subagent-protocol': '2' }
+const headers = { 'x-aether-run-lifetime': 'durable', 'x-aether-subagent-protocol': '2' }
 const barrier = () => { let release!: () => void; const promise = new Promise<void>(yes => { release = yes }); return { promise, release } }
 let directory: string, app: FastifyInstance, db: LocalSqliteProcessClient, contexts: AgentContext[]
-let preloadOrchestration = true
 const releases: (() => void)[] = []
 const gate = () => { const value = barrier(); releases.push(value.release); return value }
 function expectJoinedNotification(messages: readonly Message[], toolCallId: string, runId: string, resultBody: string) {
@@ -41,11 +42,15 @@ beforeEach(async () => {
   fs.mkdirSync('.e2e-tmp', { recursive: true }); directory = fs.mkdtempSync(path.resolve('.e2e-tmp/chat-async-subagents-'))
   for (const [key, value] of Object.entries({ DATA_DIR: path.join(directory, 'fixture.db'), WORKSPACE_ROOT: directory,
     MEMORY_DB_PATH: path.join(directory, 'memory.db'), AETHER_GLOBAL_DIR: path.join(directory, 'global'), SKILLS_ROOT: path.join(directory, 'skills'),
-    ENABLE_LONG_TERM_MEMORY: 'false', OSM_MODE: 'off', LOG_LEVEL: 'silent', QA_LOG_ENABLED: 'false' })) vi.stubEnv(key, value)
+    ENABLE_LONG_TERM_MEMORY: 'false', OSM_MODE: 'balanced', LOG_LEVEL: 'silent', QA_LOG_ENABLED: 'false' })) vi.stubEnv(key, value)
   db = new LocalSqliteProcessClient({ url: 'file:' + path.join(directory, 'fixture.db').replaceAll('\\', '/') })
   vi.spyOn(database, 'getDb').mockImplementation(() => db); await database.initDb()
   contexts = []
-  preloadOrchestration = true
+  const run = ReActStrategy.prototype.run
+  vi.spyOn(ReActStrategy.prototype, 'run').mockImplementation(function (this: ReActStrategy, input, ctx) {
+    contexts.push(ctx)
+    return run.call(this, input, ctx)
+  })
   vi.spyOn(modelResolver, 'resolveModelConfig').mockImplementation(async ({ model }) => ({ model: model ?? 'root-scripted', provider: 'fixture',
     capabilities: resolveCapabilities({ model: 'gpt-4o', provider: 'openai' }), thinkingEnabled: false }))
   app = Fastify(); app.decorateRequest('authContext', null)
@@ -98,9 +103,9 @@ describe('actual chat collaborator schema', () => {
       ...(pathMode === 'omitted' ? {} : { workspacePaths: pathMode === 'stale' ? [path.join(directory, 'stale-hint')] : [] }) }
     if (pathMode === 'keyed') {
       const { namespace } = await rootRunStore.userAdmissionContext('default', 'bound-workspace-chat')
-      const selector = { protocolVersion: 1 as const, namespace, owner: 'code' as const, predecessor: null }
+      const selector = { protocolVersion: 1 as const, namespace, owner: 'work' as const, predecessor: null }
       payload.admission = { ...selector, requestKey: 'bound-workspace-admission',
-        bodyDigest: userAdmissionDigest(payload, { toolProfile: 'code', runLifetime: 'durable', subagentProtocol: 2 }, selector) }
+        bodyDigest: userAdmissionDigest(payload, { toolProfile: 'general', runLifetime: 'durable', subagentProtocol: 2 }, selector) }
     }
     const response = await app.inject({ method: 'POST', url: '/chat', headers,
       payload })
@@ -203,7 +208,6 @@ describe('actual chat collaborator schema', () => {
 describe.each(['jsonl', 'sqlite'])('%s actual async model tools', backend => {
   it.each(['duplicate-plan', 'premature-final'])('plans selected same-role instances after %s before any child starts, then publishes independent scoped admissions', async firstAttempt => {
     vi.stubEnv('HISTORY_BACKEND', backend)
-    preloadOrchestration = false
     let parentCalls = 0
     const childTasks: string[] = []
     const message = 'Implement editor and sidebar. ORIGINAL_SHARED_REQUEST_SENTINEL'
@@ -266,7 +270,6 @@ describe.each(['jsonl', 'sqlite'])('%s actual async model tools', backend => {
 
   it('does not report success or loop indefinitely when the model ignores selected collaborators twice', async () => {
     vi.stubEnv('HISTORY_BACKEND', backend)
-    preloadOrchestration = false
     let calls = 0
     vi.spyOn(modelResolver, 'createAdapterFromResolved').mockImplementation(config => ({ provider: 'fixture', model: config.model,
       countTokens: text => Math.ceil(text.length / 4), complete: async () => { throw new Error('UNEXPECTED_COMPLETION') },
@@ -341,7 +344,7 @@ describe.each(['jsonl', 'sqlite'])('%s actual async model tools', backend => {
   })
   it('actual cancel tool stays pending until the held child stops and then returns its exact cancelled result', async () => {
     vi.stubEnv('HISTORY_BACKEND', backend)
-    const { registry } = await (await import('../../../../tools/registry-factory.js')).createToolRegistry({ toolProfile: 'code', allowedTools: ['subagent_start', 'subagent_cancel'], allowedMcpServers: [] })
+    const { registry } = await (await import('../../../../tools/registry-factory.js')).createToolRegistry({ toolProfile: 'general', allowedTools: ['subagent_start', 'subagent_cancel'], allowedMcpServers: [] })
     expect(registry.has('subagent_start')).toBe(true); expect(registry.has('subagent_cancel')).toBe(true)
     const entered = gate(), finish = gate(); let parentCalls = 0, runId = ''
     vi.spyOn(modelResolver, 'createAdapterFromResolved').mockImplementation(config => ({ provider: 'fixture', model: config.model,
@@ -377,7 +380,7 @@ describe.each(['jsonl', 'sqlite'])('%s actual async model tools', backend => {
   })
   it('an early parent final stays open until the child settles and the model receives its result for acceptance', async () => {
     vi.stubEnv('HISTORY_BACKEND', backend)
-    const { registry } = await (await import('../../../../tools/registry-factory.js')).createToolRegistry({ toolProfile: 'code', allowedTools: ['subagent_start'], allowedMcpServers: [] })
+    const { registry } = await (await import('../../../../tools/registry-factory.js')).createToolRegistry({ toolProfile: 'general', allowedTools: ['subagent_start'], allowedMcpServers: [] })
     expect(registry.has('subagent_start')).toBe(true)
     const entered = gate(), finish = gate(); let parentCalls = 0
     vi.spyOn(modelResolver, 'createAdapterFromResolved').mockImplementation(config => ({ provider: 'fixture', model: config.model,
@@ -416,15 +419,25 @@ describe.each(['jsonl', 'sqlite'])('%s actual async model tools', backend => {
   })
   it('start returns while child is held, parent/child send with real identities, and wait keeps one result per call plus independent completion', async () => {
     vi.stubEnv('HISTORY_BACKEND', backend)
-    const { registry } = await (await import('../../../../tools/registry-factory.js')).createToolRegistry({ toolProfile: 'code', allowedTools: ['subagent_start', 'subagent_wait', 'subagent_send', 'subagent_participants', 'subagent_inbox', 'subagent_request_input'], allowedMcpServers: [] })
+    const { registry } = await (await import('../../../../tools/registry-factory.js')).createToolRegistry({ toolProfile: 'general', allowedTools: ['subagent_start', 'subagent_wait', 'subagent_send', 'subagent_participants', 'subagent_inbox', 'subagent_request_input'], allowedMcpServers: [] })
     expect(registry.has('subagent_start')).toBe(true); expect(registry.has('subagent_wait')).toBe(true)
     expect(registry.has('subagent_request_input')).toBe(true)
     const entered = gate(), finish = gate(), answer = gate(); let parentCalls = 0, childCalls = 0, runId = '', childSessionId = ''
     const providerInputs: Message[][] = []
     vi.spyOn(modelResolver, 'createAdapterFromResolved').mockImplementation(config => ({ provider: 'fixture', model: config.model,
       countTokens: text => Math.ceil(text.length / 4), complete: async () => { throw new Error('UNEXPECTED_COMPLETION') },
-      async *stream(messages) {
+      async *stream(messages, options) {
         providerInputs.push(messages)
+        // Parent and child each own a separate set of loaded tool definitions.
+        const childRequest = config.model === 'child-scripted'
+        const discoveryId = childRequest ? 'child-discovery' : 'parent-discovery'
+        const names = childRequest ? ['subagent_participants', 'subagent_send'] : ['subagent_participants', 'subagent_inbox']
+        if (names.some(name => !options?.tools?.some(tool => tool.name === name))) {
+          expect(messages.some(message => message.toolCallId === discoveryId)).toBe(false)
+          expect(options?.tools?.some(tool => tool.name === 'load_tools')).toBe(true)
+          yield { done: true, finishReason: 'tool_calls', toolCalls: [{ id: discoveryId, index: 0, name: 'load_tools', args: JSON.stringify({ names }) }] }
+          return
+        }
         const root = contexts.find(ctx => !ctx.runId)!
         expect(root.tools.has('subagent_request_input')).toBe(true)
         if (config.model === 'child-scripted') {
@@ -437,11 +450,21 @@ describe.each(['jsonl', 'sqlite'])('%s actual async model tools', backend => {
             yield { done: true, finishReason: 'tool_calls', toolCalls: [{ id: 'child-participants', index: 0, name: 'subagent_participants', args: '{"cursor":"","limit":5}' }] }
           } else if (childCalls === 2) {
             const peers = messages.find(message => message.role === 'tool' && message.toolCallId === 'child-participants')
-            expect(JSON.parse(String(peers?.content)).entries).toHaveLength(2)
+            expect(JSON.parse(String(peers?.content))).toMatchObject({ participantId: 'child:' + childSessionId, participants: [
+              { participantId: 'root:' + root.rootRunId, kind: 'root' },
+              { participantId: 'child:' + childSessionId, kind: 'child', runId },
+            ] })
             expect(messages.some(message => String(message.content).includes('Actual parent to child message'))).toBe(true)
             yield { done: true, finishReason: 'tool_calls', toolCalls: [{ id: 'child-reply', index: 0, name: 'subagent_send', args: JSON.stringify({ recipientParticipantId: 'root:' + root.rootRunId, message: 'Actual child to parent reply' }) }] }
           } else {
-            expect(childCalls).toBe(3); await answer.promise
+            expect(childCalls).toBe(3)
+            const sent = messages.find(message => message.role === 'tool' && message.toolCallId === 'child-reply')
+            expect(JSON.parse(String(sent?.content))).toMatchObject({ status: 'queued', runId: root.rootRunId })
+            // Progress is non-interrupting. An explicit follow-up wakes the wait and drains both inputs.
+            expect(pendingInterrupt(root.sessionId, root.rootRunId)).toBe(false)
+            expect(await admitInput(root.sessionId, { clientMessageId: 'follow-up', message: 'Check incoming progress',
+              enqueuedAt: Date.now() }, root.rootRunId)).toEqual({ ok: true, runId: root.rootRunId })
+            await answer.promise
             yield { done: true, finishReason: 'stop', content: 'Actual async child final' }
           }
           return
@@ -472,6 +495,7 @@ describe.each(['jsonl', 'sqlite'])('%s actual async model tools', backend => {
           const observation = JSON.parse(String(messages.find(message => message.role === 'tool' && message.toolCallId === 'parent-join')!.content))
           expect(observation).toMatchObject({ state: 'pending', runId, reason: 'message' })
           expect(messages.some(message => String(message.content).includes('Actual child to parent reply'))).toBe(true)
+          expect(messages.some(message => String(message.content).includes('Check incoming progress'))).toBe(true)
           answer.release()
           yield { done: true, finishReason: 'tool_calls', toolCalls: [{ id: 'parent-final-join', index: 0, name: 'subagent_wait', args: JSON.stringify({ runId, timeoutMs: 30000 }) }] }
         } else {
@@ -500,7 +524,6 @@ describe.each(['jsonl', 'sqlite'])('%s actual async model tools', backend => {
   })
   it('orchestrates parallel research, records child IDs in requestContext, collects via all:true without calling subagent_directory', async () => {
     vi.stubEnv('HISTORY_BACKEND', backend)
-    preloadOrchestration = false
     let parentCalls = 0
     const childRunIds: string[] = []
     vi.spyOn(modelResolver, 'createAdapterFromResolved').mockImplementation(config => ({ provider: 'fixture', model: config.model,

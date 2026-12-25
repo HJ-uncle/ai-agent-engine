@@ -1,0 +1,100 @@
+{
+  "version": 1,
+  "rules": [
+    "@typescript-eslint/await-thenable",
+    "@typescript-eslint/no-floating-promises",
+    "@typescript-eslint/no-misused-promises",
+    "no-empty"
+  ],
+  "totalViolations": 56,
+  "files": {
+    "src/api/http/middleware.ts": {
+      "@typescript-eslint/no-floating-promises": 1
+    },
+    "src/api/http/plugin-capability-stream.ts": {
+      "@typescript-eslint/no-floating-promises": 1
+    },
+    "src/api/http/routes/account-family.ts": {
+      "@typescript-eslint/no-floating-promises": 1
+    },
+    "src/api/http/routes/accounts.ts": {
+      "@typescript-eslint/no-floating-promises": 1
+    },
+    "src/api/http/routes/browser.ts": {
+      "@typescript-eslint/no-floating-promises": 1
+    },
+    "src/api/http/routes/chat.ts": {
+      "no-empty": 1
+    },
+    "src/api/http/routes/child-password.ts": {
+      "@typescript-eslint/no-floating-promises": 1
+    },
+    "src/api/http/routes/command-jobs.ts": {
+      "@typescript-eslint/no-floating-promises": 1,
+      "no-empty": 1
+    },
+    "src/api/http/routes/conversation.ts": {
+      "@typescript-eslint/no-floating-promises": 1
+    },
+    "src/api/http/routes/git.ts": {
+      "no-empty": 1
+    },
+    "src/api/http/routes/media.ts": {
+      "@typescript-eslint/no-floating-promises": 3
+    },
+    "src/api/http/routes/performance.ts": {
+      "@typescript-eslint/no-floating-promises": 1
+    },
+    "src/api/http/routes/plugins.ts": {
+      "@typescript-eslint/no-floating-promises": 2
+    },
+    "src/api/http/routes/update-readiness.ts": {
+      "@typescript-eslint/no-floating-promises": 1
+    },
+    "src/api/http/routes/workbench.ts": {
+      "@typescript-eslint/no-floating-promises": 1
+    },
+    "src/core/command-jobs/manager.ts": {
+      "no-empty": 5
+    },
+    "src/core/command-jobs/windows-sandbox-runner.ts": {
+      "no-empty": 6
+    },
+    "src/core/sandbox/linux-bwrap.ts": {
+      "no-empty": 2
+    },
+    "src/core/sandbox/linux-landlock.ts": {
+      "no-empty": 1
+    },
+    "src/core/sandbox/macos-seatbelt.ts": {
+      "no-empty": 6
+    },
+    "src/core/utils/json.ts": {
+      "no-empty": 5
+    },
+    "src/lsp/adapters/typescript.ts": {
+      "no-empty": 1
+    },
+    "src/plugins/catalogue-stream.ts": {
+      "@typescript-eslint/no-floating-promises": 2
+    },
+    "src/plugins/runtime.ts": {
+      "no-empty": 3
+    },
+    "src/scheduler/cron-dispatch.ts": {
+      "@typescript-eslint/no-misused-promises": 1
+    },
+    "src/storage/memory/consolidation.ts": {
+      "@typescript-eslint/no-misused-promises": 2
+    },
+    "src/storage/sqlite/migrations/004_add_agents.ts": {
+      "no-empty": 1
+    },
+    "src/tools/cmd/execute-command.ts": {
+      "no-empty": 1
+    },
+    "src/tools/cmd/wait-tools.ts": {
+      "no-empty": 1
+    }
+  }
+}

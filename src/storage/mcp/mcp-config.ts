@@ -50,6 +50,12 @@ export interface McpServerRecord {
   updatedAt: number
   /** 来源层级（listServers 标注）：project（.ae/mcp.json）| global（~/.aether/mcp.json） */
   scope?: 'project' | 'global'
+  /** 只读托管来源插件 ID（来自插件 contributes.connectors，不写入磁盘 mcp.config.json） */
+  managedByPluginId?: string
+  /** 插件清单中声明的连接器本地 ID */
+  connectorId?: string
+  /** 托管连接器凭据状态 */
+  authStatus?: 'ready' | 'needs_auth'
 }
 
 export type CreateMcpServerInput = Omit<McpServerRecord, 'createdAt' | 'updatedAt'>
@@ -69,6 +75,15 @@ interface CachedConfigEntry {
 
 const MAX_CONFIG_CACHE_ENTRIES = 64
 const configCache = new Map<string, CachedConfigEntry>()
+let pluginManagedServers: McpServerRecord[] = []
+
+export function setPluginManagedMcpServers(servers: McpServerRecord[]): void {
+  pluginManagedServers = servers.map(server => ({ ...server }))
+}
+
+export function getPluginManagedMcpServers(): McpServerRecord[] {
+  return pluginManagedServers.map(server => ({ ...server }))
+}
 
 function cloneConfig(config: MCPConfigFile): MCPConfigFile {
   return structuredClone(config)
@@ -304,15 +319,27 @@ export function listServers(projectRoot?: string, scope?: 'project' | 'global'):
   const config = readConfig(projectRoot)
   // 标注来源层级：项目文件里有的 key → project，其余来自全局层 → global
   const projectKeys = new Set(Object.keys(projectLayerConfig(projectRoot).mcpServers))
-  return Object.entries(config.mcpServers)
+  const results = Object.entries(config.mcpServers)
     .map(([id, e]) => toRecord(id, { ...e, scope: projectKeys.has(id) ? 'project' : 'global' }))
+  const existingIds = new Set(results.map(item => item.id))
+  for (const managed of pluginManagedServers) {
+    if (!existingIds.has(managed.id)) results.push({ ...managed })
+  }
+  return results
 }
 
 export function getServer(id: string, projectRoot?: string, scope?: 'project' | 'global'): McpServerRecord | null {
   const config = scope === 'global' ? readOneConfig(resolveGlobalConfigPath()) : readConfig(projectRoot)
   const e = config.mcpServers[id]
-  const effectiveScope = scope ?? (projectLayerConfig(projectRoot).mcpServers[id] ? 'project' : 'global')
-  return e ? toRecord(id, { ...e, scope: effectiveScope }) : null
+  if (e) {
+    const effectiveScope = scope ?? (projectLayerConfig(projectRoot).mcpServers[id] ? 'project' : 'global')
+    return toRecord(id, { ...e, scope: effectiveScope })
+  }
+  if (!scope) {
+    const managed = pluginManagedServers.find(item => item.id === id)
+    if (managed) return { ...managed }
+  }
+  return null
 }
 
 /** A transport switch must not retain credentials from the previous transport. */

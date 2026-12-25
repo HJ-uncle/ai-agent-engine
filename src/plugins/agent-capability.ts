@@ -306,7 +306,9 @@ async function invokeAgentOperation(access: CapabilityAccess, tenantId: string, 
     void liveAccess().then(live => assertMountGrants(live, configuration)).catch(error => controller.abort(error)).finally(() => { checking = false })
   }, 500)
   watchdog.unref?.()
-  const completion = runner.run(authorizePluginContinuationUpdate({ runId, childSessionId, tenantId, rootSessionId: sessionId, parentSessionId: scope, parentConversationId: runId,
+  const completion = (async () => {
+    try {
+      return await runner.run(authorizePluginContinuationUpdate({ runId, childSessionId, tenantId, rootSessionId: sessionId, parentSessionId: scope, parentConversationId: runId,
     parentMessageId, parentToolCallId: 'plugin-' + runId, task: args.task, description: args.description ?? args.task.slice(0, 100), modelId: model.modelId,
     agentId: access.id, agentName: configuration.identity?.name ?? access.manifest.name, resumeFromRunId: previous?.runId,
     continuation: { pluginAgent: configuration, pluginAgentParameters, pluginRootRunId: rootRun.runId, pluginRootAttemptId: rootAttemptId, pluginResponseRequestId: response?.requestId, readOnly: !access.grants.some(grant => grant.endsWith('.write') || grant === 'mcp.invoke' || grant === 'engine.tools') && !configuration.customTools?.length, systemPrompt, toolNames: tools.list().map(tool => tool.name), workspacePaths: [workspace.snapshot.root], projectRoot: workspace.snapshot.root },
@@ -346,11 +348,17 @@ async function invokeAgentOperation(access: CapabilityAccess, tenantId: string, 
         if (!terminalFailure && chunk && !chunk.startsWith('\x00')) await emit({ type: 'text-delta', text: chunk, runId })
       } } })
     } finally { clearSecurityMode(tenantId, snapshot.childSessionId) }
-  }).finally(async () => {
-    clearInterval(watchdog); active.delete(runId); if (streaming) signal?.removeEventListener('abort', abortStream)
-    const pending = await rootRunStore.get(tenantId, rootRun.runId)
-    if (pending?.status === 'running') await cancelInactivePluginRoot(tenantId, rootRun.runId, 'plugin_execution_not_started')
   })
+    } finally {
+      clearInterval(watchdog); active.delete(runId); if (streaming) signal?.removeEventListener('abort', abortStream)
+      try {
+        const pending = await rootRunStore.get(tenantId, rootRun.runId)
+        if (pending?.status === 'running') await cancelInactivePluginRoot(tenantId, rootRun.runId, 'plugin_execution_not_started')
+      } catch (err) {
+        logger.warn({ err, runId, rootRunId: rootRun.runId }, 'Failed to finalize inactive plugin root run')
+      }
+    }
+  })()
   handle.completion = completion
   void completion.catch(() => undefined)
   if (streaming) { await completion; signal?.throwIfAborted() }

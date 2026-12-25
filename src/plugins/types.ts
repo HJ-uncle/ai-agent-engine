@@ -3,12 +3,28 @@ import type { PluginCapabilityId } from './capabilities.js'
 import type { PluginHostContext } from './host-context.js'
 import type { ExtensionSandboxConfig } from '../core/sandbox/types.js'
 import type { SecurityMode } from '../security/policy-engine.js'
+export interface PluginHttpToolConfig {
+  method: 'GET' | 'POST' | 'PUT' | 'PATCH' | 'DELETE'
+  urlTemplate: string
+  headers?: Record<string, string>
+  bodyTemplate?: unknown
+  timeoutMs?: number
+}
+
 export interface PluginToolManifest {
   name: string
   description: string
   inputSchema: Record<string, unknown>
-  /** A UTF-8 .mjs file in this immutable revision. */
-  entry: string
+  /** Execution backend: 'node' (default) or declarative 'http' without spawning a child process. */
+  kind?: 'node' | 'http'
+  /** A UTF-8 .mjs / .ts / .mts file in this immutable revision (required when kind !== 'http'). */
+  entry?: string
+  /** Optional handler export key when multiple tools share an entry via $AE.defineTools(). */
+  exportName?: string
+  /** Override per-tool execution mode ('ephemeral' spawns per call; 'persistent' uses warm worker pool). */
+  executionMode?: 'ephemeral' | 'persistent'
+  /** Declarative HTTP tool specification when kind === 'http'. */
+  http?: PluginHttpToolConfig
 }
 
 export interface PluginManifest {
@@ -18,12 +34,29 @@ export interface PluginManifest {
   version: string
   description: string
   runtime: 'node'
+  /** Default execution mode for Node tools in this plugin ('ephemeral' by default). */
+  executionMode?: 'ephemeral' | 'persistent'
+  /** Host compatibility requirements (semver range, e.g. ">=1.2.0"). */
+  engines?: { aether?: string }
+  /** Allowed outbound hostnames for declarative HTTP tools (SSRF-guarded). */
+  network?: { allowHosts?: string[] }
   tools: PluginToolManifest[]
   contributes?: PluginContributions
   /** Requested capabilities are declarations only; grants are stored separately and default to deny. */
   permissions?: { requested: PluginCapabilityId[] }
 }
 
+export interface PluginPermissionDiff {
+  retained: PluginCapabilityId[]
+  added: PluginCapabilityId[]
+  removed: PluginCapabilityId[]
+}
+export interface PluginImportUpgradeInfo {
+  existingVersion: string
+  existingRevision: number
+  sameOrigin: boolean
+  diff: PluginPermissionDiff
+}
 export interface PluginRevision { revision: number; hash: string; createdAt: number; publishedAt?: number }
 export interface PluginRecord {
   id: string
@@ -39,6 +72,12 @@ export interface PluginRecord {
   /** User grants, always a subset of manifest.permissions.requested. */
   permissionGrants?: PluginCapabilityId[]
   permissionRevision?: number
+  /** Previously reviewed manifest.permissions.requested list used for upgrade permission diffs. */
+  reviewedRequestedPermissions?: PluginCapabilityId[]
+  /** When true, published plugin tools are discoverable in chat via load_tools("plugin:<id>"). */
+  allowAiAutoInvoke?: boolean
+  /** Normalized origin fingerprint used to detect same-origin upgrades vs foreign replacements. */
+  originFingerprint?: string
   /** User-owned Agent tool deny list, independent of plugin-controlled settings and version. */
   agentDisabledTools?: string[]
   createdAt: number
@@ -95,7 +134,12 @@ export interface PluginRunOptions {
 }
 
 export class PluginError extends Error {
-  constructor(public readonly code: string, message: string, public readonly statusCode = 400) {
+  constructor(
+    public readonly code: string,
+    message: string,
+    public readonly statusCode = 400,
+    public readonly details?: Record<string, unknown>,
+  ) {
     super(message)
     this.name = 'PluginError'
   }

@@ -1,6 +1,6 @@
 import { REMOVED_TOOL_NAMES } from './tool-exposure.js'
 
-/** Profiles select executable capabilities; OSM remains a separate default tool-budget setting. */
+/** New requests use general. Keep code for historical contracts, never as an Agent identity. */
 export type ToolProfile = 'general' | 'code'
 
 const LEGACY_TOOL_NAMES: Readonly<Record<string, string>> = {
@@ -38,7 +38,7 @@ export const CODE_BUILTIN_TOOLS: ReadonlySet<string> = new Set([
   'browser_console', 'browser_network', 'browser_network_request', 'browser_set_viewport', 'browser_close',
 ])
 
-const GENERAL_SERVICE_TOOLS: ReadonlySet<string> = new Set([
+export const RESERVED_SERVICE_TOOL_NAMES: ReadonlySet<string> = new Set([
   'remember', 'recall', 'search_memory', 'list_memories', 'forget', 'link_memories',
   'office_document', 'office_environment',
 ])
@@ -46,6 +46,6 @@ const GENERAL_SERVICE_TOOLS: ReadonlySet<string> = new Set([
 /** Extension namespaces may add configured tools, but cannot impersonate excluded builtins or old aliases. */
 export function isCodeProfileTool(tool: { name: string; source?: string }): boolean {
   const name = tool.name
-  if (REMOVED_TOOL_NAMES.has(name) || normalizeToolName(name) !== name || GENERAL_SERVICE_TOOLS.has(name) || /^(?:cron|agent|task|skill|knowledge)_/.test(name) || /^mcp_server_(?:list|get|create|update|set_enabled|delete|test)$/.test(name)) return false
-  return CODE_BUILTIN_TOOLS.has(name) || tool.source === 'skill' || name.startsWith('mcp_')
+  if (REMOVED_TOOL_NAMES.has(name) || normalizeToolName(name) !== name || RESERVED_SERVICE_TOOL_NAMES.has(name) || /^(?:cron|agent|task|skill|knowledge)_/.test(name) || /^mcp_server_(?:list|get|create|update|set_enabled|delete|test)$/.test(name)) return false
+  return CODE_BUILTIN_TOOLS.has(name) || tool.source === 'skill' || tool.source === 'plugin' || name.startsWith('mcp_')
 }

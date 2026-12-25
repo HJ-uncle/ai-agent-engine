@@ -1,5 +1,5 @@
 import fs from 'node:fs'
-import os from 'node:os'
+import { createFixtureDirectory, removeFixtureDirectory } from '../../../../__tests__/fixture-directory.js'
 import path from 'node:path'
 import { EventEmitter } from 'node:events'
 import Fastify, { type FastifyInstance } from 'fastify'
@@ -40,7 +40,7 @@ beforeEach(async () => {
   const previousDb = getDb() as LocalSqliteProcessClient
   closeDb()
   await previousDb.whenClosed()
-  fixture = fs.mkdtempSync(path.join(os.tmpdir(), 'aether-compaction-progress-'))
+  fixture = createFixtureDirectory('compaction-progress')
   for (const [key, value] of Object.entries({ DATA_DIR: path.join(fixture, 'agent.db'), MEMORY_DB_PATH: path.join(fixture, 'memory.db'),
     MCP_CONFIG_PATH: path.join(fixture, 'mcp.json'), AETHER_GLOBAL_DIR: path.join(fixture, 'global'), SKILLS_ROOT: path.join(fixture, 'skills'),
     WORKSPACE_ROOT: fixture, ENABLE_LONG_TERM_MEMORY: 'false', HISTORY_BACKEND: 'jsonl', LLM_PRIMARY_MODEL: model,
@@ -74,8 +74,7 @@ afterEach(async () => {
   closeDb()
   await Promise.all([closeMemoryDb(), db.whenClosed()])
   vi.restoreAllMocks(); vi.unstubAllEnvs()
-  if (path.dirname(fixture) !== path.resolve(os.tmpdir()) || !path.basename(fixture).startsWith('aether-compaction-progress-')) throw new Error('Unsafe compaction fixture cleanup')
-  fs.rmSync(fixture, { recursive: true, force: true, maxRetries: 5, retryDelay: 20 })
+  removeFixtureDirectory(fixture)
 })
 
 function collectStream(response: Response) {
@@ -124,7 +123,7 @@ function collectStream(response: Response) {
 }
 
 async function startChat() {
-  const response = await fetch(base + '/chat', { method: 'POST', headers: { 'content-type': 'application/json', 'x-aether-tool-profile': 'code' },
+  const response = await fetch(base + '/chat', { method: 'POST', headers: { 'content-type': 'application/json' },
     body: JSON.stringify({ message: 'Continue the verified task.', model, sessionId, skills: [], mcpServers: [], knowledgeBases: [], memoryScope: 'off' }),
     signal: AbortSignal.timeout(15_000) })
   expect(response.status).toBe(200)

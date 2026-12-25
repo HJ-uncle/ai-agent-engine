@@ -2,10 +2,9 @@ import type { Agent } from '../storage/agent/index.js'
 import { SQLiteAgentStore } from '../storage/agent/index.js'
 import type { ToolProfile } from '../tools/tool-profile.js'
 import { toolkitToolNames, type ToolkitId } from '../tools/toolkits.js'
+import { BUILTIN_DEVELOPER_AGENT_ID, BUILTIN_DEVELOPER_AGENT_NAME } from './builtin-agent-identity.js'
 
-/** Stable server-owned identity for an interactive session's primary Agent. */
-export const BUILTIN_DEVELOPER_AGENT_ID = 'builtin:developer'
-export const BUILTIN_DEVELOPER_AGENT_NAME = 'Aether Code'
+export { BUILTIN_DEVELOPER_AGENT_ID, BUILTIN_DEVELOPER_AGENT_NAME }
 
 /** Built-in roles under subagent/ have a different identity and execution contract. */
 export async function getBuiltinAgent(

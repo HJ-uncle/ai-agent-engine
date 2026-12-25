@@ -164,8 +164,28 @@ afterEach(async () => {
 })
 
 describe.skipIf(process.platform !== 'win32')('Windows command child environment', () => {
-  it.each(['safe', 'standard'] as const)('retains installed-runtime directories and disables implicit installation in %s', async mode => {
+  it.each(['safe', 'standard'] as const)('isolates user profile/cache directories inside OS sandbox and disables implicit installation in %s', async mode => {
     setSecurityMode(ctx.tenantId, ctx.sessionId, mode)
+    vi.stubEnv('AETHER_COMMAND_PRIVATE_FIXTURE', 'private-sentinel')
+    vi.stubEnv('PYTHON_MANAGER_AUTOMATIC_INSTALL', 'true')
+    const source = `const names=${JSON.stringify(directories)};process.stdout.write(JSON.stringify({directories:Object.fromEntries(names.filter(n=>process.env[n]!==undefined).map(n=>[n,process.env[n]])),home:process.env.HOME,automaticInstall:process.env.PYTHON_MANAGER_AUTOMATIC_INSTALL,privatePresent:'AETHER_COMMAND_PRIVATE_FIXTURE' in process.env}));`
+    const result = await cmdTool.execute({ command: process.execPath, args: ['-e', source], timeoutMs: 10_000 }, ctx)
+    expect(result.success).toBe(true)
+    const parsed = JSON.parse(logOf(result))
+    const cachePrefix = path.join(fs.realpathSync(fixture), '.ae', 'sandbox-cache', 'command')
+    expect(parsed.automaticInstall).toBe('false')
+    expect(parsed.privatePresent).toBe(false)
+    expect(parsed.directories.WINDIR).toBe(process.env.WINDIR)
+    expect(parsed.home.toLowerCase()).toContain(cachePrefix.toLowerCase())
+    expect(parsed.directories.USERPROFILE.toLowerCase()).toContain(cachePrefix.toLowerCase())
+    expect(parsed.directories.APPDATA.toLowerCase()).toContain(cachePrefix.toLowerCase())
+    expect(parsed.directories.LOCALAPPDATA.toLowerCase()).toContain(cachePrefix.toLowerCase())
+    expect(process.env.PYTHON_MANAGER_AUTOMATIC_INSTALL).toBe('true')
+  })
+
+  it('retains installed-runtime directories when AETHER_COMMAND_SANDBOX_DEFAULT=legacy', async () => {
+    vi.stubEnv('AETHER_COMMAND_SANDBOX_DEFAULT', 'legacy')
+    setSecurityMode(ctx.tenantId, ctx.sessionId, 'standard')
     vi.stubEnv('AETHER_COMMAND_PRIVATE_FIXTURE', 'private-sentinel')
     vi.stubEnv('PYTHON_MANAGER_AUTOMATIC_INSTALL', 'true')
     const expected = Object.fromEntries(directories.filter(name => process.env[name] !== undefined).map(name => [name, process.env[name]]))

@@ -265,6 +265,7 @@ export function buildSandboxProxyEnv(port: number, token: string): Record<string
     all_proxy: proxyUrl,
     NO_PROXY: noProxy,
     no_proxy: noProxy,
+    NODE_USE_ENV_PROXY: '1',
   }
 }
 

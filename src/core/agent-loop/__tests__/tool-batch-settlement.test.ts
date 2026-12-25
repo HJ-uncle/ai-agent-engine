@@ -243,10 +243,13 @@ describe('D3 batch side effects and terminal evidence', () => {
     expect(f.outcomes.at(-1)).toMatchObject({ status: 'blocked', stopReason: 'permission' })
     expect(f.ctx.tools.execute).not.toHaveBeenCalled()
   })
-  it('keeps the complete tool result in Code mode instead of applying the chat truncation cap', async () => {
+  it.each([undefined, 'builtin:developer'])('uses the same configured output allowance for Agent %s', async agentId => {
+    vi.stubEnv('OSM_MODE', 'off')
+    vi.stubEnv('TOOL_OUTPUT_MAX_CHARS', '12000')
     const f = fixture([call('large', 'read_file')])
     const content = 'source line\n'.repeat(1_000)
-    f.ctx.toolProfile = 'code'
+    f.ctx.toolProfile = 'general'
+    f.ctx.agentId = agentId
     f.ctx.tools.execute = vi.fn(async () => ({ success: true, output: content }))
     await f.run()
     const result = f.history.find(message => message.role === 'tool')

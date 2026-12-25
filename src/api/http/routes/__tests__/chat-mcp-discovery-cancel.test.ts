@@ -1,5 +1,5 @@
 import fs from 'node:fs'
-import os from 'node:os'
+import { createFixtureDirectory, removeFixtureDirectory } from '../../../../__tests__/fixture-directory.js'
 import path from 'node:path'
 import http from 'node:http'
 import Fastify, { type FastifyInstance } from 'fastify'
@@ -19,7 +19,7 @@ let root:string,base:string,app:FastifyInstance
 let strategy:MockInstance<typeof ReActStrategy.prototype.run>
 const sessionIds:string[]=[]
 beforeEach(async()=>{
-  root=fs.mkdtempSync(path.join(os.tmpdir(),'aether-chat-mcp-discovery-'))
+  root=createFixtureDirectory('chat-mcp-discovery')
   vi.stubEnv('DATA_DIR',path.join(root,'agent.db'))
   vi.stubEnv('MEMORY_DB_PATH',path.join(root,'memory.db'))
   vi.stubEnv('MCP_CONFIG_PATH',path.join(root,'mcp.json'))
@@ -55,7 +55,7 @@ afterEach(async()=>{
   closeDb()
   await Promise.all([closeMemoryDb(),db.whenClosed()])
   vi.restoreAllMocks();vi.unstubAllEnvs()
-  fs.rmSync(root,{recursive:true,force:true,maxRetries:5})
+  removeFixtureDirectory(root)
 })
 function hungServer(id:string,marker:string){
   const script=path.join(root,`${id}.cjs`)
@@ -72,7 +72,7 @@ async function reclaimed(owned:{leader:number;child:number}){
   expect(alive(process.pid)).toBe(true)
 }
 function sendChat(sessionId:string,inlineMcpServers:unknown[],headers:Record<string,string>={}){
-  return app.inject({method:'POST',url:'/chat',headers:{'x-aether-tool-profile':'code',...headers},payload:{message:'begin development',sessionId,model:'fixture-model',memoryScope:'off',workspacePaths:[root],inlineMcpServers}})
+  return app.inject({method:'POST',url:'/chat',headers,payload:{message:'begin development',sessionId,model:'fixture-model',memoryScope:'off',workspacePaths:[root],inlineMcpServers}})
 }
 async function assertReusable(sessionId:string){
   expect(await rootRunStore.list(tenantId,sessionId)).toEqual([])
@@ -82,7 +82,7 @@ async function assertReusable(sessionId:string){
   // Use a real socket for SSE: light-my-request does not implement the native
   // ServerResponse.setTimeout(0) behavior used by the streaming response.
   const next=await fetch(base+'/chat',{
-    method:'POST',headers:{'content-type':'application/json','x-aether-tool-profile':'code'},
+    method:'POST',headers:{'content-type':'application/json'},
     body:JSON.stringify({message:'continue development',sessionId,model:'fixture-model',memoryScope:'off',workspacePaths:[root],inlineMcpServers:[]}),
   })
   const body=await next.text()
@@ -120,10 +120,10 @@ describe('formal chat MCP registration cancellation',()=>{
     await assertReusable(sessionId)
   },30_000)
 
-  it('a real HTTP disconnect during Code discovery reclaims the owned tree before any root/model starts',async()=>{
+  it('a real HTTP disconnect during MCP discovery reclaims the owned tree before any root/model starts',async()=>{
     const sessionId='disconnected-preparation';sessionIds.push(sessionId)
     const marker=path.join(root,'disconnected-owned.json')
-    const request=http.request(base+'/chat',{method:'POST',headers:{'content-type':'application/json','x-aether-tool-profile':'code'}})
+    const request=http.request(base+'/chat',{method:'POST',headers:{'content-type':'application/json'}})
     request.on('error',()=>undefined)
     request.end(JSON.stringify({message:'development',sessionId,model:'fixture-model',memoryScope:'off',workspacePaths:[root],inlineMcpServers:[hungServer('disconnected-hung',marker)]}))
     const owned=await waitOwned(marker)

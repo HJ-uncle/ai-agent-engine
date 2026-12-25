@@ -1,4 +1,5 @@
 export * from './types.js'
+export * from './denial-classifier.js'
 export * from './extension-policy.js'
 export * from './windows-adapter.js'
 export * from './macos-seatbelt.js'

@@ -9,7 +9,8 @@ import * as database from '../../sqlite/db.js'
 import {CronStore,type CronJob} from '../index.js'
 import {CronRunStore,ensureCronRunSchema,validateAutomationAdmission,type CronAutomationRun} from '../runs.js'
 import {RootRunStore,rootRunStore} from '../../root-runs/index.js'
-import {dispatchCronRun,cancelCronRun,reconcileCronRuns,stopCronDeadlineTimers,cronDispatchHeaders} from '../../../scheduler/cron-dispatch.js'
+import {dispatchCronRun,cancelCronRun,reconcileCronRuns,stopCronDeadlineTimers,cronDispatchHeaders,cronDispatchBody} from '../../../scheduler/cron-dispatch.js'
+import {getRequestToolProfile} from '../../../api/http/tool-profile.js'
 import {configureRequestAuthentication} from '../../../api/http/middleware.js'
 
 let db:LocalSqliteProcessClient;let fixture:string;let jobs:CronStore;let runs:CronRunStore;let roots:RootRunStore
@@ -41,6 +42,37 @@ function body(run:CronAutomationRun):Record<string,unknown>{return {message:run.
 async function admit(run:CronAutomationRun){const request=body(run);return roots.create(run.tenantId,run.sessionId,'stored-model',[],request,{runId:run.id,effectiveAgentId:'resolved-agent',effectiveAgentName:'Synthetic Agent',dispatchRequest:request})}
 
 describe('Cron durable claim and root admission',()=>{
+  it('admits Aether Code by server identity, not by a tool header or tenant database row', async () => {
+    const run = await claim(await job({ agentId: 'builtin:developer' }))
+    const headers = cronDispatchHeaders('http://127.0.0.1', run)
+    const request = { ...await cronDispatchBody(run), toolProfile: getRequestToolProfile({ headers }) }
+    expect(request).toMatchObject({ agentId: 'builtin:developer', toolProfile: 'general' })
+    const check = (changes: Record<string, unknown>) => validateAutomationAdmission(db, 'default', run.sessionId, { ...request, ...changes }, { runId: run.id })
+    await expect(check({ agentId: 'builtin:other' })).rejects.toThrow('selection changed')
+    await expect(check({ toolProfile: 'code' })).rejects.toThrow('persisted claim')
+    await expect(check({})).resolves.toMatchObject({ id: run.id })
+    const root = await roots.create('default', run.sessionId, 'test-model', [], request, {
+      runId: run.id, effectiveAgentId: 'builtin:developer', effectiveAgentName: 'Aether Code', dispatchRequest: request,
+    })
+    expect(await runs.get('default', run.id)).toMatchObject({ rootRunId: root.runId, snapshot: { effectiveAgentId: 'builtin:developer' } })
+    await expect(check({})).rejects.toThrow('already admitted')
+  })
+
+  it('keeps reuse bindings authoritative, including the built-in Agent, and refuses missing custom Agents', async () => {
+    const run = await claim(await job({ configuration: { version: 2, schedule: { kind: 'interval', everyMinutes: 1, anchorAt: scheduledAt },
+      target: { kind: 'session', sessionId: 'bound' }, notificationPolicy: 'silent', toolProfile: 'general' } }))
+    await db.execute("INSERT INTO sessions(session_id, tenant_id, agent_id) VALUES ('bound','default','builtin:developer')")
+    const request = { ...await cronDispatchBody(run), toolProfile: 'general' }
+    expect(request).toMatchObject({ agentId: 'builtin:developer' })
+    const check = (input: Record<string, unknown>) => validateAutomationAdmission(db, 'default', run.sessionId, input, { runId: run.id })
+    await expect(check(request)).resolves.toMatchObject({ id: run.id })
+    await db.execute("UPDATE sessions SET agent_id='builtin:other' WHERE session_id='bound'")
+    await expect(check(request)).rejects.toThrow('session Agent binding')
+    await expect(check({ ...request, agentId: 'builtin:other' })).rejects.toThrow('no longer available')
+    await db.execute("DELETE FROM sessions WHERE session_id='bound'")
+    await expect(check(request)).rejects.toThrow('session Agent binding')
+  })
+
   it('claims one occurrence once despite competing ticks and a schedule revision replay',async()=>{
     const value=await job();const claimed=await Promise.all(Array.from({length:8},()=>runs.claimDue(value,scheduledAt,scheduledAt+60000,scheduledAt+1)))
     expect(claimed.filter(Boolean)).toHaveLength(1)
@@ -64,7 +96,7 @@ describe('Cron durable claim and root admission',()=>{
   })
   it('skips a busy reuse session without changing the manual root or emitting notification',async()=>{
     const manual=await roots.create('default','reuse-session','m',[],{})
-    const value=await job({configuration:{version:2,schedule:{kind:'interval',everyMinutes:1,anchorAt:scheduledAt},target:{kind:'session',sessionId:'reuse-session'},notificationPolicy:'all_runs',toolProfile:'code'}})
+    const value=await job({configuration:{version:2,schedule:{kind:'interval',everyMinutes:1,anchorAt:scheduledAt},target:{kind:'session',sessionId:'reuse-session'},notificationPolicy:'all_runs',toolProfile:'general'}})
     expect(await claim(value)).toMatchObject({status:'skipped',reason:'overlap_skipped'})
     expect(await roots.get('default',manual.runId)).toMatchObject({status:'running',version:1})
     expect((await runs.listNotifications('default')).unreadCount).toBe(0)
@@ -214,7 +246,7 @@ describe('Cron transport follows durable ownership',()=>{
     expect(send).not.toHaveBeenCalled()
   })
   it('fails a missing workspace source explicitly instead of falling back to scratch',async()=>{
-    const value=await job({configuration:{version:2,schedule:{kind:'interval',everyMinutes:1,anchorAt:scheduledAt},target:{kind:'workspace',sourceSessionId:'unbound'},notificationPolicy:'all_runs',toolProfile:'code'}})
+    const value=await job({configuration:{version:2,schedule:{kind:'interval',everyMinutes:1,anchorAt:scheduledAt},target:{kind:'workspace',sourceSessionId:'unbound'},notificationPolicy:'all_runs',toolProfile:'general'}})
     const send=vi.spyOn(globalThis,'fetch');const run=await claim(value)
     expect(await dispatchCronRun(run)).toMatchObject({status:'failed',reason:'Automation source session has no selected workspace'})
     expect(send).not.toHaveBeenCalled()

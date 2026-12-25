@@ -1,0 +1,63 @@
+{
+  "schemaVersion": 1,
+  "scenarioId": "03-anthropic-thinking-chain",
+  "turns": [
+    {
+      "turnIndex": 0,
+      "httpStatus": 200,
+      "finalContent": "OK1",
+      "toolCalls": [
+        {
+          "name": "list_files",
+          "ok": true,
+          "hasSpillNotice": false,
+          "blocked": false,
+          "summary": "<WORKSPACE>: Directory is empty <FIXTURE>\\scratch\\default\\replay-03-anthropic-thinking-chain: Directory is empty"
+        }
+      ],
+      "pendingActions": [],
+      "modelCalls": [
+        {
+          "actor": "main",
+          "toolCount": 17,
+          "hasLoadTools": true,
+          "messageCount": 1,
+          "wireThinkingBlockCount": 0,
+          "wireThinkingEnabled": true,
+          "addedTools": []
+        },
+        {
+          "actor": "main",
+          "toolCount": 17,
+          "hasLoadTools": true,
+          "messageCount": 3,
+          "wireThinkingBlockCount": 0,
+          "wireThinkingEnabled": false,
+          "addedTools": []
+        }
+      ]
+    },
+    {
+      "turnIndex": 1,
+      "httpStatus": 200,
+      "finalContent": "OK2",
+      "toolCalls": [],
+      "pendingActions": [],
+      "modelCalls": [
+        {
+          "actor": "main",
+          "toolCount": 17,
+          "hasLoadTools": true,
+          "messageCount": 5,
+          "wireThinkingBlockCount": 0,
+          "wireThinkingEnabled": true,
+          "addedTools": []
+        }
+      ]
+    }
+  ],
+  "spillFileCount": 0,
+  "fileChangeCount": 0,
+  "subagentRunCount": 2,
+  "workspaceFiles": {}
+}

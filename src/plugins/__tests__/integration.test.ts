@@ -12,6 +12,7 @@ import { createSelectedPluginTools, pluginCatalogue, pluginToolkitId } from '../
 import { createPluginManagementTools } from '../management-tools.js'
 import { pluginRoutes } from '../../api/http/routes/plugins.js'
 import { setSecurityMode, clearSecurityMode } from '../../security/policy-engine.js'
+import { setSandboxRegistryOverrideForTests } from '../../core/sandbox/registry.js'
 import { createToolRegistry } from '../../tools/registry-factory.js'
 import { normalizeToolkits } from '../../tools/toolkits.js'
 import type { CreatePluginInput } from '../types.js'
@@ -87,7 +88,22 @@ describe('plugin HTTP, capability and approval integration', () => {
     await service.publish('default', 'fixture-plugin', 2)
     expect(JSON.parse((await (await createSelectedPluginTools('default', selected))[0].execute({}, ctx)).output).result).toBe(7)
     setSecurityMode('default', ctx.sessionId, 'safe')
-    expect((await tools[0].execute({}, ctx)).metadata?.blocked).toBe(true)
+    setSandboxRegistryOverrideForTests({
+      adapter: null,
+      capabilities: {
+        platform: process.platform,
+        mechanism: 'none',
+        readOnlyFsEnforced: false,
+        processAndUiIsolated: false,
+        workspaceWriteFsEnforced: false,
+        networkIsolated: false,
+      },
+    })
+    try {
+      expect((await tools[0].execute({}, ctx)).metadata?.blocked).toBe(true)
+    } finally {
+      setSandboxRegistryOverrideForTests(undefined)
+    }
     setSecurityMode('default', ctx.sessionId, 'standard')
     await service.setEnabled('default', 'fixture-plugin', false)
     expect((await tools[0].execute({}, ctx)).success).toBe(false)

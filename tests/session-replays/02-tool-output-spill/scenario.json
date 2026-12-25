@@ -1,0 +1,18 @@
+{
+  "id": "02-tool-output-spill",
+  "description": "验证真实 grep 大工具输出触发 Spill 落盘 .ae/spill/，并由模型按落盘路径分段 read_file 回读",
+  "securityMode": "full-access",
+  "toolProfile": "general",
+  "env": {
+    "TOOL_OUTPUT_MAX_CHARS": "800",
+    "AETHER_TOOL_SPILL_ENABLED": "true"
+  },
+  "turns": [
+    {
+      "message": "搜索 big-log.txt 中所有 ROW_ 记录并读取前 3 行。"
+    }
+  ],
+  "assertions": {
+    "expectSpillFile": true
+  }
+}

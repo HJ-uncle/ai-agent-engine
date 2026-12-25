@@ -9,6 +9,7 @@ import { requestDispatchDiagnostic } from './dispatch-diagnostics.js'
 import type { LLMAdapterOptions, RawUsageObservation, RequestAttemptUsage } from './types.js'
 import { isAbortError, throwIfAborted } from '../utils/abort.js'
 import { estimateProviderRequestInput } from '../utils/multimodal-context.js'
+import { calibrateInputTokens } from '../agent-loop/token-calibration.js'
 import { fitOutputCap } from '../context-budget.js'
 
 export interface ObserveCacheDiagnostics<T> {
@@ -44,9 +45,12 @@ function finalWireObservation(request: { model?: unknown; messages?: unknown; to
 /** Use the same final wire estimate for admission, output capacity and observation. */
 export function prepareRequestContext(options: LLMAdapterOptions | undefined,
   request: { model?: unknown; messages?: unknown; tools?: unknown; system?: unknown; input?: unknown; instructions?: unknown }, wireMaxTokens?: number): LLMAdapterOptions {
-  const requestInputTokenEstimate = Math.max(options?.requestInputTokenEstimate ?? 0, estimateProviderRequestInput(finalWireObservation(request)))
+  const resolvedModel = String(request.model ?? options?.model ?? '')
+  const rawWireEstimate = estimateProviderRequestInput(finalWireObservation(request))
+  const wireEstimate = calibrateInputTokens(rawWireEstimate, options?.inputCalibration, resolvedModel)
+  const requestInputTokenEstimate = Math.max(options?.requestInputTokenEstimate ?? 0, wireEstimate)
   const contextWindow = options?.contextWindow
-  const result = { ...options, model: String(request.model ?? options?.model ?? ''), requestInputTokenEstimate,
+  const result = { ...options, model: resolvedModel, requestInputTokenEstimate,
     requestDispatchDiagnostic: requestDispatchDiagnostic(finalWireObservation(request), options?.requestStage, options?.requestContext) }
   if (typeof contextWindow === 'number' && Number.isFinite(contextWindow) && contextWindow > 0) {
     const remaining = Math.floor(contextWindow - requestInputTokenEstimate)

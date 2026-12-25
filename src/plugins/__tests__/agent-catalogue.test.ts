@@ -11,7 +11,8 @@ import { up as migrateTools } from '../../storage/sqlite/migrations/008_add_agen
 import { AgentManagementService } from '../../core/agent-management.js'
 import { toolRoutes } from '../../api/http/routes/tools.js'
 import { createToolRegistry } from '../../tools/registry-factory.js'
-import { AGENT_MANAGEMENT_TOOLS } from '../../tools/toolkits.js'
+import { AGENT_MANAGEMENT_TOOLS, normalizeToolkits } from '../../tools/toolkits.js'
+import { isCodeProfileTool } from '../../tools/tool-profile.js'
 import { PluginService } from '../service.js'
 import { pluginCatalogue, pluginToolDefinitions, pluginToolkitId } from '../catalogue.js'
 import type { CreatePluginInput } from '../types.js'
@@ -76,7 +77,11 @@ describe('tenant-owned published plugin capabilities in Agent configuration', ()
     expect((await app.inject(endpoint + '?agentId=' + allowed.id)).json().data.some((tool: any) => tool.name === 'plugin_own_plugin_calculate')).toBe(true)
     expect((await app.inject(endpoint + '?agentId=' + denied.id)).json().data.some((tool: any) => tool.source === 'plugin')).toBe(false)
     expect((await app.inject(endpoint + '?agentId=missing')).json().data.some((tool: any) => tool.source === 'plugin')).toBe(false)
-    expect((await app.inject({ url: endpoint, headers: { 'x-aether-tool-profile': 'code' } })).json().data.some((tool: any) => tool.source === 'plugin')).toBe(false)
+    // WP-13: code profile allows published business plugin tools while still blocking plugin management toolkits.
+    expect(isCodeProfileTool({ name: 'plugin_own_plugin_calculate', source: 'plugin' })).toBe(true)
+    expect(isCodeProfileTool({ name: 'plugin_create', source: 'system' })).toBe(false)
+    expect(normalizeToolkits(['plugin:own-plugin'], 'code')).toEqual(['plugin:own-plugin'])
+    expect(() => normalizeToolkits(['plugin-management'], 'code')).toThrow(/管理工具包/)
     expect((await createToolRegistry({ securityContext: { tenantId: 'alice', sessionId: 'default-test' },
       allowedTools: allowed.allowedTools, allowedMcpServers: [], allowedSkills: [], strictSkillBindings: true })).registry.has('plugin_own_plugin_calculate')).toBe(false)
     const selected = await createToolRegistry({ securityContext: { tenantId: 'alice', sessionId: 'selected-test' },

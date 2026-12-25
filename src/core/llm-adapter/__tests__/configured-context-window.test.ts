@@ -1,10 +1,14 @@
-import { createClient, type Client } from '@libsql/client'
-import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import { createFixtureDirectory, removeFixtureDirectory } from '../../../__tests__/fixture-directory.js'
+import path from 'node:path'
+import { LocalSqliteProcessClient } from '../../../storage/sqlite/local-process-client.js'
+import { describe, expect, it, vi } from 'vitest'
 import * as database from '../../../storage/sqlite/db.js'
 import { ModelsStore } from '../../../storage/sqlite/models.js'
 import { up as modelSchema } from '../../../storage/sqlite/migrations/007_add_models_management.js'
 import { up as capabilitySchema } from '../../../storage/sqlite/migrations/014_add_model_capabilities.js'
 import { up as apiFormatSchema } from '../../../storage/sqlite/migrations/032_add_model_api_format.js'
+import { up as multimodalSchema } from '../../../storage/sqlite/migrations/043_multimodal_models.js'
+import { fitOutputCap } from '../../context-budget.js'
 import { ReActStrategy } from '../../agent-loop/react.js'
 import type { AgentContext, Message } from '../../agent-context/index.js'
 import { resolveModelConfig, createAdapterFromResolved } from '../resolve-model.js'
@@ -14,19 +18,22 @@ import type { LLMAdapter, LLMAdapterOptions, LLMRequestAttemptEvent } from '../t
 vi.hoisted(() => { process.env.ENCRYPTION_KEY = 'a1'.repeat(32) })
 vi.mock('../../../storage/sqlite/system-config.js', () => ({ systemConfigStore: { get: vi.fn(async () => null) } }))
 vi.mock('../../../storage/todo/index.js', () => ({ TodoStore: class { async list() { return [] } } }))
-let db: Client
-
-beforeEach(async () => {
-  db = createClient({ url: 'file::memory:' })
-  vi.spyOn(database, 'getDb').mockReturnValue(db)
-  await modelSchema(db)
-  await capabilitySchema(db)
-  await apiFormatSchema(db)
-})
-afterEach(() => { vi.unstubAllGlobals(); vi.unstubAllEnvs(); vi.restoreAllMocks(); db.close() })
 
 describe('saved context-window overrides reach actual provider requests', () => {
-  it('keeps a stored DeepSeek 128K override through Code mode and the Anthropic SDK wire', async () => {
+  it('keeps a stored DeepSeek 128K override for the developer Agent through the Anthropic SDK wire', async ({ onTestFinished }) => {
+    // Migrations use separate connections, so an unshared :memory: database loses the schema.
+    const directory = createFixtureDirectory('configured-context-window')
+    const db = new LocalSqliteProcessClient({ url: 'file:' + path.join(directory, 'models.db') })
+    onTestFinished(async () => {
+      vi.unstubAllGlobals(); vi.unstubAllEnvs(); vi.restoreAllMocks()
+      expect((await db.closeWithReceipt()).healthy).toBe(true)
+      removeFixtureDirectory(directory)
+    })
+    vi.spyOn(database, 'getDb').mockReturnValue(db)
+    await modelSchema(db)
+    await capabilitySchema(db)
+    await apiFormatSchema(db)
+    await multimodalSchema(db)
     vi.stubEnv('LLM_FALLBACK_MODEL', '')
     const model = 'deepseek-v4.1-flash'
     const store = new ModelsStore()
@@ -59,7 +66,7 @@ describe('saved context-window overrides reach actual provider requests', () => 
     const ctx = {
       tenantId: 'fixture', sessionId: 'fixture-session', rootRunId: 'fixture-run', turnId: 'fixture-turn',
       userMessageId: 'fixture-user', assistantMessageId: 'fixture-assistant', workspaceDir: '.',
-      tokenBudget: 1, toolProfile: 'code', modelCaps: resolved.capabilities,
+      agentId: 'builtin:developer', toolProfile: 'general', modelCaps: resolved.capabilities,
       onRequestAttempt: (event: LLMRequestAttemptEvent) => { attempts.push(event) },
       logger: { debug: vi.fn(), info: vi.fn(), warn: vi.fn(), error: vi.fn() },
       history: {
@@ -75,7 +82,9 @@ describe('saved context-window overrides reach actual provider requests', () => 
     for await (const frame of new ReActStrategy(adapter, { maxIterations: 2 }).run('Verify the saved window.', ctx)) frames.push(frame)
     expect(fetchMock).toHaveBeenCalledTimes(1)
     const start = attempts.find(event => event.type === 'start')!
-    expect(start.maxOutputTokens! + start.estimatedInputTokens!).toBe(128_000)
+    const cap = fitOutputCap({ contextWindow: 128_000, estimatedInputTokens: start.estimatedInputTokens! })
+    expect(start.maxOutputTokens).toBe(cap.maxTokens)
+    expect(cap.safetyMargin).toBeGreaterThan(0)
     expect(requestBodies[0].max_tokens).toBe(start.maxOutputTokens)
     expect(Number(requestBodies[0].max_tokens)).toBeLessThan(128_000)
     const usage = frames.filter(frame => frame.startsWith('\x00__usage__'))

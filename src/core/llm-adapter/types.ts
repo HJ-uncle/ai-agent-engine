@@ -1,4 +1,5 @@
 import type { Message, ProviderReasoningReplay, Tool } from '../agent-context/index.js'
+import type { PromptCalibrationAnchor } from '../agent-loop/token-calibration.js'
 
 export interface LLMResponse {
   content: string
@@ -181,6 +182,11 @@ export interface LLMAdapterOptions {
   requestDispatchDiagnostic?: RequestDispatchDiagnostic
   /** Internal estimate computed from the provider request, for shared budget reservations. */
   requestInputTokenEstimate?: number
+  /**
+   * Optional calibration anchor from the previous real upstream promptTokens
+   * reading for the same model. Never serialized to provider wire requests.
+   */
+  inputCalibration?: PromptCalibrationAnchor
   // ── DeepSeek 专有可选项 ───────────────────────────────────────────────
   /** "json" 强制模型输出严格 JSON（DeepSeek JSON Mode） */
   responseFormat?: 'json' | 'text'

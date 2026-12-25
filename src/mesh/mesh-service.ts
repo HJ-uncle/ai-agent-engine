@@ -184,6 +184,7 @@ export class MeshService {
       trustedPeerCount: this.store.listPeers().length,
       discoveredPeerCount: this.listDiscoveredPeers().length,
       activeLeasesCount: this.leases.list().length,
+      verifiedDispatch: true,
       activeDispatchCount: this.dispatcher.getActiveRunCount(),
       relayConnected: this.relay.getStatus().connected,
       relayUrl: cfg.relayUrl,
@@ -510,11 +511,38 @@ export class MeshService {
     return scorePeerCandidates(probes, constraints)
   }
 
+  private assertExecutionTarget(peer: TrustedPeerRecord, profile?: NodeCapabilityProfile): void {
+    if (profile?.nodeId !== peer.nodeId || profile.capabilities?.taskExecution !== true) {
+      throw new MeshError('DISPATCH_UNAVAILABLE', `设备「${peer.displayName}」未配置任务执行器或版本过旧，未启动任务。可仅同步会话。`, 409)
+    }
+  }
+
+  private async syncBeforeRun(tenantId: string, lease: ExecutionLeaseRecord, options: MeshSyncOptions): Promise<MeshSyncBatchResult> {
+    // A failed sync is known to precede dispatch. Never start against stale context,
+    // or release a lease after an ambiguous response to a run that may have started.
+    try {
+      const result = await this.syncWithPeer(tenantId, options)
+      if (result.failed || result.succeeded !== 1) {
+        throw new MeshError('SYNC_FAILED', result.results[0]?.error || '会话未同步，未启动远程任务。', 500)
+      }
+      return result
+    } catch (error) {
+      await this.releasePeerLease(options.peerNodeId, lease.sessionId, lease.leaseId).catch(() => { /* expires by TTL */ })
+      throw error
+    }
+  }
+
   async handoffSession(tenantId: string, options: MeshHandoffOptions): Promise<MeshHandoffResult> {
     const startedAt = Date.now()
     const peer = this.requirePeer(options.peerNodeId)
     if (peer.trustLevel !== 'dispatch') {
       throw new MeshError('FORBIDDEN_TRUST_LEVEL', `目标设备「${peer.displayName}」当前权限为 ${peer.trustLevel}，会话接力需要 dispatch 权限。`, 403)
+    }
+
+    if (options.continuePrompt?.trim()) {
+      const probe = await this.probePeer(peer.nodeId)
+      if (!probe.online) throw new MeshError('PEER_UNREACHABLE', '接力设备当前离线。', 503)
+      this.assertExecutionTarget(peer, probe.profile)
     }
 
     // 1. Acquire single-writer lease on the target node before syncing & handing off
@@ -526,7 +554,7 @@ export class MeshService {
     })
 
     // 2. Push session context (+ optional workspace mode) to target node
-    const syncResult = await this.syncWithPeer(tenantId, {
+    const syncResult = await this.syncBeforeRun(tenantId, lease, {
       peerNodeId: peer.nodeId,
       sessionIds: [options.sessionId],
       direction: 'push',
@@ -535,10 +563,6 @@ export class MeshService {
       overwriteWorkspace: options.overwriteWorkspace,
       knownProjectPaths: options.knownProjectPaths,
     })
-    if (syncResult.failed > 0) {
-      await this.releasePeerLease(peer.nodeId, options.sessionId, lease.leaseId).catch(() => { /* ignore */ })
-      throw new MeshError('SYNC_FAILED', syncResult.results[0]?.error || '接力同步会话失败。', 500)
-    }
 
     // 3. Optionally trigger immediate execution continuation on the target node
     let dispatchRun: MeshDispatchRunRecord | undefined
@@ -571,7 +595,7 @@ export class MeshService {
     if (!targetNodeId) {
       const schedule = await this.schedulePeer(options.constraints)
       if (!schedule.recommended) {
-        throw new MeshError('PEER_UNREACHABLE', '当前没有满足条件且在线的 dispatch 节点可执行委派任务。', 503, {
+        throw new MeshError('PEER_UNREACHABLE', '没有可执行任务的在线设备，请检查调度权限和目标设备的任务执行器。', 503, {
           candidates: schedule.candidates,
         })
       }
@@ -603,24 +627,24 @@ export class MeshService {
       throw new MeshError('PEER_UNREACHABLE', `目标设备「${peer.displayName}」当前离线。`, 503)
     }
 
+    this.assertExecutionTarget(peer, probe.profile)
     const wsMode = options.workspaceMode ?? 'none'
+    const syncContext = wsMode !== 'none' || (await buildLocalSessionCatalog(tenantId)).some(s => s.sessionId === options.sessionId)
     const lease = await this.acquirePeerLease(peer.nodeId, {
       sessionId: options.sessionId,
       purpose: options.kind === 'subagent-offload' ? 'subagent-offload' : 'remote-dispatch',
       ttlMs: 120_000,
     })
 
-    // Sync session context if local session exists (best-effort for ad-hoc subagent offload)
-    const localCatalog = await buildLocalSessionCatalog(tenantId)
-    if (wsMode !== 'none' || localCatalog.some(s => s.sessionId === options.sessionId)) {
-      await this.syncWithPeer(tenantId, {
+    if (syncContext) {
+      await this.syncBeforeRun(tenantId, lease, {
         peerNodeId: peer.nodeId,
         sessionIds: [options.sessionId],
         direction: 'push',
         workspaceMode: wsMode,
         targetWorkspaceDir: options.targetWorkspaceDir,
         knownProjectPaths: options.knownProjectPaths,
-      }).catch(() => { /* allow lightweight stateless subagent offload */ })
+      })
     }
 
     const run = await this.startRemoteRunOnPeer(peer, {
@@ -655,6 +679,10 @@ export class MeshService {
       )
     }
     const remoteRun = json.data as MeshDispatchRunRecord
+    if (!remoteRun?.runId || remoteRun.targetNodeId !== peer.nodeId || remoteRun.sourceNodeId !== this.getIdentity().nodeId
+      || remoteRun.sessionId !== payload.sessionId || remoteRun.kind !== payload.kind || remoteRun.leaseEpoch !== payload.leaseEpoch) {
+      throw new MeshError('DISPATCH_FAILED', '目标设备未返回与本次委派匹配的运行记录，请先在目标设备核实执行状态。', 502)
+    }
     this.dispatcher.registerRemoteMirror(remoteRun)
     this.startMirrorPolling(peer, remoteRun.runId)
     return remoteRun
@@ -674,7 +702,7 @@ export class MeshService {
         const json = await response.json() as { data?: { run?: MeshDispatchRunRecord; events?: MeshDispatchEvent[] } }
         const events = json.data?.events ?? []
         for (const ev of events) {
-          if (ev.seq > lastSeq) {
+          if (ev.runId === runId && ev.seq > lastSeq) {
             lastSeq = ev.seq
             this.dispatcher.ingestRemoteEvent(runId, ev)
           }
@@ -1284,6 +1312,7 @@ export class MeshService {
         totalMemMB: Math.round(os.totalmem() / (1024 * 1024)),
       },
       capabilities: {
+        taskExecution: this.dispatcher.hasExecutor,
         repoRemotes: collectLocalGitRemotes().remotes,
         tags: cfg.tags,
       },

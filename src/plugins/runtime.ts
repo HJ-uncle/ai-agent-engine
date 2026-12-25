@@ -19,11 +19,21 @@ import type { SandboxedProcessHandle, SandboxProxyEndpoint } from '../core/sandb
 import { validatePluginPath } from './service.js'
 import { validatePluginArguments } from './schema.js'
 import { nodePluginSdk } from './node-sdk.js'
+import { runDeclarativeHttpTool } from './http-tool-runner.js'
+import { pluginWorkerPool } from './worker-pool.js'
 import { PluginError, type PluginArtifact, type PluginRunOptions, type PluginRunResult, type PluginSnapshot } from './types.js'
 
+const DEFAULT_PLUGIN_TIMEOUT_MS = 30_000
+const DEFAULT_PLUGIN_MAX_WALL_MS = 300_000
+function envLimit(name: string, fallback: number): number {
+  const raw = process.env[name]
+  if (raw === undefined || raw === '') return fallback
+  const parsed = Number(raw)
+  return Number.isSafeInteger(parsed) && parsed >= 0 ? parsed : fallback
+}
 function object(value: unknown): value is Record<string, unknown> { return Boolean(value && typeof value === 'object' && !Array.isArray(value)) }
-function limit(value: number | undefined): number {
-  const result = value ?? 0
+function limit(value: number | undefined, fallback = 0): number {
+  const result = value ?? fallback
   if (!Number.isSafeInteger(result) || result < 0) throw new PluginError('PLUGIN_LIMIT', '插件运行限额无效')
   return result
 }
@@ -125,7 +135,11 @@ async function createCapabilitySocketServer(): Promise<CapabilitySocketServer> {
     server.once('error', reject)
     server.listen(endpoint, () => {
       if (!isWindows) {
-        try { fs.chmodSync(endpoint, 0o600) } catch {}
+        try {
+          fs.chmodSync(endpoint, 0o600)
+        } catch (err) {
+          console.warn('[plugins] Failed to restrict capability socket permissions:', err)
+        }
       }
       resolve()
     })
@@ -204,19 +218,42 @@ function reportedError(value: unknown): string | undefined {
   return undefined
 }
 
+const ALLOWED_NODE_ENTRY_RE = /\.(?:mjs|ts|mts)$/i
+
 /** A cancellable process boundary, not an operating-system filesystem or network sandbox. */
 export async function runPlugin(snapshot: PluginSnapshot, toolName: string, args: unknown, options: PluginRunOptions = {}): Promise<PluginRunResult> {
   const tool = snapshot.manifest.tools.find(item => item.name === toolName)
   if (!tool) throw new PluginError('PLUGIN_TOOL', '插件工具不存在', 404)
+  if (tool.kind === 'http') {
+    return runDeclarativeHttpTool(snapshot, tool, args, options)
+  }
+  if (!tool.entry) throw new PluginError('PLUGIN_ENTRY', 'Node 插件工具缺少 entry 入口文件')
   validatePluginPath(tool.entry)
   const entry = path.resolve(snapshot.directory, tool.entry)
-  if (!entry.startsWith(path.resolve(snapshot.directory) + path.sep) || !entry.endsWith('.mjs')) throw new PluginError('PLUGIN_ENTRY', '插件入口越界')
+  if (!entry.startsWith(path.resolve(snapshot.directory) + path.sep) || !ALLOWED_NODE_ENTRY_RE.test(entry)) throw new PluginError('PLUGIN_ENTRY', '插件入口越界或扩展名不受支持')
   if (fs.lstatSync(entry).isSymbolicLink() || !fs.statSync(entry).isFile()) throw new PluginError('PLUGIN_ENTRY', '插件入口不是普通文件')
   if (options.signal?.aborted) throw new PluginError('PLUGIN_CANCELLED', '插件运行已取消', 409)
-  const timeoutMs = limit(options.timeoutMs)
-  const maxInputBytes = limit(options.maxInputBytes)
-  const maxOutputBytes = limit(options.maxOutputBytes)
-  const maxStderrBytes = limit(options.maxStderrBytes)
+  const executionMode = tool.executionMode ?? snapshot.manifest.executionMode ?? 'ephemeral'
+  if (executionMode === 'persistent' && process.env.AETHER_PLUGIN_WORKER_POOL !== '0') {
+    let serialized: string
+    try { serialized = JSON.stringify({ tool: toolName, args }) + '\n' }
+    catch { throw new PluginError('PLUGIN_INPUT', '插件输入必须是 JSON') }
+    const maxIn = limit(options.maxInputBytes, envLimit('AETHER_PLUGIN_MAX_INPUT_BYTES', 0))
+    if (maxIn && Buffer.byteLength(serialized) > maxIn) throw new PluginError('PLUGIN_INPUT_LIMIT', '插件输入超过调用方设置的大小限制')
+    validatePluginArguments(tool.inputSchema, JSON.parse(serialized).args)
+    try {
+      const targetTool = tool.exportName ?? toolName
+      return await pluginWorkerPool.invoke(snapshot, entry, targetTool, JSON.parse(serialized).args, options)
+    } catch (error) {
+      if (!(error instanceof PluginError) || error.code !== 'PLUGIN_WORKER_UNSUPPORTED') throw error
+    }
+  }
+  const explicitTimeout = options.timeoutMs !== undefined
+  const timeoutMs = limit(options.timeoutMs, envLimit('AETHER_PLUGIN_TIMEOUT_MS', DEFAULT_PLUGIN_TIMEOUT_MS))
+  const maxWallMs = explicitTimeout ? timeoutMs : Math.max(timeoutMs, envLimit('AETHER_PLUGIN_MAX_WALL_MS', DEFAULT_PLUGIN_MAX_WALL_MS))
+  const maxInputBytes = limit(options.maxInputBytes, envLimit('AETHER_PLUGIN_MAX_INPUT_BYTES', 0))
+  const maxOutputBytes = limit(options.maxOutputBytes, envLimit('AETHER_PLUGIN_MAX_OUTPUT_BYTES', 0))
+  const maxStderrBytes = limit(options.maxStderrBytes, envLimit('AETHER_PLUGIN_MAX_STDERR_BYTES', 0))
   const maxMemoryMb = limit(options.maxMemoryMb)
   let input: string
   try { input = JSON.stringify({ tool: toolName, args }) + '\n' }
@@ -236,8 +273,8 @@ export async function runPlugin(snapshot: PluginSnapshot, toolName: string, args
   const capSocketServer = useSocketTransport ? await createCapabilitySocketServer() : undefined
   let sandboxHandle: SandboxedProcessHandle | undefined
   try {
-    const sdk = options.capability ? ['--import', 'data:text/javascript;base64,' + Buffer.from(nodePluginSdk({ ...options.hostContext, sessionId: options.hostContext?.sessionId ?? null,
-      workspacePath: options.hostContext?.workspacePath ?? null, pluginId: snapshot.id, revision: snapshot.revision })).toString('base64')] : []
+    const sdk = ['--import', 'data:text/javascript;base64,' + Buffer.from(nodePluginSdk({ ...options.hostContext, sessionId: options.hostContext?.sessionId ?? null,
+      workspacePath: options.hostContext?.workspacePath ?? null, pluginId: snapshot.id, revision: snapshot.revision })).toString('base64')]
     const nodeArgs = [...(maxMemoryMb ? [`--max-old-space-size=${maxMemoryMb}`] : []), '--disable-proto=throw', '--no-addons', ...sdk, entry]
     const childEnv = minimalEnvironment(options, capSocketServer ? {
       AETHER_PLUGIN_CAP_ENDPOINT: capSocketServer.endpoint,
@@ -313,7 +350,20 @@ export async function runPlugin(snapshot: PluginSnapshot, toolName: string, args
         pipeline(outputStream, counter(maxOutputBytes, 'PLUGIN_OUTPUT_LIMIT'), fs.createWriteStream(stdoutFile, { flags: 'wx' })),
         pipeline(errorStream, counter(maxStderrBytes, 'PLUGIN_STDERR_LIMIT'), fs.createWriteStream(stderrFile, { flags: 'wx' })),
       ].map(output => output.catch(error => { failure ??= error instanceof Error ? error : new Error('插件输出无法保存'); stop(failure) })))
-      const dispose = () => { clearTimeout(timer); options.signal?.removeEventListener('abort', aborted); capabilityAbort.abort() }
+      let idleTimer: ReturnType<typeof setTimeout> | undefined
+      let wallTimer: ReturnType<typeof setTimeout> | undefined
+      const clearTimers = () => {
+        if (idleTimer) { clearTimeout(idleTimer); idleTimer = undefined }
+        if (wallTimer) { clearTimeout(wallTimer); wallTimer = undefined }
+      }
+      const armIdleTimer = () => {
+        if (!timeoutMs || settled) return
+        if (idleTimer) clearTimeout(idleTimer)
+        idleTimer = setTimeout(() => {
+          stop(new PluginError('PLUGIN_TIMEOUT', `插件运行超过${explicitTimeout ? '调用方设置的' : '默认空闲'} ${timeoutMs}ms`, 408, { timeoutMs }))
+        }, timeoutMs)
+      }
+      const dispose = () => { clearTimers(); options.signal?.removeEventListener('abort', aborted); capabilityAbort.abort() }
       const finish = async (code: number | null) => {
         if (settled) return
         settled = true; dispose()
@@ -353,9 +403,16 @@ export async function runPlugin(snapshot: PluginSnapshot, toolName: string, args
         })
       }
       const aborted = () => stop(new PluginError('PLUGIN_CANCELLED', '插件运行已取消', 409))
-      const timer = timeoutMs ? setTimeout(() => stop(new PluginError('PLUGIN_TIMEOUT', `插件运行超过调用方设置的 ${timeoutMs}ms`)), timeoutMs) : undefined
+      armIdleTimer()
+      if (!explicitTimeout && timeoutMs && maxWallMs > timeoutMs) {
+        wallTimer = setTimeout(() => {
+          stop(new PluginError('PLUGIN_TIMEOUT', `插件运行超过总时长上限 ${maxWallMs}ms`, 408, { timeoutMs: maxWallMs }))
+        }, maxWallMs)
+      }
+      const touchActivity = () => { if (!explicitTimeout && timeoutMs) armIdleTimer() }
       const handleCapabilityMessage = (message: unknown) => {
         if (!object(message) || message.aetherCapability !== 1) return
+        touchActivity()
         if (typeof message.id === 'string' && message.cancel === true) {
           capabilityControllers.get(message.id)?.abort(); return
         }
@@ -376,6 +433,7 @@ export async function runPlugin(snapshot: PluginSnapshot, toolName: string, args
         let sequence = 0
         const request = { capability: message.capability, method: message.method, args: message.args }
         const onEvent: NonNullable<Parameters<NonNullable<PluginRunOptions['capability']>>[2]> = event => new Promise<void>((resolveEvent, rejectEvent) => {
+          touchActivity()
           if (requestSignal.aborted || settled || !isCapConnected()) { rejectEvent(new PluginError('PLUGIN_CANCELLED', '流式调用已取消', 409)); return }
           const eventSequence = ++sequence
           const cleanup = () => { eventAcks.delete(id); requestSignal.removeEventListener('abort', onAbort) }

@@ -1,4 +1,5 @@
 import { describe, expect, it } from 'vitest'
+import { DESKTOP_TOOL_NAMES } from '../desktop/guardrails.js'
 import { isDefaultTool, OPTIONAL_TOOL_EXPOSURES, REMOVED_TOOL_NAMES } from '../tool-exposure.js'
 import { AUTOMATION_TOOLS, MANAGEMENT_TOOL_NAMES } from '../toolkits.js'
 
@@ -8,6 +9,7 @@ describe('default tool exposure', () => {
       'agent_list', 'agent_get', 'agent_create', 'agent_update', 'agent_delete',
       'todo_list', 'todo_create', 'todo_update', 'todo_delete',
       'task_list', 'task_status', 'task_cancel',
+      ...DESKTOP_TOOL_NAMES,
     ]
     expect(Object.keys(OPTIONAL_TOOL_EXPOSURES).sort()).toEqual(expected.sort())
     for (const [name, exposure] of Object.entries(OPTIONAL_TOOL_EXPOSURES)) {

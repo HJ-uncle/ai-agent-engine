@@ -16,7 +16,7 @@ let rootRunStore: typeof import('../../../../storage/root-runs/index.js').rootRu
 let history: ReturnType<typeof import('../../../../storage/conversation/factory.js').createConversationHistory>
 const tenantId = 'd7-http-tenant'
 const token = 'd7-http-fixture-instance-token'
-const headers = { 'X-Aether-Instance-Token': token, 'X-Aether-Tool-Profile': 'code', 'X-Test-Tenant': tenantId }
+const headers = { 'X-Aether-Instance-Token': token, 'X-Test-Tenant': tenantId }
 
 beforeAll(async () => {
   fs.mkdirSync(fixtureRoot, { recursive: true })
@@ -70,7 +70,10 @@ function request(options: InjectOptions) {
 }
 
 async function start(sessionId: string, script: string, overrides: Partial<CommandJobLaunch> = {}) {
-  const scriptPath = path.join(fixture, `${sessionId}-${Math.random().toString(16).slice(2)}.cjs`)
+  // A restarted process may be sandboxed to its working directory.
+  const scriptDirectory = path.resolve(overrides.cwd ?? fixture)
+  if (scriptDirectory !== fixture && !scriptDirectory.startsWith(fixture + path.sep)) throw new Error('Unsafe command fixture')
+  const scriptPath = path.join(scriptDirectory, `${sessionId}-${Math.random().toString(16).slice(2)}.cjs`)
   fs.writeFileSync(scriptPath, script)
   return commandJobs.start({ tenantId, sessionId, ownerSessionId: sessionId,
     command: process.execPath, args: [scriptPath], cwd: fixture, background: true,
@@ -242,24 +245,27 @@ describe('D7 command job HTTP and history lifecycle', () => {
     } finally { launchSpy.mockRestore() }
   })
 
-  it('rejects a restart requiring current approval even if the prior command was approved', async () => {
-    const sessionId = 'restart-needs-new-approval'
+  it.each([false, true])('rejects a restart requiring current approval even if the prior command was approved (legacy header: %s)', async legacy => {
+    const sessionId = 'restart-needs-new-approval-' + legacy
     const scope = { tenantId, sessionId }
     const { workspaceManager } = await import('../../../../workspace/index.js')
-    const { approveCommand, setSecurityMode, clearSecurityMode } = await import('../../../../security/policy-engine.js')
+    const { approveCommand, isCommandApproved, setSecurityMode, clearSecurityMode } = await import('../../../../security/policy-engine.js')
     const cwd = workspaceManager.getScratchDirectory(scope)
     fs.mkdirSync(cwd, { recursive: true })
     const marker = path.join(cwd, 'starts.txt')
     const original = await start(sessionId, `require('node:fs').appendFileSync(${JSON.stringify(marker)}, 'started\\n')`, { cwd })
     await commandJobs.wait(scope, original.jobId)
     approveCommand(tenantId, sessionId, original.command, original.args)
+    expect(isCommandApproved(tenantId, sessionId, original.command, original.args)).toBe(true)
     setSecurityMode(tenantId, sessionId, 'safe')
     const launchSpy = vi.spyOn(commandJobs, 'start')
     try {
-      const response = await request({ method: 'POST', url: `/command-jobs/${original.jobId}/restart`, payload: {
-        sessionId, approved: true, approvedToolCallId: 'forged', currentToolCallId: 'forged',
-        resumeToolCall: { decision: 'approved' }, securityMode: 'full-access',
-      } })
+      const response = await request({ method: 'POST', url: `/command-jobs/${original.jobId}/restart`,
+        headers: legacy ? { 'X-Aether-Tool-Profile': 'code' } : {},
+        payload: {
+          sessionId, approved: true, approvedToolCallId: 'forged', currentToolCallId: 'forged',
+          resumeToolCall: { decision: 'approved' }, securityMode: 'full-access', ignoreSessionCommandApproval: false,
+        } })
       expect(response.statusCode, response.body).toBe(409)
       expect(response.json()).toMatchObject({ code: 40900, data: null, metadata: { code: 'COMMAND_RESTART_APPROVAL_REQUIRED' } })
       expect(response.json().message).toContain('当前会话重新执行')
@@ -289,6 +295,7 @@ describe('D7 command job HTTP and history lifecycle', () => {
   it('rejects a historical background build through the same source guard before launching', async () => {
     const sessionId = 'restart-source-guard', scope = { tenantId, sessionId }
     const { setSecurityMode, clearSecurityMode } = await import('../../../../security/policy-engine.js')
+    const { setSourceChangeProtectionForTest } = await import('../../../../security/source-change-policy.js')
     const cwd = path.join(fixture, 'restart-build')
     fs.mkdirSync(path.join(cwd, 'src'), { recursive: true })
     fs.writeFileSync(path.join(cwd, 'package.json'), '{"name":"restart-source-fixture","version":"1.0.0"}')
@@ -300,12 +307,16 @@ describe('D7 command job HTTP and history lifecycle', () => {
     setSecurityMode(tenantId, sessionId, 'full-access')
     const launchSpy = vi.spyOn(commandJobs, 'start')
     try {
+      setSourceChangeProtectionForTest(true)
       const response = await request({ method: 'POST', url: `/command-jobs/${original.jobId}/restart`, payload: { sessionId } })
       expect(response.statusCode, response.body).toBe(409)
       expect(response.json()).toMatchObject({ code: 40900, metadata: { code: 'SOURCE_GUARD_REQUIRES_FOREGROUND' } })
       expect(launchSpy).not.toHaveBeenCalled()
       expect(fs.readFileSync(marker, 'utf8')).toBe('started\n')
-    } finally { launchSpy.mockRestore(); clearSecurityMode(tenantId, sessionId) }
+    } finally {
+      setSourceChangeProtectionForTest(undefined)
+      launchSpy.mockRestore(); clearSecurityMode(tenantId, sessionId)
+    }
   })
 
   it('does not restore the old working directory as a permitted root after the session becomes safe', async () => {
@@ -349,8 +360,22 @@ describe('D7 command job HTTP and history lifecycle', () => {
       expect(finished?.changeTracking?.status).not.toBe('unavailable')
       const output = await commandJobs.output(scope, restarted.jobId)
       const env = JSON.parse(output!.entries.map(entry => entry.text).join(''))
-      expect(env).toMatchObject({ home: cwd, secret: null })
-      if (process.platform === 'win32') expect(env).toMatchObject({ local: process.env.LOCALAPPDATA ?? null, automatic: 'false' })
+      expect(env.secret).toBeNull()
+      if (process.platform === 'win32' && finished?.sandbox?.enforced) {
+        // The Windows runner projects writable homes into a per-workspace cache, not the host profile.
+        expect(finished.sandbox.fsMode).toBe('workspace-write')
+        const { resolveWorkspaceSandboxCache } = await import('../../../../core/sandbox/extension-policy.js')
+        const { tmpDir } = resolveWorkspaceSandboxCache({ kind: 'command', workspaceRoot: cwd })
+        const { computeWindowsAppContainerProfileName } = await import('../../../../core/sandbox/windows-adapter.js')
+        const profile = computeWindowsAppContainerProfileName('workspace-write', cwd)!
+        const local = path.join(tmpDir, 'appdata-local')
+        expect(env).toMatchObject({ home: tmpDir, automatic: 'false' })
+        // AppContainer can project LOCALAPPDATA into the profile's own AC subdirectory.
+        expect([local, path.join(local, 'Packages', profile, 'AC')]).toContain(env.local)
+      } else {
+        expect(env.home).toBe(cwd)
+        if (process.platform === 'win32') expect(env).toMatchObject({ local: process.env.LOCALAPPDATA ?? null, automatic: 'false' })
+      }
       expect(fs.readFileSync(marker, 'utf8')).toBe('executed\nexecuted\n')
       for (const field of ['runId', 'ownerRunId', 'turnId', 'toolCallId']) expect(restarted).not.toHaveProperty(field)
     } finally { vi.stubEnv('RESTART_PRIVATE_FIXTURE', oldSecret); vi.stubEnv('PYTHON_MANAGER_AUTOMATIC_INSTALL', oldAutomatic) }
@@ -378,15 +403,15 @@ describe('D7 command job HTTP and history lifecycle', () => {
     const sessionId = 'restart-receipt-budget', scope = { tenantId, sessionId }
     const original = await start(sessionId, "process.stdout.write('initial')")
     await commandJobs.wait(scope, original.jobId)
-    const previous = process.env.CODE_TOOL_OUTPUT_MAX_CHARS
-    vi.stubEnv('CODE_TOOL_OUTPUT_MAX_CHARS', '100')
+    const previous = process.env.TOOL_OUTPUT_MAX_CHARS
+    vi.stubEnv('TOOL_OUTPUT_MAX_CHARS', '100')
     const launchSpy = vi.spyOn(commandJobs, 'start')
     try {
       const response = await request({ method: 'POST', url: `/command-jobs/${original.jobId}/restart`, payload: { sessionId } })
       expect(response.statusCode, response.body).toBe(409)
       expect(response.json()).toMatchObject({ code: 40900, metadata: { code: 'COMMAND_OUTPUT_BUDGET_TOO_SMALL' } })
       expect(launchSpy).not.toHaveBeenCalled()
-    } finally { vi.stubEnv('CODE_TOOL_OUTPUT_MAX_CHARS', previous); launchSpy.mockRestore() }
+    } finally { vi.stubEnv('TOOL_OUTPUT_MAX_CHARS', previous); launchSpy.mockRestore() }
   })
 
   it('restarts terminal background history with a new identity and deletes output and snapshot', async () => {

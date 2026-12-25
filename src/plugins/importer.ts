@@ -5,11 +5,26 @@ import path from 'node:path'
 import { readPluginZip } from './zip.js'
 export { readPluginZip } from './zip.js'
 import { stopCommandProcessTree } from '../core/command-jobs/process-tree.js'
-import { validatePluginInput, type PluginService } from './service.js'
-import { PluginError, type PluginManifest, type PluginRecord } from './types.js'
+import { diffPluginPermissions, normalizePluginOriginFingerprint, validatePluginInput, type PluginService } from './service.js'
+import { PluginError, type PluginImportUpgradeInfo, type PluginManifest, type PluginRecord } from './types.js'
+import type { PluginCapabilityId } from './capabilities.js'
+
+export interface PluginInstallOptions {
+  mode?: 'draft' | 'enable'
+  grantedPermissions?: PluginCapabilityId[]
+  allowAiAutoInvoke?: boolean
+  allowUpgrade?: boolean
+  confirmOriginChange?: boolean
+}
 
 export type PluginImportFormat = 'native' | 'remark'
-type ImportOptions = { format?: PluginImportFormat; id?: string; name?: string; subdirectory?: string }
+type ImportOptions = {
+  format?: PluginImportFormat
+  id?: string
+  name?: string
+  subdirectory?: string
+  marketMeta?: { marketSourceId: string; marketSourceName?: string; marketPluginId?: string }
+}
 export type PluginImportInput = ImportOptions & (
   | { type: 'local'; path: string }
   | { type: 'zip'; path?: string; base64?: string }
@@ -23,6 +38,7 @@ export interface PluginImportJob {
   source: Record<string, unknown>
   files: PluginImportFile[]
   requirements?: { type: 'npm'; packages: Record<string, string>; scripts: 'disabled' }[]
+  upgradeInfo?: PluginImportUpgradeInfo
   pluginId?: string
   failureStage?: 'prepare' | 'install'
   error?: string
@@ -221,8 +237,30 @@ export class PluginImporter {
       }
       // Share validation with manual CRUD without creating a plugin or executing code.
       job.source.importJobId = job.jobId
+      if (input.marketMeta) {
+        job.source.marketSourceId = input.marketMeta.marketSourceId
+        if (input.marketMeta.marketSourceName) job.source.marketSourceName = input.marketMeta.marketSourceName
+        if (input.marketMeta.marketPluginId) job.source.marketPluginId = input.marketMeta.marketPluginId
+      }
       manifest = validatePluginInput({ manifest, files, source: job.source }).manifest
       job.manifest = manifest
+      const incomingFingerprint = normalizePluginOriginFingerprint(job.source, manifest.id)
+      try {
+        const existing = await this.service.get(tenantId, manifest.id)
+        const existingFingerprint = existing.originFingerprint ?? normalizePluginOriginFingerprint(existing.source, existing.id)
+        const sameOrigin = Boolean(incomingFingerprint && existingFingerprint && incomingFingerprint === existingFingerprint)
+        const nextRequested = manifest.permissions?.requested ?? []
+        job.upgradeInfo = {
+          existingVersion: existing.manifest.version,
+          existingRevision: existing.revision,
+          sameOrigin,
+          diff: sameOrigin
+            ? diffPluginPermissions(existing, nextRequested)
+            : { retained: [], added: [...nextRequested], removed: [...(existing.permissionGrants ?? [])] },
+        }
+      } catch (error) {
+        if (!(error instanceof PluginError) || error.statusCode !== 404) throw error
+      }
       for (const [name, content] of Object.entries(files)) { checkAbort(controller.signal); const destination = path.join(directory, 'source', safeName(name)); await fs.mkdir(path.dirname(destination), { recursive: true }); await fs.writeFile(destination, content, { flag: 'wx' }); job.files.push({ path: name, bytes: Buffer.byteLength(content), sha256: digest(content) }) }
       checkAbort(controller.signal); job.status = 'prepared'; await this.save(directory, job); checkAbort(controller.signal); return job
     } catch (error) {
@@ -230,7 +268,7 @@ export class PluginImporter {
       throw Object.assign(error instanceof Error ? error : new Error(String(error)), { jobId: job.jobId, importStatus: job.status })
     } finally { signal?.removeEventListener('abort', onAbort); this.active.delete(directory) }
   }
-  async installImport(tenantId: string, jobId: string, signal?: AbortSignal): Promise<PluginRecord> {
+  async installImport(tenantId: string, jobId: string, signal?: AbortSignal, options: PluginInstallOptions = {}): Promise<PluginRecord> {
     const directory = this.directory(tenantId, jobId), job = await this.getImport(tenantId, jobId)
     if (job.status === 'installed' && job.pluginId) return this.service.get(tenantId, job.pluginId)
     if ((job.status !== 'prepared' && !(job.status === 'failed' && job.failureStage === 'install')) || !job.manifest || this.active.has(directory)) throw new PluginError('import-not-prepared', 'Plugin import is not prepared or is already being installed', 409)
@@ -239,10 +277,26 @@ export class PluginImporter {
     this.active.set(directory, controller); job.status = 'installing'; delete job.error; delete job.failureStage; await this.save(directory, job)
     try {
       // A process can die after create commits but before its job receipt is written. Recover that receipt instead of creating another plugin.
+      let isUpgrade = false
+      let foreignReplacement = false
+      const incomingFingerprint = normalizePluginOriginFingerprint(job.source, job.manifest.id)
       try {
         const existing = await this.service.get(tenantId, job.manifest.id)
         if (existing.source?.importJobId === job.jobId) { job.status = 'installed'; job.pluginId = existing.id; await this.save(directory, job); return existing }
-        throw new PluginError('import-id-conflict', 'A different plugin already uses this id; choose another id or edit the existing plugin', 409)
+        if (!options.allowUpgrade) {
+          throw new PluginError('import-id-conflict', 'A different plugin already uses this id; choose another id or edit the existing plugin', 409)
+        }
+        const existingFingerprint = existing.originFingerprint ?? normalizePluginOriginFingerprint(existing.source, existing.id)
+        const sameOrigin = Boolean(incomingFingerprint && existingFingerprint && incomingFingerprint === existingFingerprint)
+        if (!sameOrigin && !options.confirmOriginChange) {
+          throw new PluginError('import-origin-mismatch', '该插件来源与已安装版本不一致，请确认替换并重新审查所有权限', 409, {
+            pluginId: existing.id,
+            existingOrigin: existingFingerprint ?? null,
+            incomingOrigin: incomingFingerprint ?? null,
+          })
+        }
+        isUpgrade = true
+        foreignReplacement = !sameOrigin
       } catch (error) { if (!(error instanceof PluginError) || error.statusCode !== 404) throw error }
       const files: Record<string, string> = Object.create(null)
       for (const file of job.files) { checkAbort(controller.signal); const filename = path.join(directory, 'source', safeName(file.path)); if ((await fs.lstat(filename)).isSymbolicLink()) return fail('Prepared plugin source was replaced by a link'); const bytes = await boundedFile(filename); if (bytes.length !== file.bytes || digest(bytes) !== file.sha256) return fail('Prepared plugin source changed; prepare again'); files[file.path] = UTF8.decode(bytes) }
@@ -257,7 +311,22 @@ export class PluginImporter {
       }
       checkAbort(controller.signal)
       this.committing.add(directory)
-      const record = await this.service.create(tenantId, { manifest: job.manifest, files, source: job.source }, preparedDependencies)
+      const shouldUseAtomic = isUpgrade || options.mode === 'enable' || options.grantedPermissions !== undefined || options.allowAiAutoInvoke !== undefined
+      const record = shouldUseAtomic
+        ? await this.service.installOrUpgradeAndPublish(
+          tenantId,
+          { manifest: job.manifest, files, source: job.source },
+          {
+            mode: options.mode ?? 'draft',
+            grantedPermissions: options.grantedPermissions,
+            allowAiAutoInvoke: options.allowAiAutoInvoke,
+            allowUpgrade: isUpgrade,
+            originFingerprint: incomingFingerprint,
+            resetPreviousGrants: foreignReplacement,
+          },
+          preparedDependencies,
+        )
+        : await this.service.create(tenantId, { manifest: job.manifest, files, source: job.source }, preparedDependencies)
       job.pluginId = record.id; job.status = 'installed'; await this.save(directory, job)
       await this.cleanup(path.join(directory, 'dependencies')); return record
     } catch (error) { job.status = controller.signal.aborted ? 'cancelled' : 'failed'; job.failureStage = 'install'; job.error = error instanceof Error ? error.message : String(error); await this.save(directory, job); await this.cleanup(path.join(directory, 'dependencies')); throw error }

@@ -7,6 +7,7 @@ using System.IO;
 using System.IO.Pipes;
 using System.Reflection;
 using System.Runtime.InteropServices;
+using System.Security.Cryptography;
 using System.Text;
 using System.Threading;
 
@@ -102,7 +103,7 @@ internal static class Program
     private const uint FILE_GENERIC_READ = 0x00120089;
     private const uint FILE_GENERIC_EXECUTE = 0x001200A0;
     private const uint FILE_ALL_ACCESS = 0x001F01FF;
-    private const uint FILE_WRITE_DENY_MASK = 0x00010156; // FILE_WRITE_DATA|APPEND_DATA|WRITE_EA|DELETE_CHILD|WRITE_ATTRIBUTES|DELETE
+    private const uint FILE_WRITE_DENY_MASK = 0x000D0156; // FILE_WRITE_DATA|APPEND_DATA|WRITE_EA|DELETE_CHILD|WRITE_ATTRIBUTES|DELETE|WRITE_DAC|WRITE_OWNER
     private const uint PIPE_RW_ACCESS = 0x0012019F;       // Read + Write + Synchronize for named pipe
 
     // EXPLICIT_ACCESS / TRUSTEE constants
@@ -117,6 +118,8 @@ internal static class Program
     private const int TRUSTEE_IS_SID = 0;
     private const int TRUSTEE_IS_UNKNOWN = 0;
 
+    private const byte INHERIT_ONLY_ACE = 0x08;
+    private const ushort SE_DACL_PROTECTED = 0x1000;
     private const byte ACCESS_ALLOWED_ACE_TYPE = 0;
     private const byte ACCESS_DENIED_ACE_TYPE = 1;
 
@@ -933,16 +936,24 @@ internal static class Program
             }
 
             // Grant non-inherited stat-only (FILE_READ_ATTRIBUTES | FILE_TRAVERSE, NO_INHERITANCE)
-            // on ancestor directories of RW roots so tools like Git (`safe_create_leading_directories`)
-            // can lstat() parent components without being able to list, read, or write outside workspace.
+            // on ancestor directories of RW roots and cwd (including non-system drive roots like D:\)
+            // so Node (`realpathSync` -> `lstat('D:\')`) and Git (`safe_create_leading_directories`)
+            // can resolve path components without listing directory contents or reading/writing outside workspace.
             var seenAncestors = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-            for (int i = 0; i < rwDirs.Count; i++)
+            var ancestorSeeds = new List<string>(rwDirs);
+            if (!string.IsNullOrEmpty(cwd))
             {
-                string cur = Path.GetDirectoryName(rwDirs[i]);
+                string normCwdSeed = NormalizeExistingDir(cwd);
+                if (normCwdSeed != null) ancestorSeeds.Add(normCwdSeed);
+            }
+            for (int i = 0; i < ancestorSeeds.Count; i++)
+            {
+                string cur = Path.GetDirectoryName(ancestorSeeds[i]);
                 while (!string.IsNullOrEmpty(cur))
                 {
-                    string normAnc = cur.TrimEnd('\\', '/');
-                    if (normAnc.Length == 2 && normAnc[1] == ':') break; // stop before drive root
+                    bool isDriveRoot = cur.Length == 3 && cur[1] == ':' && (cur[2] == '\\' || cur[2] == '/');
+                    string normAnc = isDriveRoot ? cur : cur.TrimEnd('\\', '/');
+                    if (normAnc.Length == 2 && normAnc[1] == ':') normAnc += "\\";
                     if (!seenRw.Contains(normAnc) && !seenRo.Contains(normAnc) && seenAncestors.Add(normAnc))
                     {
                         bool ancMod;
@@ -953,6 +964,7 @@ internal static class Program
                             grantedAcls.Add(new GrantedAclRecord { Path = normAnc, IsPipe = false, NonInheritedOnly = true });
                         }
                     }
+                    if (isDriveRoot) break;
                     string next = Path.GetDirectoryName(normAnc);
                     if (string.Equals(next, cur, StringComparison.OrdinalIgnoreCase)) break;
                     cur = next;
@@ -1691,6 +1703,49 @@ internal static class Program
             out message);
     }
 
+    private static Mutex AcquireDirectoryAclMutex(string dirPath)
+    {
+        try
+        {
+            string normalized = Path.GetFullPath(dirPath).TrimEnd('\\', '/').ToLowerInvariant();
+            byte[] hash;
+            using (var sha = SHA256.Create())
+            {
+                hash = sha.ComputeHash(Encoding.UTF8.GetBytes(normalized));
+            }
+            var sb = new StringBuilder(16);
+            for (int i = 0; i < 8; i++) sb.Append(hash[i].ToString("x2"));
+            string mutexName = "Local\\AetherSandboxAcl_" + sb.ToString();
+            var mutex = new Mutex(false, mutexName);
+            bool acquired = false;
+            try
+            {
+                acquired = mutex.WaitOne(15000);
+            }
+            catch (AbandonedMutexException)
+            {
+                acquired = true;
+            }
+            if (!acquired)
+            {
+                mutex.Close();
+                return null;
+            }
+            return mutex;
+        }
+        catch
+        {
+            return null;
+        }
+    }
+
+    private static void ReleaseDirectoryAclMutex(Mutex mutex)
+    {
+        if (mutex == null) return;
+        try { mutex.ReleaseMutex(); } catch { }
+        try { mutex.Close(); } catch { }
+    }
+
     private static bool TryEnsureDirectoryAceWithInheritance(
         string dirPath,
         IntPtr trusteeSid,
@@ -1705,6 +1760,18 @@ internal static class Program
         win32Error = 0;
         message = null;
 
+        // Fast lock-free idempotency check: skip cross-process Mutex and SetNamedSecurityInfoW
+        // whenever the directory root DACL already satisfies the target SID ACE.
+        if (IsDirectoryAceAlreadySatisfied(dirPath, trusteeSid, accessMask, isDeny, inheritanceFlags, out win32Error, out message))
+        {
+            return true;
+        }
+        if (win32Error != 0)
+        {
+            return false;
+        }
+
+        Mutex aclMutex = AcquireDirectoryAclMutex(dirPath);
         IntPtr pOldDacl = IntPtr.Zero;
         IntPtr pSd = IntPtr.Zero;
         IntPtr pNewDacl = IntPtr.Zero;
@@ -1726,14 +1793,16 @@ internal static class Program
                 return false;
             }
 
-            if (DaclAlreadyContainsSidAce(pOldDacl, trusteeSid, accessMask, isDeny))
+            // Double-checked under cross-process Mutex so concurrent sandbox launches sharing
+            // a deterministic workspace profile never race or redundantly propagate ACLs.
+            if (DaclAlreadySatisfiesSidAce(pOldDacl, trusteeSid, accessMask, isDeny, inheritanceFlags))
             {
                 return true;
             }
 
             // System & shared program directories (e.g. C:\Windows\System32, C:\Program Files\...)
-            // already grant read+execute to ALL APPLICATION PACKAGES (S-1-15-2-1) and are not
-            // DACL-writable by non-admin users. Skip SetNamedSecurityInfoW when RO access is already satisfied.
+            // already grant read+execute to ALL APPLICATION PACKAGES (S-1-15-2-1) via split non-inheriting +
+            // inherit-only ACEs and are not DACL-writable by non-admin users. Skip SetNamedSecurityInfoW when satisfied.
             if (!isDeny && (accessMask & ~(FILE_GENERIC_READ | FILE_GENERIC_EXECUTE)) == 0)
             {
                 IntPtr allAppsSid;
@@ -1741,7 +1810,7 @@ internal static class Program
                 {
                     try
                     {
-                        if (DaclAlreadyContainsSidAce(pOldDacl, allAppsSid, accessMask, false))
+                        if (DaclAlreadySatisfiesSidAce(pOldDacl, allAppsSid, accessMask, false, 0))
                         {
                             return true;
                         }
@@ -1792,6 +1861,67 @@ internal static class Program
         finally
         {
             if (pNewDacl != IntPtr.Zero) LocalFree(pNewDacl);
+            if (pSd != IntPtr.Zero) LocalFree(pSd);
+            ReleaseDirectoryAclMutex(aclMutex);
+        }
+    }
+
+    private static bool IsDirectoryAceAlreadySatisfied(
+        string dirPath,
+        IntPtr trusteeSid,
+        uint accessMask,
+        bool isDeny,
+        uint inheritanceFlags,
+        out int win32Error,
+        out string message)
+    {
+        win32Error = 0;
+        message = null;
+        IntPtr pOldDacl = IntPtr.Zero;
+        IntPtr pSd = IntPtr.Zero;
+        try
+        {
+            uint getStatus = GetNamedSecurityInfoW(
+                dirPath,
+                SE_FILE_OBJECT,
+                DACL_SECURITY_INFORMATION,
+                IntPtr.Zero,
+                IntPtr.Zero,
+                out pOldDacl,
+                IntPtr.Zero,
+                out pSd);
+            if (getStatus != 0)
+            {
+                win32Error = unchecked((int)getStatus);
+                message = "GetNamedSecurityInfoW failed: " + new Win32Exception(win32Error).Message;
+                return false;
+            }
+            if (DaclAlreadySatisfiesSidAce(pOldDacl, trusteeSid, accessMask, isDeny, inheritanceFlags))
+            {
+                return true;
+            }
+            if (!isDeny && (accessMask & ~(FILE_GENERIC_READ | FILE_GENERIC_EXECUTE)) == 0)
+            {
+                IntPtr allAppsSid;
+                if (ConvertStringSidToSidW(ALL_APP_PACKAGES_SID, out allAppsSid) && allAppsSid != IntPtr.Zero)
+                {
+                    try
+                    {
+                        if (DaclAlreadySatisfiesSidAce(pOldDacl, allAppsSid, accessMask, false, 0))
+                        {
+                            return true;
+                        }
+                    }
+                    finally
+                    {
+                        LocalFree(allAppsSid);
+                    }
+                }
+            }
+            return false;
+        }
+        finally
+        {
             if (pSd != IntPtr.Zero) LocalFree(pSd);
         }
     }
@@ -1871,6 +2001,73 @@ internal static class Program
         }
     }
 
+    private static bool IsHooksDaclProtectedForSid(IntPtr pSd, IntPtr pDacl, IntPtr trusteeSid)
+    {
+        if (pSd == IntPtr.Zero || pDacl == IntPtr.Zero || trusteeSid == IntPtr.Zero) return false;
+        ushort control;
+        uint revision;
+        if (!GetSecurityDescriptorControl(pSd, out control, out revision)) return false;
+        if ((control & SE_DACL_PROTECTED) == 0) return false;
+
+        ACL_SIZE_INFORMATION sizeInfo;
+        if (!GetAclInformation(pDacl, out sizeInfo, (uint)Marshal.SizeOf(typeof(ACL_SIZE_INFORMATION)), 2)) return false;
+
+        uint requiredRo = FILE_GENERIC_READ | FILE_GENERIC_EXECUTE;
+        bool hasRo = false;
+        for (uint i = 0; i < sizeInfo.AceCount; i++)
+        {
+            IntPtr pAce;
+            if (!GetAce(pDacl, i, out pAce) || pAce == IntPtr.Zero) continue;
+            ACE_HEADER hdr = (ACE_HEADER)Marshal.PtrToStructure(pAce, typeof(ACE_HEADER));
+            if (hdr.AceType != ACCESS_ALLOWED_ACE_TYPE) continue;
+            IntPtr pAceSid = new IntPtr(pAce.ToInt64() + 8);
+            if (!EqualSid(pAceSid, trusteeSid)) continue;
+            uint mask = unchecked((uint)Marshal.ReadInt32(pAce, 4));
+            if ((mask & FILE_WRITE_DENY_MASK) != 0) return false;
+            if ((hdr.AceFlags & INHERIT_ONLY_ACE) == 0 &&
+                (hdr.AceFlags & SUB_CONTAINERS_AND_OBJECTS_INHERIT) == SUB_CONTAINERS_AND_OBJECTS_INHERIT &&
+                (mask & requiredRo) == requiredRo)
+            {
+                hasRo = true;
+            }
+        }
+        return hasRo;
+    }
+
+    private static bool DaclContainsAnyAppContainerPackageSid(IntPtr pDacl)
+    {
+        if (pDacl == IntPtr.Zero) return false;
+        ACL_SIZE_INFORMATION sizeInfo;
+        if (!GetAclInformation(pDacl, out sizeInfo, (uint)Marshal.SizeOf(typeof(ACL_SIZE_INFORMATION)), 2)) return false;
+        for (uint i = 0; i < sizeInfo.AceCount; i++)
+        {
+            IntPtr pAce;
+            if (!GetAce(pDacl, i, out pAce) || pAce == IntPtr.Zero) continue;
+            ACE_HEADER hdr = (ACE_HEADER)Marshal.PtrToStructure(pAce, typeof(ACE_HEADER));
+            if (hdr.AceType != ACCESS_ALLOWED_ACE_TYPE && hdr.AceType != ACCESS_DENIED_ACE_TYPE) continue;
+            IntPtr pAceSid = new IntPtr(pAce.ToInt64() + 8);
+            IntPtr sidStrPtr;
+            if (ConvertSidToStringSidW(pAceSid, out sidStrPtr) && sidStrPtr != IntPtr.Zero)
+            {
+                try
+                {
+                    string sidStr = Marshal.PtrToStringUni(sidStrPtr);
+                    if (!string.IsNullOrEmpty(sidStr) &&
+                        sidStr.StartsWith("S-1-15-2-", StringComparison.OrdinalIgnoreCase) &&
+                        !string.Equals(sidStr, ALL_APP_PACKAGES_SID, StringComparison.OrdinalIgnoreCase))
+                    {
+                        return true;
+                    }
+                }
+                finally
+                {
+                    LocalFree(sidStrPtr);
+                }
+            }
+        }
+        return false;
+    }
+
     private static bool TryProtectDirectoryReadOnlyForSid(
         string dirPath,
         IntPtr trusteeSid,
@@ -1878,10 +2075,43 @@ internal static class Program
         out int win32Error,
         out string message)
     {
+        // Note: Windows NT kernel AppContainer package-SID access check ignores ACCESS_DENIED_ACE
+        // when an inherited ALLOW(F) for the same Package SID is present. Therefore we enforce
+        // read-only .git\hooks via PROTECTED_DACL (stripping only trusteeSid's write inheritance),
+        // serialized by a cross-process named Mutex with an idempotent fast path AND ref-counted
+        // UNPROTECTED_DACL restoration in TryRevokeDirectoryAce (which keeps PROTECTED_DACL whenever
+        // any other AppContainer SID remains on .git\hooks), eliminating concurrency races.
         modified = false;
         win32Error = 0;
         message = null;
 
+        // Lock-free idempotency fast path
+        {
+            IntPtr pCheckDacl = IntPtr.Zero;
+            IntPtr pCheckSd = IntPtr.Zero;
+            try
+            {
+                uint status = GetNamedSecurityInfoW(
+                    dirPath,
+                    SE_FILE_OBJECT,
+                    DACL_SECURITY_INFORMATION,
+                    IntPtr.Zero,
+                    IntPtr.Zero,
+                    out pCheckDacl,
+                    IntPtr.Zero,
+                    out pCheckSd);
+                if (status == 0 && IsHooksDaclProtectedForSid(pCheckSd, pCheckDacl, trusteeSid))
+                {
+                    return true;
+                }
+            }
+            finally
+            {
+                if (pCheckSd != IntPtr.Zero) LocalFree(pCheckSd);
+            }
+        }
+
+        Mutex aclMutex = AcquireDirectoryAclMutex(dirPath);
         IntPtr pOldDacl = IntPtr.Zero;
         IntPtr pSd = IntPtr.Zero;
         IntPtr pStrippedDacl = IntPtr.Zero;
@@ -1904,9 +2134,11 @@ internal static class Program
                 return false;
             }
 
-            // 1. Rebuild a clean DACL stripping EVERY ACE (explicit OR inherited) belonging to trusteeSid.
-            //    SetEntriesInAclW(REVOKE_ACCESS) leaves INHERITED_ACE entries intact, which would otherwise
-            //    get frozen as explicit ALLOW(F) when PROTECTED_DACL_SECURITY_INFORMATION is applied.
+            if (IsHooksDaclProtectedForSid(pSd, pOldDacl, trusteeSid))
+            {
+                return true;
+            }
+
             ACL_SIZE_INFORMATION sizeInfo = new ACL_SIZE_INFORMATION();
             if (pOldDacl != IntPtr.Zero && !GetAclInformation(pOldDacl, out sizeInfo, (uint)Marshal.SizeOf(typeof(ACL_SIZE_INFORMATION)), 2))
             {
@@ -1935,7 +2167,7 @@ internal static class Program
                     IntPtr pAceSid = new IntPtr(pAce.ToInt64() + 8);
                     if (EqualSid(pAceSid, trusteeSid))
                     {
-                        continue; // Drop all inherited/explicit ACEs for this AppContainer SID
+                        continue; // Drop inherited/explicit ACEs for this AppContainer SID only
                     }
                 }
                 if (!AddAce(pStrippedDacl, 2, 0xFFFFFFFF, pAce, hdr.AceSize))
@@ -1946,7 +2178,6 @@ internal static class Program
                 }
             }
 
-            // 2. Grant strictly READ + EXECUTE only for this AppContainer SID
             EXPLICIT_ACCESS roEa = new EXPLICIT_ACCESS();
             roEa.grfAccessPermissions = FILE_GENERIC_READ | FILE_GENERIC_EXECUTE;
             roEa.grfAccessMode = GRANT_ACCESS;
@@ -1965,7 +2196,6 @@ internal static class Program
                 return false;
             }
 
-            // 3. Apply with PROTECTED_DACL so the parent workspace RW ACE cannot re-inherit into .git\hooks
             uint setStatus = SetNamedSecurityInfoW(
                 dirPath,
                 SE_FILE_OBJECT,
@@ -1989,12 +2219,14 @@ internal static class Program
             if (pFinalDacl != IntPtr.Zero) LocalFree(pFinalDacl);
             if (pStrippedDacl != IntPtr.Zero) Marshal.FreeHGlobal(pStrippedDacl);
             if (pSd != IntPtr.Zero) LocalFree(pSd);
+            ReleaseDirectoryAclMutex(aclMutex);
         }
     }
 
     private static void TryRevokeDirectoryAce(string dirPath, IntPtr trusteeSid, bool restoreUnprotected)
     {
         if (string.IsNullOrEmpty(dirPath) || !Directory.Exists(dirPath)) return;
+        Mutex aclMutex = AcquireDirectoryAclMutex(dirPath);
         IntPtr pOldDacl = IntPtr.Zero;
         IntPtr pSd = IntPtr.Zero;
         IntPtr pNewDacl = IntPtr.Zero;
@@ -2025,7 +2257,9 @@ internal static class Program
             if (mergeStatus != 0 || pNewDacl == IntPtr.Zero) return;
 
             uint secInfo = DACL_SECURITY_INFORMATION;
-            if (restoreUnprotected)
+            // Only unprotect .git\hooks once NO other AppContainer package SIDs remain on this directory;
+            // otherwise keep PROTECTED_DACL intact so concurrent or persistent profiles stay write-blocked.
+            if (restoreUnprotected && !DaclContainsAnyAppContainerPackageSid(pNewDacl))
             {
                 secInfo |= UNPROTECTED_DACL_SECURITY_INFORMATION;
             }
@@ -2047,10 +2281,21 @@ internal static class Program
         {
             if (pNewDacl != IntPtr.Zero) LocalFree(pNewDacl);
             if (pSd != IntPtr.Zero) LocalFree(pSd);
+            ReleaseDirectoryAclMutex(aclMutex);
         }
     }
 
     private static bool DaclAlreadyContainsSidAce(IntPtr pDacl, IntPtr trusteeSid, uint requiredMask, bool isDeny)
+    {
+        return DaclAlreadySatisfiesSidAce(pDacl, trusteeSid, requiredMask, isDeny, 0);
+    }
+
+    private static bool DaclAlreadySatisfiesSidAce(
+        IntPtr pDacl,
+        IntPtr trusteeSid,
+        uint requiredMask,
+        bool isDeny,
+        uint requiredInheritanceFlags)
     {
         if (pDacl == IntPtr.Zero || trusteeSid == IntPtr.Zero) return false;
         ACL_SIZE_INFORMATION sizeInfo;
@@ -2059,12 +2304,15 @@ internal static class Program
             return false;
         }
         byte expectedType = isDeny ? ACCESS_DENIED_ACE_TYPE : ACCESS_ALLOWED_ACE_TYPE;
+        byte requiredInh = (byte)(requiredInheritanceFlags & 0x03);
         for (uint i = 0; i < sizeInfo.AceCount; i++)
         {
             IntPtr pAce;
             if (!GetAce(pDacl, i, out pAce) || pAce == IntPtr.Zero) continue;
             ACE_HEADER header = (ACE_HEADER)Marshal.PtrToStructure(pAce, typeof(ACE_HEADER));
             if (header.AceType != expectedType) continue;
+            if ((header.AceFlags & INHERIT_ONLY_ACE) != 0) continue;
+            if (requiredInh != 0 && (header.AceFlags & requiredInh) != requiredInh) continue;
             uint mask = unchecked((uint)Marshal.ReadInt32(pAce, 4));
             if ((mask & requiredMask) != requiredMask) continue;
             IntPtr pAceSid = new IntPtr(pAce.ToInt64() + 8);
@@ -3688,6 +3936,10 @@ internal static class Program
     [DllImport("advapi32.dll", SetLastError = true)]
     [return: MarshalAs(UnmanagedType.Bool)]
     private static extern bool InitializeAcl(IntPtr pAcl, uint nAclLength, uint dwAclRevision);
+
+    [DllImport("advapi32.dll", SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool GetSecurityDescriptorControl(IntPtr pSecurityDescriptor, out ushort pControl, out uint lpdwRevision);
 
     [DllImport("advapi32.dll", SetLastError = true)]
     [return: MarshalAs(UnmanagedType.Bool)]

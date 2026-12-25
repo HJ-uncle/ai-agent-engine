@@ -21,7 +21,7 @@ import { BILLING_USAGE_KEYS } from './usage.js'
 import { up as createUsageArchive } from '../sqlite/migrations/025_conversation_usage_archive.js'
 import type { Client } from '@libsql/client'
 import { createHash } from 'node:crypto'
-import { assertCompressionContext, tryEnterCompressionCommit, withHistoryLock, withSessionHistoryCompression, awaitCompressionSummary } from './serialization.js'
+import { assertCompressionContext, tryEnterCompressionCommit, withHistoryLock, withSessionHistoryLock, withSessionHistoryCompression, awaitCompressionSummary } from './serialization.js'
 import { ensureProjectionReceipts, findActiveToolCallAnchor, readProjectionReceipt, validateProjection, writeProjectionReceipt } from './projection-receipts.js'
 import { acknowledgeAdmissionUser, readAdmissionSeed, validateAdmissionUser } from '../root-admission/projection.js'
 import { admissionError } from '../root-admission/index.js'
@@ -237,7 +237,9 @@ export class SQLiteConversationHistory implements ConversationHistory {
   }
 
   async appendAdmissionUser(message: Message, ctx: Ctx, anchor: import('../root-admission/projection.js').AdmissionMessageAnchor): Promise<string> {
-    return withHistoryLock(ctx.tenantId, async () => {
+    // Admission can already hold this session's generation lease. The seed, message
+    // and acknowledgement all belong to that session; do not upgrade to a tenant lock.
+    return withSessionHistoryLock(ctx.tenantId, ctx.sessionId, async () => {
       const db = getDb(), seed = await readAdmissionSeed(db, ctx, anchor.rootRunId)
       validateAdmissionUser(message, seed, anchor)
       await this.append(message, ctx)

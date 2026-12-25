@@ -393,14 +393,20 @@ async function runInteractive(connection: EngineConnection, options: Interactive
     if (active || client.activeRunId) {
       stopping = true
       process.stderr.write('\n正在取消当前任务…\n')
-      await client.cancel()
-      stopping = false
+      try {
+        await client.cancel()
+      } catch (error) {
+        process.stderr.write(`取消任务失败：${error instanceof Error ? error.message : String(error)}\n`)
+      } finally {
+        stopping = false
+      }
       return
     }
     rl.close()
   }
-  rl.on('SIGINT', () => { void stop() })
-  process.on('SIGINT', stop)
+  const onSigint = (): void => { void stop() }
+  rl.on('SIGINT', onSigint)
+  process.on('SIGINT', onSigint)
   try {
     process.stderr.write(`\nAether CLI · ${selectedModel?.displayName || selectedModel?.modelId || '等待模型配置'}\n工作区：${options.cwd}\n引擎：${connection.rootUrl}\n输入 /help 查看命令。\n`)
     if (!selectedModel) process.stderr.write(`当前没有已启用模型。输入 /model add 在 CLI 中配置并启用模型，或访问管理端：${connection.rootUrl}/admin/\n`)
@@ -542,7 +548,7 @@ async function runInteractive(connection: EngineConnection, options: Interactive
       finally { active = false }
     }
   } finally {
-    process.off('SIGINT', stop)
+    process.off('SIGINT', onSigint)
     rl.close()
   }
 }

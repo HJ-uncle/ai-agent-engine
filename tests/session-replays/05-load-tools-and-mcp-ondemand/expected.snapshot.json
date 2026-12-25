@@ -1,0 +1,77 @@
+{
+  "schemaVersion": 1,
+  "scenarioId": "05-load-tools-and-mcp-ondemand",
+  "turns": [
+    {
+      "turnIndex": 0,
+      "httpStatus": 200,
+      "finalContent": "已按需加载 create_dir 并写入 generated/subdir/ok.txt。",
+      "toolCalls": [
+        {
+          "name": "load_tools",
+          "ok": true,
+          "hasSpillNotice": false,
+          "blocked": false,
+          "summary": "{\"loaded\":[\"create_dir\"],\"note\":\"Use the typed schemas in the next request; no tools were executed.\"}"
+        },
+        {
+          "name": "create_dir",
+          "ok": true,
+          "hasSpillNotice": false,
+          "blocked": false,
+          "summary": "Created directory: generated/subdir"
+        },
+        {
+          "name": "write_file",
+          "ok": true,
+          "hasSpillNotice": false,
+          "blocked": false,
+          "summary": "Successfully written to generated/subdir/ok.txt path: <WORKSPACE>\\generated\\subdir\\ok.txt expectedHash: sha256:<HASH> sha256: <HEX64> fileFa"
+        }
+      ],
+      "pendingActions": [],
+      "modelCalls": [
+        {
+          "actor": "main",
+          "toolCount": 17,
+          "hasLoadTools": true,
+          "messageCount": 1,
+          "addedTools": []
+        },
+        {
+          "actor": "main",
+          "toolCount": 18,
+          "hasLoadTools": true,
+          "messageCount": 3,
+          "addedTools": [
+            "create_dir"
+          ]
+        },
+        {
+          "actor": "main",
+          "toolCount": 18,
+          "hasLoadTools": true,
+          "messageCount": 5,
+          "addedTools": [
+            "create_dir"
+          ]
+        },
+        {
+          "actor": "main",
+          "toolCount": 18,
+          "hasLoadTools": true,
+          "messageCount": 7,
+          "addedTools": [
+            "create_dir"
+          ]
+        }
+      ]
+    }
+  ],
+  "spillFileCount": 0,
+  "fileChangeCount": 1,
+  "subagentRunCount": 1,
+  "workspaceFiles": {
+    "generated/subdir/ok.txt": "loaded-on-demand\n"
+  }
+}
