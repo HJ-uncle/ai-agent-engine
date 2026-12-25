@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { classifySandboxDenial } from '../denial-classifier.js'
+import { classifySandboxDenial, classifySandboxTimeout, detectWindowsAppContainerPipeHangCommand } from '../denial-classifier.js'
 import type { CommandSandboxStatus } from '../../command-jobs/types.js'
 
 const winWorkspaceWrite: CommandSandboxStatus = {
@@ -77,5 +77,54 @@ describe('classifySandboxDenial', () => {
       expect(res!.notice).toContain('[sandbox:blocked category=fs_read')
       expect(res!.notice).toContain('escalationReason')
     }
+  })
+})
+
+describe('detectWindowsAppContainerPipeHangCommand', () => {
+  it('detects high-confidence Node/Playwright/Electron pipe-hang invocations', () => {
+    expect(detectWindowsAppContainerPipeHangCommand('node', ['--test', 'foo.test.mjs'])).toBe('node --test')
+    expect(detectWindowsAppContainerPipeHangCommand('C:\\Program Files\\nodejs\\node.exe', ['--test-reporter=spec', 'foo.test.mjs'])).toBe('node --test')
+    expect(detectWindowsAppContainerPipeHangCommand('npx', ['playwright', 'test'])).toBe('npx playwright')
+    expect(detectWindowsAppContainerPipeHangCommand('npx.cmd', ['-y', 'electron', '.'])).toBe('npx electron')
+    expect(detectWindowsAppContainerPipeHangCommand('playwright', ['test'])).toBe('playwright')
+    expect(detectWindowsAppContainerPipeHangCommand('electron.exe', ['.'])).toBe('electron')
+    expect(detectWindowsAppContainerPipeHangCommand('pnpm', ['exec', 'playwright', 'test'])).toBe('pnpm exec playwright')
+    expect(detectWindowsAppContainerPipeHangCommand('cmd.exe', ['/d', '/s', '/c', 'npx playwright test e2e/notes-ui.spec.ts'])).toBe('cmd /c playwright')
+    expect(detectWindowsAppContainerPipeHangCommand('cmd.exe', ['/d', '/s', '/c', 'node --test docs/plugin-api/scripts/notes-search.test.mjs'])).toBe('cmd /c node --test')
+  })
+
+  it('avoids false positives on inline code, positional script args, and unrelated commands', () => {
+    expect(detectWindowsAppContainerPipeHangCommand('node', ['-e', 'console.log("--test playwright")'])).toBeUndefined()
+    expect(detectWindowsAppContainerPipeHangCommand('node', ['script.js', '--test'])).toBeUndefined()
+    expect(detectWindowsAppContainerPipeHangCommand('npm', ['run', 'test'])).toBeUndefined()
+    expect(detectWindowsAppContainerPipeHangCommand('npm', ['run', 'build'])).toBeUndefined()
+    expect(detectWindowsAppContainerPipeHangCommand('cmd.exe', ['/d', '/s', '/c', 'echo playwright'])).toBeUndefined()
+    expect(detectWindowsAppContainerPipeHangCommand('git', ['status'])).toBeUndefined()
+  })
+})
+
+describe('classifySandboxTimeout', () => {
+  it('classifies silent timeouts for Node/browser commands under enforced Windows AppContainer', () => {
+    for (const [cmd, args] of [
+      ['node', ['-e', 'require("child_process").spawn("node", ["-v"])']],
+      ['npm', ['run', 'build']],
+      ['cmd.exe', ['/d', '/s', '/c', 'npx playwright test']],
+    ] as const) {
+      const res = classifySandboxTimeout(winWorkspaceWrite, 'timed_out', cmd, args, '   ')
+      expect(res, `${cmd} ${args.join(' ')}`).toBeDefined()
+      expect(res!.category).toBe('ipc_pipe')
+      expect(res!.notice).toContain('[sandbox:blocked category=ipc_pipe')
+      expect(res!.notice).toContain('unsandboxed=true')
+      expect(res!.notice).toContain('escalationReason')
+    }
+  })
+
+  it('returns undefined when not AppContainer, not timed_out, has output, or unrelated command', () => {
+    expect(classifySandboxTimeout(undefined, 'timed_out', 'node', ['-e', '1'], '')).toBeUndefined()
+    expect(classifySandboxTimeout({ ...winWorkspaceWrite, enforced: false }, 'timed_out', 'node', ['-e', '1'], '')).toBeUndefined()
+    expect(classifySandboxTimeout({ ...winWorkspaceWrite, mechanism: 'linux-bwrap' }, 'timed_out', 'node', ['-e', '1'], '')).toBeUndefined()
+    expect(classifySandboxTimeout(winWorkspaceWrite, 'failed', 'node', ['-e', '1'], '')).toBeUndefined()
+    expect(classifySandboxTimeout(winWorkspaceWrite, 'timed_out', 'node', ['-e', '1'], 'partial stdout')).toBeUndefined()
+    expect(classifySandboxTimeout(winWorkspaceWrite, 'timed_out', 'powershell', ['-Command', 'Start-Sleep 5'], '')).toBeUndefined()
   })
 })

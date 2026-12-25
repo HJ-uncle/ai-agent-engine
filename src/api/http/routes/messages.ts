@@ -9,7 +9,6 @@ import type { ApiFormat } from '../../../core/llm-adapter/protocol.js'
 import { createRequestLogger } from '../../../observability/index.js'
 import { buildSkillsSystemPrompt } from '../../../skills/index.js'
 import { buildOfficeExecutionPrompt, needsOfficeHistory } from '../../../core/office-prompt.js'
-import type { ToolProfile } from '../../../tools/tool-profile.js'
 import { getRequestToolProfile } from '../tool-profile.js'
 import { createToolRegistry } from '../../../tools/registry-factory.js'
 import { resolveOSMMode, isValidMode, OSM_MODES } from '../../../core/osm.js'
@@ -109,7 +108,6 @@ export async function messagesRoutes(fastify: FastifyInstance) {
     const { messageId } = request.params
     const tenantId = getTenantId(request)
 
-    if (getRequestToolProfile(request) === 'code') return reply.code(409).send(fail(40900, 'Code sessions use /conversation/turns or /conversation/messages'))
     const message = await history.getMessageById(messageId, tenantId)
 
     if (message) {
@@ -147,7 +145,7 @@ export async function messagesRoutes(fastify: FastifyInstance) {
     thinkingMode?: boolean | string,
     effectiveModel?: string,
     metadata?: any,
-    toolProfile: ToolProfile = 'general',
+    toolProfile: ReturnType<typeof getRequestToolProfile> = 'general',
     requestedMemoryScope?: MemoryMode,
     expectedWorkspace?: WorkspaceExpectation,
   ) {
@@ -163,9 +161,7 @@ export async function messagesRoutes(fastify: FastifyInstance) {
     const workspaceRoot = workspaceBinding.snapshot.root
 
     // The legacy edit/regenerate endpoint shares the same session as /chat.
-    // Resolve its persisted memory policy as well, otherwise memory tools
-    // would silently fall back to global memory (and code sessions would lose
-    // an explicitly enabled session scope).
+    // Resolve its persisted policy so an explicit session scope is not lost.
     if (requestedMemoryScope !== undefined) {
       await setSessionMemoryScope(tenantId, sessionId, requestedMemoryScope)
     }
@@ -401,7 +397,6 @@ export async function messagesRoutes(fastify: FastifyInstance) {
           modelMaxOutputTokens: ctx.resolvedModel.capabilities.maxOutputTokens,
           includeStreamUsage: ctx.resolvedModel.capabilities.streamUsage,
           extraParams: ctx.resolvedModel.capabilities.extraParams,
-          unboundedCode: false,
           conversationId,
           promptBreakdown: { systemPromptTokens, systemToolsTokens, skillTokens, ragTokens, builtinToolsTokens, mcpToolsTokens },
           thinkingEnabled: effectiveThinkingEnabled,

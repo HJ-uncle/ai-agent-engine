@@ -137,10 +137,9 @@ async function executeNode(
 
     const llm = createLLMAdapter({ model: node.model || 'gpt-4o-mini' })
     const strategy = new ReActStrategy(llm, {
-      // Flow nodes follow the same unbounded local policy as interactive
-      // sessions and stop only on explicit cancellation or physical limits.
+      // Flow nodes rely on cancellation and the provider's context/output limits.
       maxIterations: undefined,
-      unboundedCode: true,
+      unboundedRunBudget: true,
       systemPrompt: finalSystemPrompt
     })
 

@@ -1,6 +1,6 @@
 import type { CommandSandboxStatus } from '../command-jobs/types.js'
 
-export type SandboxDenialCategory = 'network' | 'fs_write' | 'fs_read'
+export type SandboxDenialCategory = 'network' | 'fs_write' | 'fs_read' | 'ipc_pipe'
 
 export interface SandboxDenialClassification {
   category: SandboxDenialCategory
@@ -130,4 +130,127 @@ function buildClassification(
     `${summary}如确需${needDesc}，请重新调用 execute_cmd 并设置 unsandboxed=true 及具体的 escalationReason，向用户申请单次宿主执行授权。`
 
   return { category, matchedSignal, notice }
+}
+
+const NAMED_PIPE_SUSPECT_COMMANDS = new Set([
+  'node', 'npm', 'npx', 'pnpm', 'yarn', 'bun', 'tsx', 'ts-node',
+  'playwright', 'electron', 'vitest', 'jest',
+])
+
+const CMD_PIPE_HANG_SCRIPT_RE = /(?:^|[&|;]\s*)(?:"[^"]*node(?:\.exe)?"|node(?:\.exe)?)\s+(?:[^\r\n&|;]*\s)?--test(?:\s|$)|(?:^|[&|;]\s*)(?:(?:npx|npm\s+exec|pnpm\s+(?:exec|dlx)|yarn(?:\s+exec)?)\s+(?:-[^\s]+\s+)*)?(?:playwright|electron)(?:\.cmd|\.exe)?(?:\s|$)/i
+const CMD_PIPE_SUSPECT_SCRIPT_RE = /(?:^|[&|;]\s*)(?:(?:"[^"]*(?:node|npm|npx|pnpm|yarn|bun|tsx|ts-node|playwright|electron|vitest|jest)(?:\.cmd|\.exe)?"|(?:node|npm|npx|pnpm|yarn|bun|tsx|ts-node|playwright|electron|vitest|jest)(?:\.cmd|\.exe)?))(?:\s|$)/i
+
+function normalizeCommandBaseName(command: string): string {
+  const cleaned = command.trim().replace(/^"(.*)"$/, '$1')
+  const parts = cleaned.split(/[\\/]/)
+  const base = parts[parts.length - 1] ?? cleaned
+  return base.toLowerCase().replace(/\.(?:cmd|bat|exe|com)$/i, '')
+}
+
+function cmdScriptPayload(args: readonly string[]): string | undefined {
+  const idx = args.findIndex(arg => /^\/c$/i.test(arg))
+  if (idx < 0 || idx >= args.length - 1) return undefined
+  return args.slice(idx + 1).join(' ').trim().replace(/^"(.*)"$/, '$1')
+}
+
+function hasNodeTestFlag(args: readonly string[]): boolean {
+  for (const arg of args) {
+    if (arg === '--' || arg === '-e' || arg === '--eval' || arg === '-p' || arg === '--print' || arg === '-c' || arg === '--check') {
+      return false
+    }
+    if (arg === '--test' || arg.startsWith('--test-')) {
+      return true
+    }
+    // Once a positional script path appears, trailing flags belong to that script.
+    if (!arg.startsWith('-')) {
+      return false
+    }
+  }
+  return false
+}
+
+function findRunnerTarget(args: readonly string[], startIndex: number): string | undefined {
+  for (let i = startIndex; i < args.length; i++) {
+    const token = args[i]
+    if (!token || token === '--') continue
+    if (token.startsWith('-')) continue
+    return normalizeCommandBaseName(token)
+  }
+  return undefined
+}
+
+/**
+ * Detect high-confidence commands that spawn child processes with `stdio: 'pipe'`
+ * (or Playwright's `--remote-debugging-pipe`) and therefore busy-loop indefinitely
+ * inside Windows AppContainer where global `\\.\pipe\uv\*` creation is denied.
+ * Pure, deterministic, zero I/O.
+ */
+export function detectWindowsAppContainerPipeHangCommand(
+  command: string,
+  args: readonly string[],
+): string | undefined {
+  const base = normalizeCommandBaseName(command)
+  if (base === 'node' && hasNodeTestFlag(args)) return 'node --test'
+  if (base === 'playwright') return 'playwright'
+  if (base === 'electron') return 'electron'
+  if (base === 'npx' || base === 'bunx') {
+    const target = findRunnerTarget(args, 0)
+    if (target === 'playwright' || target === 'electron') return `${base} ${target}`
+  }
+  if ((base === 'npm' || base === 'pnpm' || base === 'yarn') && args.length >= 2) {
+    const sub = args[0]?.toLowerCase()
+    if (sub === 'exec' || sub === 'dlx') {
+      const target = findRunnerTarget(args, 1)
+      if (target === 'playwright' || target === 'electron') return `${base} ${sub} ${target}`
+    }
+  }
+  if (base === 'cmd') {
+    const script = cmdScriptPayload(args)
+    if (script && CMD_PIPE_HANG_SCRIPT_RE.test(script)) {
+      if (/\bplaywright\b/i.test(script)) return 'cmd /c playwright'
+      if (/\belectron\b/i.test(script)) return 'cmd /c electron'
+      return 'cmd /c node --test'
+    }
+  }
+  return undefined
+}
+
+function isNamedPipeSuspectCommand(command: string, args: readonly string[]): boolean {
+  const base = normalizeCommandBaseName(command)
+  if (NAMED_PIPE_SUSPECT_COMMANDS.has(base)) return true
+  if (base === 'cmd') {
+    const script = cmdScriptPayload(args)
+    return Boolean(script && CMD_PIPE_SUSPECT_SCRIPT_RE.test(script))
+  }
+  return false
+}
+
+/**
+ * Diagnose silent timeouts under Windows AppContainer where Node/libuv child-process
+ * piping (`\\.\pipe\uv\*`) can spin synchronously with zero stdout/stderr output.
+ * Pure, deterministic, zero I/O.
+ */
+export function classifySandboxTimeout(
+  sandbox: CommandSandboxStatus | undefined,
+  status: string,
+  command: string,
+  args: readonly string[],
+  recentOutput: string,
+): SandboxDenialClassification | undefined {
+  if (!sandbox?.enforced) return undefined
+  if (sandbox.mechanism !== 'windows-appcontainer') return undefined
+  if (status !== 'timed_out') return undefined
+  if ((recentOutput ?? '').trim().length > 0) return undefined
+  if (!isNamedPipeSuspectCommand(command, args)) return undefined
+
+  const fsMode = sandbox.fsMode ?? sandbox.effectiveMode
+  const networkMode = sandbox.networkMode ?? (sandbox.networkIsolated ? 'none' : 'full')
+  return {
+    category: 'ipc_pipe',
+    matchedSignal: 'appcontainer-timeout-empty-output',
+    notice:
+      `[sandbox:blocked category=ipc_pipe mechanism=${sandbox.mechanism} fsMode=${fsMode} networkMode=${networkMode}] ` +
+      `命令在 Windows AppContainer 内超时且无输出，疑似子进程 stdio: 'pipe' 访问全局命名管道 \\\\.\\pipe\\uv\\* 被拒导致 Node/libuv 忙等（会阻塞事件循环导致内部 timeout 失效）。` +
+      `未自动重跑。如确需运行测试、启动浏览器或使用子进程管道，请重新调用 execute_cmd 并设置 unsandboxed=true 及具体的 escalationReason，向用户申请单次宿主执行授权。`,
+  }
 }

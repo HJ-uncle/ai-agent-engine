@@ -29,7 +29,6 @@ export async function toolRoutes(fastify: FastifyInstance) {
   const agentStore = new SQLiteAgentStore()
 
   fastify.get<{ Querystring: ToolQuery & { sessionId?: string } }>('/toolkits', async (request, reply) => {
-    if (getRequestToolProfile(request) !== 'general') return reply.send(success({ toolkits: [] }))
     const auth = (request as FastifyRequest & { authContext?: AuthContext }).authContext
     const tenantId = auth?.tenantId ?? 'default'
     const workspace = captureWorkspaceRouteBinding(request)
@@ -86,7 +85,7 @@ export async function toolRoutes(fastify: FastifyInstance) {
     const defaultTools = new Set(await recommendedAgentTools(toolProfile))
     const { registry } = await createToolRegistry({ toolProfile, allowedTools, allowedSkills, allowedMcpServers, workspaceRoot,
       ...(!agentId ? { toolExposure: 'catalogue' as const } : {}) })
-    const pluginDefinitions = toolProfile === 'general' && agentAvailable ? await pluginToolDefinitions(tenantId, allowedTools) : []
+    const pluginDefinitions = agentAvailable ? await pluginToolDefinitions(tenantId, allowedTools) : []
     const toolsList = [...registry.list(), ...pluginDefinitions].map(t => ({
       name: t.name,
       displayName: t.displayName,
@@ -127,7 +126,7 @@ export async function toolRoutes(fastify: FastifyInstance) {
     const defaultTools = new Set(await recommendedAgentTools(toolProfile))
     const { registry } = await createToolRegistry({ toolProfile, allowedTools, allowedSkills, allowedMcpServers, workspaceRoot,
       ...(!agentId ? { toolExposure: 'catalogue' as const } : {}) })
-    const pluginDefinitions = toolProfile === 'general' && agentAvailable ? await pluginToolDefinitions(tenantId, allowedTools) : []
+    const pluginDefinitions = agentAvailable ? await pluginToolDefinitions(tenantId, allowedTools) : []
     const toolsList = [...registry.list(), ...pluginDefinitions]
       .filter(t => toolSource(t) !== 'skill')
       .map(t => ({

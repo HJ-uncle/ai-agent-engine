@@ -12,7 +12,7 @@ const LOW_INTEGRITY_SID = 'S-1-16-4096'
 
 declare const __AETHER_PACKAGED_SANDBOX_RUNNER_SHA256__: string | undefined
 
-const DEFAULT_PACKAGED_SANDBOX_RUNNER_SHA256 = '8b2b1192dfd453342af6c15deb7bb2822a29d15731e63ddcd09e9ae7d2608d3d'
+const DEFAULT_PACKAGED_SANDBOX_RUNNER_SHA256 = '918e69a4ca092ae59fb65603ce5acb7bc2a7aee03747dabd906cd46870bc14a7'
 
 export const PACKAGED_SANDBOX_RUNNER_SHA256: string =
   typeof __AETHER_PACKAGED_SANDBOX_RUNNER_SHA256__ === 'string' && SHA256_HEX.test(__AETHER_PACKAGED_SANDBOX_RUNNER_SHA256__)
@@ -49,6 +49,15 @@ export interface WindowsSandboxSelfTestResult {
   defaultMaxProcesses?: number
 }
 
+export interface WindowsSandboxCpuSpinEvent {
+  elapsedMs: number
+  cpuMs: number
+  deltaCpuMs: number
+  deltaWallMs: number
+  streak: number
+  activeProcesses: number
+}
+
 export interface SpawnSandboxedWindowsCommandOptions {
   runnerPath: string
   plan: CommandLaunchPlan
@@ -65,6 +74,9 @@ export interface SpawnSandboxedWindowsCommandOptions {
   allowPipePaths?: string[]
   profileName?: string
   cleanupAcls?: boolean
+  cpuSpinPollMs?: number
+  cpuSpinWindows?: number
+  onCpuSpin?: (event: WindowsSandboxCpuSpinEvent) => void
 }
 
 export interface WindowsSandboxCommandHandle extends WindowsSupervisedCommandHandle {
@@ -318,6 +330,12 @@ export function spawnSandboxedWindowsCommand(options: SpawnSandboxedWindowsComma
               networkIsolated?: boolean
               win32Error?: number
               message?: string
+              elapsedMs?: number
+              cpuMs?: number
+              deltaCpuMs?: number
+              deltaWallMs?: number
+              streak?: number
+              activeProcesses?: number
             }
             if (msg.type === 'started') {
               if (typeof msg.pid === 'number' && Number.isFinite(msg.pid) && msg.pid > 0) {
@@ -343,6 +361,19 @@ export function spawnSandboxedWindowsCommand(options: SpawnSandboxedWindowsComma
                 typeof msg.message === 'string' ? msg.message : '',
               )
               finishStart(false)
+            } else if (msg.type === 'cpu_spin' && options.onCpuSpin) {
+              try {
+                options.onCpuSpin({
+                  elapsedMs: typeof msg.elapsedMs === 'number' ? msg.elapsedMs : 0,
+                  cpuMs: typeof msg.cpuMs === 'number' ? msg.cpuMs : 0,
+                  deltaCpuMs: typeof msg.deltaCpuMs === 'number' ? msg.deltaCpuMs : 0,
+                  deltaWallMs: typeof msg.deltaWallMs === 'number' ? msg.deltaWallMs : 0,
+                  streak: typeof msg.streak === 'number' ? msg.streak : 0,
+                  activeProcesses: typeof msg.activeProcesses === 'number' ? msg.activeProcesses : 0,
+                })
+              } catch {
+                // Best-effort cpu_spin listener must never disrupt control channel parsing.
+              }
             }
           } catch {
             // Ignore malformed control frames.
@@ -382,6 +413,8 @@ export function spawnSandboxedWindowsCommand(options: SpawnSandboxedWindowsComma
     maxProcesses: options.sandbox.maxProcesses,
     maxMemoryMb: options.sandbox.maxMemoryMb,
     sandboxTempDir: options.sandbox.sandboxTempDir,
+    cpuSpinPollMs: options.cpuSpinPollMs,
+    cpuSpinWindows: options.cpuSpinWindows,
   })
 
   const child = spawn(options.runnerPath, runnerArgs, {

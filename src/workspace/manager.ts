@@ -622,7 +622,7 @@ export class WorkspaceManager {
    *
    * The embedded desktop engine is a single-user, instance-token protected
    * process.  In that mode the directory picker is the operator grant, so a
-   * project selected in Aether Code/Work must not be rejected merely because
+   * project selected in the desktop app must not be rejected merely because
    * it lives outside the engine's private scratch directory.  Remote and
    * authenticated engines continue to require their declared allow-list.
    */

@@ -30,6 +30,26 @@ const pending = { requestId: 'approve-1', toolCallId: 'approve-1', kind: 'permis
   toolName: 'execute_cmd', args: { command: 'node', args: ['--version'] }, question: 'Run command?' }
 
 describe('durable root run identity and pending claims', () => {
+  it('only accepts a build approval offered by a sealed command and never publishes its scope', async () => {
+    const output = 'approved_npm_build'
+    const action = { type: 'confirm_command', policyCategory: 'sandbox_escalation' as const, guardianEligible: false, npmBuildScope: 'a'.repeat(64) }
+    for (const [session, options, pendingAction] of [
+      ['ordinary', ['approved', 'rejected'], action],
+      ['unsealed', ['approved', 'rejected', output], undefined],
+      ['offered', ['approved', 'rejected', output], action],
+    ] as const) {
+      const run = await store.create('tenant', session, 'model-A', [], { message: 'build' })
+      const parked = await store.pending('tenant', run.runId, { ...pending, options: [...options], pendingAction,
+        args: { command: 'npm', args: ['run', 'build'], unsandboxed: true, npmBuildScope: action.npmBuildScope } })
+      expect(parked?.pending[0]).not.toHaveProperty('pendingAction')
+      const answer = () => store.answer('tenant', session, run.runId, pending.requestId, pending.toolCallId, pending.toolName, output)
+      if (session === 'offered') {
+        expect((await answer()).batchAnswers[0]).toMatchObject({ output, pendingAction: action })
+        expect((await answer()).duplicate).toBe(true)
+      } else await expect(answer()).rejects.toThrow('Approval answer')
+    }
+  })
+
   it('removes retired output measurements without changing run history or continuation state', async () => {
     const run = await store.create('tenant', 'session', 'model-A', ['workspace-A'], { message: '继续', model: 'model-A' })
     await store.update('tenant', run.runId, { status: 'succeeded' })

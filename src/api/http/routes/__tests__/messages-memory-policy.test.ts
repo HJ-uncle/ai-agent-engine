@@ -63,6 +63,21 @@ function regenerate(tenantId = tenants[0]) {
     payload: { memoryScopes: ['global', 'session'], metadata: { memoryScope: 'global', memoryScopes: ['global', 'session'] } } })
 }
 
+it('ignores a retired profile header without changing tenant isolation or idempotent deletion', async () => {
+  const history = createConversationHistory()
+  const [owner, other] = tenants
+  const id = 'user-' + owner
+  const remove = (tenant: string) => app.inject({ method: 'DELETE', url: '/messages/' + id,
+    headers: { 'x-fixture-tenant': tenant, 'x-aether-tool-profile': 'code' } })
+  expect((await remove(other)).json().data).toMatchObject({ alreadyGone: true })
+  expect(await history.getMessageById(id, owner)).toBeTruthy()
+  expect((await remove(owner)).json().data).toEqual({ success: true, messageId: id })
+  expect(await history.getMessageById(id, owner)).toBeFalsy()
+  expect(await history.getMessageById('assistant-' + owner, owner)).toBeFalsy()
+  expect(await history.getMessageById('user-' + other, other)).toBeTruthy()
+  expect((await remove(owner)).json().data).toMatchObject({ alreadyGone: true })
+})
+
 it.each(['edit', 'regenerate'])('%s ignores forged array and old metadata policy while honoring current disabled settings', async operation => {
   const result = operation === 'edit'
     ? await app.inject({ method: 'PUT', url: `/messages/user-${tenants[0]}`, payload: { content: 'Edited', memoryScopes: ['global', 'session'] } })

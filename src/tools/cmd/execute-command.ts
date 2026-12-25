@@ -4,10 +4,14 @@ import { throwIfAborted } from '../../core/utils/abort.js'
 import type { Tool, AgentContext, ToolResult } from '../../core/agent-context/index.js'
 import { COMMAND_PTY_MAX_COLS, COMMAND_PTY_MAX_ROWS, COMMAND_PTY_MIN_COLS, COMMAND_PTY_MIN_ROWS, commandJobs, type CommandJobScope } from '../../core/command-jobs/index.js'
 import { getWorkspaceRuntimeMode } from '../../runtime/workspace-runtime.js'
+import { APPROVE_NPM_BUILD, npmBuildIdentity, offersNpmBuildApproval } from '../../runtime/npm-build-approval.js'
+import { MANAGED_KEYS } from '../../core/runtime-profile.js'
+import { loadNetworkPolicy } from '../../security/network-policy.js'
+import { auditLogStore } from '../../security/audit-log.js'
 import { policyEngine, getSecurityMode, resolveCommandSandbox, type PolicyDecision } from '../../security/policy-engine.js'
 import { resolveWindowsSandboxRunner } from '../../core/command-jobs/windows-sandbox-runner.js'
 import { resolveActiveSandboxAdapter } from '../../core/sandbox/registry.js'
-import { classifySandboxDenial, type SandboxDenialCategory } from '../../core/sandbox/denial-classifier.js'
+import { classifySandboxDenial, classifySandboxTimeout, detectWindowsAppContainerPipeHangCommand, type SandboxDenialCategory } from '../../core/sandbox/denial-classifier.js'
 import { workspaceManager } from '../../workspace/index.js'
 import { commandLooksLikeShellLine, createCommandLaunchPlan } from '../../core/command-jobs/launch-plan.js'
 import { createCommandChangeObserver } from './command-change-observer.js'
@@ -20,6 +24,20 @@ import { getSourceChangeWaitStatus, SOURCE_CHANGE_WAIT_DEFAULTS } from '../../ru
 
 export interface CMDToolOptions { timeoutMs?: number; allowedCommands?: string[] }
 interface CommandArgs { command: string; args?: string[]; cwd?: string; timeoutMs?: number; background?: boolean; interactive?: boolean; pty?: boolean; cols?: number; rows?: number; unsandboxed?: boolean; escalationReason?: string }
+
+async function localNpmBuild(ctx: AgentContext, args: CommandArgs) {
+  try {
+    if (process.platform !== 'win32' || process.env.AETHER_SANDBOX_STRICT === '1' ||
+      process.env.AETHER_COMMAND_SANDBOX_DEFAULT || MANAGED_KEYS.has('DEFAULT_SECURITY_MODE') ||
+      getWorkspaceRuntimeMode() !== 'host' || getSecurityMode(ctx.tenantId, ctx.sessionId) !== 'standard') return
+    const identity = npmBuildIdentity(ctx, workspaceManager.getBindingSnapshot(ctx), args)
+    if (!identity || (await loadNetworkPolicy({ strict: true })).sandboxProxyEnabled) return
+    return identity
+  } catch {
+    // If we cannot positively identify the project or policy, do not offer/reuse a grant.
+    return undefined
+  }
+}
 
 function isBuildInvocation(command: string, args: readonly string[]): boolean {
   const name = path.basename(command).toLowerCase().replace(/\.cmd$|\.exe$/i, '')
@@ -55,6 +73,27 @@ async function sourceChangeWaitFor(ctx: AgentContext, root: string, snapshot: Bu
 export function commandJobScope(ctx: AgentContext): CommandJobScope {
   return { tenantId: ctx.tenantId, sessionId: ctx.rootSessionId ?? ctx.sessionId,
     ...(ctx.rootSessionId && ctx.rootSessionId !== ctx.sessionId ? { ownerSessionId: ctx.sessionId, ownerRunId: ctx.runId } : {}) }
+}
+
+function pipeHangPreflightBlock(
+  pipeHangMatch: string,
+  decision: PolicyDecision,
+): { blocked: ToolResult; decision: PolicyDecision } {
+  return {
+    blocked: {
+      success: false,
+      error: 'COMMAND_SANDBOX_PIPE_UNSUPPORTED',
+      output: `当前 Windows AppContainer OS 沙箱禁止创建全局命名管道（\\\\.\\pipe\\uv\\*），\`${pipeHangMatch}\` 会因 Node/libuv 建管重试陷入忙等且内部超时不生效，本次未启动。请改用 execute_cmd 并设置 unsandboxed=true 与具体的 escalationReason（说明需运行测试或启动浏览器），向用户申请单次脱离沙箱在宿主执行。`,
+      metadata: {
+        blocked: true,
+        sandboxUnavailable: false,
+        sandboxErrorCode: 'COMMAND_SANDBOX_PIPE_UNSUPPORTED',
+        blockedCategory: 'ipc_pipe',
+        matchedCommand: pipeHangMatch,
+      },
+    },
+    decision,
+  }
 }
 
 function sandboxIntegrityHardBlock(detail?: string): ToolResult {
@@ -189,22 +228,30 @@ async function evaluateCommandPreflight(
               { code: 'SANDBOX_UNAVAILABLE' },
             )
           }
-        } else if (decision.sandbox.allowFallback !== true) {
-          if (args.pty === true && !resolved.capabilities.ptySupported && !resolved.adapter.preparePtyCommand) {
-            return {
-              blocked: {
-                success: false,
-                error: 'COMMAND_SANDBOX_PTY_UNSUPPORTED',
-                output: `当前平台的 OS 沙箱（${resolved.capabilities.mechanism}）暂不支持 PTY（pty=true）；请将 pty 设为 false 后重试，或由用户确认后在非沙箱下运行。`,
-              },
-              decision,
+        } else {
+          if (args.unsandboxed !== true && resolved.capabilities.mechanism === 'windows-appcontainer') {
+            const pipeHangMatch = detectWindowsAppContainerPipeHangCommand(args.command, args.args ?? [])
+            if (pipeHangMatch) {
+              return pipeHangPreflightBlock(pipeHangMatch, decision)
             }
           }
-          if (decision.sandbox.mode === 'workspace-write' && !resolved.capabilities.workspaceWriteFsEnforced) {
-            throw Object.assign(
-              new Error(`OS sandbox (${resolved.capabilities.mechanism}) does not enforce workspace-write mode`),
-              { code: 'SANDBOX_MODE_UNSUPPORTED' },
-            )
+          if (decision.sandbox.allowFallback !== true) {
+            if (args.pty === true && !resolved.capabilities.ptySupported && !resolved.adapter.preparePtyCommand) {
+              return {
+                blocked: {
+                  success: false,
+                  error: 'COMMAND_SANDBOX_PTY_UNSUPPORTED',
+                  output: `当前平台的 OS 沙箱（${resolved.capabilities.mechanism}）暂不支持 PTY（pty=true）；请将 pty 设为 false 后重试，或由用户确认后在非沙箱下运行。`,
+                },
+                decision,
+              }
+            }
+            if (decision.sandbox.mode === 'workspace-write' && !resolved.capabilities.workspaceWriteFsEnforced) {
+              throw Object.assign(
+                new Error(`OS sandbox (${resolved.capabilities.mechanism}) does not enforce workspace-write mode`),
+                { code: 'SANDBOX_MODE_UNSUPPORTED' },
+              )
+            }
           }
         }
       } catch (error) {
@@ -233,16 +280,31 @@ async function evaluateCommandPreflight(
   // is only known after the command job reports its sandbox status.
   const mode = getSecurityMode(ctx.tenantId, ctx.rootSessionId ?? ctx.sessionId)
   const planned = args.unsandboxed ? undefined : resolveCommandSandbox(args.command, args.args ?? [], mode, 'allow')
+  if (args.unsandboxed !== true && planned && planned.mode !== 'none') {
+    const pipeHangMatch = detectWindowsAppContainerPipeHangCommand(args.command, args.args ?? [])
+    if (pipeHangMatch) {
+      try {
+        const resolved = await resolveActiveSandboxAdapter()
+        if (resolved.adapter && resolved.capabilities.mechanism === 'windows-appcontainer') {
+          return pipeHangPreflightBlock(pipeHangMatch, decision)
+        }
+      } catch {
+        // Defer sandbox availability errors to the regular path.
+      }
+    }
+  }
   const isolation = !planned || planned.mode === 'none' ? '批准后将在 OS 沙箱外运行。'
     : '批准后请求' + (planned.mode === 'workspace-write' ? '工作区可写' : '只读') + '沙箱，' +
       (planned.allowFallback ? '沙箱不可用时可能在沙箱外运行。' : '沙箱不可用时不会自动放行。')
   const reason = isolation + ' ' + decision.reason
+  const build = decision.policyCategory === 'sandbox_escalation' ? await localNpmBuild(ctx, args) : undefined
   return {
     blocked: {
       success: false, needsConfirmation: true,
       pendingAction: { type: 'confirm_command', command: args.command, args: args.args ?? [], cwd: args.cwd,
         background: args.background ?? false, timeoutMs: args.timeoutMs, reason, ruleId: decision.ruleId, ruleName: decision.ruleName,
         guardianEligible: decision.guardianEligible, policyCategory: decision.policyCategory,
+        ...(build ? { npmBuildScope: build.scope } : {}),
         ...(decision.policyCategory === 'sandbox_escalation' ? { sandboxEscalation: { justification: escalationReason } } : {}) },
       output: `该命令需要用户确认: ${reason}`,
     },
@@ -264,7 +326,7 @@ export const cmdTool: Tool = {
       command: { type: 'string', description: '仅程序名/路径，如node或npm；不加引号或参数。Windows支持PATH/PATHEXT的.cmd/.bat。' },
       args: { type: 'array', items: { type: 'string' }, description: '逐项原文，不加shell引号；例["-v"]。Node/Python源码直接跟在-e/-c后。管道/重定向显式用shell解析：Windows command="cmd.exe", args=["/d","/s","/c","脚本"]。' },
       cwd: { type: 'string', description: '工作目录，受工作区策略限制' },
-      timeoutMs: { type: 'number', description: '可选正数毫秒；省略则直到退出或取消' },
+      timeoutMs: { type: 'number', description: '可选正数毫秒；省略则直到退出或取消（Windows AppContainer 前台命令默认上限 10 分钟，可通过 AETHER_WIN_APPCONTAINER_DEFAULT_TIMEOUT_MS 调整或设 <=0 关闭）' },
       background: { type: 'boolean', description: '默认false（构建/测试等有限命令保持false前台直等）；仅watch/常驻服务设true启动后返回jobId' },
       interactive: { type: 'boolean', description: '默认false（关闭stdin，零额外开销）；仅需向运行中的后台进程写入stdin时设为true，随后用write_command_stdin发送输入' },
       pty: { type: 'boolean', description: '默认false；设为true时通过伪终端（Windows ConPTY / POSIX PTY）运行并隐式开启interactive=true' },
@@ -304,12 +366,29 @@ export const cmdTool: Tool = {
     const timeout = timeoutMs === undefined ? undefined
       : (Number.isFinite(timeoutMs) && timeoutMs > 0 ? Math.max(1, Math.floor(timeoutMs)) : undefined)
     const scope = commandJobScope(ctx)
-    const sandboxConfig = decision?.sandbox
+    // Only a sealed user answer from this resumed root turn can cover subsequent
+    // ordinary scripts. An explicit unsandboxed request always goes through its
+    // own approval, and explicit false always keeps the original sandbox.
+    const scopedAnswer = ctx.resumeToolCalls?.find(resume => resume.decision === 'approved' &&
+      resume.output === APPROVE_NPM_BUILD && offersNpmBuildApproval(resume.toolCall.name, resume.pendingAction))
+    const applying = ctx.approvedToolCallId !== undefined && ctx.approvedToolCallId === ctx.currentToolCallId &&
+      ctx.resumeToolCall?.output === APPROVE_NPM_BUILD
+    const ordinary = !ctx.approvedToolCallId && (rawArgs as CommandArgs).unsandboxed === undefined &&
+      decision?.sandbox?.mode === 'workspace-write' && decision.sandbox.allowFallback === true
+    const approval = applying ? ctx.resumeToolCall : ordinary ? scopedAnswer : undefined
+    const identity = approval ? await localNpmBuild(ctx, rawArgs as CommandArgs) : undefined
+    const build = identity && identity.scope === approval?.pendingAction?.npmBuildScope ? identity : undefined
+    if (applying && !build) return { success: false, error: 'COMMAND_BUILD_APPROVAL_STALE',
+      output: '构建授权已失效，项目、工具或安全策略已变化。命令未启动，请重新请求。' }
+    if (build) await auditLogStore.append({ tenantId: ctx.tenantId, sessionId: ctx.sessionId, category: 'cmd',
+      target: [command, ...args].join(' '), decision: 'allow', reason: '用户已授权本轮项目构建与文档脚本在沙箱外执行',
+      details: { rootRunId: ctx.rootRunId, turnId: ctx.turnId, approvedBy: approval?.toolCall.id, unsandboxed: true } })
+    const sandboxConfig = build ? { mode: 'none' as const } : decision?.sandbox
     let launched: Awaited<ReturnType<typeof commandJobs.start>>
     try {
       launched = await commandJobs.start({ ...scope, ownerSessionId: ctx.sessionId,
         runId: ctx.rootRunId, ownerRunId: ctx.runId, turnId: ctx.turnId ?? ctx.parentConversationId ?? ctx.conversationId, toolCallId: ctx.currentToolCallId,
-        command, args, cwd, background, interactive, pty, cols, rows, timeoutMs: timeout, signal: ctx.signal,
+        command: build?.executable ?? command, args, cwd, background, interactive, pty, cols, rows, timeoutMs: timeout, signal: ctx.signal,
         sandbox: sandboxConfig,
         workspacePaths: ctx.workspacePaths,
         observeChanges: job => createCommandChangeObserver(ctx, cwd, job),
@@ -424,18 +503,21 @@ export const cmdTool: Tool = {
       }
     }
     let sandboxDenial: ReturnType<typeof classifySandboxDenial>
-    if (finished.status === 'failed' && finished.sandbox?.enforced) {
+    if ((finished.status === 'failed' || finished.status === 'timed_out') && finished.sandbox?.enforced) {
       try {
         const tailPage = await commandJobs.output(scope, launched.jobId, { tail: true, maxChars: 8192 })
         const entries = tailPage?.entries ?? []
         const stderrText = entries.filter(e => e.stream === 'stderr').map(e => e.text).join('')
-        const fallbackAllText = stderrText || entries.map(e => e.text).join('')
-        sandboxDenial = classifySandboxDenial(finished.sandbox, finished.exitCode, fallbackAllText)
+        const allText = entries.map(e => e.text).join('')
+        sandboxDenial = finished.status === 'timed_out'
+          ? classifySandboxTimeout(finished.sandbox, finished.status, command, args, allText)
+          : classifySandboxDenial(finished.sandbox, finished.exitCode, stderrText || allText)
       } catch {
         // Best-effort denial classification must never break receipt delivery.
       }
     }
     const combinedNotice = [
+      build ? '用户已授权本轮项目构建和文档脚本在沙箱外执行。后续 npm run build、docs:check、docs:review 请直接调用，不传 unsandboxed。' : '',
       sourceChange ? `[source-change] choice=${sourceChange.choice}; risk=${sourceChange.risk}` : '',
       sandboxDenial?.notice ?? '',
     ].filter(Boolean).join('\n') || undefined

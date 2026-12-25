@@ -6,6 +6,7 @@ import { isTaskPlanControl } from '../task-plan/control.js'
 import { loadGuardianConfig, type GuardianDecisionMeta } from '../../security/guardian-config.js'
 import { reviewWithGuardian, type GuardianReviewRequest } from '../../security/guardian-reviewer.js'
 import { getSecurityMode } from '../../security/policy-engine.js'
+import { APPROVE_NPM_BUILD, offersNpmBuildApproval } from '../../runtime/npm-build-approval.js'
 
 export interface ParsedToolCall extends ToolCall {
   _parseError?: string
@@ -89,7 +90,8 @@ function pendingFor(item: RegisteredToolCall, result: ToolResult): Pending {
     ...(call.planStepId ? { planStepId: call.planStepId } : {}),
     requestId: call.id, toolCallId: call.id, toolName: call.name, args: call.args,
     messageId, kind: ask ? 'ask' : 'permission', status: 'pending', question,
-    options: ask ? (Array.isArray(call.args.options) ? call.args.options : undefined) : sourceChoices ?? ['approved', 'rejected'],
+    options: ask ? (Array.isArray(call.args.options) ? call.args.options : undefined) : sourceChoices ??
+      (offersNpmBuildApproval(call.name, result.pendingAction) ? ['approved', 'rejected', APPROVE_NPM_BUILD] : ['approved', 'rejected']),
     pendingAction: result.pendingAction,
   }
 }

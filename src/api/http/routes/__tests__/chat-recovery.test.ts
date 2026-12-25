@@ -249,11 +249,11 @@ describe('D4 chat snapshot and replay HTTP contract', () => {
     expect(truncated.subagentRuns).toEqual(state.subagentRuns)
   })
 
-  it('does not impose a 30 second answer wait on durable Code tool batches', async () => {
+  it('waits for the producer even when a tool batch takes longer than 30 seconds', async () => {
     vi.useFakeTimers()
     try {
       const bus = attachBus()
-      const waiting = waitForPriorToolBatch(bus, 'code')
+      const waiting = waitForPriorToolBatch(bus)
       await vi.advanceTimersByTimeAsync(30_001)
 
       let settled = false
@@ -268,21 +268,15 @@ describe('D4 chat snapshot and replay HTTP contract', () => {
     }
   })
 
-  it('does not impose an answer wait timeout for interactive profiles', async () => {
-    vi.useFakeTimers()
-    try {
-      const bus = attachBus()
-      const waiting = waitForPriorToolBatch(bus, 'chat')
-      await vi.advanceTimersByTimeAsync(30_001)
-      let settled = false
-      void waiting.then(() => { settled = true })
-      await Promise.resolve()
-      expect(settled).toBe(false)
-      bus.end()
-      await expect(waiting).resolves.toBeUndefined()
-    } finally {
-      vi.useRealTimers()
-    }
+  it('releases the prior batch wait and detaches both listeners on a producer error', async () => {
+    const bus = attachBus()
+    const ends = bus.emitter.listenerCount('end')
+    const errors = bus.emitter.listenerCount('error')
+    const waiting = waitForPriorToolBatch(bus)
+    bus.emitter.emit('error', new Error('producer stopped'))
+    await expect(waiting).resolves.toBeUndefined()
+    expect(bus.emitter.listenerCount('end')).toBe(ends)
+    expect(bus.emitter.listenerCount('error')).toBe(errors)
   })
 
   it('returns an explicit empty persisted snapshot without creating a run', async () => {

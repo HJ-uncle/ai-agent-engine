@@ -72,7 +72,7 @@ interface AnthropicMessageParam {
  * Anthropic-compatible gateways may expose a larger context window than the
  * provider's output parameter accepts. DeepSeek V4's Anthropic endpoint, for
  * example, rejects max_tokens above 393216. This is a wire-protocol ceiling,
- * not an engine-side Code-mode budget.
+ * not an engine-side task budget.
  */
 const MAX_ANTHROPIC_OUTPUT_TOKENS = 393_216
 

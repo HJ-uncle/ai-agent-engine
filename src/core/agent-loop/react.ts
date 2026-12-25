@@ -265,8 +265,8 @@ export interface ReActOptions {
   hasPendingDelegations?: () => boolean
   /** Reserve the final child iteration for returning evidence instead of starting more tools. */
   finalizeOnLimit?: boolean
-  /** Code mode uses remaining context capacity without a fixed completion or cumulative budget. */
-  unboundedCode?: boolean
+  /** Skip the loop’s token-budget cutoffs and finalization reserve, not the model limits. */
+  unboundedRunBudget?: boolean
   maxOutputTokens?: number
   /** Model-configured output ceiling; bounds provider dispatch without shrinking context reservation. */
   modelMaxOutputTokens?: number
@@ -864,8 +864,7 @@ export class ReActStrategy implements LoopStrategy {
       if (evidence) metadata[TOOL_OFFICE_EVIDENCE_KEY] = evidence
     }
     let failedToPersist = false
-    // Code mode gets a larger cap for source and compiler diagnostics, but it
-    // must still be bounded.  A complete build log can contain megabytes of
+    // Bound diagnostics before persisting them. A build log can contain megabytes of
     // base64/minified text whose provider token count is far above our cheap
     // character estimate; persisting it verbatim makes the next request fail
     // before the loop has a chance to compact the history.
@@ -1087,7 +1086,7 @@ export class ReActStrategy implements LoopStrategy {
 
   private async *runInternal(input: string | any[] | null, ctx: VisualRun, coordinator: ExecutionCoordinator, compression: CompactionMetrics, inbox?: SteerJournal): AsyncIterable<string> {
     if (ctx.executionContinuation && input !== null) throw new Error('EXECUTION_CONTINUATION_REQUIRES_RETAINED_INPUT')
-    const unboundedCode = this.options.unboundedCode === true
+    const unboundedRunBudget = this.options.unboundedRunBudget === true
     // 迭代上限决策顺序（与 agent-context/factory.ts 的 tokenBudget 规则对齐）：
     //   1. this.options.maxIterations 显式传入 → 原样使用（NaN = 调用方声明"不限"）
     //      （内部调用方已经推导过了，例如有界工作流/测试；不应再被
@@ -1685,11 +1684,9 @@ export class ReActStrategy implements LoopStrategy {
       // compaction and allow the hard model window to be reached first.
       const compressRatio = Number.isFinite(configuredCompressRatio) && configuredCompressRatio > 0
         ? Math.min(configuredCompressRatio, 0.95) : 0.92
-      // Code keeps unlimited run duration/output policy, but shares the same
-      // per-request context window. Legacy TOKEN_BUDGET and OSM multipliers do
-      // not change this policy or the model's capability metadata.
+      // Even runs without a fixed token budget must fit the model context window.
       const effectiveBudget = effectiveContextWindow(ctx.modelCaps?.contextWindow,
-        unboundedCode ? undefined : ctx.tokenBudget,
+        unboundedRunBudget ? undefined : ctx.tokenBudget,
         { modelWindowConfigured: ctx.modelContextWindowConfigured })
       // All profiles use the remaining context unless the caller explicitly
       // limits output. Tool permissions and run budgets are independent of
@@ -1934,7 +1931,7 @@ export class ReActStrategy implements LoopStrategy {
         }
         const visible = (await childReview.projectForCompaction(ctx, source)).filter(m => !isReasoningRecoverySegment(m))
         const contextWindow = Math.min(effectiveBudget, summarizeWindow ?? Infinity)
-        const outputLimit = unboundedCode ? undefined : Math.min(4096, maxOutputTokens ?? 4096)
+        const outputLimit = unboundedRunBudget ? undefined : Math.min(4096, maxOutputTokens ?? 4096)
         const archiveAvailable = ctx.history.retainsArchive === true
         const key = coverage && (id || pendingPreCompact || lease) ? createHash('sha256').update(JSON.stringify([
           coverage, visible, evidence, summarizeLlm.provider, summarizeLlm.model, process.env.LLM_SUMMARIZE_MODEL,
@@ -2060,7 +2057,7 @@ export class ReActStrategy implements LoopStrategy {
       const historyTokens = messages.reduce((sum, m) => sum + (m.tokens ?? estimateTokens(m.content)), 0)
       const conservativeHistoryTokens = Math.ceil(historyTokens * 1.1)
 
-      if (!unboundedCode && typeof ctx.tokenBudget === 'number' && conservativeHistoryTokens >= ctx.tokenBudget) {
+      if (!unboundedRunBudget && typeof ctx.tokenBudget === 'number' && conservativeHistoryTokens >= ctx.tokenBudget) {
         if (!forcedContextRecovery && contextWindowRecoveryAttempts < MAX_CONTEXT_RECOVERY_ATTEMPTS
           && (typeof ctx.history.microCompactToolResults === 'function' || typeof ctx.history.compress === 'function')) {
           contextWindowRecoveryAttempts++
@@ -2085,14 +2082,14 @@ export class ReActStrategy implements LoopStrategy {
       let rawRequestInputTokenEstimate = estimateRequestInput(messages, systemPrompt, effectiveTools, requestContext)
       let requestInputTokenEstimate = calibrateInputTokens(rawRequestInputTokenEstimate, promptCalibrationAnchor, this.llm.model)
       // One more exploration request must leave enough for a summary, including likely tool-result growth.
-      const summaryReserve = unboundedCode ? 0 : calibrateInputTokens(
+      const summaryReserve = unboundedRunBudget ? 0 : calibrateInputTokens(
         estimateRequestInput(messages, systemPrompt, [], requestContext), promptCalibrationAnchor, this.llm.model) + 4096 + 8192
-      ctx.finalizationReserveTokens = unboundedCode ? 0 : summaryReserve + 8192
+      ctx.finalizationReserveTokens = unboundedRunBudget ? 0 : summaryReserve + 8192
       if (coordinator.failureStop) {
         finalizationReason = 'repeated_failure'
       } else if (pendingDurationBreakMessage) {
         finalizationReason = 'duration'
-      } else if (!unboundedCode && ctx.requestBudget && !ctx.requestBudget.canAfford(requestInputTokenEstimate + outputReservation + summaryReserve)) {
+      } else if (!unboundedRunBudget && ctx.requestBudget && !ctx.requestBudget.canAfford(requestInputTokenEstimate + outputReservation + summaryReserve)) {
         finalizationReason = 'budget'
       } else if ((this.options.finalizeOnLimit ?? true) && iteration > 0 && iteration === maxIterations - 1) {
         finalizationReason = 'max_steps'
@@ -2115,17 +2112,17 @@ export class ReActStrategy implements LoopStrategy {
         requestContext = buildFinalRequestContext(!currentTurnFoldedInMessages)
         systemPrompt = [this.options.systemPrompt, finalExtras].filter(Boolean).join('\n\n')
         injectedSystemTokens = estimateTokens(finalExtras) + estimateModelMessageTokens(requestContextMessage(requestContext))
-        if (!unboundedCode) maxOutputTokens = Math.min(maxOutputTokens ?? Infinity, 4096)
+        if (!unboundedRunBudget) maxOutputTokens = Math.min(maxOutputTokens ?? Infinity, 4096)
         rawRequestInputTokenEstimate = estimateRequestInput(messages, systemPrompt, [], requestContext)
         requestInputTokenEstimate = calibrateInputTokens(rawRequestInputTokenEstimate, promptCalibrationAnchor, this.llm.model)
-        if (!unboundedCode && ctx.requestBudget && !ctx.requestBudget.canAfford(requestInputTokenEstimate + maxOutputTokens!)) {
+        if (!unboundedRunBudget && ctx.requestBudget && !ctx.requestBudget.canAfford(requestInputTokenEstimate + maxOutputTokens!)) {
           messages = [...messages.filter(message => message.role === 'system'), ...finalizationMessages(messages)]
           requestContext = buildFinalRequestContext(true)
           injectedSystemTokens = estimateTokens(finalExtras) + estimateModelMessageTokens(requestContextMessage(requestContext))
           rawRequestInputTokenEstimate = estimateRequestInput(messages, systemPrompt, [], requestContext)
           requestInputTokenEstimate = calibrateInputTokens(rawRequestInputTokenEstimate, promptCalibrationAnchor, this.llm.model)
         }
-        if (!unboundedCode && ctx.requestBudget && !ctx.requestBudget.canAfford(requestInputTokenEstimate + maxOutputTokens!)) {
+        if (!unboundedRunBudget && ctx.requestBudget && !ctx.requestBudget.canAfford(requestInputTokenEstimate + maxOutputTokens!)) {
           const evidence = emittedOutput.trim() ? emittedOutput : fallbackSummary(messages, 'budget', governor.unknownCount)
           await ctx.runObserver?.onOutcome?.({ status: 'failed', ...finalizationLimit('budget'), partialOutput: evidence })
           if (!emittedOutput.trim()) yield evidence
@@ -2163,10 +2160,10 @@ export class ReActStrategy implements LoopStrategy {
         dispatchMaxOutputTokens = Math.min(dispatchMaxOutputTokens ?? Infinity, boundedModelMaxOutput)
       }
       if (ctx.requestBudget && Number.isFinite(ctx.requestBudget.limit)) {
-        // Preserve the existing general-profile finalization reserve. Reserving
+        // Preserve the finalization reserve on budgeted runs. Reserving
         // a physical request must fit the explicitly configured cumulative
         // budget even when the context window could hold more output.
-        const protectedSummary = !unboundedCode && !finalizationReason ? summaryReserve : 0
+        const protectedSummary = !unboundedRunBudget && !finalizationReason ? summaryReserve : 0
         const spendCapacity = Math.floor(ctx.requestBudget.remaining - requestInputTokenEstimate - protectedSummary)
         dispatchMaxOutputTokens = Math.min(dispatchMaxOutputTokens ?? Infinity, Math.max(1, spendCapacity))
       }

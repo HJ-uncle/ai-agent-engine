@@ -1,8 +1,7 @@
 import type { FastifyRequest } from 'fastify'
-import type { ToolProfile } from '../../tools/tool-profile.js'
 
 /** All requests use the unified general profile; legacy header values are ignored for compatibility. */
-export function getRequestToolProfile(_request: Pick<FastifyRequest, 'headers'>): ToolProfile {
+export function getRequestToolProfile(_request: Pick<FastifyRequest, 'headers'>): 'general' {
   return 'general'
 }
 

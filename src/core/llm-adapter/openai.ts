@@ -156,8 +156,7 @@ function modelUsesMaxCompletionTokens(model?: string): boolean {
 
 /**
  * DeepSeek V4 网关即使调用方不设输出上限，也要求请求体带一个合法的
- * max_completion_tokens。这个值是网关协议的最大值，不是引擎给 Code
- * 模式施加的任务上限；Code 模式仍然通过 unboundedOutput 保持无固定预算。
+ * max_completion_tokens。这个值是网关协议的最大值，不是任务累计预算。
  */
 const DEEPSEEK_V4_MAX_COMPLETION_TOKENS = 393_216
 

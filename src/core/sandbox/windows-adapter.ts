@@ -75,11 +75,40 @@ function tryRealpathWin32(target: string): string | undefined {
   }
 }
 
+function isEphemeralWindowsSandboxWorkspace(normLowerPath: string): boolean {
+  if (process.env.AETHER_SANDBOX_EPHEMERAL_PROFILE === '1') return true
+
+  const tempCandidates = [os.tmpdir(), process.env.TEMP, process.env.TMP]
+  for (const rawTemp of tempCandidates) {
+    if (!rawTemp || !rawTemp.trim()) continue
+    const normTemp = path.win32.resolve(rawTemp).replace(/[\\/]+$/, '').toLowerCase()
+    if (!normTemp) continue
+    if (normLowerPath === normTemp || normLowerPath.startsWith(`${normTemp}\\`)) {
+      return true
+    }
+  }
+
+  const segments = normLowerPath.split('\\').filter(Boolean)
+  for (const segment of segments) {
+    if (
+      segment === '.e2e-tmp'
+      || segment === '.tmp'
+      || segment === 'test-results'
+      || segment.startsWith('aether-cmd-sandbox-')
+      || segment.startsWith('aether-sandbox-runner-test-')
+    ) {
+      return true
+    }
+  }
+  return false
+}
+
 /**
  * Derive a deterministic Windows AppContainer profile name scoped to a workspace root
  * and filesystem mode (`aether.ro.<sha256_16>` vs `aether.ws.<sha256_16>`).
  * Reusing a stable SID avoids re-propagating inherited ACLs across large `node_modules` trees
- * on every command invocation. Returns undefined for standalone/ephemeral calls without a workspaceRoot.
+ * on every command invocation. Returns undefined for standalone/ephemeral/temp/test workspaces
+ * so `aether-sandbox-runner.exe` uses an ephemeral profile and revokes ancestor ACEs on exit.
  */
 export function computeWindowsAppContainerProfileName(
   fsMode: 'read-only' | 'workspace-write',
@@ -89,6 +118,7 @@ export function computeWindowsAppContainerProfileName(
   if (!trimmed) return undefined
   const norm = path.win32.resolve(trimmed).replace(/[\\/]+$/, '').toLowerCase()
   if (!norm || /^[a-z]:$/i.test(norm)) return undefined
+  if (isEphemeralWindowsSandboxWorkspace(norm)) return undefined
   const digest = crypto.createHash('sha256').update(norm).digest('hex').slice(0, 16)
   return fsMode === 'workspace-write' ? `aether.ws.${digest}` : `aether.ro.${digest}`
 }
@@ -319,12 +349,17 @@ export class WindowsSandboxAdapter implements ProcessSandboxAdapter {
 
     const profileName = computeWindowsAppContainerProfileName(fsMode, request.spec.workspaceRoot)
 
+    // Node's module loader otherwise lstat()s the toolchain drive root, which
+    // AppContainer need not be able to read. Nested `npm run` needs the same
+    // flags. Use only fixed options, never the host's NODE_OPTIONS.
+    const originalCommand = request.originalCommand ?? request.command
+    const npmShim = plan.windowsVerbatimArguments && /^(?:npm|npx)(?:\.cmd)?$/i.test(path.win32.basename(originalCommand))
     const handle = spawnSandboxedWindowsCommand({
       runnerPath,
       plan,
-      originalCommand: request.originalCommand ?? request.command,
+      originalCommand,
       cwd: request.cwd,
-      env: request.env,
+      env: npmShim ? { ...request.env, NODE_OPTIONS: '--preserve-symlinks --preserve-symlinks-main' } : request.env,
       interactive: request.interactive === true || request.stdio[0] === 'pipe' || Boolean(request.pty),
       pty: request.pty,
       protocolVersion: 2,
@@ -334,6 +369,9 @@ export class WindowsSandboxAdapter implements ProcessSandboxAdapter {
       allowRwPaths,
       allowPipePaths,
       cleanupAcls: !profileName,
+      cpuSpinPollMs: request.cpuSpinPollMs,
+      cpuSpinWindows: request.cpuSpinWindows,
+      onCpuSpin: request.onCpuSpin,
       sandbox: {
         mode: fsMode === 'workspace-write' ? 'workspace-write' : 'read-only',
         fsMode,

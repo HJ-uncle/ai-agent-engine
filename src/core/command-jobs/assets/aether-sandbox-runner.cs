@@ -57,8 +57,13 @@ internal static class Program
     private const uint SE_GROUP_ENABLED = 0x00000004;
     private const uint SE_GROUP_INTEGRITY = 0x00000020;
 
+    private const int JobObjectBasicAccountingInformation = 1;
     private const int JobObjectBasicUIRestrictions = 4;
     private const int JobObjectExtendedLimitInformation = 9;
+    private const uint WAIT_OBJECT_0 = 0x00000000;
+    private const uint WAIT_TIMEOUT = 0x00000102;
+    private const int DEFAULT_CPU_SPIN_POLL_MS = 5000;
+    private const int DEFAULT_CPU_SPIN_WINDOWS = 6;
 
     private const uint JOB_OBJECT_LIMIT_ACTIVE_PROCESS = 0x00000008;
     private const uint JOB_OBJECT_LIMIT_JOB_MEMORY = 0x00000200;
@@ -151,6 +156,8 @@ internal static class Program
         public bool Pty = false;
         public short PtyCols = 120;
         public short PtyRows = 30;
+        public int CpuSpinPollMs = DEFAULT_CPU_SPIN_POLL_MS;
+        public int CpuSpinWindows = DEFAULT_CPU_SPIN_WINDOWS;
         public string Cmd;
         public readonly List<string> Args = new List<string>();
         public readonly List<string> AllowRoPaths = new List<string>();
@@ -661,6 +668,24 @@ internal static class Program
                     }
                     options.MaxMemoryMb = maxMem;
                     break;
+                case "--cpu-spin-poll-ms":
+                    int spinPoll;
+                    if (!int.TryParse(value, out spinPoll) || (spinPoll != 0 && (spinPoll < 100 || spinPoll > 60000)))
+                    {
+                        error = "invalid --cpu-spin-poll-ms (expected 0 or 100..60000): " + value;
+                        return false;
+                    }
+                    options.CpuSpinPollMs = spinPoll;
+                    break;
+                case "--cpu-spin-windows":
+                    int spinWindows;
+                    if (!int.TryParse(value, out spinWindows) || spinWindows < 0 || spinWindows > 120)
+                    {
+                        error = "invalid --cpu-spin-windows (expected 0..120): " + value;
+                        return false;
+                    }
+                    options.CpuSpinWindows = spinWindows;
+                    break;
                 case "--cols":
                     int colsVal;
                     if (!int.TryParse(value, out colsVal) || colsVal < 20 || colsVal > 500)
@@ -1124,7 +1149,12 @@ internal static class Program
                 return EXIT_LAUNCH_ERROR;
             }
 
-            uint waitResult = WaitForSingleObject(hProcess, INFINITE);
+            uint waitResult = WaitForAppContainerProcessWithCpuSpin(
+                hProcess,
+                jobHandle,
+                control,
+                options.CpuSpinPollMs,
+                options.CpuSpinWindows);
             if (waitResult != 0)
             {
                 int waitErr = Marshal.GetLastWin32Error();
@@ -1407,6 +1437,112 @@ internal static class Program
     }
 
     #region AppContainer Profile, ACL & Launch Helpers
+
+    private static bool TryQueryJobAccounting(IntPtr jobHandle, out long totalCpuMs, out uint activeProcesses)
+    {
+        totalCpuMs = 0;
+        activeProcesses = 0;
+        if (jobHandle == IntPtr.Zero) return false;
+
+        int size = Marshal.SizeOf(typeof(JOBOBJECT_BASIC_ACCOUNTING_INFORMATION));
+        IntPtr buffer = Marshal.AllocHGlobal(size);
+        try
+        {
+            uint returned;
+            if (!QueryInformationJobObject(jobHandle, JobObjectBasicAccountingInformation, buffer, (uint)size, out returned))
+            {
+                return false;
+            }
+            JOBOBJECT_BASIC_ACCOUNTING_INFORMATION info =
+                (JOBOBJECT_BASIC_ACCOUNTING_INFORMATION)Marshal.PtrToStructure(buffer, typeof(JOBOBJECT_BASIC_ACCOUNTING_INFORMATION));
+            long totalTicks = info.TotalUserTime + info.TotalKernelTime;
+            totalCpuMs = totalTicks > 0 ? totalTicks / 10000L : 0L;
+            activeProcesses = info.ActiveProcesses;
+            return true;
+        }
+        catch
+        {
+            return false;
+        }
+        finally
+        {
+            Marshal.FreeHGlobal(buffer);
+        }
+    }
+
+    private static uint WaitForAppContainerProcessWithCpuSpin(
+        IntPtr hProcess,
+        IntPtr jobHandle,
+        ControlPipeSession control,
+        int pollMs,
+        int requiredWindows)
+    {
+        if (control == null || jobHandle == IntPtr.Zero || pollMs <= 0 || requiredWindows <= 0)
+        {
+            return WaitForSingleObject(hProcess, INFINITE);
+        }
+
+        Stopwatch wall = Stopwatch.StartNew();
+        long lastWallMs = 0;
+        long lastCpuMs = 0;
+        uint activeProcs = 0;
+        bool hasBaseline = TryQueryJobAccounting(jobHandle, out lastCpuMs, out activeProcs);
+        int highCpuStreak = 0;
+        long lastEmitWallMs = -1;
+        long emitCooldownMs = (long)pollMs * (long)requiredWindows;
+        if (emitCooldownMs < pollMs) emitCooldownMs = pollMs;
+
+        while (true)
+        {
+            uint waitResult = WaitForSingleObject(hProcess, (uint)pollMs);
+            if (waitResult == WAIT_OBJECT_0) return WAIT_OBJECT_0;
+            if (waitResult != WAIT_TIMEOUT) return waitResult;
+
+            long nowWallMs = wall.ElapsedMilliseconds;
+            long curCpuMs;
+            uint curActiveProcs;
+            if (!TryQueryJobAccounting(jobHandle, out curCpuMs, out curActiveProcs))
+            {
+                continue;
+            }
+
+            if (!hasBaseline)
+            {
+                lastWallMs = nowWallMs;
+                lastCpuMs = curCpuMs;
+                hasBaseline = true;
+                continue;
+            }
+
+            long deltaWallMs = nowWallMs - lastWallMs;
+            long deltaCpuMs = curCpuMs - lastCpuMs;
+            lastWallMs = nowWallMs;
+            lastCpuMs = curCpuMs;
+
+            if (deltaWallMs >= 100 && deltaCpuMs >= 0 && (deltaCpuMs * 100L) >= (deltaWallMs * 85L))
+            {
+                highCpuStreak++;
+                if (highCpuStreak >= requiredWindows && (lastEmitWallMs < 0 || (nowWallMs - lastEmitWallMs) >= emitCooldownMs))
+                {
+                    string spinJson = "{"
+                        + "\"type\":\"cpu_spin\","
+                        + "\"elapsedMs\":" + nowWallMs + ","
+                        + "\"cpuMs\":" + curCpuMs + ","
+                        + "\"deltaCpuMs\":" + deltaCpuMs + ","
+                        + "\"deltaWallMs\":" + deltaWallMs + ","
+                        + "\"streak\":" + highCpuStreak + ","
+                        + "\"activeProcesses\":" + curActiveProcs
+                        + "}";
+                    control.WriteLine(spinJson);
+                    lastEmitWallMs = nowWallMs;
+                }
+            }
+            else
+            {
+                highCpuStreak = 0;
+            }
+        }
+    }
 
     private static bool TryCreateOrOpenAppContainerProfile(
         string profileName,
@@ -3753,6 +3889,19 @@ internal static class Program
     }
 
     [StructLayout(LayoutKind.Sequential)]
+    private struct JOBOBJECT_BASIC_ACCOUNTING_INFORMATION
+    {
+        public long TotalUserTime;
+        public long TotalKernelTime;
+        public long ThisPeriodTotalUserTime;
+        public long ThisPeriodTotalKernelTime;
+        public uint TotalPageFaultCount;
+        public uint TotalProcesses;
+        public uint ActiveProcesses;
+        public uint TotalTerminatedProcesses;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
     private struct JOBOBJECT_BASIC_LIMIT_INFORMATION
     {
         public long PerProcessUserTimeLimit;
@@ -3830,6 +3979,15 @@ internal static class Program
 
     [DllImport("kernel32.dll", SetLastError = true, CharSet = CharSet.Unicode)]
     private static extern IntPtr CreateJobObjectW(IntPtr lpJobAttributes, string lpName);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool QueryInformationJobObject(
+        IntPtr hJob,
+        int JobObjectInfoClass,
+        IntPtr lpJobObjectInfo,
+        uint cbJobObjectInfoLength,
+        out uint lpReturnLength);
 
     [DllImport("kernel32.dll", SetLastError = true)]
     [return: MarshalAs(UnmanagedType.Bool)]

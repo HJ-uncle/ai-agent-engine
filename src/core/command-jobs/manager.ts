@@ -28,6 +28,35 @@ import { COMMAND_OUTPUT_BYTES, COMMAND_PAGE_BYTES, COMMAND_STDIN_MAX_BYTES, clam
   type CommandJobLaunch, type CommandJobOutput, type CommandJobScope, type CommandJobSnapshot, type CommandOutputEntry, type CommandOutputOptions, type CommandOutputSubscriptionOptions, type CommandResizeResult, type CommandSandboxMode, type CommandSandboxStatus, type CommandScopeCapture, type CommandChangeObserver, type CommandStdinWriteOptions, type CommandStdinWriteResult } from './types.js'
 
 const PTY_KILL_GRACE_MS = 1_200
+const DEFAULT_WIN_APPCONTAINER_FG_TIMEOUT_MS = 10 * 60 * 1000
+const DEFAULT_WIN_APPCONTAINER_CPU_SPIN_SILENT_MS = 60_000
+
+function resolveWinAppContainerDefaultTimeoutMs(): number | undefined {
+  const raw = process.env.AETHER_WIN_APPCONTAINER_DEFAULT_TIMEOUT_MS?.trim()
+  if (!raw) return DEFAULT_WIN_APPCONTAINER_FG_TIMEOUT_MS
+  const parsed = Number(raw)
+  if (!Number.isFinite(parsed)) return DEFAULT_WIN_APPCONTAINER_FG_TIMEOUT_MS
+  // Explicit <=0 opts out of the default foreground cap.
+  if (parsed <= 0) return undefined
+  return Math.max(1, Math.floor(parsed))
+}
+
+function resolveWinAppContainerCpuSpinSilentMs(): number | undefined {
+  const raw = process.env.AETHER_WIN_APPCONTAINER_CPU_SPIN_SILENT_MS?.trim()
+  if (!raw) return DEFAULT_WIN_APPCONTAINER_CPU_SPIN_SILENT_MS
+  const parsed = Number(raw)
+  if (!Number.isFinite(parsed)) return DEFAULT_WIN_APPCONTAINER_CPU_SPIN_SILENT_MS
+  if (parsed <= 0) return undefined
+  return Math.max(1, Math.floor(parsed))
+}
+
+function parseOptionalNonNegativeIntEnv(name: string): number | undefined {
+  const raw = process.env[name]?.trim()
+  if (!raw) return undefined
+  const parsed = Number(raw)
+  if (!Number.isFinite(parsed) || parsed < 0) return undefined
+  return Math.floor(parsed)
+}
 
 interface PtyDisposable { dispose(): void }
 interface PtyProcessLike {
@@ -94,6 +123,7 @@ interface LiveJob extends StoredJob {
   ptyDisposables?: PtyDisposable[]
   retainedBytes: number
   streamBytes: number
+  lastOutputAt: number
   outputSubscribers: Set<CommandOutputSubscriber>
   completion: Promise<CommandJobSnapshot>
   resolve: (job: CommandJobSnapshot) => void
@@ -563,12 +593,12 @@ export class CommandJobManager {
   }
 
   /** Node timers are 32-bit. Slice very long explicit deadlines so they never overflow. */
-  private armTimeout(live: LiveJob, timeoutMs: number): void {
+  private armTimeout(live: LiveJob, timeoutMs: number, message = `Command timed out after ${timeoutMs}ms`): void {
     const deadline = Date.now() + timeoutMs
     const tick = () => {
       const remaining = deadline - Date.now()
       if (remaining <= 0) {
-        void this.stop(live, 'timed_out', `Command timed out after ${timeoutMs}ms`).catch(() => undefined)
+        void this.stop(live, 'timed_out', message).catch(() => undefined)
         return
       }
       live.timer = setTimeout(tick, Math.min(remaining, 2_000_000_000))
@@ -587,6 +617,7 @@ export class CommandJobManager {
       if (!part) return
       const chunkOffset = live.streamBytes
       live.streamBytes += size
+      live.lastOutputAt = Date.now()
       live.entries.push({ seq: ++live.job.cursor, stream, text: part })
       live.pendingOutput.push({ seq: live.job.cursor, stream, text: part })
       live.pendingOutputBytes += size
@@ -667,7 +698,7 @@ export class CommandJobManager {
     }
     let resolve!: (value: CommandJobSnapshot) => void
     const completion = new Promise<CommandJobSnapshot>(done => { resolve = done })
-    const live: LiveJob = { db: admission.db, tenantId: input.tenantId, job, entries: [], outputStorageVersion: 1, retainedBytes: 0, streamBytes: 0, outputSubscribers: new Set(), completion, resolve, persistedVersion: 0,
+    const live: LiveJob = { db: admission.db, tenantId: input.tenantId, job, entries: [], outputStorageVersion: 1, retainedBytes: 0, streamBytes: 0, lastOutputAt: now, outputSubscribers: new Set(), completion, resolve, persistedVersion: 0,
       closed: false, cleanupSignal: () => {}, writes: Promise.resolve(), pendingOutput: [], pendingOutputBytes: 0, outputPaused: false, binding, bindingGuard,
       interactive, stdinClosed: !interactive }
     admission.live = live
@@ -693,7 +724,18 @@ export class CommandJobManager {
       const windows = process.platform === 'win32'
       const plan = createCommandLaunchPlan(input.command, input.args, input.cwd, input.env)
       const attachLifecycle = () => {
-        if (input.timeoutMs !== undefined) this.armTimeout(live, input.timeoutMs)
+        const isWinAppContainerFg = !input.background
+          && job.sandbox?.enforced === true
+          && job.sandbox.mechanism === 'windows-appcontainer'
+        const effectiveTimeoutMs = input.timeoutMs !== undefined
+          ? input.timeoutMs
+          : (isWinAppContainerFg ? resolveWinAppContainerDefaultTimeoutMs() : undefined)
+        if (effectiveTimeoutMs !== undefined) {
+          const timeoutMessage = input.timeoutMs !== undefined
+            ? `Command timed out after ${effectiveTimeoutMs}ms`
+            : `Command timed out after default Windows AppContainer foreground limit (${effectiveTimeoutMs}ms)`
+          this.armTimeout(live, effectiveTimeoutMs, timeoutMessage)
+        }
         const abort = () => {
           // Parking revokes model/tool dispatch while awaiting approval, but a
           // launched background job retains its own deadline and stop controls.
@@ -960,6 +1002,15 @@ export class CommandJobManager {
       let supervised: WindowsSupervisedCommandHandle | undefined
       let sandboxHandle: import('../sandbox/types.js').SandboxedProcessHandle | undefined
       if (activeSandboxAdapter && activeSandboxSpec) {
+        const cpuSpinSilentMs = !input.background && !interactive && !usePty && job.sandbox?.mechanism === 'windows-appcontainer'
+          ? resolveWinAppContainerCpuSpinSilentMs()
+          : undefined
+        const cpuSpinPollMs = cpuSpinSilentMs !== undefined
+          ? parseOptionalNonNegativeIntEnv('AETHER_WIN_APPCONTAINER_CPU_SPIN_POLL_MS')
+          : 0
+        const cpuSpinWindows = cpuSpinSilentMs !== undefined
+          ? parseOptionalNonNegativeIntEnv('AETHER_WIN_APPCONTAINER_CPU_SPIN_WINDOWS')
+          : 0
         // Peer replacement for command-supervisor.exe: never double-nest supervisor and sandbox runner.
         const spawnedSandbox = await activeSandboxAdapter.spawn({
           command: plan.command,
@@ -971,6 +1022,23 @@ export class CommandJobManager {
           interactive,
           ...(useNativeSandboxPty ? { pty: { cols: cols!, rows: rows! } } : {}),
           windowsVerbatimArguments: plan.windowsVerbatimArguments,
+          ...(cpuSpinPollMs !== undefined ? { cpuSpinPollMs } : {}),
+          ...(cpuSpinWindows !== undefined ? { cpuSpinWindows } : {}),
+          ...(cpuSpinSilentMs !== undefined
+            ? {
+                onCpuSpin: event => {
+                  if (live.closed || commandJobIsTerminal(live.job.status)) return
+                  if (live.streamBytes > 0) return
+                  const silentMs = Math.max(event.elapsedMs, Date.now() - live.lastOutputAt)
+                  if (silentMs < cpuSpinSilentMs) return
+                  void this.stop(
+                    live,
+                    'timed_out',
+                    `Command terminated after sustained high CPU with zero output in Windows AppContainer (elapsed=${event.elapsedMs}ms, cpu=${event.cpuMs}ms)`,
+                  ).catch(() => undefined)
+                },
+              }
+            : {}),
           spec: activeSandboxSpec,
         })
         sandboxHandle = spawnedSandbox

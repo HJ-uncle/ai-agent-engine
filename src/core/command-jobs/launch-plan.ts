@@ -138,9 +138,12 @@ export function createCommandLaunchPlan(command: string, args: string[], cwd: st
     throw Object.assign(new Error('Windows .cmd/.bat 或内置命令不能可靠传递含换行的单个参数。请直接调用 node/python 并将源码作为 args 的一项，或保存脚本文件后运行；未执行此命令。'),
       { code: 'COMMAND_INVALID_ARGUMENTS' })
   }
-  const executable = builtin ? command : resolved ?? command
-  const doubleEscape = batch
-  const shellLine = [escapeCmdMeta(path.win32.normalize(executable)), ...args.map(arg => quoteCmdArgument(arg, doubleEscape))].join(' ')
+  const executable = path.win32.normalize(builtin ? command : resolved ?? command)
+  // cmd probes ancestors of an unquoted batch path, which AppContainer can deny
+  // even for an accessible file. Quote the resolved path inside /s /c's outer
+  // quotes, but keep escaping paths with variable expansion or control syntax.
+  const program = batch && resolved && !/["%!\r\n]/.test(executable) ? `"${executable}"` : escapeCmdMeta(executable)
+  const shellLine = [program, ...args.map(arg => quoteCmdArgument(arg, batch))].join(' ')
   return { command: environmentValue(env, 'COMSPEC') || 'cmd.exe',
     args: ['/d', '/s', '/c', '"' + shellLine + '"'], windowsVerbatimArguments: true }
 }
@@ -163,6 +166,8 @@ export interface SandboxRunnerArgsOptions {
   maxProcesses?: number
   maxMemoryMb?: number
   sandboxTempDir?: string
+  cpuSpinPollMs?: number
+  cpuSpinWindows?: number
 }
 
 /**
@@ -219,6 +224,12 @@ export function buildSandboxRunnerArgs(plan: CommandLaunchPlan, options: Sandbox
   }
   if (typeof options.maxMemoryMb === 'number' && Number.isFinite(options.maxMemoryMb) && options.maxMemoryMb > 0) {
     runnerArgs.push('--max-memory-mb', String(Math.floor(options.maxMemoryMb)))
+  }
+  if (typeof options.cpuSpinPollMs === 'number' && Number.isFinite(options.cpuSpinPollMs) && options.cpuSpinPollMs >= 0) {
+    runnerArgs.push('--cpu-spin-poll-ms', String(Math.floor(options.cpuSpinPollMs)))
+  }
+  if (typeof options.cpuSpinWindows === 'number' && Number.isFinite(options.cpuSpinWindows) && options.cpuSpinWindows >= 0) {
+    runnerArgs.push('--cpu-spin-windows', String(Math.floor(options.cpuSpinWindows)))
   }
   if (options.pty) {
     runnerArgs.push('--pty', '--cols', String(Math.floor(options.pty.cols)), '--rows', String(Math.floor(options.pty.rows)))

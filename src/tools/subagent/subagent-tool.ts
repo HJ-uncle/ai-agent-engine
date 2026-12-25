@@ -527,7 +527,6 @@ export async function executeSubagent(rawArgs: unknown, ctx: AgentContext, optio
           includeStreamUsage: resolved.capabilities.streamUsage,
           extraParams: resolved.capabilities.extraParams,
           finalizeOnLimit: true,
-          unboundedCode: false,
           thinkingEnabled: resolved.thinkingEnabled,
           reasoningEffort: resolved.reasoningEffort,
           thinkingConfig: resolved.thinkingConfig,

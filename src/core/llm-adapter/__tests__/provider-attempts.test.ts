@@ -16,7 +16,7 @@ async function consume(adapter: LLMAdapter, signal: AbortSignal, events: LLMRequ
 }
 
 describe('actual request attempts', () => {
-  it('omits the engine-side max_tokens field for an unbounded Code request', async () => {
+  it('omits the engine-side max_tokens field for an unbounded request', async () => {
     const wire = 'data: ' + JSON.stringify({ id: 'm', choices: [{ index: 0, delta: { content: 'done' }, finish_reason: null }] }) + '\n\n'
       + 'data: ' + JSON.stringify({ id: 'm', choices: [{ index: 0, delta: {}, finish_reason: 'stop' }], usage: { prompt_tokens: 3, completion_tokens: 1 } }) + '\n\ndata: [DONE]\n\n'
     const fetchMock = vi.fn(async () => new Response(wire, { headers: { 'content-type': 'text/event-stream' } }))
@@ -32,7 +32,7 @@ describe('actual request attempts', () => {
     expect(body).not.toHaveProperty('max_completion_tokens')
   })
 
-  it('bounds a DeepSeek V4 Code response by the remaining configured context', async () => {
+  it('bounds a DeepSeek V4 response by the remaining configured context', async () => {
     const wire = 'data: ' + JSON.stringify({ id: 'm', choices: [{ index: 0, delta: {}, finish_reason: 'stop' }], usage: { prompt_tokens: 3, completion_tokens: 1 } }) + '\n\ndata: [DONE]\n\n'
     const fetchMock = vi.fn(async () => new Response(wire, { headers: { 'content-type': 'text/event-stream' } }))
     vi.stubGlobal('fetch', fetchMock)
@@ -42,7 +42,7 @@ describe('actual request attempts', () => {
       signal: new AbortController().signal,
       unboundedOutput: true,
       // A finite caller-supplied window constrains input plus completion even
-      // though Code mode has no fixed engine-side output cap.
+      // though this request has no fixed engine-side output cap.
       contextWindow: 1_000_000,
       requestInputTokenEstimate: 999_600,
     })) { /* consume the complete request */ }

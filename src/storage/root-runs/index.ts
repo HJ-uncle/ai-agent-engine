@@ -18,6 +18,7 @@ import { canonicalAdmissionBody } from '../root-admission/index.js'
 import { ensureSessionToolkitsSchema, persistSessionToolkits } from '../session/toolkits.js'
 import { publicPending, publicPermissionText } from '../../core/stream-pipeline/public-pending.js'
 import { SOURCE_CHANGE_CHOICES, SOURCE_WRITE_CHANGE_CHOICES } from '../../runtime/source-change-protocol.js'
+import { APPROVE_NPM_BUILD, offersNpmBuildApproval } from '../../runtime/npm-build-approval.js'
 import { markedPluginRootProvenance } from '../root-admission/plugin-owner.js'
 import { ensureRootContinuationSchema, bindRootAdmissionSubject, assertRootContinuationSubject, lookupRootContinuation, prepareContinuationAttempt, validateContinuationTarget,
   type PreparedRootContinuation, type RootContinuationReceipt, type RootContinuationSelector } from '../root-admission/continuation.js'
@@ -916,7 +917,9 @@ export class RootRunStore {
       if (sourceAction && (!['build', 'write'].includes(String(sourcePendingAction.phase)) || !canonicalSourceChoices)) throw Object.assign(new Error('Invalid source-change choices'), { statusCode: 400 })
       if (sourceAction && pending.kind !== 'permission') throw Object.assign(new Error('Source-change requests must be permission interactions'), { statusCode: 400 })
       if (pending.kind === 'permission') {
-        const valid = sourceChoices ? sourceChoices.includes(output as typeof SOURCE_CHANGE_CHOICES[number]) : output === 'approved' || output === 'rejected'
+        const npmBuild = output === APPROVE_NPM_BUILD && pending.options?.includes(output) &&
+          offersNpmBuildApproval(pending.toolName, pending.pendingAction)
+        const valid = sourceChoices ? sourceChoices.includes(output as typeof SOURCE_CHANGE_CHOICES[number]) : output === 'approved' || output === 'rejected' || npmBuild
         if (!valid) throw Object.assign(new Error(sourceChoices ? 'Source-change answer must be one of the offered choices' : 'Approval answer must be approved or rejected'), { statusCode: 400 })
       }
       const previousAttemptId = stored.attemptId, previousAttempt = JSON.stringify(this.public(stored))

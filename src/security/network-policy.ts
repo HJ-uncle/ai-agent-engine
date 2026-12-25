@@ -122,7 +122,7 @@ async function resolveHost(hostname: string, ttl: number): Promise<string[]> {
 }
 
 // ─── 持久化策略 ─────────────────────────────────────────────────────────
-export async function loadNetworkPolicy(): Promise<NetworkPolicy> {
+export async function loadNetworkPolicy(options?: { strict?: boolean }): Promise<NetworkPolicy> {
   try {
     const db = getDb()
     const res = await db.execute('SELECT config FROM network_policies WHERE id = 1')
@@ -130,7 +130,9 @@ export async function loadNetworkPolicy(): Promise<NetworkPolicy> {
       const cfg = JSON.parse(res.rows[0].config as string)
       return { ...DEFAULT_NETWORK_POLICY, ...cfg }
     }
-  } catch { /* 表不存在或其他错误，退回默认 */ }
+  } catch (error) {
+    if (options?.strict) throw error
+  }
   return { ...DEFAULT_NETWORK_POLICY }
 }
 

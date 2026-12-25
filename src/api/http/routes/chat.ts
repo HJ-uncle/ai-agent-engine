@@ -85,6 +85,7 @@ import { registerChildRecoveryPages, checkedChildEnvelope, childProjectionRefere
 import { ChildRecoveryRequiredError, requireChildRecovery } from '../../../core/subagent/child-usage-authority.js'
 import { publishRootAgentEvent } from '../root-agent-events.js'
 import { resolveSourceChangeChoice, type SourceChangePendingAction } from '../../../runtime/source-change-protocol.js'
+import { APPROVE_NPM_BUILD, offersNpmBuildApproval } from '../../../runtime/npm-build-approval.js'
 import { scheduleSourceChangeContinuation, cancelSourceChangeContinuations } from '../source-change-continuation.js'
 import { getSourceChangeWaitStatus } from '../../../runtime/source-change-wait.js'
 import { registerWorkspaceRebindChatState, withWorkspaceRebindGate } from './workspace-rebind-coordinator.js'
@@ -355,15 +356,14 @@ export function hasChatActivity(): boolean {
  * results have been persisted, so resuming immediately could race the old
  * batch and duplicate or reorder history.
  *
- * Every profile waits for the producer's terminal event. A fixed wait here
+ * Wait for the producer's terminal event. A fixed wait here
  * used to turn a healthy long command into a spurious 409 and force a retry.
  */
 export async function waitForPriorToolBatch(
   prior: Pick<StreamBus, 'finished' | 'emitter'>,
-  toolProfile: string,
 ): Promise<void> {
   if (prior.finished) return
-  await new Promise<void>((resolve, reject) => {
+  await new Promise<void>(resolve => {
     let settled = false
     const cleanup = () => {
       prior.emitter.off('end', finish)
@@ -922,7 +922,7 @@ export async function chatRoutes(fastify: FastifyInstance, options: ChatRouteOpt
       }
       // The waiting frame may arrive before sibling result persistence finishes.
       const prior = activeStreams.get(makeAbortKey(getTenantId(request), resumeRecord.sessionId))
-      if (prior && !prior.finished) await waitForPriorToolBatch(prior, toolProfile)
+      if (prior && !prior.finished) await waitForPriorToolBatch(prior)
       if (durableChildren) {
         try {
           // Save the private predecessor attempt before answer() changes owner.
@@ -984,7 +984,7 @@ export async function chatRoutes(fastify: FastifyInstance, options: ChatRouteOpt
     // A parked run keeps its admitted selection; a later UI choice cannot grant
     // old pending work new capabilities. Automations never inherit this UI opt-in.
     const selectedToolkits = directMedia ? [] : normalizeToolkits(requestedToolkits, toolProfile)
-      ?? (resumeRecord || request.body.automationRunId || toolProfile !== 'general' ? [] : await getSessionToolkits(tenantId, sessionId))
+      ?? (resumeRecord || request.body.automationRunId ? [] : await getSessionToolkits(tenantId, sessionId))
 
     // A fresh legacy request may update the session override. A parked run's
     // saved selector is historical, so replay must preserve any newer choice.
@@ -992,7 +992,7 @@ export async function chatRoutes(fastify: FastifyInstance, options: ChatRouteOpt
     if (!resumeRecord && requestedMemoryScope !== undefined) {
       await setSessionMemoryScope(tenantId, sessionId, requestedMemoryScope)
     }
-    const storedMemorySettings = await getSessionMemorySettings(tenantId, sessionId, toolProfile as 'code' | 'general')
+    const storedMemorySettings = await getSessionMemorySettings(tenantId, sessionId, toolProfile)
     const effectiveMemoryScope = storedMemorySettings.effectiveScope
     const effectiveMemoryScopes = storedMemorySettings.effectiveScopes
     reqLogger.info({ effectiveMemoryScopes }, 'Conversation memory policy resolved')
@@ -1102,7 +1102,7 @@ export async function chatRoutes(fastify: FastifyInstance, options: ChatRouteOpt
       reqLogger.info({ count: requestedAllowedTools.length }, 'Request-level allowedTools whitelist applied')
     }
     try {
-      if (usesBuiltinDeveloperIdentity && toolProfile === 'general' && !Array.isArray(requestedAllowedTools)) {
+      if (usesBuiltinDeveloperIdentity && !Array.isArray(requestedAllowedTools)) {
         allowedTools = [...(allowedTools ?? []), ...toolkitToolNames(selectedToolkits)]
       }
       assertToolkitPermissions(selectedToolkits, toolkitAllowedTools, allowedTools)
@@ -1286,7 +1286,7 @@ export async function chatRoutes(fastify: FastifyInstance, options: ChatRouteOpt
     const cleanupRequestListeners = (options: { clearDisconnectTimeout?: boolean } = {}) => {
       reply.raw.off('close', onClientClose)
       request.raw.off('aborted', onClientClose)
-      // A non-Code viewer disconnect starts a grace timer.  The SSE sink
+      // An attached viewer disconnect starts a grace timer.  The SSE sink
       // returns immediately after the socket closes, so keep that timer alive
       // until the producer finishes or the timer aborts it.  Clearing it here
       // would turn a transient disconnect into an unbounded background run.
@@ -1363,8 +1363,6 @@ export async function chatRoutes(fastify: FastifyInstance, options: ChatRouteOpt
     ctx.resourceScope = { skills: allowedSkills?.length ? allowedSkills : null,
       mcpServers: allowedMcpServers, knowledgeBases: boundKnowledgeBases ?? null }
     // Spend accounting is shared by parent/children and independent of context capacity.
-    // Code mode must not inherit an operator's cumulative token cap. The
-    // provider and the model context window remain the only physical limits.
     // Usage is recorded without a product-level cumulative cap.
     const requestBudget = new RequestBudget(Infinity)
     ctx.requestBudget = requestBudget
@@ -1418,8 +1416,7 @@ export async function chatRoutes(fastify: FastifyInstance, options: ChatRouteOpt
       reqLogger.info('Project context (AE.md) injected into systemPrompt')
     }
 
-    const knowledgeReadBlock = toolProfile === 'general'
-      ? await buildKnowledgeReadContext(tenantId, boundKnowledgeBases, registry.has('knowledge_document_get')) : ''
+    const knowledgeReadBlock = await buildKnowledgeReadContext(tenantId, boundKnowledgeBases, registry.has('knowledge_document_get'))
     const heartbeatInstructionBlock = validatedAutomationRun?.snapshot.configuration.notificationPolicy === 'on_alert'
       ? HEARTBEAT_SYSTEM_INSTRUCTION
       : ''
@@ -1839,7 +1836,7 @@ export async function chatRoutes(fastify: FastifyInstance, options: ChatRouteOpt
     const { fullSystemPrompt, pureSystemPrompt, requestContext: memoryRequestContext } = buildChatSystemPrompts({
       base: baseSystemPrompt, rag: ragPrompt, memory: memoryRecallBlock, modelName: currentModelName,
       inlineMemories: inlineMemoriesBlock, contextWindow: effectiveContextWindow(modelCaps.contextWindow, undefined, { modelWindowConfigured }),
-      download: buildWorkspaceDownloadPrompt(sessionId, toolProfile === 'general' && registry.has('deliver_files') ? 'cards' : 'links'),
+      download: buildWorkspaceDownloadPrompt(sessionId, registry.has('deliver_files') ? 'cards' : 'links'),
       mediaTools: mediaToolPrompt, attachments: attachmentPrompt,
       mode: '', office: officeExecutionPrompt,
       memoryScopes: effectiveMemoryScopes,
@@ -1971,11 +1968,12 @@ export async function chatRoutes(fastify: FastifyInstance, options: ChatRouteOpt
             resumedIds.add(resumedPending.toolCallId)
             const sourceChoice = resumedPending.pendingAction?.type === 'source_change'
               ? resolveSourceChangeChoice(resumedPending.pendingAction, resumedPending.output) !== undefined : false
+            const npmBuild = resumedPending.output === APPROVE_NPM_BUILD && offersNpmBuildApproval(resumedPending.toolName, resumedPending.pendingAction)
             return {
               toolCall: { id: resumedPending.toolCallId, name: normalizeToolName(resumedPending.toolName), args: resumedPending.args,
                 ...('planStepId' in resumedPending && typeof resumedPending.planStepId === 'string' ? { planStepId: resumedPending.planStepId } : {}) },
               messageId: resumedPending.messageId ?? '',
-              decision: resumedPending.kind === 'permission' ? (resumedPending.output === 'approved' || sourceChoice ? 'approved' : 'rejected') : 'answered',
+              decision: resumedPending.kind === 'permission' ? (resumedPending.output === 'approved' || sourceChoice || npmBuild ? 'approved' : 'rejected') : 'answered',
               output: resumedPending.output,
               pendingAction: resumedPending.pendingAction,
             }
@@ -2310,7 +2308,6 @@ export async function chatRoutes(fastify: FastifyInstance, options: ChatRouteOpt
           modelMaxOutputTokens: ctx.resolvedModel.capabilities.maxOutputTokens,
           includeStreamUsage: ctx.resolvedModel.capabilities.streamUsage,
           extraParams: ctx.resolvedModel.capabilities.extraParams,
-          unboundedCode: false,
           conversationId,
           promptBreakdown: { systemPromptTokens, systemToolsTokens: systemToolsTokens + collaboratorToolTokens, skillTokens, ragTokens, builtinToolsTokens: builtinToolsTokens + collaboratorToolTokens, mcpToolsTokens },
           thinkingEnabled,

@@ -83,6 +83,31 @@ async function answer(runId: string, requestHeaders = headers) {
 }
 
 describe('HTTP host deferred tool restoration', () => {
+  it('resumes the sealed build choice as an approval only for the original command', async () => {
+    const run = await rootRunStore.create(tenantId, sessionId, 'synthetic-no-provider', [directory], {
+      message: 'Build', toolProfile: 'general', memoryScope: 'off', skills: [], mcpServers: [], knowledgeBases: [],
+    })
+    const args = { command: 'npm', args: ['run', 'build'], unsandboxed: true, escalationReason: 'read paired source' }
+    const pendingAction = { type: 'confirm_command', policyCategory: 'sandbox_escalation' as const,
+      guardianEligible: false, npmBuildScope: 'b'.repeat(64) }
+    await rootRunStore.pending(tenantId, run.runId, { requestId: 'build', toolCallId: 'build', toolName: 'execute_cmd',
+      messageId: 'build-message', kind: 'permission', args, pendingAction, options: ['approved', 'rejected', 'approved_npm_build'] })
+    const execute = vi.spyOn(ReActStrategy.prototype, 'run').mockImplementation(async function* (_prompt, ctx: AgentContext) {
+      expect(ctx.managementPrincipal?.method).toBe('none')
+      expect(ctx.rootSessionId).toBe(sessionId)
+      expect(ctx.resumeToolCalls).toMatchObject([{ decision: 'approved', output: 'approved_npm_build', pendingAction,
+        toolCall: { id: 'build', name: 'execute_cmd', args } }])
+      yield 'BUILD_CHOICE_RESTORED'
+      await ctx.runObserver?.onOutcome?.({ status: 'succeeded', stopReason: 'completed' })
+    })
+    const result = await app.inject({ method: 'POST', url: '/chat', headers, payload: { sessionId, message: '',
+      toolResponse: { runId: run.runId, requestId: 'build', toolCallId: 'build', name: 'execute_cmd', output: 'approved_npm_build' } } })
+    expect(result.statusCode, result.body).toBe(200)
+    expect(result.body).toContain('BUILD_CHOICE_RESTORED')
+    expect(result.body).not.toContain(pendingAction.npmBuildScope)
+    expect(execute).toHaveBeenCalledOnce()
+  })
+
   it('does not upgrade an old code approval even when the client repeats its legacy header', async () => {
     const { run } = await waitingRoot(undefined, 'code')
     const execute = vi.spyOn(ReActStrategy.prototype, 'run')

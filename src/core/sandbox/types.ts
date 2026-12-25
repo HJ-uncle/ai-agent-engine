@@ -42,6 +42,15 @@ export interface ProcessSandboxSpec {
   allowFallback?: boolean
 }
 
+export interface SandboxCpuSpinEvent {
+  elapsedMs: number
+  cpuMs: number
+  deltaCpuMs: number
+  deltaWallMs: number
+  streak: number
+  activeProcesses: number
+}
+
 export interface SandboxedSpawnRequest {
   command: string
   args: string[]
@@ -53,6 +62,9 @@ export interface SandboxedSpawnRequest {
   /** Optional PTY geometry; supported natively inside the sandbox on Windows ConPTY (and via preparePtyCommand on POSIX). */
   pty?: { cols: number; rows: number }
   windowsVerbatimArguments?: boolean
+  cpuSpinPollMs?: number
+  cpuSpinWindows?: number
+  onCpuSpin?: (event: SandboxCpuSpinEvent) => void
   spec: ProcessSandboxSpec
 }
 

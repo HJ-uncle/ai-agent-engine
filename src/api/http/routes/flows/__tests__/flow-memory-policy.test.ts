@@ -42,22 +42,22 @@ function run(payload: Record<string, unknown> = {}, headers: Record<string, stri
   } })
 }
 
-it.each(['general', 'code'])('%s nodes honor disabled tenant preferences despite forged request policy', async profile => {
+it.each([undefined, 'general', 'code'])('Flow honors disabled tenant preferences despite forged policy (profile header: %s)', async header => {
   await setMemoryPreferences('tenant-a', { globalEnabled: false, sessionDefaultEnabled: false })
-  const result = await run({ tenantId: 'tenant-b', memoryScope: 'global', memoryScopes: ['global', 'session'] }, { 'x-aether-tool-profile': profile })
+  const result = await run({ tenantId: 'tenant-b', memoryScope: 'global', memoryScopes: ['global', 'session'] }, header ? { 'x-aether-tool-profile': header } : {})
   expect(result.statusCode, result.body).toBe(200); expect(result.body).toContain('FLOW NODE COMPLETED')
   expect(contexts).toHaveLength(1)
-  expect(contexts[0]).toMatchObject({ tenantId: 'tenant-a', toolProfile: profile, memoryScope: 'off', memoryScopes: [] })
+  expect(contexts[0]).toMatchObject({ tenantId: 'tenant-a', toolProfile: 'general', memoryScope: 'off', memoryScopes: [] })
   expect(fixture.registry).toHaveBeenCalledWith(expect.objectContaining({ memoryScopes: [], securityContext: {
-    tenantId: 'tenant-a', sessionId: contexts[0].sessionId, toolProfile: profile,
+    tenantId: 'tenant-a', sessionId: contexts[0].sessionId, toolProfile: 'general',
   } }))
 })
-it.each(['general', 'code'])('new %s automated Flow nodes keep memory off without saved preferences', async profile => {
-  const result = await run({}, { 'x-aether-tool-profile': profile })
+it.each([undefined, 'general', 'code'])('new Flow nodes keep memory off without saved preferences (profile header: %s)', async header => {
+  const result = await run({}, header ? { 'x-aether-tool-profile': header } : {})
   expect(result.statusCode, result.body).toBe(200)
   expect(contexts).toHaveLength(1)
-  expect(contexts[0]).toMatchObject({ toolProfile: profile, memoryScope: 'off', memoryScopes: [] })
-  expect(fixture.registry).toHaveBeenCalledWith(expect.objectContaining({ memoryScope: 'off', memoryScopes: [] }))
+  expect(contexts[0]).toMatchObject({ toolProfile: 'general', memoryScope: 'off', memoryScopes: [] })
+  expect(fixture.registry).toHaveBeenCalledWith(expect.objectContaining({ toolProfile: 'general', memoryScope: 'off', memoryScopes: [] }))
 })
 it('isolates equal Flow definitions across authenticated tenants', async () => {
   await setMemoryPreferences('tenant-a', { globalEnabled: true, sessionDefaultEnabled: false })

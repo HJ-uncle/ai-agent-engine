@@ -21,6 +21,8 @@ import {
 } from '../../../security/policy-engine.js'
 import { auditLogStore } from '../../../security/audit-log.js'
 import { cmdTool, commandJobScope } from '../execute-command.js'
+import { executeToolBatch } from '../../../core/agent-loop/tool-batch.js'
+import { saveNetworkPolicy, DEFAULT_NETWORK_POLICY } from '../../../security/network-policy.js'
 
 let db: Client
 let fixture: string
@@ -64,6 +66,109 @@ afterEach(async () => {
 })
 
 describe('Phase 1A/1B execute_cmd OS sandbox wiring & escalation', () => {
+  it.skipIf(process.platform !== 'win32' || !fs.existsSync(path.join(path.dirname(process.execPath), 'npm.cmd')))(
+    'runs nested local npm scripts once in standard AppContainer without prompting or escaping on failure',
+    async () => {
+      const systemRoot = process.env.SystemRoot!
+      vi.stubEnv('PATH', [path.dirname(process.execPath), path.join(systemRoot, 'System32'), systemRoot].join(';'))
+      vi.stubEnv('AETHER_COMMAND_SANDBOX_DEFAULT', undefined)
+      setSecurityMode(ctx.tenantId, ctx.sessionId, 'standard')
+      const docs = path.join(fixture, 'local docs')
+      fs.mkdirSync(docs)
+      for (const dir of [fixture, docs]) {
+        fs.writeFileSync(path.join(dir, '.npmrc'), 'offline=true\nupdate-notifier=false\naudit=false\nfund=false\n')
+      }
+      fs.writeFileSync(path.join(fixture, 'package.json'), JSON.stringify({ scripts: {
+        build: 'npm run check', check: 'node record.cjs build',
+        'docs:review': 'npm --prefix "local docs" run review', test: 'node record.cjs fail',
+      } }))
+      fs.writeFileSync(path.join(docs, 'package.json'), JSON.stringify({ scripts: { review: 'node ../record.cjs review' } }))
+      fs.writeFileSync(path.join(fixture, 'record.cjs'), [
+        `const temp = require('node:path').join(require('node:os').tmpdir(), 'build.tmp')`,
+        `require('node:fs').writeFileSync(temp, 'temporary build output')`,
+        `require('node:fs').appendFileSync(__dirname + '/executions', process.argv[2] + '\\n')`,
+        `if (process.argv[2] === 'fail') process.exitCode = 7`,
+      ].join('\n'))
+
+      for (const [index, script] of ['build', 'docs:review', 'test', 'build'].entries()) {
+        const result = await cmdTool.execute({ command: 'npm', args: ['run', script] }, {
+          ...ctx, currentToolCallId: `npm-${index}`,
+        })
+        expect(result.needsConfirmation).toBeFalsy()
+        expect(result.metadata?.sandbox).toMatchObject({
+          enforced: true, mechanism: 'windows-appcontainer', fsMode: 'workspace-write', networkMode: 'none',
+        })
+        expect(result.success, result.output).toBe(script !== 'test')
+        if (script === 'test') expect(result.error).toBe('COMMAND_EXIT_FAILED')
+      }
+      expect(fs.readFileSync(path.join(fixture, 'executions'), 'utf8')).toBe('build\nreview\nfail\nbuild\n')
+    },
+    30_000,
+  )
+
+  it.skipIf(process.platform !== 'win32' || !fs.existsSync(path.join(path.dirname(process.execPath), 'npm.cmd')))(
+    'only reuses an explicit desktop build grant in the same root turn for unchanged foreground scripts',
+    async () => {
+      const system = process.env.SystemRoot!
+      vi.stubEnv('PATH', [path.dirname(process.execPath), path.join(system, 'System32'), system].join(';'))
+      vi.stubEnv('AETHER_DESKTOP_OWNED', '1')
+      vi.stubEnv('AUTH_ENABLED', 'false')
+      vi.stubEnv('AETHER_SANDBOX_STRICT', undefined)
+      vi.stubEnv('AETHER_COMMAND_SANDBOX_DEFAULT', undefined)
+      vi.stubEnv('AETHER_WORKSPACE_RUNTIME', 'host')
+      setSecurityMode(ctx.tenantId, ctx.sessionId, 'standard')
+      ctx.rootSessionId = ctx.sessionId
+      ctx.managementPrincipal = { tenantId: ctx.tenantId, method: 'none' }
+      fs.writeFileSync(path.join(fixture, '.npmrc'), 'offline=true\nupdate-notifier=false\n')
+      const manifest = path.join(fixture, 'package.json')
+      fs.writeFileSync(manifest, JSON.stringify({ scripts: { 'docs:review': 'node build.cjs review', build: 'node build.cjs build', test: 'node build.cjs test' } }))
+      fs.writeFileSync(path.join(fixture, 'build.cjs'), `require('fs').appendFileSync('invocations', process.argv[2] + '\\n')`)
+      const request = { command: 'npm', args: ['run', 'docs:review'], unsandboxed: true, escalationReason: '需要读取配套仓库' }
+      const call = { name: 'execute_cmd', id: ctx.currentToolCallId!, args: request }
+      const tools = { preflight: () => cmdTool.preflight!(request, ctx) } as unknown as AgentContext['tools']
+      const { pending } = await executeToolBatch([{ call, messageId: 'm' }], { ...ctx, tools })
+      expect(pending?.options).toEqual(['approved', 'rejected', 'approved_npm_build'])
+      const resume = { toolCall: call, decision: 'approved' as const, output: 'approved_npm_build', pendingAction: pending!.pendingAction }
+      const resumed = { ...ctx, resumeToolCalls: [resume], resumeToolCall: resume, currentToolCallId: 'next' }
+      const accepted = { ...resumed, currentToolCallId: call.id, approvedToolCallId: call.id }
+      const build = { command: 'npm', args: ['run', 'build'] }
+      const first = await cmdTool.execute(request, accepted)
+      expect(first.success, first.output).toBe(true)
+      const second = await cmdTool.execute(build, resumed)
+      expect(second.success, second.output).toBe(true)
+      expect(second.metadata?.sandbox).toMatchObject({ mechanism: 'none', enforced: false })
+      expect(JSON.parse(second.output).notice).toContain('本轮')
+      expect(fs.readFileSync(path.join(fixture, 'invocations'), 'utf8')).toBe('review\nbuild\n')
+      expect(isCommandApproved(ctx.tenantId, ctx.sessionId, 'npm', build.args)).toBe(false)
+      expect((await cmdTool.preflight!(request, resumed))?.needsConfirmation).toBe(true)
+      for (const override of [{ command: 'npm.cmd', args: ['run', 'test'] }, { args: ['run', 'build', '--', 'extra'] },
+        { background: true }, { interactive: true }, { command: path.join(fixture, 'npm.cmd') }]) {
+        const ask = await cmdTool.preflight!({ ...request, ...override }, resumed)
+        expect(ask?.pendingAction?.npmBuildScope).toBeUndefined()
+      }
+      const isolated = async (context: AgentContext, input = build) => {
+        const result = await cmdTool.execute(input, context)
+        expect(result.metadata?.sandbox, result.output).toMatchObject({ mechanism: 'windows-appcontainer', enforced: true })
+      }
+      await isolated({ ...resumed, resumeToolCalls: [{ ...resume, output: 'approved' }] })
+      await isolated({ ...resumed, turnId: 'other' })
+      await isolated(resumed, { ...build, args: ['run', 'test'] })
+      vi.stubEnv('AETHER_SANDBOX_STRICT', '1')
+      await isolated(resumed)
+      vi.stubEnv('AETHER_SANDBOX_STRICT', undefined)
+      await saveNetworkPolicy({ ...DEFAULT_NETWORK_POLICY, sandboxProxyEnabled: true })
+      expect((await cmdTool.preflight!(request, ctx))?.pendingAction?.npmBuildScope).toBeUndefined()
+      await saveNetworkPolicy(DEFAULT_NETWORK_POLICY)
+      setSecurityMode(ctx.tenantId, ctx.sessionId, 'safe')
+      expect((await cmdTool.preflight!(build, resumed))?.needsConfirmation).toBe(true)
+      expect((await cmdTool.preflight!(request, ctx))?.pendingAction?.npmBuildScope).toBeUndefined()
+      setSecurityMode(ctx.tenantId, ctx.sessionId, 'standard')
+      fs.appendFileSync(manifest, '\n')
+      expect((await cmdTool.execute(request, accepted)).error).toBe('COMMAND_BUILD_APPROVAL_STALE')
+      await isolated(resumed)
+    }, 45_000,
+  )
+
   it('validates unsandboxed requires non-empty escalationReason <= 240 chars', async () => {
     setSecurityMode(ctx.tenantId, ctx.sessionId, 'standard')
 
@@ -170,6 +275,112 @@ describe('Phase 1A/1B execute_cmd OS sandbox wiring & escalation', () => {
     },
     20_000,
   )
+
+  it.skipIf(process.platform !== 'win32')(
+    'blocks high-confidence AppContainer named-pipe hang commands in preflight and guides to unsandboxed=true',
+    async () => {
+      for (const mode of ['standard', 'safe'] as const) {
+        setSecurityMode(ctx.tenantId, ctx.sessionId, mode)
+        for (const [command, args, expectedMatch] of [
+          [process.execPath, ['--test', 'missing.test.mjs'], 'node --test'],
+          ['npx', ['playwright', 'test'], 'npx playwright'],
+          ['electron', ['.'], 'electron'],
+          ['cmd.exe', ['/d', '/s', '/c', 'npx playwright test e2e/notes-ui.spec.ts'], 'cmd /c playwright'],
+        ] as const) {
+          const res = await cmdTool.execute({ command, args }, { ...ctx, currentToolCallId: `pipe-${mode}-${expectedMatch}` })
+          expect(res.success, `${mode} ${expectedMatch}`).toBe(false)
+          expect(res.error).toBe('COMMAND_SANDBOX_PIPE_UNSUPPORTED')
+          expect(res.output).toContain('unsandboxed=true')
+          expect(res.output).toContain('escalationReason')
+          expect(res.metadata).toMatchObject({
+            blocked: true,
+            sandboxErrorCode: 'COMMAND_SANDBOX_PIPE_UNSUPPORTED',
+            blockedCategory: 'ipc_pipe',
+            matchedCommand: expectedMatch,
+          })
+        }
+      }
+
+      // Inline script mentioning `--test` must NOT be falsely blocked.
+      setSecurityMode(ctx.tenantId, ctx.sessionId, 'standard')
+      const benign = await cmdTool.execute(
+        { command: process.execPath, args: ['-e', 'console.log("--test ok")'] },
+        { ...ctx, currentToolCallId: 'pipe-benign', approvedToolCallId: 'pipe-benign' },
+      )
+      expect(benign.success, benign.output).toBe(true)
+    },
+    20_000,
+  )
+
+  it.skipIf(process.platform !== 'win32')(
+    'enforces default foreground timeout on Windows AppContainer when timeoutMs is omitted and reports ipc_pipe diagnosis on silent timeout',
+    async () => {
+      vi.stubEnv('AETHER_WIN_APPCONTAINER_DEFAULT_TIMEOUT_MS', '1200')
+      setSecurityMode(ctx.tenantId, ctx.sessionId, 'standard')
+      const res = await cmdTool.execute(
+        { command: process.execPath, args: ['-e', 'setTimeout(() => {}, 15000)'] },
+        { ...ctx, currentToolCallId: 'appcontainer-default-timeout', approvedToolCallId: 'appcontainer-default-timeout' },
+      )
+      expect(res.success).toBe(false)
+      expect(res.error).toBe('COMMAND_TIMEOUT')
+      const receipt = JSON.parse(res.output)
+      expect(receipt.status).toBe('timed_out')
+      expect(receipt.sandbox).toMatchObject({
+        enforced: true,
+        mechanism: 'windows-appcontainer',
+        blockedCategory: 'ipc_pipe',
+      })
+      expect(receipt.notice).toContain('[sandbox:blocked category=ipc_pipe')
+      expect(receipt.notice).toContain('unsandboxed=true')
+    },
+    20_000,
+  )
+
+  it.skipIf(process.platform !== 'win32')(
+    'terminates silent AppContainer cpu_spin early (including real stdio:pipe hang) while allowing high-CPU commands that emit output',
+    async () => {
+      vi.stubEnv('AETHER_WIN_APPCONTAINER_DEFAULT_TIMEOUT_MS', '30000')
+      vi.stubEnv('AETHER_WIN_APPCONTAINER_CPU_SPIN_POLL_MS', '300')
+      vi.stubEnv('AETHER_WIN_APPCONTAINER_CPU_SPIN_WINDOWS', '3')
+      vi.stubEnv('AETHER_WIN_APPCONTAINER_CPU_SPIN_SILENT_MS', '900')
+      setSecurityMode(ctx.tenantId, ctx.sessionId, 'standard')
+
+      // 1) Real libuv global named-pipe busy-loop (`stdio: 'pipe'` inside AppContainer) -> killed early by cpu_spin + zero-output
+      const started = Date.now()
+      const hung = await cmdTool.execute(
+        {
+          command: process.execPath,
+          args: ['-e', `require('node:child_process').spawn(process.execPath, ['-v'], { stdio: 'pipe' })`],
+        },
+        { ...ctx, currentToolCallId: 'appcontainer-cpu-spin-hang', approvedToolCallId: 'appcontainer-cpu-spin-hang' },
+      )
+      const elapsed = Date.now() - started
+      expect(hung.success).toBe(false)
+      expect(hung.error).toBe('COMMAND_TIMEOUT')
+      expect(elapsed).toBeLessThan(10_000)
+      const hungReceipt = JSON.parse(hung.output)
+      expect(hungReceipt.status).toBe('timed_out')
+      expect(hungReceipt.error?.message).toContain('sustained high CPU with zero output')
+      expect(hungReceipt.sandbox).toMatchObject({
+        enforced: true,
+        mechanism: 'windows-appcontainer',
+        blockedCategory: 'ipc_pipe',
+      })
+      expect(hungReceipt.notice).toContain('[sandbox:blocked category=ipc_pipe')
+
+      // 2) High-CPU command that DOES emit output must NOT be killed early by cpu_spin
+      const noisy = await cmdTool.execute(
+        {
+          command: process.execPath,
+          args: ['-e', `console.log('working'); const end = Date.now() + 1400; while (Date.now() < end) {} console.log('done')`],
+        },
+        { ...ctx, currentToolCallId: 'appcontainer-cpu-spin-noisy', approvedToolCallId: 'appcontainer-cpu-spin-noisy' },
+      )
+      expect(noisy.success, noisy.output).toBe(true)
+      expect(noisy.output).toContain('done')
+    },
+    30_000,
+  )
 })
 
 describe('Phase 1A/1B sandbox policy helpers', () => {
@@ -238,9 +449,14 @@ describe('Phase 1A/1B sandbox policy helpers', () => {
     expect(lowerSet.has(process.platform === 'win32' ? 'c:\\windows\\system32' : '/')).toBe(false)
   })
 
-  it('computeWindowsAppContainerProfileName derives stable distinct ro/ws names and returns undefined when absent', () => {
+  it('computeWindowsAppContainerProfileName derives stable distinct ro/ws names and returns undefined for absent/temp/test paths', () => {
     expect(computeWindowsAppContainerProfileName('read-only', undefined)).toBeUndefined()
     expect(computeWindowsAppContainerProfileName('workspace-write', 'C:\\')).toBeUndefined()
+    expect(computeWindowsAppContainerProfileName('workspace-write', path.join(os.tmpdir(), 'sandbox-probe'))).toBeUndefined()
+    expect(computeWindowsAppContainerProfileName('workspace-write', 'D:\\dev\\ai-agent-engine\\.e2e-tmp\\command-receipts\\aether-cmd-sandbox-abc')).toBeUndefined()
+    expect(computeWindowsAppContainerProfileName('read-only', 'D:\\dev\\myrepo\\.tmp\\fixture')).toBeUndefined()
+    expect(computeWindowsAppContainerProfileName('workspace-write', 'D:\\dev\\myrepo\\test-results\\case-1')).toBeUndefined()
+
     const ro1 = computeWindowsAppContainerProfileName('read-only', 'D:\\Dev\\MyRepo\\')
     const ro2 = computeWindowsAppContainerProfileName('read-only', 'd:\\dev\\myrepo')
     const ws = computeWindowsAppContainerProfileName('workspace-write', 'D:\\Dev\\MyRepo')
@@ -248,5 +464,8 @@ describe('Phase 1A/1B sandbox policy helpers', () => {
     expect(ro1).toBe(ro2)
     expect(ws).toMatch(/^aether\.ws\.[a-f0-9]{16}$/)
     expect(ws).not.toBe(ro1)
+
+    vi.stubEnv('AETHER_SANDBOX_EPHEMERAL_PROFILE', '1')
+    expect(computeWindowsAppContainerProfileName('workspace-write', 'D:\\Dev\\MyRepo')).toBeUndefined()
   })
 })
